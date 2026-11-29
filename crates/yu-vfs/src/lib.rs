@@ -111,6 +111,15 @@ pub(crate) fn collision(
 #[derive(Default)]
 pub(crate) struct DirTree {
     children: BTreeMap<LookupKey, BTreeMap<Vec<u8>, Entry>>,
+    /// 每个目录里子项的**插入顺序**(= 数据源枚举顺序)。
+    ///
+    /// `Engine::list` 的调用方按官方语义把下标当 `FILENO` 落进存档
+    /// (`_DROPFILE` → `es.SCENARIO.FILENO.GET` → `@1019`),所以枚举顺序
+    /// 是存档兼容的一部分:官方用 YPF 包内条目序/文件系统序,不是字典序。
+    /// 用 `BTreeMap` 排序会让同一个 FILENO 指向另一个剧本文件,读档直接
+    /// 跳到别的场景(`save00004`:官方 `1019=136` = 包内第 136 条
+    /// `0_op_0002.txt` 第 380 行;本内核排序表下标 136 是 `4_har_4003.txt`)。
+    child_order: BTreeMap<LookupKey, Vec<Vec<u8>>>,
     dirs: BTreeSet<LookupKey>,
     files: BTreeSet<LookupKey>,
 }
@@ -141,13 +150,14 @@ impl DirTree {
             .ok_or_else(|| collision(path, "dir-tree", "directory has no name"))?;
         self.dirs.insert(path.clone());
         self.children
-            .entry(parent)
+            .entry(parent.clone())
             .or_default()
             .insert(name.clone(), Entry {
-                name,
+                name: name.clone(),
                 kind: EntryKind::Dir,
                 size: None,
             });
+        Self::note_child_order(&mut self.child_order, parent, name);
         Ok(())
     }
 
@@ -170,16 +180,31 @@ impl DirTree {
             .ok_or_else(|| collision(path, "dir-tree", "file has no name"))?;
         self.files.insert(path.clone());
         self.children
-            .entry(parent)
+            .entry(parent.clone())
             .or_default()
             .insert(name.clone(), Entry {
-                name,
+                name: name.clone(),
                 kind: EntryKind::File,
                 size: Some(size),
             });
+        Self::note_child_order(&mut self.child_order, parent, name);
         Ok(())
     }
 
+    /// 登记一个子项名(重复名保持首次出现的位置:后挂的包覆写同名文件时
+    /// 官方枚举仍只出现一次、位置不变)。
+    fn note_child_order(
+        order: &mut BTreeMap<LookupKey, Vec<Vec<u8>>>,
+        parent: LookupKey,
+        name: Vec<u8>,
+    ) {
+        let names = order.entry(parent).or_default();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+
+    /// 按**数据源枚举顺序**列出子项(不是字典序;见 `child_order` 注释)。
     pub(crate) fn list(&self, path: &LookupKey, source: &str) -> Result<Vec<Entry>, Diag> {
         if self.files.contains(path) {
             return Err(not_dir(path, source));
@@ -187,11 +212,16 @@ impl DirTree {
         if !self.dirs.contains(path) {
             return Err(missing(path, source));
         }
-        Ok(self
-            .children
-            .get(path)
-            .map(|m| m.values().cloned().collect())
-            .unwrap_or_default())
+        let Some(children) = self.children.get(path) else {
+            return Ok(Vec::new());
+        };
+        let Some(order) = self.child_order.get(path) else {
+            return Ok(children.values().cloned().collect());
+        };
+        Ok(order
+            .iter()
+            .filter_map(|name| children.get(name).cloned())
+            .collect())
     }
 }
 
@@ -199,8 +229,13 @@ impl DirTree {
 mod tests {
     use super::*;
 
+    /// 枚举顺序 = 插入(数据源)顺序,**不是**字典序。
+    ///
+    /// 官方把 `_DROPFILE` 的下标当 `FILENO` 写进存档;排序会让同一个
+    /// FILENO 指向另一个剧本文件(见 `child_order` 注释与
+    /// `<v555-patches>` `save00004` 的 `1019=136`)。
     #[test]
-    fn dir_tree_lists_sorted_children() {
+    fn dir_tree_lists_children_in_insertion_order() {
         let mut tree = DirTree::new();
         let b = LookupKey::new(b"b.txt", Codec::Cp932).unwrap();
         let a = LookupKey::new(b"a.txt", Codec::Cp932).unwrap();
@@ -210,7 +245,13 @@ mod tests {
         tree.insert_file(&sub, 3).unwrap();
         let root = tree.list(&LookupKey::root(), "test").unwrap();
         let names: Vec<&[u8]> = root.iter().map(|e| e.name.as_slice()).collect();
-        assert_eq!(names, vec![b"a.txt".as_slice(), b"b.txt", b"sub"]);
+        assert_eq!(names, vec![b"b.txt".as_slice(), b"a.txt", b"sub"]);
+        // 同名重复插入(后挂包覆写)不改变位置,只更新内容。
+        tree.insert_file(&b, 9).unwrap();
+        let root = tree.list(&LookupKey::root(), "test").unwrap();
+        let names: Vec<&[u8]> = root.iter().map(|e| e.name.as_slice()).collect();
+        assert_eq!(names, vec![b"b.txt".as_slice(), b"a.txt", b"sub"]);
+        assert_eq!(root[0].size, Some(9));
         let inner = tree
             .list(&LookupKey::new(b"sub", Codec::Cp932).unwrap(), "test")
             .unwrap();

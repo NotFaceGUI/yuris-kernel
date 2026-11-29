@@ -172,12 +172,17 @@ fn dir_and_ypf_agree_on_open_exists_list() {
             ),
         }
         match (dir.list(&lookup), ypf.list(&lookup)) {
-            (Ok(a), Ok(b)) => assert_eq!(
-                list_signature(&a),
-                list_signature(&b),
-                "list mismatch for {}",
-                lookup.display()
-            ),
+            (Ok(a), Ok(b)) => {
+                // 集合比较,不看顺序:枚举顺序 = 各数据源自己的物理序
+                // (目录 = 文件名序,YPF = 包内索引序),两者天然不同,且
+                // 顺序本身有语义(调用方把下标当 FILENO 存进存档),不能
+                // 用「排序后相等」冒充一致。
+                let mut sa = list_signature(&a);
+                let mut sb = list_signature(&b);
+                sa.sort();
+                sb.sort();
+                assert_eq!(sa, sb, "list mismatch for {}", lookup.display());
+            }
             (Err(a), Err(b)) => {
                 assert_eq!(a.code, b.code, "list error mismatch for {}", lookup.display())
             }

@@ -7,7 +7,6 @@
 //! `open_source` / `mount` 按序 push;批次 B5)。
 
 use crate::{missing, not_dir, Codec, DataSource, Entry, LookupKey};
-use std::collections::BTreeMap;
 use yu_log::Diag;
 
 /// 有序数据源栈。索引 0 = 最底层,末位 = 最高层。
@@ -77,14 +76,23 @@ impl DataSource for Mount {
     }
 
     fn list(&self, path: &LookupKey) -> Result<Vec<Entry>, Diag> {
-        let mut merged: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
+        // 顺序 = 上层优先、层内保持数据源枚举顺序(官方 YPF 包内条目序/文件
+        // 系统序)。**不能按名字排序**:调用方把下标当 `FILENO` 写进存档
+        // (`_DROPFILE` → `es.SCENARIO.FILENO.GET` → `@1019`),排序会让同一个
+        // FILENO 指向另一个剧本文件,读档直接跳错场景
+        // (`<v555-patches>` `save00004`:官方 `1019=136` = 包内第 136 条
+        // `0_op_0002.txt` 第 380 行;字典序第 136 条是 `4_har_4003.txt`)。
+        let mut merged: Vec<Entry> = Vec::new();
+        let mut seen: std::collections::BTreeSet<Vec<u8>> = Default::default();
         let mut saw_dir = false;
         for source in self.sources.iter().rev() {
             match source.list(path) {
                 Ok(entries) => {
                     saw_dir = true;
                     for entry in entries {
-                        merged.entry(entry.name.clone()).or_insert(entry);
+                        if seen.insert(entry.name.clone()) {
+                            merged.push(entry);
+                        }
                     }
                 }
                 Err(diag) if diag.code == yu_log::code::vfs::NOT_DIR => {
@@ -101,7 +109,7 @@ impl DataSource for Mount {
         if !saw_dir {
             return Err(missing(path, self.source_name()));
         }
-        Ok(merged.into_values().collect())
+        Ok(merged)
     }
 
     fn source_name(&self) -> &str {
@@ -132,11 +140,13 @@ mod tests {
         assert_eq!(mount.open_path(b"only_base.txt").unwrap(), b"b");
         assert_eq!(mount.open_path(b"only_update.txt").unwrap(), b"u");
 
+        // 顺序 = 上层优先、层内保持数据源顺序(不是字典序;`_DROPFILE`
+        // 的下标会被当 FILENO 存进存档,见 `Mount::list` 注释)。
         let root = mount.list_path(b"").unwrap();
         let names: Vec<&[u8]> = root.iter().map(|e| e.name.as_slice()).collect();
         assert_eq!(
             names,
-            vec![b"a.txt".as_slice(), b"only_base.txt", b"only_update.txt"]
+            vec![b"a.txt".as_slice(), b"only_update.txt", b"only_base.txt"]
         );
     }
 
