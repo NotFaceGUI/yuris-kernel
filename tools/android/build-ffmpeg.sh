@@ -5,8 +5,9 @@
 # Android 系统媒体栈(MediaExtractor/MediaCodec)不支持 ASF/VC-1,
 # 必须自带软解。见 docs/divergences/DIV-GFX-074-movie-family.md。
 #
-# 只开影片需要的组件(按需增删见 COMPONENTS),关掉网络/编码器/滤镜,
-# 生成的静态库按 ABI 落在:
+# 组件策略:**全量启用** demuxer / decoder / parser / bsf(2026-11-29 主人指令
+# 「FFmpeg 要全部支持,不要再遗漏」)。不再维护手写清单;只关播放器用不到的
+# 编码器、复用器、滤镜、设备、网络与硬件加速。生成的静态库按 ABI 落在:
 #   third_party/ffmpeg/android/<abi>/{include,lib}
 # 该目录不入库(见 .gitignore);APK 构建前先跑一次本脚本。
 #
@@ -51,17 +52,15 @@ if [[ ! -d "$TOOLCHAIN" ]]; then
   exit 2
 fi
 
-# ---- 影片需要的组件(按需增删;每多一个解码器都会进 APK) --------------
-# 容器:YU-RIS 语料实际出现过 MPEG-PS / ASF;其余按"看起来像视频"兜底。
-# 容器:YU-RIS 实际用 MPEG-PS / ASF;其余按「视频文件可能是什么」兜底,
-# 宁可多带也不让以后某部游戏再返工。
-DEMUXERS="asf,avi,mpegps,mpegts,mov,matroska,flv,ogg,rm"
-# 视频:H.26x / MPEG / VC-1 / WMV / VPx / AV1 / RealVideo / 老 AVI 编码。
-VCODECS="vc1,wmv3,wmv1,wmv2,mpeg1video,mpeg2video,mpeg4,msmpeg4v2,msmpeg4v3,h264,hevc,h263,flv1,av1,vp8,vp9,vp6,vp6a,vp6f,rv10,rv20,rv30,rv40,mjpeg,theora,cinepak,indeo2,indeo3,indeo4,indeo5,msrle,msvideo1,svq1,svq3,huffyuv,ffv1,rawvideo"
-# 音频:WMA(含 Pro)/MPEG 音频/AAC/AC-3/DTS/FLAC/Vorbis/Opus/RealAudio/老游戏 ADPCM。
-ACODECS="wmav1,wmav2,wmapro,mp1,mp2,mp3,aac,ac3,eac3,dca,truehd,flac,alac,vorbis,opus,ra_144,ra_288,cook,sipr,atrac3,atrac3p,amrnb,amrwb,gsm,gsm_ms,adpcm_ms,adpcm_ima_wav,adpcm_ima_qt,adpcm_yamaha,pcm_s16le,pcm_s16be,pcm_u8"
-PARSERS="vc1,mpegvideo,mpeg4video,h264,hevc,vp9,vp8,vp3,av1,rv30,rv40,h263,flv,aac,ac3,dca,mp3,mpegaudio,opus,vorbis,flac,theora,mjpeg"
-BSFS="h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,vc1_annexb,extract_extradata,mpeg4_unpack_bframes"
+# 组件策略:**全量启用**(2026-11-29 主人指令「FFmpeg 要全部支持,不要再遗漏」)。
+# 不再维护手写组件清单 —— 清单式配置已经踩过两次坑:
+#   - MPEG-PS 缺 `mpegvideo` 裸流 demuxer,`avformat_find_stream_info` 无法
+#     探测 MPEG-1/2 视频,整片打不开(GIRLDORM 的 Movie01.mpg);
+#   - WMA Lossless / WMA Voice / PCM s24 等少数编码不在音频清单里。
+# 现在打开 libavformat 支持的全部 demuxer、libavcodec 的全部解码器/解析器/
+# 比特流过滤器;编码器、复用器、滤镜、网络、硬件加速仍然关闭(播放器只需要读)。
+# 体积换覆盖率:全量解码/解复用通常每 ABI 只增加几 MiB(不含外部库依赖)。
+# 需要排除某个组件时用 `--disable-decoder=NAME` 显式写,而不是再从清单里删。
 
 fetch_source() {
   if [[ -f "$SRC_TAR" ]]; then
@@ -144,12 +143,7 @@ build_abi() {
     --disable-hwaccels --disable-vulkan \
     --disable-zlib --disable-bzlib --disable-lzma --disable-libxml2 \
     --disable-iconv --disable-sdl2 --disable-xlib \
-    --disable-everything \
     --enable-protocol=file \
-    --enable-demuxer="$DEMUXERS" \
-    --enable-decoder="$VCODECS,$ACODECS" \
-    --enable-parser="$PARSERS" \
-    --enable-bsf="$BSFS" \
     --enable-swscale --enable-swresample \
     "${extra[@]}"
 

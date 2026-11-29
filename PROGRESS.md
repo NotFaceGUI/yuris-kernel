@@ -19263,3 +19263,23 @@ cargo build --workspace --all-targets               → 通过
   修复此前 `build.sh` 因缺少 `libavcodec.a` 预检而必然失败的问题。
 - 验证:`python yaml.safe_load(release.yml)` → YAML OK;android job 13 步,
   顺序为 … → Cache FFmpeg → Build FFmpeg static libs → Check signing secrets。
+
+## 成果 MOVIE-ALLFORMAT (2026-11-29) · 影片音频三条链路补齐 + FFmpeg 全量组件
+
+- 根因 1(GIRLDORM `Movie01.mpg` = MPEG-PS + MPEG-1 + MP2):FFmpeg 组件表只开
+  `mpegps`,缺裸流 demuxer `mpegvideo`;`avformat_find_stream_info` 探测不到视频
+  codec → shim 判「没有视频轨」→ 回退系统栈/pl_mpeg 后没有 MP2。实测补
+  `mpegvideo` 后同一份 shim 解出 96.05s 音频。
+- 根因 2(桌面 `yu-movie-ffmpeg`):spawn 参数写死 `-an`,`take_audio` 恒返回
+  `None`,桌面所有影片静音。现另起 `-vn -f s16le -ac 2 -ar 48000` 进程,4s
+  有界队列背压,`take_audio` 按影片时钟 +200ms 交付;`hajiron/op.ypf` 实测
+  4s 窗口交付 4.20s / 40.3 万 i16。
+- 根因 3(Android 系统栈):`AndroidMovieHosts` 只在 `open` 失败时回退;出画面
+  但音轨建不了解码器时永久静音。现在 `auto` 检测到声明了音轨却无解码器时整片
+  换 FFmpeg;壳的「视频解码」拆成 auto/media/ffmpeg/builtin 四项。
+- 构建:`tools/android/build-ffmpeg.sh` 改为全量组件(每 ABI 474 decoder /
+  353 demuxer),arm64 so 25M、x86_64 so 29M。
+- 验证:`cargo build --workspace --all-targets` 通过;`cargo check -p
+  yu-host-android --target aarch64-linux-android` 通过;`YURIS_SO_ONLY=1
+  tools/android/build.sh arm64-v8a x86_64` 通过;本地 release APK 重打通过
+  (Kotlin 编译成功,64M,含两个 ABI 的 so),随后推 tag 触发 CI 重刷发布包。

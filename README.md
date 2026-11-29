@@ -121,17 +121,17 @@ Linux / macOS 桌面与真 wasm（内存数据源 + 浏览器存档）的缺口�
 
 ## 演示
 
-| 0.454 · 对话（桌面窗口） | 0.466 · 对话 | 0.474 · 标题画面 |
+| 0.454 · 对话 | 0.466 · 对话 | 0.474 · 标题画面 |
 | :---: | :---: | :---: |
 | <a href="docs/assets/case/9_d.png"><img src="docs/assets/case/9_d.png" alt="0.454 对话" height="150"></a> | <a href="docs/assets/case/6_d.png"><img src="docs/assets/case/6_d.png" alt="0.466 对话" height="150"></a> | <a href="docs/assets/case/5_t.png"><img src="docs/assets/case/5_t.png" alt="0.474 标题画面" height="150"></a> |
 | **0.481 · 标题画面** | **0.481 · 对话** | **0.494 · 对话** |
 | <a href="docs/assets/case/1_t.png"><img src="docs/assets/case/1_t.png" alt="0.481 标题画面" height="150"></a> | <a href="docs/assets/case/1_d.png"><img src="docs/assets/case/1_d.png" alt="0.481 对话" height="150"></a> | <a href="docs/assets/case/2_d.png"><img src="docs/assets/case/2_d.png" alt="0.494 对话" height="150"></a> |
 | **0.500 · 标题画面** | **0.500 · 对话** | **0.555 · 对话** |
 | <a href="docs/assets/case/7_t.png"><img src="docs/assets/case/7_t.png" alt="0.500 标题画面" height="150"></a> | <a href="docs/assets/case/8_d.png"><img src="docs/assets/case/8_d.png" alt="0.500 对话" height="150"></a> | <a href="docs/assets/case/3_d.png"><img src="docs/assets/case/3_d.png" alt="0.555 对话" height="150"></a> |
-| **0.555 · 官方中文** | **0.263 · 对话（桌面窗口）** | **0.263 · 标题画面（桌面窗口）** |
+| **0.555 · 官方中文** | **0.263 · 对话** | **0.263 · 标题画面** |
 | <a href="docs/assets/case/4_d.png"><img src="docs/assets/case/4_d.png" alt="0.555 官方中文" height="150"></a> | <a href="docs/assets/case/0_d.png"><img src="docs/assets/case/0_d.png" alt="0.263 对话" height="150"></a> | <a href="docs/assets/case/0_t.png"><img src="docs/assets/case/0_t.png" alt="0.263 标题画面" height="150"></a> |
-| **0.289 · 对话（桌面窗口）** | **0.290 · 对话（桌面窗口）** | |
-| <a href="docs/assets/case/10_d.png"><img src="docs/assets/case/10_d.png" alt="0.289 对话" height="150"></a> | <a href="docs/assets/case/11_d.png"><img src="docs/assets/case/11_d.png" alt="0.290 对话" height="150"></a> | |
+| **0.289 · 对话** | **0.290 · 对话** | **0.555 · 视频播放** |
+| <a href="docs/assets/case/10_d.png"><img src="docs/assets/case/10_d.png" alt="0.289 对话" height="150"></a> | <a href="docs/assets/case/11_d.png"><img src="docs/assets/case/11_d.png" alt="0.290 对话" height="150"></a> | <a href="docs/assets/case/12_v.png"><img src="docs/assets/case/12_v.png" alt="0.555 视频播放" height="150"></a> |
 
 
 ## 下载

@@ -16,6 +16,8 @@ use yu_movie_android::AndroidMovieHost;
 use yu_movie_libav::LibavMovieHost;
 use yu_rt::event::{MovieAudioInfo, MovieFrame, MovieGeometry, MovieHost};
 
+use crate::MovieRoute;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Active {
     MediaCodec,
@@ -27,16 +29,21 @@ pub struct AndroidMovieHosts {
     mc: AndroidMovieHost,
     libav: LibavMovieHost,
     active: Option<Active>,
+    /// 用户选择的实现路由:auto=组合,media=只系统栈,ffmpeg=只内置软解。
+    route: MovieRoute,
 }
 
 impl AndroidMovieHosts {
+    /// 按「视频解码」设置选择实现:auto / 仅系统媒体栈 / 仅外置 FFmpeg。
+    ///
     /// `temp_dir`:app 私有 cache 目录(宿主从 `getCacheDir()` 传入)。
     #[must_use]
-    pub fn new(temp_dir: PathBuf) -> Self {
+    pub fn with_route(temp_dir: PathBuf, route: MovieRoute) -> Self {
         Self {
             mc: AndroidMovieHost::new(temp_dir.clone()),
             libav: LibavMovieHost::new(temp_dir),
             active: None,
+            route,
         }
     }
 
@@ -58,6 +65,72 @@ impl AndroidMovieHosts {
         self.libav.open(file, bytes)?;
         self.active = Some(Active::Libav);
         Ok(())
+    }
+
+    /// auto:系统栈优先;系统栈只出画面没有音频时也换 FFmpeg。
+    fn open_auto(&mut self, file: &[u8], bytes: &[u8]) -> Result<(), Diag> {
+        let prefer_mc = media_codec_friendly(bytes);
+        if prefer_mc {
+            match self.open_mc(file, bytes) {
+                Ok(()) => {
+                    // 系统栈打开了容器和视频,但音轨建不了解码器(机型缺
+                    // AC-3/DTS/Opus 等)时,旧实现会一直“有画面没声音”。
+                    // 内置 FFmpeg 是全量组件,直接换过去。
+                    if self.mc.audio_declared_but_missing() {
+                        log::info!(
+                            target: "yu-kernel",
+                            "[movie] 系统解码无法解出音轨,改用 FFmpeg 软解:{}",
+                            String::from_utf8_lossy(file)
+                        );
+                        self.mc.close();
+                        self.active = None;
+                        match self.open_libav(file, bytes) {
+                            Ok(()) => return Ok(()),
+                            Err(error) => {
+                                log::info!(
+                                    target: "yu-kernel",
+                                    "[movie] FFmpeg 也打不开,回退系统解码(无音频): {error}"
+                                );
+                                self.libav.close();
+                                self.active = None;
+                                return self.open_mc(file, bytes);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    log::info!(
+                        target: "yu-kernel",
+                        "[movie] 系统解码打不开 {}，改用 FFmpeg 软解: {error}",
+                        String::from_utf8_lossy(file)
+                    );
+                    self.mc.close();
+                    self.active = None;
+                    return self.open_libav(file, bytes);
+                }
+            }
+        }
+        match self.open_libav(file, bytes) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                log::info!(
+                    target: "yu-kernel",
+                    "[movie] FFmpeg 软解打不开 {}，尝试系统解码: {error}",
+                    String::from_utf8_lossy(file)
+                );
+                self.libav.close();
+                match self.open_mc(file, bytes) {
+                    Ok(()) => Ok(()),
+                    Err(_) => {
+                        // 两条都失败:以更可能是根因的 libav 错误为主。
+                        self.active = None;
+                        Err(Diag::recoverable("movie.decode", Boundary::Platform)
+                            .with_detail(error.detail.clone()))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -88,39 +161,21 @@ fn media_codec_friendly(bytes: &[u8]) -> bool {
 impl MovieHost for AndroidMovieHosts {
     fn open(&mut self, file: &[u8], bytes: &[u8]) -> Result<(), Diag> {
         self.close();
-        let prefer_mc = media_codec_friendly(bytes);
-        if prefer_mc {
-            match self.open_mc(file, bytes) {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    log::info!(
-                        target: "yu-kernel",
-                        "[movie] 系统解码打不开 {}，改用 FFmpeg 软解: {error}",
-                        String::from_utf8_lossy(file)
-                    );
-                    self.mc.close();
-                    return self.open_libav(file, bytes);
-                }
-            }
-        }
-        match self.open_libav(file, bytes) {
-            Ok(()) => Ok(()),
-            Err(error) => {
+        match self.route {
+            MovieRoute::Auto => self.open_auto(file, bytes),
+            MovieRoute::SystemOnly => {
                 log::info!(
                     target: "yu-kernel",
-                    "[movie] FFmpeg 软解打不开 {}，尝试系统解码: {error}",
-                    String::from_utf8_lossy(file)
+                    "[movie] 视频解码=系统媒体栈(仅 MediaCodec),不启用 FFmpeg 软解"
                 );
-                self.libav.close();
-                match self.open_mc(file, bytes) {
-                    Ok(()) => Ok(()),
-                    Err(_) => {
-                        // 两条都失败:以更可能是根因的 libav 错误为主。
-                        self.active = None;
-                        Err(Diag::recoverable("movie.decode", Boundary::Platform)
-                            .with_detail(error.detail.clone()))
-                    }
-                }
+                self.open_mc(file, bytes)
+            }
+            MovieRoute::FfmpegOnly => {
+                log::info!(
+                    target: "yu-kernel",
+                    "[movie] 视频解码=外置 FFmpeg(全量软解)"
+                );
+                self.open_libav(file, bytes)
             }
         }
     }

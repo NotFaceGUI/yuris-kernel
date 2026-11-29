@@ -592,6 +592,25 @@ pub fn init_session(
     init_session_with_fonts(data_root, save_root, entry, Vec::new(), None)
 }
 
+/// 外置影片后端的具体实现路由(JSON `movie_backend` 的扩展取值)。
+///
+/// 壳里把「系统媒体解码(MediaCodec)」与「外置 FFmpeg(软解)」拆成两个
+/// 独立选项:前者性能好但受机型解码器支持限制,后者用 APK 内置的全量
+/// FFmpeg,任何 FFmpeg 认识的容器/编码都能出画面和声音。
+///
+/// 这两个取值在引擎侧统一映射为 `MovieBackend::External`(不回退内置
+/// pl_mpeg),由宿主工厂决定用哪条实现;`auto` 保持原来的组合策略。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MovieRoute {
+    /// 组合策略:系统栈优先,失败/缺音频时换 FFmpeg(缺省)。
+    #[default]
+    Auto,
+    /// 只用系统媒体栈(MediaExtractor + MediaCodec)。
+    SystemOnly,
+    /// 只用 APK 内置的 FFmpeg 软解(全部影片走软解)。
+    FfmpegOnly,
+}
+
 /// 运行配置(与 `yu-cli` 的旗标一一对应;JSON 键名见各字段文档)。
 ///
 /// 之所以做成「一个 JSON」而不是几十个 JNI 参数:壳(不同模拟器 app)只需
@@ -679,7 +698,17 @@ pub struct RunConfig {
     /// 缺省 `auto`:先试设备系统解码(MediaExtractor + MediaCodec),打不开
     /// 当前文件时回退内置 pl_mpeg(官方 MPEG-1 语料走这条);`builtin` 只用
     /// 内置;`external` 只用设备解码,不支持时显式报诊断、不静默回退。
+    ///
+    /// 另接受两个扩展取值(壳的「视频解码」下拉新增):
+    /// - `media`:引擎按 `external` 处理,宿主只走系统媒体栈;
+    /// - `ffmpeg`:引擎按 `external` 处理,宿主只走 APK 内置 FFmpeg 软解。
     pub movie_backend: yu_engine::engine::MovieBackend,
+    /// `movie_backend=media|ffmpeg` 时外置后端的具体实现路由。
+    ///
+    /// 与 `movie_backend` 分开是为了不改跨平台引擎枚举:引擎只认识
+    /// auto/builtin/external,Android 宿主在解析 JSON 时把 media/ffmpeg
+    /// 折成 external + 路由。
+    pub movie_route: MovieRoute,
     /// 外置影片后端写临时文件的目录(JSON `cache_dir`)。
     ///
     /// 缺省 = `save_root/.movie-cache`;Android 壳传 `getCacheDir()`,避免让
@@ -731,6 +760,7 @@ impl Default for RunConfig {
             audio_rate: None,
             render: true,
             movie_backend: yu_engine::engine::MovieBackend::Auto,
+            movie_route: MovieRoute::Auto,
             cache_dir: None,
             tuning: yu_render_core::RenderTuning::default(),
             quiet: true,
@@ -837,8 +867,24 @@ impl RunConfig {
             config.render = v;
         }
         if let Some(v) = object.get("movie_backend").and_then(|v| v.as_str()) {
-            if !v.trim().is_empty() {
-                config.movie_backend = yu_engine::engine::MovieBackend::parse(v)?;
+            let raw = v.trim().to_ascii_lowercase();
+            if !raw.is_empty() {
+                match raw.as_str() {
+                    // 壳的「视频解码」拆项:系统媒体栈 / 外置 FFmpeg。
+                    // 引擎侧都按 external(不回退内置 pl_mpeg),宿主路由决定实现。
+                    "media" | "system" | "mediacodec" => {
+                        config.movie_backend = yu_engine::engine::MovieBackend::External;
+                        config.movie_route = MovieRoute::SystemOnly;
+                    }
+                    "ffmpeg" | "libav" | "software" => {
+                        config.movie_backend = yu_engine::engine::MovieBackend::External;
+                        config.movie_route = MovieRoute::FfmpegOnly;
+                    }
+                    _ => {
+                        config.movie_backend = yu_engine::engine::MovieBackend::parse(&raw)?;
+                        config.movie_route = MovieRoute::Auto;
+                    }
+                }
             }
         }
         if let Some(v) = object.get("cache_dir").and_then(|v| v.as_str()) {
@@ -1325,6 +1371,7 @@ pub fn start_engine(
         audio_rate,
         render,
         movie_backend,
+        movie_route,
         cache_dir,
         tuning,
         quiet,
@@ -1463,14 +1510,22 @@ pub fn start_engine(
     // Android 注入外置后端工厂:每次 boot/restart 创建一个新的
     // MediaCodec + FFmpeg 组合会话(Auto 模式下由引擎先试它,失败回退
     // 内置 pl_mpeg)。ASF/VC-1/WMA 这类系统栈不认的影片由 FFmpeg 软解。
+    // `movie_route` 来自壳的「视频解码」选项:media=只走系统栈,
+    // ffmpeg=只走内置全量 FFmpeg。
     #[cfg(target_os = "android")]
     {
         options.movie_external_factory = Some(yu_engine::engine::MovieHostFactory::new(move || {
-            Box::new(crate::movie::AndroidMovieHosts::new(movie_temp_dir.clone()))
+            Box::new(crate::movie::AndroidMovieHosts::with_route(
+                movie_temp_dir.clone(),
+                movie_route,
+            ))
         }));
     }
     #[cfg(not(target_os = "android"))]
-    let _ = movie_temp_dir;
+    {
+        let _ = movie_temp_dir;
+        let _ = movie_route;
+    }
     log::warn!(
         target: "yu-kernel",
         "[boot] render features: prefetch={} snapshot_defer={} bilinear_scale={} text_gpu={} png_backend={}",
@@ -3111,9 +3166,25 @@ mod tests {
         // 缺省 auto:有外置后端就优先,没有就内置;老壳不传键不变。
         let default = RunConfig::from_json(r#"{"data_root":"/g"}"#).unwrap();
         assert_eq!(default.movie_backend, yu_engine::engine::MovieBackend::Auto);
+        assert_eq!(default.movie_route, MovieRoute::Auto);
         assert_eq!(default.cache_dir, None);
 
-        // 取值解析只有 MovieBackend::parse 一份,未知值显式报错。
+        // 壳的「视频解码」拆项:media / ffmpeg 都折成引擎 External,
+        // 由宿主路由决定实现;不静默回退内置 pl_mpeg。
+        let media = RunConfig::from_json(r#"{"data_root":"/g","movie_backend":"media"}"#).unwrap();
+        assert_eq!(
+            media.movie_backend,
+            yu_engine::engine::MovieBackend::External
+        );
+        assert_eq!(media.movie_route, MovieRoute::SystemOnly);
+        let ffmpeg = RunConfig::from_json(r#"{"data_root":"/g","movie_backend":"ffmpeg"}"#).unwrap();
+        assert_eq!(
+            ffmpeg.movie_backend,
+            yu_engine::engine::MovieBackend::External
+        );
+        assert_eq!(ffmpeg.movie_route, MovieRoute::FfmpegOnly);
+
+        // 未知值仍然显式报错(不再猜测)。
         assert!(RunConfig::from_json(r#"{"data_root":"/g","movie_backend":"hardware"}"#).is_err());
     }
 

@@ -411,7 +411,10 @@ object SettingsPrefs {
     }
 
     private fun validateMovie(value: String?): String = when (value) {
-        "builtin", "external" -> value
+        // media=只走系统媒体栈;ffmpeg=只走内置全量 FFmpeg;builtin=内置
+        // pl_mpeg(MPEG-1)。历史值 external 与 auto 的宿主组合行为一致,
+        // 统一归到 auto,避免下拉里出现语义重复的第五项。
+        "builtin", "media", "ffmpeg" -> value
         else -> "auto"
     }
 

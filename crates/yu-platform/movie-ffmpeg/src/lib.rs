@@ -11,13 +11,19 @@
 //! 命令语义。
 //!
 //! 依赖:运行环境 PATH 里要有 `ffmpeg` 与 `ffprobe`。缺失时 `open` 返回
-//! 可恢复诊断,`Auto` 选择器回退内置后端(MPEG-1 仍可播)。音频暂不解码
-//! (`-an`);画面是 v555 启动链的可见部分。
+//! 可恢复诊断,`Auto` 选择器回退内置后端(MPEG-1 仍可播)。
+//!
+//! 音频(2026-11-29 补):另起一条 `ffmpeg -vn -f s16le` 进程解成 48k/2ch
+//! 交错 PCM,由后台读线程放进有界队列;`take_audio` 按影片时钟 + 200ms
+//! 提前量交付,避免一次性把整条音轨灌进声音域的 2s 环导致跳音。
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use yu_log::{Boundary, Diag};
@@ -27,6 +33,14 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 影片尺寸上限(防 `w*h*4` 溢出/超大分配)。4K 有充足余量。
 const MAX_MOVIE_DIMENSION: u32 = 8192;
+
+/// 外置音频统一输出 48k/立体声 s16;声音域再按设备采样率线性重采样。
+const AUDIO_RATE: u32 = 48_000;
+const AUDIO_CHANNELS: u16 = 2;
+/// 音频交付提前量:比影片时钟多给 200ms,吸收 tick 抖动。
+const AUDIO_LEAD_MS: u64 = 200;
+/// 读线程最多缓存 4 秒;超过就阻塞,防止一次解完整条音轨。
+const AUDIO_BUFFER_SECONDS: usize = 4;
 
 /// 解析 `ffmpeg`/`ffprobe` 的绝对路径。
 ///
@@ -66,16 +80,21 @@ fn resolve_tool(name: &str) -> Result<PathBuf, Diag> {
 }
 
 /// 运行 ffprobe 并带 10s 超时(畸形容器可能让 ffprobe 永不返回)。
-fn run_probe(tool: &Path, path: &Path) -> Result<std::process::Output, Diag> {
+fn run_probe(
+    tool: &Path,
+    path: &Path,
+    select: &str,
+    entries: &str,
+) -> Result<std::process::Output, Diag> {
     let mut command = Command::new(tool);
     command
         .args([
             "-v",
             "error",
             "-select_streams",
-            "v:0",
+            select,
             "-show_entries",
-            "stream=width,height,avg_frame_rate,r_frame_rate",
+            entries,
             "-of",
             "csv=p=0:s=,",
         ])
@@ -146,6 +165,20 @@ pub struct FfmpegMovieHost {
     accum_ms: u64,
     last_now_ms: u64,
     ended: bool,
+    /// 影片里是否有音轨(ffprobe `a:0`)。
+    has_audio: bool,
+    /// 音频解码子进程。
+    audio_child: Option<Child>,
+    /// 读线程写入、`take_audio` 消费的交错 s16 队列。
+    audio_buf: Arc<Mutex<VecDeque<i16>>>,
+    /// 读线程停止标志(cleanup 时置位)。
+    audio_stop: Arc<AtomicBool>,
+    /// 读线程句柄。
+    audio_join: Option<JoinHandle<()>>,
+    /// 已交付的样本数(按影片时钟限流)。
+    audio_delivered: u64,
+    /// 当前影片播放位置(毫秒;暂停时冻结)。
+    elapsed_ms: u64,
 }
 
 impl Default for FfmpegMovieHost {
@@ -175,10 +208,30 @@ impl FfmpegMovieHost {
             accum_ms: 0,
             last_now_ms: 0,
             ended: false,
+            has_audio: false,
+            audio_child: None,
+            audio_buf: Arc::new(Mutex::new(VecDeque::new())),
+            audio_stop: Arc::new(AtomicBool::new(false)),
+            audio_join: None,
+            audio_delivered: 0,
+            elapsed_ms: 0,
         }
     }
 
     fn cleanup(&mut self) {
+        self.audio_stop.store(true, Ordering::Release);
+        if let Some(mut child) = self.audio_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(join) = self.audio_join.take() {
+            let _ = join.join();
+        }
+        self.audio_buf.lock().unwrap().clear();
+        self.audio_stop = Arc::new(AtomicBool::new(false));
+        self.has_audio = false;
+        self.audio_delivered = 0;
+        self.elapsed_ms = 0;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -214,7 +267,12 @@ impl FfmpegMovieHost {
 
     fn probe(path: &PathBuf) -> Result<(u32, u32, u32, u32), Diag> {
         let tool = resolve_tool("ffprobe")?;
-        let output = run_probe(&tool, path)?;
+        let output = run_probe(
+            &tool,
+            path,
+            "v:0",
+            "stream=width,height,avg_frame_rate,r_frame_rate",
+        )?;
         if !output.status.success() {
             return Err(Diag::recoverable("movie.decode", Boundary::Data).with_detail(format!(
                 "ffprobe 无法解析影片容器: {}",
@@ -274,6 +332,84 @@ impl FfmpegMovieHost {
                     .with_detail(format!("ffmpeg 启动失败(外置解码需要 PATH 中有 ffmpeg): {e}"))
             })
     }
+
+    /// 影片是否带音轨(ffprobe `a:0`)。失败按无音轨处理,不阻断画面。
+    fn probe_has_audio(path: &Path) -> bool {
+        let Ok(tool) = resolve_tool("ffprobe") else {
+            return false;
+        };
+        let Ok(output) = run_probe(&tool, path, "a:0", "stream=index") else {
+            return false;
+        };
+        output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+    }
+
+    /// 音频解码进程:统一输出 48k/2ch 交错 s16,由读线程做背压。
+    fn spawn_ffmpeg_audio(path: &Path) -> Result<Child, Diag> {
+        let tool = resolve_tool("ffmpeg")?;
+        Command::new(tool)
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(path)
+            .args([
+                "-vn",
+                "-sn",
+                "-dn",
+                "-f",
+                "s16le",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                Diag::recoverable("movie.decode", Boundary::Data)
+                    .with_detail(format!("音频 ffmpeg 启动失败: {e}"))
+            })
+    }
+}
+
+/// 读音频 PCM 到有界队列;队列超过 4 秒时阻塞,跟 `take_audio` 的影片时钟限流。
+fn spawn_audio_reader(
+    mut stdout: ChildStdout,
+    buf: Arc<Mutex<VecDeque<i16>>>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let cap = AUDIO_RATE as usize * usize::from(AUDIO_CHANNELS) * AUDIO_BUFFER_SECONDS;
+        let mut chunk = [0u8; 16 * 1024];
+        // 读缓冲可能落在奇数字节;跨 read 保留半样本。
+        let mut carry: Option<u8> = None;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let n = match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            let mut guard = buf.lock().unwrap();
+            for &byte in &chunk[..n] {
+                if let Some(low) = carry.take() {
+                    guard.push_back(i16::from_le_bytes([low, byte]));
+                } else {
+                    carry = Some(byte);
+                }
+            }
+            // 有界队列:超过 4 秒就让读线程停在这里,ffmpeg 的 stdout 管道
+            // 自然背压,不会把整条音轨一次解进内存。
+            while guard.len() > cap && !stop.load(Ordering::Acquire) {
+                drop(guard);
+                std::thread::sleep(Duration::from_millis(5));
+                guard = buf.lock().unwrap();
+            }
+        }
+    })
 }
 
 fn write_temp(bytes: &[u8], ext: &str) -> Result<PathBuf, Diag> {
@@ -399,6 +535,35 @@ impl MovieHost for FfmpegMovieHost {
         self.anchor_ms = None;
         self.accum_ms = 0;
         self.last_now_ms = 0;
+        self.elapsed_ms = 0;
+        self.audio_delivered = 0;
+        self.has_audio = Self::probe_has_audio(&path);
+        if self.has_audio {
+            match Self::spawn_ffmpeg_audio(&path) {
+                Ok(mut audio_child) => {
+                    if let Some(audio_stdout) = audio_child.stdout.take() {
+                        let buf = Arc::new(Mutex::new(VecDeque::new()));
+                        let stop = Arc::new(AtomicBool::new(false));
+                        self.audio_join = Some(spawn_audio_reader(
+                            audio_stdout,
+                            Arc::clone(&buf),
+                            Arc::clone(&stop),
+                        ));
+                        self.audio_buf = buf;
+                        self.audio_stop = stop;
+                        self.audio_child = Some(audio_child);
+                    } else {
+                        let _ = audio_child.kill();
+                        let _ = audio_child.wait();
+                        self.has_audio = false;
+                    }
+                }
+                Err(_) => {
+                    // 音频进程起不来只损失声音,画面继续。
+                    self.has_audio = false;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -412,6 +577,7 @@ impl MovieHost for FfmpegMovieHost {
             self.accum_ms = self
                 .accum_ms
                 .saturating_add(now.saturating_sub(anchor));
+            self.elapsed_ms = self.accum_ms;
             self.playing = false;
         } else if !self.ended {
             self.playing = true;
@@ -439,6 +605,7 @@ impl MovieHost for FfmpegMovieHost {
                 now_ms.saturating_sub(self.accum_ms)
             });
             let elapsed = now_ms.saturating_sub(anchor);
+            self.elapsed_ms = elapsed;
             let target = u128::from(elapsed)
                 .saturating_mul(u128::from(self.fps_num))
                 / (1000u128 * u128::from(self.fps_den));
@@ -467,8 +634,33 @@ impl MovieHost for FfmpegMovieHost {
         self.current()
     }
 
-    fn take_audio(&mut self, _out: &mut Vec<i16>) -> Option<MovieAudioInfo> {
-        None
+    fn take_audio(&mut self, out: &mut Vec<i16>) -> Option<MovieAudioInfo> {
+        if !self.has_audio {
+            return None;
+        }
+        // 按影片时钟交付,最多提前 200ms;否则后台读线程会把整条音轨
+        // 一次性灌进声音域的 2s 环,表现为从结尾开始播/跳音。
+        let stereo = u64::from(AUDIO_CHANNELS);
+        let allowed = (self.elapsed_ms.saturating_add(AUDIO_LEAD_MS))
+            .saturating_mul(u64::from(AUDIO_RATE))
+            / 1000
+            * stereo;
+        let want = allowed.saturating_sub(self.audio_delivered) as usize;
+        if want > 0 {
+            let mut buf = self.audio_buf.lock().unwrap();
+            let take = want.min(buf.len());
+            out.reserve(take);
+            for _ in 0..take {
+                if let Some(sample) = buf.pop_front() {
+                    out.push(sample);
+                }
+            }
+            self.audio_delivered = self.audio_delivered.saturating_add(take as u64);
+        }
+        Some(MovieAudioInfo {
+            sample_rate: AUDIO_RATE,
+            channels: AUDIO_CHANNELS,
+        })
     }
 
     fn backend_label(&self) -> &'static str {

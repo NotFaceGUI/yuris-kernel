@@ -230,6 +230,11 @@ struct Session {
     extractor: Extractor,
     video: VideoTrack,
     audio: Option<AudioTrack>,
+    /// 容器里**声明**了音轨(即使本机没有对应解码器)。
+    ///
+    /// 组合后端靠它区分「影片本来就没有音轨」和「本机解不了音轨」:
+    /// 后者在 auto 模式下应换 FFmpeg,而不是一直静音。
+    audio_declared: bool,
     /// 帧队列按 PTS 升序;`current` 是已经到点、最近显示的一帧。
     frames: VecDeque<Frame>,
     current: Option<Frame>,
@@ -379,6 +384,7 @@ impl Session {
             );
 
             // 音频轨可选:失败只记日志,视频照播(没有音频也比整片放弃好)。
+            let audio_declared = audio_pick.is_some();
             let mut audio = None;
             if let Some((audio_index, audio_mime)) = audio_pick {
                 match build_audio_track(extractor.0.as_ptr(), audio_index, &audio_mime) {
@@ -419,6 +425,7 @@ impl Session {
                     logged_first_frame: false,
                 },
                 audio,
+                audio_declared,
                 frames: VecDeque::new(),
                 current: None,
                 audio_out: Vec::new(),
@@ -1067,6 +1074,17 @@ impl AndroidMovieHost {
             _volume: 256,
             _geometry: MovieGeometry::default(),
         }
+    }
+
+    /// 容器声明了音轨,但本机系统栈没能建出音频解码器。
+    ///
+    /// 组合后端据此在 `auto` 模式下把整片改交给内置 FFmpeg(它有全量
+    /// 解码器),避免“视频能播、声音永久没有”。
+    #[must_use]
+    pub fn audio_declared_but_missing(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.audio_declared && session.audio.is_none())
     }
 }
 

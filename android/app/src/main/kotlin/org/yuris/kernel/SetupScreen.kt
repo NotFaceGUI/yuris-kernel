@@ -549,8 +549,9 @@ fun SetupScreen(activity: SetupActivity) {
             title = t("视频解码"),
             options = listOf(
                 "auto" to t("自动(推荐)"),
+                "media" to t("系统媒体解码(硬解)"),
+                "ffmpeg" to t("外置 FFmpeg(软解)"),
                 "builtin" to t("内置(MPEG-1)"),
-                "external" to t("外置(设备 + FFmpeg)"),
             ),
             selected = state.movieBackend,
             onDismiss = { showMovie = false },
@@ -754,7 +755,8 @@ private fun patchLabel(value: String): String = when (value) {
 
 private fun movieLabel(value: String): String = when (value) {
     "builtin" -> t("内置(MPEG-1)")
-    "external" -> t("外置(设备 + FFmpeg)")
+    "media" -> t("系统媒体解码(硬解)")
+    "ffmpeg" -> t("外置 FFmpeg(软解)")
     else -> t("自动(推荐)")
 }
 

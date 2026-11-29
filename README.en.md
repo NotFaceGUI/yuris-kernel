@@ -121,15 +121,15 @@ Gaps for Linux / macOS desktop and true wasm (in-memory data source + browser sa
 
 ## Demo
 
-| 0.454 · Dialogue (desktop window) | 0.466 · Dialogue | 0.474 · Title screen |
+| 0.454 · Dialogue | 0.466 · Dialogue | 0.474 · Title screen |
 | :---: | :---: | :---: |
 | <a href="docs/assets/case/9_d.png"><img src="docs/assets/case/9_d.png" alt="0.454 dialogue" height="150"></a> | <a href="docs/assets/case/6_d.png"><img src="docs/assets/case/6_d.png" alt="0.466 dialogue" height="150"></a> | <a href="docs/assets/case/5_t.png"><img src="docs/assets/case/5_t.png" alt="0.474 title screen" height="150"></a> |
 | **0.481 · Title screen** | **0.481 · Dialogue** | **0.494 · Dialogue** |
 | <a href="docs/assets/case/1_t.png"><img src="docs/assets/case/1_t.png" alt="0.481 title screen" height="150"></a> | <a href="docs/assets/case/1_d.png"><img src="docs/assets/case/1_d.png" alt="0.481 dialogue" height="150"></a> | <a href="docs/assets/case/2_d.png"><img src="docs/assets/case/2_d.png" alt="0.494 dialogue" height="150"></a> |
 | **0.500 · Title screen** | **0.500 · Dialogue** | **0.555 · Dialogue** |
 | <a href="docs/assets/case/7_t.png"><img src="docs/assets/case/7_t.png" alt="0.500 title screen" height="150"></a> | <a href="docs/assets/case/8_d.png"><img src="docs/assets/case/8_d.png" alt="0.500 dialogue" height="150"></a> | <a href="docs/assets/case/3_d.png"><img src="docs/assets/case/3_d.png" alt="0.555 dialogue" height="150"></a> |
-| **0.555 · Official Chinese** | | |
-| <a href="docs/assets/case/4_d.png"><img src="docs/assets/case/4_d.png" alt="0.555 official Chinese" height="150"></a> | | |
+| **0.555 · Official Chinese** | **0.555 · Video playback** | |
+| <a href="docs/assets/case/4_d.png"><img src="docs/assets/case/4_d.png" alt="0.555 official Chinese" height="150"></a> | <a href="docs/assets/case/12_v.png"><img src="docs/assets/case/12_v.png" alt="0.555 video playback" height="150"></a> | |
 
 ## Download
 
