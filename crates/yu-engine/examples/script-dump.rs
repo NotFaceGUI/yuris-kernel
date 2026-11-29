@@ -89,9 +89,16 @@ fn main() {
             .get(usize::from(opcode))
             .map(|c| c.name.as_ref())
             .unwrap_or("?");
-        println!("pc{pc} op=0x{opcode:02X} {command} n={}", group.window_count);
+        let line = script
+            .source_position(pc)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "?".into());
+        println!(
+            "pc{pc} L{line} op=0x{opcode:02X} {command} n={}",
+            group.window_count
+        );
         for w in script.group_windows(pc) {
-            let slot = w.slot;
+            let slot = w.kind;
             let Some(payload) = script.window_payload(w) else {
                 println!("    [{slot}] <oob>");
                 continue;
