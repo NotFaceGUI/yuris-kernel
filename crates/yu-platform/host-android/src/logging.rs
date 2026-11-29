@@ -116,26 +116,23 @@ pub fn to_log_level(level: LogLevel) -> log::Level {
     }
 }
 
-/// 依赖 crate 的文件门槛:`min(配置档, Warn)`。
+/// 依赖 crate 的文件门槛:**封顶 `Info`**。
 ///
 /// # 为什么依赖要单独一档
 ///
 /// `verbose` 会把全局静态过滤放到 `Trace`,而 wgpu_core / naga / jni 在
 /// 正常播放时**每帧**都有 trace —— 实测一份真机日志 4,480,671 行、328MB,
-/// 其中内核自己的行只有几千条,音频诊断被埋在里面,grep 都嫌慢。那些行对
-/// 「为什么没声音」「为什么卡」没有任何帮助,只有刷屏。
+/// 其中内核自己的行只有三十几条,音频诊断被彻底埋掉,`grep` 要跑几分钟。
 ///
-/// 依赖的诊断价值集中在 **warn 及以上**(驱动不支持、着色器编译失败、
-/// 音频流断开);info/debug/trace 是它们内部的实现流水。所以依赖侧封顶
-/// `Warn`,内核侧(`is_kernel_target`)按配置档原样给。
+/// 依赖的诊断价值:`warn`/`error` 是必须留的(驱动不支持、着色器编译失败、
+/// 音频流断开);`info` 偶有有用的启动信息(选到哪个 backend/adapter);
+/// `debug`/`trace` 是它们内部的每帧实现流水,对排查内核问题零价值。
+///
+/// 所以封顶取 **`Info`** 而不是 `Warn`:砍掉 debug/trace 的洪水,同时不
+/// 丢掉 GPU 初始化的那几行。内核 target 则按配置档原样给(`is_kernel_target`)。
 #[must_use]
 pub fn dependency_level(level: LogLevel) -> log::Level {
-    let want = to_log_level(level);
-    if want > log::Level::Warn {
-        log::Level::Warn
-    } else {
-        want
-    }
+    cap_dependency(to_log_level(level))
 }
 
 /// 这条记录的 target 是不是内核自己发的。
@@ -153,14 +150,14 @@ pub fn is_kernel_target(target: &str) -> bool {
         || target == "yu"
 }
 
-/// 依赖 crate 的文件门槛(**已是 `log::Level` 时用这个**):封顶 `Warn`。
+/// 依赖 crate 的文件门槛(**已是 `log::Level` 时用这个**):封顶 `Info`。
 ///
-/// 与 [`dependency_level`] 同一规则,只是入口不同的类型;`set_file` 收到的
+/// 与 [`dependency_level`] 同一规则,只是入口类型不同;`set_file` 收到的
 /// 就是 `log::Level`,这里不再绕回 `LogLevel`。
 #[must_use]
 pub fn cap_dependency(level: log::Level) -> log::Level {
-    if level > log::Level::Warn {
-        log::Level::Warn
+    if level > log::Level::Info {
+        log::Level::Info
     } else {
         level
     }
@@ -629,23 +626,24 @@ mod tests {
         assert!(!accepts_with(&nofile, "yu-kernel", log::Level::Info));
     }
 
-    /// **issue #5 续**:`verbose` 只让内核 target 下到 trace,依赖封顶 warn。
+    /// **issue #5 续**:`verbose` 只让内核 target 下到 trace,依赖封顶 info。
     ///
     /// 真机实测:不封顶时一份日志 4,480,671 行 trace(328MB),几乎全是
-    /// wgpu_core/naga/jni 的每帧流水,内核自己的音频诊断被埋掉。
+    /// wgpu_core/naga/jni 的每帧流水,内核自己的音频诊断只有三十几条、被
+    /// 彻底埋掉。
     #[test]
-    fn verbose_writes_kernel_trace_but_caps_dependencies_at_warn() {
+    fn verbose_writes_kernel_trace_but_caps_dependencies_at_info() {
         let verbose = to_log_level(LogLevel::Verbose);
         let dep = dependency_level(LogLevel::Verbose);
         assert_eq!(verbose, log::Level::Trace);
-        assert_eq!(dep, log::Level::Warn, "依赖侧必须封顶 warn");
+        assert_eq!(dep, log::Level::Info, "依赖侧必须封顶 info");
 
         let logger = probe(OFF, value_of(verbose), value_of(dep));
         // 内核 trace 要落盘(排查需要)。
         assert!(accepts_with(&logger, "yu-kernel", log::Level::Trace));
         assert!(accepts_with(&logger, "yu-engine", log::Level::Info));
         assert!(accepts_with(&logger, "yu-font", log::Level::Debug));
-        // 依赖的 trace/info/debug 一律不进文件。
+        // 依赖的 debug/trace 一律不进文件(328MB 就是这两档刷的)。
         for target in ["wgpu_core", "naga", "jni", "wgpu_hal", "image"] {
             assert!(
                 !accepts_with(&logger, target, log::Level::Trace),
@@ -656,12 +654,13 @@ mod tests {
                 "{target} 的 debug 不该进文件"
             );
         }
-        // 但依赖的 warn/error 必须留(驱动不支持、着色器编译失败就在这一档)。
+        // 依赖的 info/warn/error 必须留:GPU 选型与驱动错误都在这一档。
+        assert!(accepts_with(&logger, "wgpu_core", log::Level::Info));
         assert!(accepts_with(&logger, "wgpu_core", log::Level::Warn));
         assert!(accepts_with(&logger, "wgpu_hal", log::Level::Error));
     }
 
-    /// 依赖门槛只封顶、不抬高:`info`/`warn`/`error` 档原样跟随配置。
+    /// 依赖门槛只封顶、不抬高:低于 info 的档原样跟随配置。
     #[test]
     fn dependency_level_only_caps_never_raises() {
         for (input, want) in [
@@ -669,9 +668,10 @@ mod tests {
             (LogLevel::Error, log::Level::Error),
             (LogLevel::Warn, log::Level::Warn),
             (LogLevel::Info, log::Level::Info),
-            (LogLevel::Debug, log::Level::Warn),
-            (LogLevel::Trace, log::Level::Warn),
-            (LogLevel::Verbose, log::Level::Warn),
+            // 这三档超出 info,一律压到 info。
+            (LogLevel::Debug, log::Level::Info),
+            (LogLevel::Trace, log::Level::Info),
+            (LogLevel::Verbose, log::Level::Info),
         ] {
             assert_eq!(dependency_level(input), want, "{input:?}");
         }

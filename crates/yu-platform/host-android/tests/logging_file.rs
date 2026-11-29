@@ -82,12 +82,23 @@ fn file_threshold_is_independent_of_quiet_and_survives_restart() {
     );
 
     log::trace!(target: "yu-kernel", "[movie] trace-level probe");
+    // 依赖的 debug/trace 必须被挡在文件外(issue #5 续:328MB 刷屏)。
+    log::trace!(target: "wgpu_core", "dependency trace must not land");
+    log::debug!(target: "naga", "dependency debug must not land");
     logging::flush();
 
     let text = std::fs::read_to_string(&path).expect("日志文件应存在");
     assert!(
         text.contains("trace-level probe"),
-        "verbose 档下 trace 行必须能落盘(静态过滤不能比动态门槛更严):\n{text}"
+        "verbose 档下内核 trace 行必须能落盘(静态过滤不能比动态门槛更严):\n{text}"
+    );
+    assert!(
+        !text.contains("dependency trace must not land"),
+        "依赖 crate 的 trace 不该进文件(328MB 就是它们刷的):\n{text}"
+    );
+    assert!(
+        !text.contains("dependency debug must not land"),
+        "依赖 crate 的 debug 不该进文件:\n{text}"
     );
 
     let _ = std::fs::remove_file(&path);
