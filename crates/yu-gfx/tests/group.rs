@@ -1261,3 +1261,101 @@ fn frozen_copy_is_not_replayed_every_frame() {
     gfx.consume_events(&[frame_start(3), frame_end(3)]);
     assert!(!copy_to_dst(&gfx), "已冻结 COPY 不应逐帧重放");
 }
+
+/// 逐字字形链在**同一暂存层跨字复用** + **原地 `SIZE`** 时必须持续降级。
+///
+/// 真实形态(v555 `<v555-patches>` 的 `es.ZENKAKU.DRAW.ONE`,s48 pc193..207):
+/// `COPY2` 抠字形页单元格进 `TX.TMP` → `MEIDO` 着色 →
+/// `SIZE5` 把这一格缩到目标字号(**原地,没有 ID2**)→ `MERGE` 到正文层。
+///
+/// 两条都必须成立:
+/// 1. 原地 `SIZE` 不能记成「该层还有别的图像加工」——否则紧接着的 `MERGE`
+///    判 `later non-meido write` 拒绝降级(2026-11-29 实测,整屏字形零输出);
+/// 2. 第二个字起 `TX.TMP` 上还挂着上一字的 `TextDraw`;官方 `COPY2` 整面
+///    替换目标表面,内核必须同步清掉,否则抠格候选也会被永久拒绝。
+#[test]
+fn glyph_chain_survives_inline_size_and_tmp_text_accumulation() {
+    let table = table();
+    let mut gfx = state();
+    gfx.on_event(&frame_start(2));
+    for (id, file, vis) in [("GLY", "font_page", 1), ("TX.TMP", "", 0), ("TX", "", 2)] {
+        gfx.on_event(&call(
+            2,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s(id)),
+                arg(&table, "CG", "FILE", s(file)),
+                arg(&table, "CG", "SX", i(256)),
+                arg(&table, "CG", "SY", i(256)),
+                arg(&table, "CG", "E", i(vis)),
+            ],
+        ));
+    }
+    gfx.set_asset_size(b"font_page", yu_gfx::SizeU32 {
+        width: 256,
+        height: 256,
+    });
+    for (n, x) in [10i64, 50].into_iter().enumerate() {
+        let cx = (n as i64) * 30;
+        // 抠一格 30×30 到 TX.TMP(建候选)。
+        gfx.on_event(&call(
+            2,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("GLY")),
+                arg(&table, "CGACT", "ID2", s("TX.TMP")),
+                arg(&table, "CGACT", "COPY2", i(1)),
+                arg(&table, "CGACT", "X", i(cx)),
+                arg(&table, "CGACT", "Y", i(0)),
+                arg(&table, "CGACT", "X2", i(cx + 29)),
+                arg(&table, "CGACT", "Y2", i(29)),
+            ],
+        ));
+        gfx.on_event(&call(
+            2,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("TX.TMP")),
+                arg(&table, "CGACT", "MEIDO", i(1)),
+                arg(&table, "CGACT", "SET", i(0x00FF_FFFF)),
+            ],
+        ));
+        // 原地缩放:只给 ID + SX/SY,没有 ID2。
+        gfx.on_event(&call(
+            2,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("TX.TMP")),
+                arg(&table, "CGACT", "SIZE5", i(1)),
+                arg(&table, "CGACT", "SX", i(45)),
+                arg(&table, "CGACT", "SY", i(45)),
+            ],
+        ));
+        gfx.on_event(&call(
+            2,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("TX.TMP")),
+                arg(&table, "CGACT", "ID2", s("TX")),
+                arg(&table, "CGACT", "MERGE", i(1)),
+                arg(&table, "CGACT", "X", i(x)),
+                arg(&table, "CGACT", "Y", i(0)),
+            ],
+        ));
+    }
+    let draws: Vec<_> = gfx
+        .frame()
+        .text_draws
+        .iter()
+        .filter(|d| d.target.display() == ":/W0/TX")
+        .cloned()
+        .collect();
+    assert_eq!(draws.len(), 2, "两个字都必须降级到正文层");
+    assert!(draws.iter().all(|d| d.image.is_some()), "必须是图像字形");
+    assert_eq!((draws[0].x, draws[1].x), (10, 50));
+    assert_eq!(
+        (draws[0].image.as_ref().unwrap().width, draws[0].image.as_ref().unwrap().height),
+        (45, 45),
+        "原地 SIZE5 的目标尺寸必须并入候选绘制尺寸"
+    );
+}

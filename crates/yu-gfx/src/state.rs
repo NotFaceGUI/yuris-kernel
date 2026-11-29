@@ -6471,6 +6471,7 @@ impl GfxState {
         action: &ImageAction,
         source: &LayerId,
         target: Option<&LayerId>,
+        explicit_target: bool,
         set: Option<&EngineValue>,
         sx: Option<f64>,
         sy: Option<f64>,
@@ -6478,9 +6479,24 @@ impl GfxState {
         y: Option<f64>,
     ) -> bool {
         if action.is_scale() {
+            // 原地缩放(`ID` 无 `ID2`,v555 字形链 `CGACT[ID=TX.TMP SIZE5=1
+            // SX/SY]`):像素仍只是这格字形,只是画到目标层的尺寸变了。
+            // 记成普通图像加工会给该层留一次 non-meido 写入,紧接着的
+            // `MERGE` 就判「复制之后还有别的写入」而拒绝降级 —— 整屏字形
+            // 一个都不画(2026-11-29 <v555-patches> 实测
+            // `:/W0/TX.TMP later non-meido write`)。这里把缩放并进候选的
+            // 绘制尺寸并消费该动作。
+            if let (false, Some((w, h))) = (explicit_target, sx.zip(sy)) {
+                if let Some(chain) = self.glyph_chains.get_mut(source) {
+                    if w > 0.0 && h > 0.0 && w <= 4096.0 && h <= 4096.0 {
+                        chain.width = w.round() as u32;
+                        chain.height = h.round() as u32;
+                        return true;
+                    }
+                }
+            }
             let Some(t) = target else { return false };
             // 重新缩放 = 新数据流:旧候选一律作废(避免保留过期资产)。
-            self.glyph_chains.remove(t);
             let Some((w, h)) = sx.zip(sy) else {
                 return false;
             };
@@ -6722,6 +6738,9 @@ impl GfxState {
                 return;
             }
         }
+        // 显式 `ID2` 与「缺省 = 原地加工」必须区分:原地缩放要并进字形候选
+        // 的绘制尺寸,而 `ID2` 缩放是另一条数据流(2026-11-29)。
+        let explicit_target = target.is_some();
         let target = target.or_else(|| Some(source.clone()));
         if let Some(t) = &target {
             if !self.nodes.contains_key(t) {
@@ -6744,7 +6763,17 @@ impl GfxState {
         // 外字链降级(DIV-GFX-076 方案 E):`CG[图]→SIZE2→MEIDO→MERGE2`
         // 的最终合并变成文本层的图像字形绘制项,不进入层表面命令序。
         // 识别看数据流,不看层名;命中即返回,不记录该图像加工。
-        if self.lower_glyph_chain(&action, source, target.as_ref(), set.as_ref(), sx, sy, x, y) {
+        if self.lower_glyph_chain(
+            &action,
+            source,
+            target.as_ref(),
+            explicit_target,
+            set.as_ref(),
+            sx,
+            sy,
+            x,
+            y,
+        ) {
             return;
         }
         // 图像加工的可执行性门禁(像素算法本身在 soft/wgpu 两个后端里;
