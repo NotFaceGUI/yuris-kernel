@@ -636,6 +636,17 @@ impl SoundState {
         self.movie.borrow().queued_frames()
     }
 
+    /// 影片音频的 `(源采样率, 设备输出采样率)`(任一为 0 = 尚无该侧信息)。
+    ///
+    /// 引擎用它打「源 ↔ 设备」对照行:两者不等即在重采样,是「同一部片
+    /// 有些人有声音、有些人没有」的头号嫌疑(issue #5:48000 源 / 44100
+    /// 设备,而两端此前从不出现在同一行日志里)。
+    #[must_use]
+    pub fn movie_audio_rates(&self) -> (u32, u32) {
+        let movie = self.movie.borrow();
+        (movie.rate(), movie.out_rate())
+    }
+
     /// 取走自上次调用以来的解码增量(逐帧记账)。
     pub fn take_decode_stats(&mut self) -> DecodeStats {
         let (decode_us, decoded_frames, seeks, seek_us, slow_seeks, underruns, decode_errors) =

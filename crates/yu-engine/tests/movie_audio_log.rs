@@ -301,4 +301,29 @@ fn movie_audio_delivery_is_always_logged() {
         "收尾必须明确写「无声」,而不是静默:\n{joined}"
     );
     let _ = std::fs::remove_dir_all(root);
+
+    // ---- 第三段:没有 MOVIEEND,直接销毁会话(等价于用户关游戏) ----
+    //
+    // 实测现场:第二次播 OP 中途退出,日志停在 `音频就绪`,没有结束行 ——
+    // 无法判断是没声音还是用户自己退的。`Engine::drop` 必须补结算。
+    take_log();
+    let (mut engine, root) = engine_for(&movie_project(false, 4), "drop", 1024);
+    for _ in 0..6 {
+        engine.tick().expect("tick");
+    }
+    assert!(
+        take_log().join("\n").contains("音频就绪"),
+        "前置:这一段必须真的交付过音频"
+    );
+    drop(engine);
+    let joined = take_log().join("\n");
+    assert!(
+        joined.contains("音频结束(进程退出)"),
+        "没有 MOVIEEND 时 Drop 必须补结算,否则日志看起来像播到一半断了:\n{joined}"
+    );
+    assert!(
+        joined.contains("pushed="),
+        "收尾行要带混音计数:\n{joined}"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

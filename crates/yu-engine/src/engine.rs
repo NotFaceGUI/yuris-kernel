@@ -889,6 +889,8 @@ pub struct Engine {
     movie_audio_samples: u64,
     /// 已打印过「音频就绪」自证行(每片一次,不刷屏)。
     movie_audio_born: bool,
+    /// 已打过「设备采样率待首次混音回调」的占位行(每片一次)。
+    movie_audio_rate_pending: bool,
     /// 影片在播但后端一直没交付音频的 tick 数(到阈值告警一次)。
     movie_audio_silent_ticks: u32,
     /// 影片开始时的声音域计数快照(收尾时取差值,避免跨片累计)。
@@ -1184,6 +1186,7 @@ impl Engine {
             movie_audio_file: None,
             movie_audio_samples: 0,
             movie_audio_born: false,
+            movie_audio_rate_pending: false,
             movie_audio_silent_ticks: 0,
             movie_audio_stats_base: yu_sound::movie::MovieAudioStats::default(),
             movie_audio_silent_warned: false,
@@ -2673,6 +2676,7 @@ impl Engine {
                     self.movie_audio_file = probe.file.clone();
                     self.movie_audio_samples = 0;
                     self.movie_audio_born = false;
+                    self.movie_audio_rate_pending = false;
                     self.movie_audio_silent_ticks = 0;
                     self.movie_audio_silent_warned = false;
                     if let Some(sound) = &self.sound {
@@ -2685,9 +2689,10 @@ impl Engine {
                     // 而用户提 issue 时往往就是发布档。
                     log::warn!(
                         target: "yu-kernel",
-                        "[movie] 音频开播 backend={} 文件={}",
+                        "[movie] 音频开播 backend={} 文件={} MOVIE[VOLUME]={}(0..256)",
                         probe.backend,
                         String::from_utf8_lossy(probe.file.as_deref().unwrap_or(b"?")),
+                        probe.volume,
                     );
                 }
                 if let Some(sound) = &self.sound {
@@ -2701,14 +2706,36 @@ impl Engine {
                             state.movie_audio_push(info, &buf);
                             self.movie_audio_samples += probe.samples as u64;
                             if !self.movie_audio_born {
-                                self.movie_audio_born = true;
-                                log::warn!(
-                                    target: "yu-kernel",
-                                    "[movie] 音频就绪 {}Hz {}ch(首块 {} 个 i16)",
-                                    info.sample_rate,
-                                    info.channels,
-                                    probe.samples,
-                                );
+                                // 源 ↔ 设备采样率必须同一行:两者不等即在重采样,
+                                // 这是「同一部片有人有声音有人没有」的头号嫌疑
+                                // (issue #5:48000 源 / 44100 设备)。
+                                let (src, out) = state.movie_audio_rates();
+                                if out > 0 {
+                                    // 设备率已知 → 这条才是完整的判据行。
+                                    self.movie_audio_born = true;
+                                    let resample = if src == out { "直通" } else { "重采样" };
+                                    log::warn!(
+                                        target: "yu-kernel",
+                                        "[movie] 音频就绪 {}Hz {}ch → 设备 {}Hz({resample}, 首块 {} 个 i16)",
+                                        info.sample_rate,
+                                        info.channels,
+                                        out,
+                                        probe.samples,
+                                    );
+                                } else if !self.movie_audio_rate_pending {
+                                    // 设备率还未知(混音线程尚未回调过一次)。
+                                    // **不打误导行**:实测打出来是
+                                    // `设备 0Hz(设备率未知)`,而那行永远不会被
+                                    // 后续修正。先记一句「等设备率」,下一 tick
+                                    // 再试(设备回调 5ms 一轮,最多晚一帧)。
+                                    self.movie_audio_rate_pending = true;
+                                    log::warn!(
+                                        target: "yu-kernel",
+                                        "[movie] 音频就绪 {}Hz {}ch(设备采样率待首次混音回调)",
+                                        info.sample_rate,
+                                        info.channels,
+                                    );
+                                }
                             }
                         }
                     } else if !probe.playing {
@@ -2750,12 +2777,31 @@ impl Engine {
     /// 结算当前影片的音频统计并清空队列(`MOVIEEND`/换片/重启)。
     ///
     /// `reason` 进日志,便于区分是「片子放完了」还是「被换片打断」。
+    ///
+    /// 本函数也会从 [`Drop`] 调用(用户直接退游戏时没有 `MOVIEEND`),
+    /// 所以**不能** `unwrap()` 互斥锁:Drop 期 panic 会直接 abort,
+    /// 把整份日志的收尾行一起带走。中毒时取回内值继续记账(与宿主
+    /// 音频线程同一纪律)。
     fn finish_movie_audio(&mut self, reason: &str) {
         if self.movie_audio_file.take().is_none() {
             return;
         }
+        // 采样率快照必须在 `movie_audio_clear()` 之前取 —— clear 会把
+        // `rate`/`out_rate` 归零,之后就查不出「这段有没有在重采样」了。
+        let (src_rate, out_rate) = self
+            .sound
+            .as_ref()
+            .map(|sound| match sound.lock() {
+                Ok(state) => state.movie_audio_rates(),
+                Err(poisoned) => poisoned.into_inner().movie_audio_rates(),
+            })
+            .unwrap_or((0, 0));
         let ended = if let Some(sound) = &self.sound {
-            let mut state = sound.lock().unwrap();
+            let mut guard = match sound.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let state = &mut *guard;
             let stats = state.movie_audio_stats();
             let base = self.movie_audio_stats_base;
             state.movie_audio_clear();
@@ -2773,22 +2819,27 @@ impl Engine {
         match ended {
             Some(delta) if delta.pushed > 0 => log::warn!(
                 target: "yu-kernel",
-                "[movie] 音频结束({reason}): 交付 {} 帧,混音 pushed={} played={} under={} drop={}",
+                "[movie] 音频结束({reason}): 交付 {} 帧,混音 pushed={} played={} under={} drop={}, 源={}Hz 设备={}Hz",
                 frames,
                 delta.pushed,
                 delta.played,
                 delta.underrun,
                 delta.dropped,
+                src_rate,
+                out_rate,
             ),
             // 有音轨但一个样本都没交付 —— 这就是「画面正常、全程无声」。
             _ => log::warn!(
                 target: "yu-kernel",
                 "[movie] 音频结束({reason}): **全程未交付任何音频样本**(本片无声);\
-                 混音侧无数据。查 [movie] 音轨预检/解码器行",
+                 混音侧无数据(源={}Hz 设备={}Hz)。查 [movie] 音轨预检/解码器行",
+                src_rate,
+                out_rate,
             ),
         }
         self.movie_audio_samples = 0;
         self.movie_audio_born = false;
+        self.movie_audio_rate_pending = false;
         self.movie_audio_silent_ticks = 0;
         self.movie_audio_silent_warned = false;
     }
@@ -3299,6 +3350,25 @@ impl Engine {
             self.last_surface = Some(Arc::new(surface));
         }
         Ok(())
+    }
+}
+
+/// 引擎销毁时的影片音频收尾。
+///
+/// 用户直接退游戏(`onDestroy` / 关窗 / 杀进程前一刻)时**没有 `MOVIEEND`**,
+/// 于是 `sync_movie_audio` 的收尾分支永远不会跑 —— 日志里只有「音频开播」
+/// 和「音频就绪」,**没有结束结算**,看起来像「播到一半断了」。
+///
+/// 实测 2026-11-29:第二次播 OP 中途退出,日志停在 `音频就绪`,
+/// 无法判断到底是没声音、还是用户自己退的。这里补一条 `Drop` 收尾行,
+/// 用 `(进程退出)` 作为 reason 与正常的「影片结束」区分。
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.finish_movie_audio("进程退出");
+        // 收尾行必须落盘:退出路径上的 Flush 由宿主做,但 Drop 可能发生在
+        // 宿主 flush 之后(会话从 thread_local 里 take 出去再析构)。
+        // 这里主动刷一次,保证最后一条 `[movie]` 不丢。
+        log::logger().flush();
     }
 }
 
