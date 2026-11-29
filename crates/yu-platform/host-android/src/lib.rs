@@ -602,7 +602,7 @@ pub fn init_session(
 /// pl_mpeg),由宿主工厂决定用哪条实现;`auto` 保持原来的组合策略。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MovieRoute {
-    /// 组合策略:系统栈优先,失败/缺音频时换 FFmpeg(缺省)。
+    /// 组合策略:FFmpeg 软解优先 → MediaCodec → 内置 pl_mpeg(缺省)。
     #[default]
     Auto,
     /// 只用系统媒体栈(MediaExtractor + MediaCodec)。
@@ -695,9 +695,9 @@ pub struct RunConfig {
     pub render: bool,
     /// 全屏影片解码后端(JSON `movie_backend`:`auto|builtin|external`)。
     ///
-    /// 缺省 `auto`:先试设备系统解码(MediaExtractor + MediaCodec),打不开
-    /// 当前文件时回退内置 pl_mpeg(官方 MPEG-1 语料走这条);`builtin` 只用
-    /// 内置;`external` 只用设备解码,不支持时显式报诊断、不静默回退。
+    /// 缺省 `auto`:先走 APK 内置的全量 FFmpeg 软解,打不开再试设备
+    /// MediaCodec,两者都失败由引擎回退内置 pl_mpeg;`builtin` 只用
+    /// 内置;`external` 只用外置实现,不支持时显式报诊断、不静默回退。
     ///
     /// 另接受两个扩展取值(壳的「视频解码」下拉新增):
     /// - `media`:引擎按 `external` 处理,宿主只走系统媒体栈;

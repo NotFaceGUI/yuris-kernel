@@ -25,7 +25,9 @@
 #include <libavutil/cpu.h>
 #include <libavutil/error.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/mem.h>
 #include <libavutil/opt.h>
+#include <libavutil/time.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 
@@ -54,6 +56,13 @@ typedef struct YeMovie {
     struct SwrContext *swr;
     int out_rate;
     int out_channels;
+    /* 诊断/选轨:选中轨的解码器名、容器是否有音轨、音频是否真的可用。 */
+    const char *audio_codec;
+    int audio_present;
+    int audio_ready;
+    char audio_err[YE_ERR_LEN];
+    /* 影片临时文件路径:音频轨预解码验证要另开一个 AVFormatContext。 */
+    char *path;
 
     AVPacket *pending;
     int pending_stream;
@@ -129,6 +138,188 @@ static int ye_open_codec(AVFormatContext *fmt, int stream_index, AVCodecContext 
     return 0;
 }
 
+/*
+ * 打开一条音频轨并建立 → 立体声 s16 的重采样器。
+ * 成功时把 ctx/swr/量纲写进 m;失败时不动 m,把原因(含解码器名)写进 err。
+ */
+static int ye_open_audio_stream(YeMovie *m, int index, char *err, int err_len)
+{
+    AVStream *stream = m->fmt->streams[index];
+    AVCodecContext *ctx = NULL;
+    struct SwrContext *swr = NULL;
+    AVChannelLayout in_layout = { 0 };
+    char detail[YE_ERR_LEN] = { 0 };
+    int ret;
+
+    ret = ye_open_codec(m->fmt, index, &ctx);
+    if (ret < 0) {
+        ye_set_err(detail, sizeof(detail), "打开音频解码器失败", ret);
+        goto fail;
+    }
+    if (ctx->sample_rate <= 0) {
+        ye_set_err(detail, sizeof(detail), "音频轨缺少采样率", 0);
+        ret = AVERROR_INVALIDDATA;
+        goto fail;
+    }
+    if (av_channel_layout_check(&ctx->ch_layout)) {
+        ret = av_channel_layout_copy(&in_layout, &ctx->ch_layout);
+        if (ret < 0) {
+            ye_set_err(detail, sizeof(detail), "复制音频声道布局失败", ret);
+            goto fail;
+        }
+    } else {
+        int channels = ctx->ch_layout.nb_channels > 0 ? ctx->ch_layout.nb_channels : 2;
+        av_channel_layout_default(&in_layout, channels);
+    }
+    AVChannelLayout out_layout = AV_CHANNEL_LAYOUT_STEREO;
+    ret = swr_alloc_set_opts2(&swr, &out_layout, AV_SAMPLE_FMT_S16, ctx->sample_rate,
+                              &in_layout, ctx->sample_fmt, ctx->sample_rate, 0, NULL);
+    if (ret >= 0 && swr) {
+        ret = swr_init(swr);
+    }
+    if (ret < 0 || !swr) {
+        if (ret >= 0) {
+            ret = AVERROR(EINVAL);
+        }
+        ye_set_err(detail, sizeof(detail), "初始化音频重采样失败", ret);
+        goto fail;
+    }
+    av_channel_layout_uninit(&in_layout);
+
+    m->audio_stream = index;
+    m->actx = ctx;
+    m->swr = swr;
+    m->atb = stream->time_base;
+    m->out_rate = ctx->sample_rate;
+    m->out_channels = 2;
+    m->audio_codec = avcodec_get_name(stream->codecpar->codec_id);
+    m->audio_ready = 1;
+    m->audio_err[0] = '\0';
+    return 0;
+
+fail:
+    av_channel_layout_uninit(&in_layout);
+    swr_free(&swr);
+    avcodec_free_context(&ctx);
+    if (err && err_len > 0) {
+        snprintf(err, (size_t)err_len, "%s: %s",
+                 avcodec_get_name(stream->codecpar->codec_id), detail);
+        err[err_len - 1] = '\0';
+    }
+    return ret < 0 ? ret : AVERROR(EINVAL);
+}
+
+/*
+ * 音频轨预解码验证:用独立的 AVFormatContext 打开同一文件,只解这一条
+ * 音频轨,最多读 600 个音频包,确认真的能产出 nb_samples > 0 的帧。
+ *
+ * 为什么需要它:容器里"选中的最佳音轨"可能解码器打不开、extradata 坏、
+ * 或者根本没有可用样本;旧实现只检查"文件里有没有音频流",于是视频能播、
+ * 音频永久静音。通用播放器(mpv/ffplay)也是逐轨试解码后才知道哪条能用。
+ */
+static int ye_audio_preflight(const char *path, int index, char *err, int err_len)
+{
+    AVFormatContext *fmt = NULL;
+    AVCodecContext *ctx = NULL;
+    AVPacket *pkt = NULL;
+    AVFrame *frame = NULL;
+    int ret;
+    int result = 0;
+    int packets = 0;
+
+    if (!path) {
+        ye_set_err(err, err_len, "影片路径为空(无法预检音频)", 0);
+        return 0;
+    }
+    ret = avformat_open_input(&fmt, path, NULL, NULL);
+    if (ret < 0) {
+        ye_set_err(err, err_len, "预检音频:打开容器失败", ret);
+        return 0;
+    }
+    ret = avformat_find_stream_info(fmt, NULL);
+    if (ret < 0) {
+        ye_set_err(err, err_len, "预检音频:读取流信息失败", ret);
+        goto done;
+    }
+    if (index < 0 || index >= (int)fmt->nb_streams ||
+        fmt->streams[index]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
+        ye_set_err(err, err_len, "预检音频:轨号不是音频轨", 0);
+        goto done;
+    }
+    AVStream *stream = fmt->streams[index];
+    const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
+    if (!codec) {
+        ye_set_err(err, err_len, "预检音频:没有对应解码器", 0);
+        goto done;
+    }
+    ctx = avcodec_alloc_context3(codec);
+    if (!ctx) {
+        ye_set_err(err, err_len, "预检音频:内存不足", 0);
+        goto done;
+    }
+    ret = avcodec_parameters_to_context(ctx, stream->codecpar);
+    if (ret < 0) {
+        ye_set_err(err, err_len, "预检音频:复制解码参数失败", ret);
+        goto done;
+    }
+    ctx->pkt_timebase = stream->time_base;
+    ctx->thread_count = 1;
+    ret = avcodec_open2(ctx, codec, NULL);
+    if (ret < 0) {
+        ye_set_err(err, err_len, "预检音频:打开解码器失败", ret);
+        goto done;
+    }
+    pkt = av_packet_alloc();
+    frame = av_frame_alloc();
+    if (!pkt || !frame) {
+        ye_set_err(err, err_len, "预检音频:内存不足(包/帧缓冲)", 0);
+        goto done;
+    }
+    /* 双保险:音频包数与墙钟都设上限。稀疏音轨(几百个视频包才夹一个
+       音频包)不能让打开影片卡在预检上。 */
+    int64_t started = av_gettime_relative();
+    while (!result && packets < 600 &&
+           av_gettime_relative() - started < 500000) {
+        ret = av_read_frame(fmt, pkt);
+        if (ret < 0) {
+            break; // EOF 或读错误:没有更多包
+        }
+        if (pkt->stream_index == index) {
+            packets++;
+            // EAGAIN 时丢这一包也无妨:预检只需要任意一帧能解出来。
+            (void)avcodec_send_packet(ctx, pkt);
+        }
+        av_packet_unref(pkt);
+        for (;;) {
+            ret = avcodec_receive_frame(ctx, frame);
+            if (ret < 0) {
+                break;
+            }
+            if (frame->nb_samples > 0) {
+                result = 1;
+            }
+            av_frame_unref(frame);
+            if (result) {
+                break;
+            }
+        }
+    }
+    if (!result) {
+        ye_set_err(err, err_len,
+                   packets ? "预检音频:600 个包内没有解码出样本"
+                           : "预检音频:没有读到音频包",
+                   0);
+    }
+done:
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    if (fmt) {
+        avformat_close_input(&fmt);
+    }
+    return result;
+}
+
 YeMovie *ye_movie_open(const char *path, char *err, int err_len)
 {
     if (!path) {
@@ -143,11 +334,12 @@ YeMovie *ye_movie_open(const char *path, char *err, int err_len)
     m->video_stream = -1;
     m->audio_stream = -1;
     m->pending_stream = -1;
+    m->path = av_strdup(path);
 
     int ret = avformat_open_input(&m->fmt, path, NULL, NULL);
     if (ret < 0) {
         ye_set_err(err, err_len, "打开影片容器失败", ret);
-        av_free(m);
+        ye_movie_close(m);
         return NULL;
     }
     ret = avformat_find_stream_info(m->fmt, NULL);
@@ -187,35 +379,52 @@ YeMovie *ye_movie_open(const char *path, char *err, int err_len)
     m->fps = (fr.num > 0 && fr.den > 0) ? av_q2d(fr) : 30.0;
     m->duration = m->fmt->duration > 0 ? (double)m->fmt->duration / (double)AV_TIME_BASE : 0.0;
 
-    m->audio_stream = av_find_best_stream(m->fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
-    if (m->audio_stream >= 0) {
-        ret = ye_open_codec(m->fmt, m->audio_stream, &m->actx);
-        if (ret < 0) {
-            // 音频失败不致命:视频照播(与 Android 后端同一取舍)。
-            m->audio_stream = -1;
+    m->audio_stream = -1;
+    m->audio_present = 0;
+    m->audio_ready = 0;
+    m->audio_err[0] = '\0';
+    {
+        const AVCodec *adec = NULL;
+        int best = av_find_best_stream(m->fmt, AVMEDIA_TYPE_AUDIO, -1, -1, &adec, 0);
+        int candidates[64];
+        int candidate_count = 0;
+        (void)adec;
+
+        for (unsigned i = 0; i < m->fmt->nb_streams; i++) {
+            if (m->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+                m->audio_present = 1;
+            }
         }
-    }
-    if (m->actx) {
-        AVStream *astream = m->fmt->streams[m->audio_stream];
-        m->atb = astream->time_base;
-        m->out_rate = m->actx->sample_rate > 0 ? m->actx->sample_rate : 48000;
-        m->out_channels = 2;
-        AVChannelLayout in_layout;
-        if (av_channel_layout_check(&m->actx->ch_layout)) {
-            av_channel_layout_copy(&in_layout, &m->actx->ch_layout);
-        } else {
-            av_channel_layout_default(&in_layout, m->actx->ch_layout.nb_channels > 0
-                                                      ? m->actx->ch_layout.nb_channels
-                                                      : 2);
+        // 候选顺序:libav 认为的“最佳轨”优先,然后是其余音频轨。
+        if (best >= 0) {
+            candidates[candidate_count++] = best;
         }
-        AVChannelLayout out_layout = AV_CHANNEL_LAYOUT_STEREO;
-        ret = swr_alloc_set_opts2(&m->swr, &out_layout, AV_SAMPLE_FMT_S16, m->out_rate,
-                                  &in_layout, m->actx->sample_fmt, m->actx->sample_rate, 0, NULL);
-        av_channel_layout_uninit(&in_layout);
-        if (ret < 0 || !m->swr || swr_init(m->swr) < 0) {
-            swr_free(&m->swr);
-            avcodec_free_context(&m->actx);
-            m->audio_stream = -1;
+        for (unsigned i = 0; i < m->fmt->nb_streams && candidate_count < 64; i++) {
+            if (m->fmt->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO ||
+                (int)i == best) {
+                continue;
+            }
+            candidates[candidate_count++] = (int)i;
+        }
+        // 逐轨预解码 + 打开,第一条真能出样本的轨才算数。
+        for (int c = 0; c < candidate_count && !m->audio_ready; c++) {
+            int idx = candidates[c];
+            char pre_err[YE_ERR_LEN] = { 0 };
+            char open_err[YE_ERR_LEN] = { 0 };
+            if (!ye_audio_preflight(m->path, idx, pre_err, sizeof(pre_err))) {
+                if (!m->audio_err[0]) {
+                    snprintf(m->audio_err, sizeof(m->audio_err), "轨%d: %s", idx, pre_err);
+                }
+                continue;
+            }
+            if (ye_open_audio_stream(m, idx, open_err, sizeof(open_err)) < 0) {
+                if (!m->audio_err[0]) {
+                    snprintf(m->audio_err, sizeof(m->audio_err), "轨%d: %s", idx, open_err);
+                }
+            }
+        }
+        if (m->audio_present && !m->audio_ready && !m->audio_err[0]) {
+            snprintf(m->audio_err, sizeof(m->audio_err), "音频轨存在但均不可用");
         }
     }
     m->pending = av_packet_alloc();
@@ -242,6 +451,7 @@ void ye_movie_close(YeMovie *m)
     if (m->fmt) {
         avformat_close_input(&m->fmt);
     }
+    av_freep(&m->path);
     av_free(m);
 }
 
@@ -483,6 +693,46 @@ int ye_movie_audio(YeMovie *m, short *out, int cap_i16, double *out_pts)
     }
     av_frame_free(&frame);
     return got * m->out_channels;
+}
+
+int ye_movie_audio_present(const YeMovie *m)
+{
+    return m ? m->audio_present : 0;
+}
+
+int ye_movie_audio_ready(const YeMovie *m)
+{
+    return m ? m->audio_ready : 0;
+}
+
+/*
+ * 音频诊断:可用时给 "wmapro 44100Hz 2ch fltp";有音轨但不可用时给
+ * 逐轨失败原因(缺解码器/预解码无输出/重采样失败);没有音轨给 "none"。
+ */
+int ye_movie_audio_desc(const YeMovie *m, char *buf, int len)
+{
+    if (!buf || len <= 0) {
+        return -1;
+    }
+    buf[0] = '\0';
+    if (!m) {
+        return -1;
+    }
+    if (m->audio_ready && m->actx) {
+        const char *fmt = av_get_sample_fmt_name(m->actx->sample_fmt);
+        snprintf(buf, (size_t)len, "%s %dHz %dch %s",
+                 m->audio_codec ? m->audio_codec : "?",
+                 m->out_rate,
+                 m->actx->ch_layout.nb_channels,
+                 fmt ? fmt : "?");
+    } else if (m->audio_present) {
+        snprintf(buf, (size_t)len, "unavailable: %s",
+                 m->audio_err[0] ? m->audio_err : "未知原因");
+    } else {
+        snprintf(buf, (size_t)len, "none");
+    }
+    buf[len - 1] = '\0';
+    return 0;
 }
 
 int ye_movie_info(const YeMovie *m, int *width, int *height, double *fps,

@@ -91,6 +91,12 @@ extern "C" {
         channels: *mut c_int,
         duration: *mut f64,
     ) -> c_int;
+    /// 容器里是否有音频流(即使解码器打不开)。
+    fn ye_movie_audio_present(movie: *const YeMovie) -> c_int;
+    /// 是否成功选出一条能解出样本的音频轨。
+    fn ye_movie_audio_ready(movie: *const YeMovie) -> c_int;
+    /// 音频诊断:`wmapro 44100Hz 2ch fltp` / `unavailable: ...` / `none`。
+    fn ye_movie_audio_desc(movie: *const YeMovie, buf: *mut c_char, len: c_int) -> c_int;
     fn ye_movie_version() -> *const c_char;
 }
 
@@ -214,8 +220,26 @@ impl Session {
             height: height.max(0) as u32,
             fps,
             sample_rate: rate.max(0) as u32,
-            channels: channels.max(0) as u32,
             duration,
+        }
+    }
+
+    fn audio_present(&self) -> bool {
+        // SAFETY: 句柄在 Session 生命周期内有效。
+        unsafe { ye_movie_audio_present(self.handle.ptr) != 0 }
+    }
+
+    fn audio_ready(&self) -> bool {
+        // SAFETY: 同上。
+        unsafe { ye_movie_audio_ready(self.handle.ptr) != 0 }
+    }
+
+    fn audio_desc(&self) -> String {
+        let mut buf = [0 as c_char; 256];
+        // SAFETY: 句柄有效;buf 是调用方栈上缓冲。
+        unsafe {
+            ye_movie_audio_desc(self.handle.ptr, buf.as_mut_ptr(), 256);
+            CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
         }
     }
 }
@@ -225,7 +249,6 @@ struct MovieInfo {
     height: u32,
     fps: f64,
     sample_rate: u32,
-    channels: u32,
     duration: f64,
 }
 
@@ -235,6 +258,8 @@ pub struct LibavMovieHost {
     session: Option<Session>,
     media: Option<(u32, u32)>,
     audio: Option<MovieAudioInfo>,
+    /// 容器声明了音轨(即使音频解码器没打开)。
+    audio_present: bool,
     playing: bool,
     ended: bool,
     video_eof: bool,
@@ -264,6 +289,7 @@ impl LibavMovieHost {
             session: None,
             media: None,
             audio: None,
+            audio_present: false,
             playing: false,
             ended: false,
             video_eof: false,
@@ -281,6 +307,15 @@ impl LibavMovieHost {
 
     fn handle(&self) -> Option<*mut YeMovie> {
         self.session.as_ref().map(|session| session.handle.ptr)
+    }
+
+    /// 容器有音轨,但没有任何一条轨能解出样本(视频仍可播放)。
+    ///
+    /// 组合后端据此在 `auto` 模式下再试 MediaCodec,避免“软解有画面、
+    /// 硬解也许有声音”的机器一直静音。
+    #[must_use]
+    pub fn audio_declared_but_missing(&self) -> bool {
+        self.session.is_some() && self.audio_present && self.audio.is_none()
     }
 
     fn frame_queue_limit(&self) -> usize {
@@ -480,11 +515,16 @@ impl MovieHost for LibavMovieHost {
         let version = unsafe { CStr::from_ptr(ye_movie_version()) }
             .to_string_lossy()
             .into_owned();
-        let audio = if info.sample_rate > 0 {
-            format!("{}Hz/{}ch", info.sample_rate, info.channels)
-        } else {
-            "no".to_string()
-        };
+        let audio_present = session.audio_present();
+        let audio_ready = session.audio_ready();
+        let audio = session.audio_desc();
+        if audio_present && !audio_ready {
+            log::warn!(
+                target: "yu-kernel",
+                "[movie] 影片有音轨但没有可用音频解码器,本片将无声:{} ({audio})",
+                String::from_utf8_lossy(file)
+            );
+        }
         log::info!(
             target: "yu-kernel",
             "[movie] libav {version} 解码:{} ({}x{}, fps={:.3}, 时长={:.1}s, 音频={audio})",
@@ -495,10 +535,11 @@ impl MovieHost for LibavMovieHost {
             info.duration,
         );
         self.media = Some((info.width, info.height));
-        self.audio = (info.sample_rate > 0).then(|| MovieAudioInfo {
-            sample_rate: info.sample_rate,
+        self.audio = audio_ready.then(|| MovieAudioInfo {
+            sample_rate: info.sample_rate.max(1),
             channels: 2,
         });
+        self.audio_present = audio_present;
         self.session = Some(session);
         self.playing = false;
         self.ended = false;
@@ -581,6 +622,7 @@ impl MovieHost for LibavMovieHost {
         self.session = None;
         self.media = None;
         self.audio = None;
+        self.audio_present = false;
         self.playing = false;
         self.ended = false;
         self.video_eof = false;

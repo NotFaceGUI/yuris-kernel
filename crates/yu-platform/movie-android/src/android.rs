@@ -299,7 +299,7 @@ impl Session {
             // 第一遍:只选轨 + 记录元数据,不保留 track format 指针。
             let track_count = AMediaExtractor_getTrackCount(extractor.0.as_ptr());
             let mut video_pick: Option<(usize, String, u32, u32, f64)> = None;
-            let mut audio_pick: Option<(usize, String)> = None;
+            let mut audio_picks: Vec<(usize, String)> = Vec::new();
             for index in 0..track_count {
                 let format = AMediaExtractor_getTrackFormat(extractor.0.as_ptr(), index);
                 if format.is_null() {
@@ -322,8 +322,9 @@ impl Session {
                         height.unwrap_or(0).max(0) as u32,
                         frame_rate.unwrap_or(0.0) as f64,
                     ));
-                } else if audio_pick.is_none() && mime.starts_with("audio/") {
-                    audio_pick = Some((index, mime));
+                } else if mime.starts_with("audio/") {
+                    // 记下全部音频轨:第一条建不了解码器时继续试下一条。
+                    audio_picks.push((index, mime));
                 }
             }
             let Some((video_index, video_mime, width, height, _frame_rate)) = video_pick else {
@@ -384,9 +385,10 @@ impl Session {
             );
 
             // 音频轨可选:失败只记日志,视频照播(没有音频也比整片放弃好)。
-            let audio_declared = audio_pick.is_some();
+            // 逐条尝试:第一条 MIME 建不了解码器/选轨失败时继续下一条。
+            let audio_declared = !audio_picks.is_empty();
             let mut audio = None;
-            if let Some((audio_index, audio_mime)) = audio_pick {
+            for (audio_index, audio_mime) in audio_picks {
                 match build_audio_track(extractor.0.as_ptr(), audio_index, &audio_mime) {
                     Ok(track) => {
                         if AMediaExtractor_selectTrack(extractor.0.as_ptr(), audio_index).0
@@ -394,10 +396,11 @@ impl Session {
                         {
                             log::warn!(
                                 target: "yu-kernel",
-                                "[movie] 选择音频轨失败(track={audio_index}),按无音频处理"
+                                "[movie] 选择音频轨失败(track={audio_index}),尝试下一条"
                             );
                         } else {
                             audio = Some(track);
+                            break;
                         }
                     }
                     Err(error) => {

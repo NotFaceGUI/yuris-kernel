@@ -98,7 +98,7 @@ private val HELP_SECTIONS = listOf(
     HelpSection(
         "影片与文本 / 翻译",
         listOf(
-            "「视频解码」:自动(推荐)=优先设备 MediaCodec,打不开或解不出音轨时自动换 FFmpeg;系统媒体解码=只用设备 MediaCodec;外置 FFmpeg=全部影片走 APK 内置的全量 FFmpeg 软解(机型解码器异常时选它);内置=只解 MPEG-1 + MP2。",
+            "「视频解码」:自动(推荐)=优先内置全量 FFmpeg 软解,打不开再换设备 MediaCodec,最后内置 MPEG-1;系统媒体解码=只用设备 MediaCodec;外置 FFmpeg=只用内置全量 FFmpeg(机型解码器异常时选它);内置=只解 MPEG-1 + MP2。",
             "「翻译文件」:导入 **translate.json** 才启用运行时替换,默认不加载;文件按游戏根绑定,换游戏不会串用。",
             "「导出翻译文件」生成带空译文槽的 translate.json(角色 / 选项 / 正文);翻译完从同一入口导入即可。",
         ),

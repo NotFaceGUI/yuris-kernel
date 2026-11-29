@@ -1,13 +1,14 @@
-//! Android 外置影片后端:**系统媒体栈(MediaCodec)优先,FFmpeg 软解兜底**。
+//! Android 外置影片后端:**FFmpeg 软解优先,系统媒体栈兜底**。
 //!
 //! 两条路的覆盖面正好互补:
 //!
-//! - MediaCodec:MP4/MKV/WebM/TS 容器 + H.264/H.265/VP8/VP9/AV1(硬解);
-//! - libav:ASF(WMV)/VC-1/WMA、AVI、MPEG-PS 等系统栈不认的容器与编码。
+//! - libav:APK 内置的全量 FFmpeg,容器/编码覆盖最广,且与桌面同一套解码器;
+//! - MediaCodec:MP4/MKV/WebM/TS 容器 + H.264/H.265/VP8/VP9/AV1(硬解)。
 //!
 //! YU-RIS 5xx 的 OP/ED 是 ASF + VC-1,系统栈必然打不开;桌面能播是因为
-//! 桌面注入的是 `yu-movie-ffmpeg`(系统 ffmpeg 子进程)。这里按容器魔数
-//! 先选更可能成功的后端,失败再换另一条;内核/脚本侧语义完全不变。
+//! 桌面注入的是 `yu-movie-ffmpeg`(系统 ffmpeg 子进程)。`auto` 先走 FFmpeg,
+//! 打不开再换 MediaCodec;两者都失败由引擎回退内置 pl_mpeg。`media` /
+//! `ffmpeg` 是强制选项(不兜底),`builtin` 只走内置。
 
 use std::path::PathBuf;
 
@@ -67,95 +68,76 @@ impl AndroidMovieHosts {
         Ok(())
     }
 
-    /// auto:系统栈优先;系统栈只出画面没有音频时也换 FFmpeg。
+    /// auto:**软解(全量 FFmpeg)→ 硬解(MediaCodec)→ 内置 pl_mpeg(引擎兜底)**。
+    ///
+    /// 软解优先(2026-11-29):APK 内置的是全量 FFmpeg,与桌面同一套解码器,
+    /// 行为可预期;系统媒体栈只在软解打不开时兜底,避免机型解码器差异
+    /// (尤其音频)导致“同一部片有的人有声音、有的人没有”。
     fn open_auto(&mut self, file: &[u8], bytes: &[u8]) -> Result<(), Diag> {
-        let prefer_mc = media_codec_friendly(bytes);
-        if prefer_mc {
-            match self.open_mc(file, bytes) {
-                Ok(()) => {
-                    // 系统栈打开了容器和视频,但音轨建不了解码器(机型缺
-                    // AC-3/DTS/Opus 等)时,旧实现会一直“有画面没声音”。
-                    // 内置 FFmpeg 是全量组件,直接换过去。
-                    if self.mc.audio_declared_but_missing() {
-                        log::info!(
-                            target: "yu-kernel",
-                            "[movie] 系统解码无法解出音轨,改用 FFmpeg 软解:{}",
-                            String::from_utf8_lossy(file)
-                        );
-                        self.mc.close();
-                        self.active = None;
-                        match self.open_libav(file, bytes) {
-                            Ok(()) => return Ok(()),
-                            Err(error) => {
-                                log::info!(
-                                    target: "yu-kernel",
-                                    "[movie] FFmpeg 也打不开,回退系统解码(无音频): {error}"
-                                );
-                                self.libav.close();
-                                self.active = None;
-                                return self.open_mc(file, bytes);
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-                Err(error) => {
-                    log::info!(
+        match self.open_libav(file, bytes) {
+            Ok(()) => {
+                // 软解有画面但一条音轨都没解开时,再试系统栈(有些机型的
+                // 厂商解码器反而能出声音);两边都没音频就保留软解画面。
+                if self.libav.audio_declared_but_missing() {
+                    log::warn!(
                         target: "yu-kernel",
-                        "[movie] 系统解码打不开 {}，改用 FFmpeg 软解: {error}",
+                        "[movie] FFmpeg 有音轨但没有可用音频解码器,尝试系统解码:{}",
                         String::from_utf8_lossy(file)
                     );
-                    self.mc.close();
-                    self.active = None;
-                    return self.open_libav(file, bytes);
+                    match self.open_mc(file, bytes) {
+                        Ok(()) => {
+                            if self.mc.audio_declared_but_missing() {
+                                log::warn!(
+                                    target: "yu-kernel",
+                                    "[movie] 系统解码也没有可用音频,保留 FFmpeg 画面"
+                                );
+                                self.mc.close();
+                                self.active = Some(Active::Libav);
+                            } else {
+                                self.libav.close();
+                            }
+                        }
+                        Err(error) => {
+                            log::info!(
+                                target: "yu-kernel",
+                                "[movie] 系统解码也打不开,保留 FFmpeg 画面: {error}"
+                            );
+                            self.mc.close();
+                            self.active = Some(Active::Libav);
+                        }
+                    }
                 }
+                Ok(())
             }
-        }
-        match self.open_libav(file, bytes) {
-            Ok(()) => Ok(()),
-            Err(error) => {
+            Err(libav_error) => {
                 log::info!(
                     target: "yu-kernel",
-                    "[movie] FFmpeg 软解打不开 {}，尝试系统解码: {error}",
+                    "[movie] FFmpeg 软解打不开 {}，尝试系统解码: {libav_error}",
                     String::from_utf8_lossy(file)
                 );
                 self.libav.close();
+                self.active = None;
                 match self.open_mc(file, bytes) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => {
+                        if self.mc.audio_declared_but_missing() {
+                            log::warn!(
+                                target: "yu-kernel",
+                                "[movie] 系统解码有音轨但本机没有对应解码器,本片将无声:{}",
+                                String::from_utf8_lossy(file)
+                            );
+                        }
+                        Ok(())
+                    }
                     Err(_) => {
-                        // 两条都失败:以更可能是根因的 libav 错误为主。
+                        // 两条外置都失败:交给引擎 auto 回退内置 pl_mpeg。
                         self.active = None;
                         Err(Diag::recoverable("movie.decode", Boundary::Platform)
-                            .with_detail(error.detail.clone()))
+                            .with_detail(libav_error.detail.clone()))
                     }
                 }
             }
         }
     }
-}
-
-/// 判断容器是否在 Android 系统 extractor 的覆盖范围内。
-///
-/// 只认**容器魔数**,不猜编码:命中后仍可能因设备缺解码器失败,失败会
-/// 回退 FFmpeg。ASF/AVI/MPEG-PS/FLV 与未知格式一律先走 FFmpeg。
-fn media_codec_friendly(bytes: &[u8]) -> bool {
-    // ISO BMFF(MP4/MOV/3GP):`[size]["ftyp"]`。
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        return true;
-    }
-    // Matroska/WebM:EBML 头。
-    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return true;
-    }
-    // Ogg。
-    if bytes.starts_with(b"OggS") {
-        return true;
-    }
-    // MPEG-TS:0x47 同相(0 与 188)。
-    if bytes.len() > 377 && bytes[0] == 0x47 && bytes[188] == 0x47 {
-        return true;
-    }
-    false
 }
 
 impl MovieHost for AndroidMovieHosts {
@@ -168,14 +150,30 @@ impl MovieHost for AndroidMovieHosts {
                     target: "yu-kernel",
                     "[movie] 视频解码=系统媒体栈(仅 MediaCodec),不启用 FFmpeg 软解"
                 );
-                self.open_mc(file, bytes)
+                self.open_mc(file, bytes)?;
+                if self.mc.audio_declared_but_missing() {
+                    log::warn!(
+                        target: "yu-kernel",
+                        "[movie] 系统解码有音轨但本机没有对应解码器,本片将无声:{}",
+                        String::from_utf8_lossy(file)
+                    );
+                }
+                Ok(())
             }
             MovieRoute::FfmpegOnly => {
                 log::info!(
                     target: "yu-kernel",
                     "[movie] 视频解码=外置 FFmpeg(全量软解)"
                 );
-                self.open_libav(file, bytes)
+                self.open_libav(file, bytes)?;
+                if self.libav.audio_declared_but_missing() {
+                    log::warn!(
+                        target: "yu-kernel",
+                        "[movie] FFmpeg 有音轨但没有可用音频解码器,本片将无声:{}",
+                        String::from_utf8_lossy(file)
+                    );
+                }
+                Ok(())
             }
         }
     }
@@ -232,20 +230,6 @@ impl MovieHost for AndroidMovieHosts {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn container_sniff_prefers_ffmpeg_for_asf_and_avi() {
-        // ASF GUID(SV 的 op.ypf 实际内容)。
-        let asf = [
-            0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
-            0xCE, 0x6C,
-        ];
-        assert!(!media_codec_friendly(&asf));
-        assert!(!media_codec_friendly(b"RIFF\x00\x00\x00\x00AVI "));
-        assert!(!media_codec_friendly(&[0x00, 0x00, 0x01, 0xBA, 0x21]));
-        // MP4 / Matroska 走系统栈。
-        assert!(media_codec_friendly(b"\x00\x00\x00\x18ftypisom"));
-        assert!(media_codec_friendly(&[0x1A, 0x45, 0xDF, 0xA3, 0x01]));
-    }
+    // 组合后端的路由没有平台无关的纯函数可单测;容器识别已删除
+    // (auto 改为软解优先,不再按容器魔数预选硬解)。
 }

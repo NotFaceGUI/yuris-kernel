@@ -19275,10 +19275,16 @@ cargo build --workspace --all-targets               → 通过
   有界队列背压,`take_audio` 按影片时钟 +200ms 交付;`hajiron/op.ypf` 实测
   4s 窗口交付 4.20s / 40.3 万 i16。
 - 根因 3(Android 系统栈):`AndroidMovieHosts` 只在 `open` 失败时回退;出画面
-  但音轨建不了解码器时永久静音。现在 `auto` 检测到声明了音轨却无解码器时整片
-  换 FFmpeg;壳的「视频解码」拆成 auto/media/ffmpeg/builtin 四项。
+  但音轨建不了解码器时永久静音。现在 `auto` 优先级改为 **全量 FFmpeg 软解 →
+  MediaCodec → 内置 pl_mpeg**,只有 auto 有兜底;`media`/`ffmpeg`/`builtin`
+  强制选项失败不换后端。壳的「视频解码」拆成四项。
 - 构建:`tools/android/build-ffmpeg.sh` 改为全量组件(每 ABI 474 decoder /
   353 demuxer),arm64 so 25M、x86_64 so 29M。
+- 音频选轨(2026-11-29 追补):libav 改为逐条音频轨预解码验证(600 包内
+  必须出样本),首选轨不可用自动换下一条;shim 暴露 present/ready/desc,
+  auto 在软解有画面但无可用音轨时再试 MediaCodec;系统栈也逐条试解码器。
+  探针:SV 111.04s、GIRLDORM 96.05s、hajiron 99.42s、WMA2 13.01s 均有样本;
+  Android x86_64 原生探针上 hajiron 4.73s/5s、GIRLDORM 4.46s/5s。
 - 验证:`cargo build --workspace --all-targets` 通过;`cargo check -p
   yu-host-android --target aarch64-linux-android` 通过;`YURIS_SO_ONLY=1
   tools/android/build.sh arm64-v8a x86_64` 通过;本地 release APK 重打通过
