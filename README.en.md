@@ -35,6 +35,11 @@ The official engine's observable behavior is the single source of truth</p>
 
 </div>
 
+> [!WARNING]
+> **Compatibility notice**: YU-RIS has many versions (BETA 2/3/4, the 5xx commercial branch, and more), and version numbers alone do not fully determine ABI or save-file layout. Saves are largely interoperable with the official engine; if something won't run or a save misbehaves, please [open an issue](https://github.com/NotFaceGUI/yuris-kernel/issues) with a `yu-trace` recording to help us locate it. Back up important saves first.
+>
+> The E-mote family is paused on the mainline because no non-official corpus was found — only the official DLL is available as an oracle — so characters that rely on E-mote may not appear.
+
 > **Supported patch forms**: loose-file `ysbin/` data patches (`--patch original|gbk|big5|cp949|cp1252|utf8|tunnel`), runtime `translate.json`, `hook.ini` + ttf patch fonts, and v555 native multilingual (`config.sd`); exe/DLL injection and automatic repacking (writing back into YPF) are unsupported; see [Text encoding](#text-encoding).
 
 ## Overview

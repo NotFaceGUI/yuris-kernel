@@ -35,6 +35,11 @@
 
 </div>
 
+> [!WARNING]
+> **兼容性提醒**：YU-RIS 版本繁多（BETA 2/3/4、5xx 商业分支等），版本号不足以完全区分 ABI 与存档布局。存档与官方引擎大部分可以互通；如果遇到无法使用、存档读写异常等其它问题，欢迎[提 issue](https://github.com/NotFaceGUI/yuris-kernel/issues)，附上 `yu-trace` 记录便于定位。重要存档请先备份。
+>
+> E-mote 家族因未找到非官方语料、只能以官方 DLL 为 oracle，主线暂缓，依赖 E-mote 的角色可能不显示。
+
 > **支持的补丁形式**：散盘 `ysbin/` 数据补丁（`--patch original|gbk|big5|cp949|cp1252|utf8|tunnel`）、运行时 `translate.json`、`hook.ini` + ttf 补丁字体、v555 `config.sd` 原生多语言；不支持 exe/DLL 注入与自动打包（回写 YPF 封包），详见[文本编码](#文本编码)。
 
 ## 简介

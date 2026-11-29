@@ -19304,3 +19304,17 @@ cargo build --workspace --all-targets               → 通过
 - 回归:`flush_releases_blocks_before_next_file` 新增;`cargo test -p yu-save`
   (带 SDK0495/ERIS 样本)= 51 passed / 0 failed / 3 ignored。
 - 旧 `kidoku.sd` 需重新触发保存或删除后由内核重写。
+
+## 成果 README-COMPAT-NOTICE (2026-11-29) · 首屏补兼容性提醒(黄色警告框)
+
+- 两份 README 在 `</div>` 之后、「支持的补丁形式」上方新增 GitHub 原生
+  警告框 `> [!WARNING]`(渲染为黄色):说明 YU-RIS 版本繁多、版本号不足以
+  完全区分 ABI 与存档布局;存档与官方引擎大部分可互通,遇到无法使用或
+  存档异常欢迎提 issue(附 `yu-trace`);E-mote 家族因无非官方语料、
+  只能以官方 DLL 为 oracle,主线暂缓。
+- 黄色取证:GitHub Markdown API 渲染 `[!WARNING]` 得
+  `class="markdown-alert-warning"`;`global-*.css` 中该类的
+  `--fgColor-attention` / `--borderColor-attention-emphasis` = `#9a6700`,
+  底色 `--bgColor-attention-muted` = `#fff8c5`(浅色主题)。
+- 验证:`git diff --stat` 仅 README.md / README.en.md(+10 行);英文版
+  段落与中文版逐句对应。
