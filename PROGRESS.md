@@ -19289,3 +19289,18 @@ cargo build --workspace --all-targets               → 通过
   yu-host-android --target aarch64-linux-android` 通过;`YURIS_SO_ONLY=1
   tools/android/build.sh arm64-v8a x86_64` 通过;本地 release APK 重打通过
   (Kotlin 编译成功,64M,含两个 ABI 的 so),随后推 tag 触发 CI 重刷发布包。
+
+## 成果 SAVE-FLUSH-SCOPE (2026-11-29) · SAVE 后释放块快照,修复 kidoku 跨文件污染
+
+- 根因:`SaveState::flush` / `save_mem` 写完只清 `staged_*`,没清
+  `reservations`;主存档的全局块(含 DNO=5 `@1180 Int[16,256]`)被原样写进
+  下一次 `SAVE[FILE=kidoku.sd]`。官方读档在 s194 第 475 行把 DNO=5 读进
+  `@6687 Int[800]` → 「格納先の変数の配列次元数が違います」。
+- 证据:干净启动 kidoku = 4 块(DNO 1001–1004);跑过主存档后 = 200 块;
+  官方 v555 样本 kidoku = 1 块。官方 `FUN_00469ac0(-1)` 写盘/内存存档后
+  释放块缓冲(原代码注释已写,实现漏了 `reservations`)。
+- 修法:`flush`/`save_mem` 成功后 `reservations.clear()`;同窗口重复 DNO
+  仍由 `staged_dnos` 拒绝。
+- 回归:`flush_releases_blocks_before_next_file` 新增;`cargo test -p yu-save`
+  (带 SDK0495/ERIS 样本)= 51 passed / 0 failed / 3 ignored。
+- 旧 `kidoku.sd` 需重新触发保存或删除后由内核重写。

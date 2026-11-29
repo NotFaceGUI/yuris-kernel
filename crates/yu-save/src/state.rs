@@ -764,7 +764,11 @@ impl SaveState {
             self.packed_mem = None;
         }
         // 官方 `FUN_00469ac0(-1)`:写完文件后释放全部块缓冲/占用表,
-        // 下一窗口的同 DNO 预约重新从零开始。
+        // 下一窗口的同 DNO 预约重新从零开始。这里必须连 reservations
+        // 一起清:块快照是**本次写盘窗口**的数据,留着会泄漏到下一个
+        // SAVE[FILE](实测主存档的 DNO=5 全局块被写进 kidoku.sd,官方
+        // LOAD 时维数不符)。
+        self.reservations.clear();
         self.staged_dnos.clear();
         self.staged_blocks.clear();
         self.refresh_slots();
@@ -807,7 +811,9 @@ impl SaveState {
             self.packed_mem = None;
         }
         // `SAVE[MEM=n]` 与 `SAVE[FILE]` 共用块缓冲;官方处理体返回前也调
-        // `FUN_00469ac0(-1)`(0x44b874 MEM 分支),占用表同样清零。
+        // `FUN_00469ac0(-1)`(0x44b874 MEM 分支),块快照/占用表同样清零;
+        // 否则下一次 SAVE[FILE] 会把本次内存存档的块一起写进文件。
+        self.reservations.clear();
         self.staged_dnos.clear();
         self.staged_blocks.clear();
         for diag in diags {
@@ -2191,7 +2197,9 @@ mod tests {
             .expect("reserve group");
         state.flush("gsd-test.sd").expect("flush");
         assert!(root.join("gsd-test.sd").exists());
-        assert_eq!(state.reservations_len(), 3, "官方 flush 不清预约(REA)");
+        // 官方 `FUN_00469ac0(-1)` 写完即释放块缓冲:下一次 SAVE[FILE]
+        // 不能带走本次块。kidoku/主存档交叉污染就是靠这条挡住的。
+        assert_eq!(state.reservations_len(), 0, "flush 后块快照必须释放");
         // 读回:块类型 0(写 LET 目标)+ 块类型 2(自带 var)。
         let block = state.load_block("gsd-test.sd", 1).expect("load 1");
         assert_eq!(block.vars.len(), 1);
@@ -2214,6 +2222,46 @@ mod tests {
         assert_eq!(save.entry(2).expect("dno2").var_id, 1112);
         state.save_end();
         assert_eq!(state.reservations_len(), 0);
+    }
+
+    /// `SAVE[FILE]` 写完必须释放块快照:否则主存档的全局块会泄漏进
+    /// 下一次 `SAVE[FILE=kidoku.sd]`,官方 LOAD 时目标变量维数不符
+    /// (hajiron v555 第 475 行)。
+    #[test]
+    fn flush_releases_blocks_before_next_file() {
+        let root = temp_root("sv-flush-scope");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        let mut state = SaveState::new(&root, true);
+        state.set_container_version(0x1E0);
+        state
+            .reserve(
+                5,
+                VarRef::new(VarSpace::At, 1180),
+                &int_snapshot(&[9, 9, 9, 9], &[2, 2]),
+            )
+            .expect("reserve main block");
+        state.flush("main-test.sd").expect("flush main");
+        assert_eq!(state.reservations_len(), 0, "flush 后块快照必须释放");
+
+        state
+            .reserve(
+                1,
+                VarRef::new(VarSpace::At, 6686),
+                &int_snapshot(&[1, 1, 1, 1], &[4]),
+            )
+            .expect("reserve kidoku block");
+        state.flush("kidoku-test.sd").expect("flush kidoku");
+
+        let bytes = std::fs::read(root.join("kidoku-test.sd")).expect("read kidoku");
+        let save = yu_format::yssd::YssdSave::parse(&bytes, b"kidoku-test.sd").expect("parse");
+        assert_eq!(save.entries.len(), 1, "kidoku 不能带走主存档的块");
+        assert_eq!(save.entry(1).expect("dno1").var_id, 6686);
+
+        let bytes = std::fs::read(root.join("main-test.sd")).expect("read main");
+        let save = yu_format::yssd::YssdSave::parse(&bytes, b"main-test.sd").expect("parse");
+        assert_eq!(save.entries.len(), 1);
+        assert_eq!(save.entry(5).expect("dno5").var_id, 1180);
     }
 
     #[test]
@@ -3024,7 +3072,9 @@ fn mem_99999_pack_is_written_to_next_file_save_only() {
     let bytes = std::fs::read(root.join("config.sd")).expect("read");
     let save = yu_format::yssd::YssdSave::parse(&bytes, b"config.sd").expect("parse");
     assert!(save.entry(1024).is_none(), "系统存档不得带内存包");
-    assert_eq!(save.entries.len(), 1);
+    // `SAVE[MEM]` 与 `SAVE[FILE]` 一样在返回前释放块缓冲;config.sd
+    // 不能继承 save_mem 之前的 DNO=1 快照(跨文件泄漏)。
+    assert_eq!(save.entries.len(), 0, "系统存档不得继承内存存档的块");
 }
 
 /// 包后普通 `SAVE[DNO=1024]`:官方包已写进块缓冲(重复表非零),
