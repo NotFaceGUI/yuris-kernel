@@ -1,7 +1,16 @@
 //! 查找键归一。
 //!
-//! 只做三件事(architecture §1): 分隔符 `\`/`/` 统一、ASCII A–Z 折叠、
-//! 多字节字符按编解码器整对跳过。
+//! 只做两件事: 分隔符 `\`/`/` 统一、ASCII A–Z 折叠。
+//!
+//! **按字节处理,不按编解码器跳双字节**(2026-11-29 证据修正)。官方引擎
+//! 对路径只做逐字节比较,没有“前导字节表”概念;本仓库旧实现按码表
+//! 跳双字节,遇到**包内文件名是 GBK 编码而查找用 CP932 码表**的工程
+//! (`<v555-patches>` 汉化版:`cgsysf/<GBK 字体目录>/38/fnt_s38_n<no>.webp`)
+//! 时,GBK 尾字节 `0xE5` 把后面的 `\` 当尾字节吞掉,而查询侧用 `/` 时
+//! 被吞的是 `/`,两边归一结果不一致 ⇒ 字形图全部查不到,菜单动态文字
+//! 整屏消失。反过来,CP932 文件名里尾字节恰好是 `0x5C` 的多字节字符
+//! 在官方也只是字节 `0x5C`,与分隔符没有区别;逐字节统一对条目名和
+//! 查询两侧自洽,是唯一与官方一致的口径。
 //!
 //! `.`/`..` 组件做**词法归一**(官方脚本会用 `cgsys/../system/...` 这类
 //! 写法构造包内路径):`.` 跳过,`..` 弹出上一个组件。安全不变量改为
@@ -44,7 +53,6 @@ impl LookupKey {
         }
         Ok(Self(bytes))
     }
-
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
@@ -90,36 +98,22 @@ impl LookupKey {
     }
 }
 
-/// 按编解码器把原始路径切成组件。空组件(前导/重复/尾随分隔符)被折叠。
-pub fn split_components(raw: &[u8], codec: Codec) -> Result<Vec<Vec<u8>>, Diag> {
+/// 把原始路径逐字节切成组件。空组件(前导/重复/尾随分隔符)被折叠。
+///
+/// `codec` 只保留在签名里(调用面稳定);切分本身**不查码表**——官方
+/// 对路径按字节处理,见模块文档。
+pub fn split_components(raw: &[u8], _codec: Codec) -> Result<Vec<Vec<u8>>, Diag> {
     let mut out = Vec::new();
     let mut current = Vec::new();
-    let mut i = 0;
-    while i < raw.len() {
-        let b = raw[i];
+    for &b in raw {
         if b == 0 {
             return Err(path_error(raw, "NUL byte in lookup key"));
         }
-        if b >= 0x80 && codec.is_lead(b) && i + 1 < raw.len() {
-            let trail = raw[i + 1];
-            if trail == 0 {
-                return Err(path_error(
-                    raw,
-                    "NUL byte inside a multibyte character",
-                ));
-            }
-            current.push(b);
-            current.push(trail);
-            i += 2;
-            continue;
-        }
         if b == b'\\' || b == b'/' {
             flush_component(&mut out, &mut current, raw)?;
-            i += 1;
             continue;
         }
         current.push(b);
-        i += 1;
     }
     flush_component(&mut out, &mut current, raw)?;
     Ok(out)
@@ -153,6 +147,11 @@ fn flush_component(
 }
 
 /// 单个组件的归一: 多字节整对跳过,其余 ASCII A–Z 折叠。
+///
+/// **切分不查码表**(见 [`split_components`]),但大小写折叠仍按码表跳
+/// 双字节:GBK 的 `D5 5A`(「語」)尾字节是 ASCII `Z`,整对语义下不能折成
+/// `z`,否则会与另一个尾字节为 `7A` 的不同字符撞键。条目名与查询两侧
+/// 用同一码表,折叠结果自洽。
 pub fn normalize_component(raw: &[u8], codec: Codec) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
@@ -200,18 +199,35 @@ mod tests {
     }
 
     #[test]
-    fn cp932_trail_backslash_is_not_a_separator() {
-        // 0x83 0x5C 是一个 CP932 双字节字符,trail 恰好是 '\'。
-        let key = LookupKey::new(&[0x83, 0x5c, 0x41], Codec::Cp932).unwrap();
-        assert_eq!(key.as_bytes(), &[0x83, 0x5c, 0x61]);
-        assert_eq!(key.components().len(), 1);
+    fn byte_wise_separator_unification_matches_across_slash_styles() {
+        // 官方按字节统一分隔符:多字节字符尾字节恰好是 0x5C 时,它与
+        // 分隔符在字节层不可区分,两侧(条目名 `\` / 查询 `/`)必须归一到
+        // 同一键。旧实现按码表跳双字节,把 0x5C 留在组件里、把 `/` 吞掉,
+        // 导致 GBK 包名 + 前斜线查询全部 miss(见模块文档)。
+        let entry = LookupKey::new(&[0x83, 0x5c, 0x41], Codec::Cp932).unwrap();
+        let query = LookupKey::new(&[0x83, 0x2f, 0x41], Codec::Cp932).unwrap();
+        assert_eq!(entry.as_bytes(), query.as_bytes());
+        assert_eq!(entry.as_bytes(), &[0x83, b'/', b'a']);
+        assert_eq!(entry.components().len(), 2);
     }
 
     #[test]
-    fn gbk_trail_backslash_is_not_a_separator() {
-        let key = LookupKey::new(&[0x81, 0x5c, 0x42], Codec::Gbk).unwrap();
-        assert_eq!(key.as_bytes(), &[0x81, 0x5c, 0x62]);
-        assert_eq!(key.components().len(), 1);
+    fn gbk_pack_name_with_forward_slashes_matches_backslash_entry() {
+        // <v555-patches> 真实形态:cgsysf\<GBK「更纱黑体」>\38\fnt_s38_n18.webp
+        // 条目名用反斜杠,脚本用前斜线拼路径;两侧必须同一键。
+        let font = [0xb8u8, 0xfc, 0xc9, 0xb4, 0xba, 0xda, 0xcc, 0xe5];
+        let mut entry = b"cgsysf\\".to_vec();
+        entry.extend_from_slice(&font);
+        entry.extend_from_slice(b"\\38\\fnt_s38_n18.webp");
+        let mut query = b"cgsysf/".to_vec();
+        query.extend_from_slice(&font);
+        query.extend_from_slice(b"/38/fnt_s38_n18.webp");
+        let entry = LookupKey::new(&entry, Codec::Cp932).unwrap();
+        let query_key = LookupKey::new(&query, Codec::Cp932).unwrap();
+        assert_eq!(entry.as_bytes(), query_key.as_bytes());
+        // 同一路径换成 GBK 码表也不改变结果(归一与码表无关)。
+        let gbk = LookupKey::new(&query, Codec::Gbk).unwrap();
+        assert_eq!(entry.as_bytes(), gbk.as_bytes());
     }
 
     #[test]
