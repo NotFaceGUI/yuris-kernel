@@ -1195,6 +1195,9 @@ fn write_wav_f32(
 ///
 /// 只有**一个** logger、两条出口,不存在 `log` 宏被抢占的问题
 /// (见 [`crate::logging`] 的模块文档)。
+///
+/// 每次启动都调:门槛跟随本次配置(`quiet` 只决定 logcat 门槛)。
+/// logger 本身只在进程内装一次。
 #[cfg(target_os = "android")]
 fn init_logcat(quiet: bool) {
     crate::logging::init(if quiet {
@@ -1255,11 +1258,15 @@ fn panic_backtrace_summary() -> String {
 ///
 /// 与 CLI `--log-file` 同一条通道(`yu_log::facade` + `JsonlFile`),所以
 /// Android 抓到的 JSONL 与桌面完全同格式,可直接用同一套工具分析。
-fn init_file_logging(path: &std::path::Path, _level: LogLevel) -> Result<(), String> {
+///
+/// 门槛取 `log_level` 而非 `quiet`:日志文件是排查工具,只要用户要了它,
+/// 就应该拿到配置档位的全部行(`quiet` 只压 logcat 与状态浮层的开销)。
+fn init_file_logging(path: &std::path::Path, level: LogLevel) -> Result<(), String> {
     #[cfg(target_os = "android")]
-    crate::logging::set_file(path).map_err(|e| format!("创建日志文件 {} 失败: {e}", path.display()))?;
+    crate::logging::set_file(path, crate::logging::to_log_level(level))
+        .map_err(|e| format!("创建日志文件 {} 失败: {e}", path.display()))?;
     #[cfg(not(target_os = "android"))]
-    let _ = path;
+    let _ = (path, level);
     Ok(())
 }
 
@@ -1378,8 +1385,15 @@ pub fn start_engine(
     } = config;
     let vm_profile = tuning.vm_profile;
 
+    // 日志器**必须先装**,再挂文件:旧顺序(`init_file_logging` 在前、
+    // `init_logcat` 在后)让首次启动就开调试日志时 `set_file` 找不到
+    // logger,句柄被静默丢弃 —— 文件从此永远不写(issue #5 现场)。
+    // `set_file` 现在也支持「先登记、init 后补装」,两处都改才彻底。
+    init_logcat(quiet);
+    install_panic_hook();
     // 日志:非空 `log_file` 即开启。相对路径落游戏目录,便于 adb pull。
-    // 门面是进程级单例,重复初始化保持首次(so 在进程内只应 init 一次)。
+    // 文件门槛取 `log_level`(缺省 `Info`),**不受 `quiet` 影响** ——
+    // `quiet` 只压 logcat。否则用户开了调试日志却只拿到 warn,等于没开。
     let log_note = match &log_file {
         Some(path) => {
             let resolved = if path.is_absolute() {
@@ -1389,7 +1403,17 @@ pub fn start_engine(
             };
             match init_file_logging(&resolved, log_level) {
                 Ok(()) => format!(" log={}", resolved.display()),
-                Err(error) => return Err(error),
+                // 日志文件打不开**不能**让游戏起不来:那是「想看日志」
+                // 变成「连游戏都进不去」。降级继续跑,并在 logcat 里
+                // 大声留痕(摘要里也带 FAILED,用户截图就能看见)。
+                Err(error) => {
+                    log::warn!(
+                        target: "yu-kernel",
+                        "[boot] 日志文件 {} 打开失败: {error};本次不写文件日志,游戏继续",
+                        resolved.display()
+                    );
+                    format!(" log=FAILED({})", resolved.display())
+                }
             }
         }
         None => String::new(),
@@ -1432,14 +1456,22 @@ pub fn start_engine(
         yu_engine::engine::FontChoice::Script => " font=script".to_string(),
     };
     let font_bytes_count = font_bytes.len();
-    init_logcat(quiet);
-    install_panic_hook();
     // 自证:日志链路一旦装好就立刻打一条。新日志器**单一路径双写**
     // (logcat + 文件),所以这一条必然两边都出现,不再需要「两条出口
     // 分别验证」的绕路。
+    //
+    // **打印的是实际生效门槛,不是配置值**(`logging::logcat_level()` /
+    // `file_level()`)。issue #5 的日志里写着 `level=Verbose` 而实际一条
+    // info 都没有 —— 配置值与生效值分离时,自证行必须报后者,否则它自己
+    // 就是误导的一部分。
+    let effective_logcat = logging::logcat_level();
+    let effective_file = logging::file_level();
+    let effective_dep = logging::file_dependency_level();
     log::warn!(
         target: "yu-kernel",
-        "[boot] logging ready (quiet={quiet}, level={log_level:?}, png_backend={}, tuning={{prefetch={} snapshot_defer={} font_fallback={} vm_profile={} asset_timing={} tick_split={} cg_timing={}}})",
+        "[boot] logging ready (quiet={quiet}, requested={log_level:?}, logcat={effective_logcat:?}, file={}, dep={}, png_backend={}, tuning={{prefetch={} snapshot_defer={} font_fallback={} vm_profile={} asset_timing={} tick_split={} cg_timing={}}})",
+        effective_file.map_or_else(|| "none".to_string(), |level| format!("{level:?}")),
+        effective_dep.map_or_else(|| "none".to_string(), |level| format!("{level:?}")),
         tuning.png_backend.as_str(),
         tuning.prefetch,
         tuning.snapshot_defer,

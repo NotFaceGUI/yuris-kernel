@@ -114,8 +114,13 @@ fn init_logging(json: &str) -> Result<(), String> {
         } else {
             config.data_root.join(path)
         };
-        yu_host_android::logging::set_file(&resolved)
-            .map_err(|error| format!("创建日志文件 {} 失败: {error}", resolved.display()))?;
+        // 与 Android 宿主同口径:文件门槛取 `log_level`,不受 `quiet` 影响
+        // —— 否则 iOS 侧也会出现「开了调试日志却只有 warn」。
+        yu_host_android::logging::set_file(
+            &resolved,
+            yu_host_android::logging::to_log_level(config.log_level),
+        )
+        .map_err(|error| format!("创建日志文件 {} 失败: {error}", resolved.display()))?;
     }
     Ok(())
 }
