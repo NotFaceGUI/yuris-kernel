@@ -97,6 +97,8 @@ extern "C" {
     fn ye_movie_audio_ready(movie: *const YeMovie) -> c_int;
     /// 音频诊断:`wmapro 44100Hz 2ch fltp` / `unavailable: ...` / `none`。
     fn ye_movie_audio_desc(movie: *const YeMovie, buf: *mut c_char, len: c_int) -> c_int;
+    /// 逐轨选轨摘要:`#0/wmav2=ok #1/mp2=preflight-fail`(空串 = 无音轨)。
+    fn ye_movie_audio_tracks(movie: *const YeMovie, buf: *mut c_char, len: c_int) -> c_int;
     fn ye_movie_version() -> *const c_char;
 }
 
@@ -242,6 +244,16 @@ impl Session {
             CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
         }
     }
+
+    /// 逐轨选轨摘要(`#0/wmav2=ok`;空串 = 容器里没有音轨)。
+    fn audio_tracks(&self) -> String {
+        let mut buf = [0 as c_char; 512];
+        // SAFETY: 同上;shim 里该字段是 `YE_ERR_LEN*2` 字节的定长缓冲。
+        unsafe {
+            ye_movie_audio_tracks(self.handle.ptr, buf.as_mut_ptr(), 512);
+            CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+        }
+    }
 }
 
 struct MovieInfo {
@@ -316,6 +328,15 @@ impl LibavMovieHost {
     #[must_use]
     pub fn audio_declared_but_missing(&self) -> bool {
         self.session.is_some() && self.audio_present && self.audio.is_none()
+    }
+
+    /// 已选出一条可用音轨(`false` = 本片无音轨或音轨打不开)。
+    ///
+    /// 与 [`Self::audio_declared_but_missing`] 互补:两者都为 `false` 时
+    /// 影片本身就没有音频轨。
+    #[must_use]
+    pub fn audio_ready_hint(&self) -> bool {
+        self.audio.is_some()
     }
 
     fn frame_queue_limit(&self) -> usize {
@@ -518,22 +539,43 @@ impl MovieHost for LibavMovieHost {
         let audio_present = session.audio_present();
         let audio_ready = session.audio_ready();
         let audio = session.audio_desc();
+        let tracks = session.audio_tracks();
+        // 这一整组必须**在正常播放时也可见**:它是「用的是哪个解码器、
+        // 音轨选没选上、样本率多少」的唯一权威记录。旧实现全用 info,
+        // 而 `quiet=true` 的冷启动会把门槛锁在 warn —— issue #5 里用户
+        // 交上来的日志一条都没有,于是「没声音」被误判成设备问题。
+        // 现在:成功记 info(文件档位 info 可见),失败记 warn(任何档位
+        // 都可见),两边都留。
         if audio_present && !audio_ready {
             log::warn!(
                 target: "yu-kernel",
-                "[movie] 影片有音轨但没有可用音频解码器,本片将无声:{} ({audio})",
+                "[movie] 影片有音轨但没有可用音频解码器,本片将无声:{} ({audio}; 逐轨: {tracks})",
                 String::from_utf8_lossy(file)
             );
         }
-        log::info!(
+        // warn:这条是「用了哪个解码器、音轨选没选上」的唯一权威记录,
+        // 发布档(logcat 门槛 Warn)也必须能看到。
+        log::warn!(
             target: "yu-kernel",
-            "[movie] libav {version} 解码:{} ({}x{}, fps={:.3}, 时长={:.1}s, 音频={audio})",
+            "[movie] libav {version} 解码:{} ({}x{}, fps={:.3}, 时长={:.1}s, 音频={audio}, 逐轨={})",
             String::from_utf8_lossy(file),
             info.width,
             info.height,
             if info.fps > 0.0 { info.fps } else { 0.0 },
             info.duration,
+            if tracks.is_empty() { "无音轨" } else { &tracks },
         );
+        if audio_ready {
+            // 单独一行、固定字段:用户/脚本按 `[movie] 音轨` grep 就够,
+            // 不必从上面那长行里抠。
+            log::warn!(
+                target: "yu-kernel",
+                "[movie] 音轨已选中:{} 声道={} 样本率={}Hz",
+                audio,
+                2,
+                info.sample_rate,
+            );
+        }
         self.media = Some((info.width, info.height));
         self.audio = audio_ready.then(|| MovieAudioInfo {
             sample_rate: info.sample_rate.max(1),

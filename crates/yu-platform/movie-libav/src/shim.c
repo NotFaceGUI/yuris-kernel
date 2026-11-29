@@ -61,6 +61,8 @@ typedef struct YeMovie {
     int audio_present;
     int audio_ready;
     char audio_err[YE_ERR_LEN];
+    /* 逐轨选轨摘要(给 Rust 侧打日志用;只写一次,open 时定稿)。 */
+    char audio_tracks[YE_ERR_LEN * 2];
     /* 影片临时文件路径:音频轨预解码验证要另开一个 AVFormatContext。 */
     char *path;
 
@@ -407,13 +409,36 @@ YeMovie *ye_movie_open(const char *path, char *err, int err_len)
             candidates[candidate_count++] = (int)i;
         }
         // 逐轨预解码 + 打开,第一条真能出样本的轨才算数。
+        // 同时把**每一轨**的结论记进 `audio_tracks`:issue #5 里"有音轨但
+        // 没声音"之所以查不出来,就是因为只知道"某条轨失败了",不知道
+        // 是第几轨、什么编码、失败在哪一步。
+        size_t used = 0;
+        m->audio_tracks[0] = '\0';
         for (int c = 0; c < candidate_count && !m->audio_ready; c++) {
             int idx = candidates[c];
             char pre_err[YE_ERR_LEN] = { 0 };
             char open_err[YE_ERR_LEN] = { 0 };
+            // 轨号 + 编码名,无论成败都写进去。
+            int wrote = snprintf(m->audio_tracks + used,
+                                 sizeof(m->audio_tracks) - used,
+                                 "%s#%d/%s", used ? " " : "", idx,
+                                 avcodec_get_name(m->fmt->streams[idx]->codecpar->codec_id));
+            if (wrote > 0) {
+                used += (size_t)wrote;
+                if (used >= sizeof(m->audio_tracks)) {
+                    used = sizeof(m->audio_tracks) - 1;
+                }
+            }
             if (!ye_audio_preflight(m->path, idx, pre_err, sizeof(pre_err))) {
                 if (!m->audio_err[0]) {
                     snprintf(m->audio_err, sizeof(m->audio_err), "轨%d: %s", idx, pre_err);
+                }
+                wrote = snprintf(m->audio_tracks + used,
+                                 sizeof(m->audio_tracks) - used, "=preflight-fail");
+                if (wrote > 0) {
+                    used = (used + (size_t)wrote < sizeof(m->audio_tracks))
+                               ? used + (size_t)wrote
+                               : sizeof(m->audio_tracks) - 1;
                 }
                 continue;
             }
@@ -421,8 +446,24 @@ YeMovie *ye_movie_open(const char *path, char *err, int err_len)
                 if (!m->audio_err[0]) {
                     snprintf(m->audio_err, sizeof(m->audio_err), "轨%d: %s", idx, open_err);
                 }
+                wrote = snprintf(m->audio_tracks + used,
+                                 sizeof(m->audio_tracks) - used, "=open-fail");
+                if (wrote > 0) {
+                    used = (used + (size_t)wrote < sizeof(m->audio_tracks))
+                               ? used + (size_t)wrote
+                               : sizeof(m->audio_tracks) - 1;
+                }
+                continue;
+            }
+            wrote = snprintf(m->audio_tracks + used,
+                             sizeof(m->audio_tracks) - used, "=ok");
+            if (wrote > 0) {
+                used = (used + (size_t)wrote < sizeof(m->audio_tracks))
+                           ? used + (size_t)wrote
+                           : sizeof(m->audio_tracks) - 1;
             }
         }
+        m->audio_tracks[sizeof(m->audio_tracks) - 1] = '\0';
         if (m->audio_present && !m->audio_ready && !m->audio_err[0]) {
             snprintf(m->audio_err, sizeof(m->audio_err), "音频轨存在但均不可用");
         }
@@ -731,6 +772,24 @@ int ye_movie_audio_desc(const YeMovie *m, char *buf, int len)
     } else {
         snprintf(buf, (size_t)len, "none");
     }
+    buf[len - 1] = '\0';
+    return 0;
+}
+
+/*
+ * 逐轨选轨摘要:`#0/wmav2=ok #1/mp2=preflight-fail`。
+ * 没有音轨给空串;探到的每一轨都有一项(顺序 = 尝试顺序)。
+ */
+int ye_movie_audio_tracks(const YeMovie *m, char *buf, int len)
+{
+    if (!buf || len <= 0) {
+        return -1;
+    }
+    buf[0] = '\0';
+    if (!m) {
+        return -1;
+    }
+    snprintf(buf, (size_t)len, "%s", m->audio_tracks);
     buf[len - 1] = '\0';
     return 0;
 }

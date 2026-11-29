@@ -574,6 +574,30 @@ struct FrameDiagTotal {
     at_more: u64,
 }
 
+/// `sync_movie_audio` 的一 tick 探测结果(借用已结束,可用于打日志)。
+struct Probe {
+    /// `MOVIE[PLAY]` 当前值。
+    playing: bool,
+    /// `MOVIE[VOLUME]` 原值(0..256)。
+    volume: i64,
+    /// 当前影片文件名(`None` = 影片模式但没装载)。
+    file: Option<Vec<u8>>,
+    /// 后端标签(`android(libav)` / `libav` / `builtin` / `none` …)。
+    backend: &'static str,
+    /// 后端是否有可用音轨(解码器已开);与「本 tick 有没有样本」无关。
+    info: Option<yu_rt::event::MovieAudioInfo>,
+    /// 本 tick 交付的 i16 个数。
+    samples: usize,
+}
+
+/// 一部影片的混音侧计数差值(相对开播时的快照)。
+struct MovieAudioDelta {
+    pushed: u64,
+    played: u64,
+    dropped: u64,
+    underrun: u64,
+}
+
 /// 把 gfx 帧诊断(含 S1 位置)转成统一格式的 `Diag`,供控制台/汇总与
 /// 桌面面板同源消费(yu-cli 与 host-desktop 共用,不经 yu-cli 中转)。
 pub fn frame_total_to_diag(frame_diag: &yu_gfx::FrameDiag) -> yu_log::Diag {
@@ -861,6 +885,16 @@ pub struct Engine {
     movie_audio_buf: Vec<i16>,
     /// 当前影片音频对应的文件名(换片时清空声音域队列;只在变化时存)。
     movie_audio_file: Option<Vec<u8>>,
+    /// 本片累计交付的 i16 样本数(`0` = 全程静音,诊断定位用)。
+    movie_audio_samples: u64,
+    /// 已打印过「音频就绪」自证行(每片一次,不刷屏)。
+    movie_audio_born: bool,
+    /// 影片在播但后端一直没交付音频的 tick 数(到阈值告警一次)。
+    movie_audio_silent_ticks: u32,
+    /// 影片开始时的声音域计数快照(收尾时取差值,避免跨片累计)。
+    movie_audio_stats_base: yu_sound::movie::MovieAudioStats,
+    /// 已打印过「一直没收到音频」的告警(每片一次)。
+    movie_audio_silent_warned: bool,
     /// 实时墙钟:`serve`/桌面 `tick_realtime` 用它推进逻辑/声音时间。
     /// 默认不截断(见 [`RealtimeClock`])。
     clock: RealtimeClock,
@@ -1148,6 +1182,11 @@ impl Engine {
             audio: None,
             movie_audio_buf: Vec::new(),
             movie_audio_file: None,
+            movie_audio_samples: 0,
+            movie_audio_born: false,
+            movie_audio_silent_ticks: 0,
+            movie_audio_stats_base: yu_sound::movie::MovieAudioStats::default(),
+            movie_audio_silent_warned: false,
             clock: RealtimeClock::new(Instant::now()),
             last_clock_drop_ms: 0,
             renderer,
@@ -2556,56 +2595,202 @@ impl Engine {
     /// 内核只交付 PCM;`MOVIE[VOLUME]` 在声音域按 COM/DSBVOLUME 曲线
     /// (振幅 = `(v/256)^2`)应用。换片/`MOVIEEND` 时清空队列,避免上一部
     /// 影片的残留样本串到下一部。
+    ///
+    /// # 自证日志(2026-11-29,issue #5)
+    ///
+    /// 「画面正常但全程无声」此前**完全不可观测**:音轨没解出来、样本没
+    /// 进混音环、`MOVIE[VOLUME]=0`,三种原因在日志里长得一模一样(都没有
+    /// 行)。现在无论成功还是失败都会留下:
+    ///
+    /// - 换片/开播:`[movie] 音频开播 backend=... 文件=...`(warn);
+    /// - 首次拿到样本:`[movie] 音频就绪 <rate>Hz <ch>ch`(warn,每片一次);
+    /// - 2 秒仍无任何样本:`[movie] 影片在播但未交付任何音频样本`(warn,每片一次);
+    /// - 收尾/换片:`[movie] 音频结束 pushed/played/under/drop`(warn)。
+    ///
+    /// **一律用 warn,不用 info**:这些行是「有没有声音」的主证据,而用户
+    /// 提 issue 时多半跑在发布档(日志门槛 `Warn`)。info 会被 `quiet` 压掉,
+    /// 于是又一次「日志里什么都没有」——issue #5 就是这么误判的。
+    ///
+    /// 正常播放也会打印这几条 —— 只在异常时打印,就无法区分「没问题」和
+    /// 「这条路径根本没走到」,而那正是我们上次误判的原因。
     fn sync_movie_audio(&mut self) {
-        let Some(vm) = self.vm.as_mut() else {
-            return;
-        };
-        if !vm.movie_mode() {
-            if self.movie_audio_file.take().is_some() {
-                if let Some(sound) = &self.sound {
-                    sound.lock().unwrap().movie_audio_clear();
-                }
-            }
-            return;
-        }
-        let (playing, volume, file_changed, file_now) = {
-            let state = vm.movie_state();
-            let changed = match (self.movie_audio_file.as_deref(), state.file.as_deref()) {
-                (Some(old), Some(new)) => old != new,
-                (None, None) => false,
-                _ => true,
-            };
-            (
-                state.playing,
-                state.volume,
-                changed,
-                changed.then(|| state.file.clone()).flatten(),
-            )
-        };
-        if file_changed {
-            self.movie_audio_file = file_now;
-            if let Some(sound) = &self.sound {
-                sound.lock().unwrap().movie_audio_clear();
-            }
-        }
+        // 1) 探测:把本 tick 需要的状态与 PCM 一起取出来(VM 借用在此结束,
+        //    后面才能访问 `self.sound` 并打日志)。
         let mut buf = std::mem::take(&mut self.movie_audio_buf);
         buf.clear();
-        let info = vm
-            .movie_host_mut()
-            .and_then(|host| host.take_audio(&mut buf));
-        if let Some(sound) = &self.sound {
-            let mut state = sound.lock().unwrap();
-            if let Some(info) = info {
-                state.movie_audio_set_playing(playing);
-                state.movie_audio_set_volume(volume);
-                if !buf.is_empty() {
-                    state.movie_audio_push(info, &buf);
+        let probe = {
+            let Some(vm) = self.vm.as_mut() else {
+                self.movie_audio_buf = buf;
+                return;
+            };
+            if !vm.movie_mode() {
+                None
+            } else {
+                let (playing, volume, file, backend) = {
+                    let state = vm.movie_state();
+                    (
+                        state.playing,
+                        state.volume,
+                        state.file.clone(),
+                        // 后端标签是「哪条解码路径真的在跑」的唯一权威来源。
+                        vm.movie_host_mut().map_or("none", |host| host.backend_label()),
+                    )
+                };
+                // `take_audio` 会推进后端音频队列,必须每 tick 调,哪怕
+                // 声音域没挂载(否则队列会一直涨到上限再丢样本)。
+                let info = vm.movie_host_mut().and_then(|host| host.take_audio(&mut buf));
+                Some(Probe {
+                    playing,
+                    volume,
+                    file,
+                    backend,
+                    info,
+                    samples: buf.len(),
+                })
+            }
+        };
+
+        // 2) 处理:换片收尾 → 挂载/交付 → 自证日志。
+        match probe {
+            None => {
+                // 退出影片模式(含 `MOVIEEND`):收尾统计 + 清队列。
+                self.finish_movie_audio("影片结束");
+            }
+            Some(probe) => {
+                let changed = match (
+                    self.movie_audio_file.as_deref(),
+                    probe.file.as_deref(),
+                ) {
+                    (Some(old), Some(new)) => old != new,
+                    (None, None) => false,
+                    _ => true,
+                };
+                if changed {
+                    // 换片:先把上一部的统计结算掉,再重置本片计数。
+                    if self.movie_audio_file.is_some() {
+                        self.finish_movie_audio("换片");
+                    }
+                    self.movie_audio_file = probe.file.clone();
+                    self.movie_audio_samples = 0;
+                    self.movie_audio_born = false;
+                    self.movie_audio_silent_ticks = 0;
+                    self.movie_audio_silent_warned = false;
+                    if let Some(sound) = &self.sound {
+                        let mut state = sound.lock().unwrap();
+                        state.movie_audio_clear();
+                        self.movie_audio_stats_base = state.movie_audio_stats();
+                    }
+                    // warn:影片音频是「有没有声音」的主证据,必须在发布档
+                    // (logcat 门槛 Warn)也能看到。info 会被 quiet 压掉,
+                    // 而用户提 issue 时往往就是发布档。
+                    log::warn!(
+                        target: "yu-kernel",
+                        "[movie] 音频开播 backend={} 文件={}",
+                        probe.backend,
+                        String::from_utf8_lossy(probe.file.as_deref().unwrap_or(b"?")),
+                    );
                 }
-            } else if !playing {
-                state.movie_audio_set_playing(false);
+                if let Some(sound) = &self.sound {
+                    let mut state = sound.lock().unwrap();
+                    // `info` 存在 = 后端有一条**可用**音轨(解码器已开)。
+                    // `samples` 为 0 只说明这一 tick 还没解出帧,不代表无声。
+                    if let Some(info) = probe.info {
+                        state.movie_audio_set_playing(probe.playing);
+                        state.movie_audio_set_volume(probe.volume);
+                        if probe.samples > 0 {
+                            state.movie_audio_push(info, &buf);
+                            self.movie_audio_samples += probe.samples as u64;
+                            if !self.movie_audio_born {
+                                self.movie_audio_born = true;
+                                log::warn!(
+                                    target: "yu-kernel",
+                                    "[movie] 音频就绪 {}Hz {}ch(首块 {} 个 i16)",
+                                    info.sample_rate,
+                                    info.channels,
+                                    probe.samples,
+                                );
+                            }
+                        }
+                    } else if !probe.playing {
+                        state.movie_audio_set_playing(false);
+                    }
+                }
+                // 「在播但一个样本都没拿到」:2 秒后告警一次。
+                //
+                // 这才是「画面正常、全程无声」的实际判据:不看后端有没有
+                // 报出可用音轨(`info`),只看**有没有真的交付样本**。
+                // 两种常见形态都落在这里:
+                // - `info=None`  → 音轨没解出来(解码器缺失/预检失败);
+                // - `info=Some` + 零样本 → 解码器开了但不出数据。
+                // 只判 `info.is_none()` 会漏掉后者,而后者同样无声。
+                if probe.playing && self.movie_audio_samples == 0 {
+                    self.movie_audio_silent_ticks = self.movie_audio_silent_ticks.saturating_add(1);
+                    if self.movie_audio_silent_ticks >= 120 && !self.movie_audio_silent_warned {
+                        self.movie_audio_silent_warned = true;
+                        log::warn!(
+                            target: "yu-kernel",
+                            "[movie] 影片在播但未交付任何音频样本(backend={}, 音轨={}, 已过 {} tick):\
+                             该片将无声。若音轨=unavailable,查 [movie] 音轨预检/解码器行;\
+                             若后端=none,查外置/内置选择日志",
+                            probe.backend,
+                            if probe.info.is_some() {
+                                "已选中但无数据"
+                            } else {
+                                "unavailable"
+                            },
+                            self.movie_audio_silent_ticks,
+                        );
+                    }
+                }
             }
         }
         self.movie_audio_buf = buf;
+    }
+
+    /// 结算当前影片的音频统计并清空队列(`MOVIEEND`/换片/重启)。
+    ///
+    /// `reason` 进日志,便于区分是「片子放完了」还是「被换片打断」。
+    fn finish_movie_audio(&mut self, reason: &str) {
+        if self.movie_audio_file.take().is_none() {
+            return;
+        }
+        let ended = if let Some(sound) = &self.sound {
+            let mut state = sound.lock().unwrap();
+            let stats = state.movie_audio_stats();
+            let base = self.movie_audio_stats_base;
+            state.movie_audio_clear();
+            Some(MovieAudioDelta {
+                pushed: stats.pushed_frames.saturating_sub(base.pushed_frames),
+                played: stats.played_frames.saturating_sub(base.played_frames),
+                dropped: stats.dropped_frames.saturating_sub(base.dropped_frames),
+                underrun: stats.underrun_frames.saturating_sub(base.underrun_frames),
+            })
+        } else {
+            None
+        };
+        // 交付量按 i16 计,换算成帧(立体声)更直观;两者都写,免去心算。
+        let frames = self.movie_audio_samples / 2;
+        match ended {
+            Some(delta) if delta.pushed > 0 => log::warn!(
+                target: "yu-kernel",
+                "[movie] 音频结束({reason}): 交付 {} 帧,混音 pushed={} played={} under={} drop={}",
+                frames,
+                delta.pushed,
+                delta.played,
+                delta.underrun,
+                delta.dropped,
+            ),
+            // 有音轨但一个样本都没交付 —— 这就是「画面正常、全程无声」。
+            _ => log::warn!(
+                target: "yu-kernel",
+                "[movie] 音频结束({reason}): **全程未交付任何音频样本**(本片无声);\
+                 混音侧无数据。查 [movie] 音轨预检/解码器行",
+            ),
+        }
+        self.movie_audio_samples = 0;
+        self.movie_audio_born = false;
+        self.movie_audio_silent_ticks = 0;
+        self.movie_audio_silent_warned = false;
     }
 
     fn accumulate_frame_diags(&mut self, frame: &CompositorFrame) {
@@ -2958,6 +3143,11 @@ impl Engine {
         self.sound = sound;
         self.movie_audio_file = None;
         self.movie_audio_buf.clear();
+        self.movie_audio_samples = 0;
+        self.movie_audio_born = false;
+        self.movie_audio_silent_ticks = 0;
+        self.movie_audio_stats_base = yu_sound::movie::MovieAudioStats::default();
+        self.movie_audio_silent_warned = false;
         self.save_host = save_host;
         self.capture_bridge = capture_bridge;
         if let Some(bridge) = self.capture_bridge.as_mut() {

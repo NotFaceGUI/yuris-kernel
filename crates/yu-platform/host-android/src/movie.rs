@@ -74,6 +74,13 @@ impl AndroidMovieHosts {
     /// 行为可预期;系统媒体栈只在软解打不开时兜底,避免机型解码器差异
     /// (尤其音频)导致“同一部片有的人有声音、有的人没有”。
     fn open_auto(&mut self, file: &[u8], bytes: &[u8]) -> Result<(), Diag> {
+        // warn:选路决定「哪个解码器在跑」,是无声排查的第一手证据;
+        // 发布档(logcat 门槛 Warn)也要看得到。
+        log::warn!(
+            target: "yu-kernel",
+            "[movie] 路由=auto:先试 FFmpeg 软解(全量组件):{}",
+            String::from_utf8_lossy(file)
+        );
         match self.open_libav(file, bytes) {
             Ok(()) => {
                 // 软解有画面但一条音轨都没解开时,再试系统栈(有些机型的
@@ -94,6 +101,11 @@ impl AndroidMovieHosts {
                                 self.mc.close();
                                 self.active = Some(Active::Libav);
                             } else {
+                                log::warn!(
+                                    target: "yu-kernel",
+                                    "[movie] 已切到系统解码:软解无音频、硬解有音频({})",
+                                    String::from_utf8_lossy(file)
+                                );
                                 self.libav.close();
                             }
                         }
@@ -106,11 +118,21 @@ impl AndroidMovieHosts {
                             self.active = Some(Active::Libav);
                         }
                     }
+                } else {
+                    log::warn!(
+                        target: "yu-kernel",
+                        "[movie] 路由=auto 选定:FFmpeg 软解{}",
+                        if self.libav.audio_ready_hint() {
+                            "(含可用音轨)"
+                        } else {
+                            "(本片无音轨)"
+                        }
+                    );
                 }
                 Ok(())
             }
             Err(libav_error) => {
-                log::info!(
+                log::warn!(
                     target: "yu-kernel",
                     "[movie] FFmpeg 软解打不开 {}，尝试系统解码: {libav_error}",
                     String::from_utf8_lossy(file)
@@ -130,6 +152,11 @@ impl AndroidMovieHosts {
                     }
                     Err(_) => {
                         // 两条外置都失败:交给引擎 auto 回退内置 pl_mpeg。
+                        log::warn!(
+                            target: "yu-kernel",
+                            "[movie] 软解与系统解码都失败,回退内置 pl_mpeg(仅 MPEG-1):{}",
+                            String::from_utf8_lossy(file)
+                        );
                         self.active = None;
                         Err(Diag::recoverable("movie.decode", Boundary::Platform)
                             .with_detail(libav_error.detail.clone()))
@@ -146,7 +173,9 @@ impl MovieHost for AndroidMovieHosts {
         match self.route {
             MovieRoute::Auto => self.open_auto(file, bytes),
             MovieRoute::SystemOnly => {
-                log::info!(
+                // warn:用户显式选的路由,决定「用哪个解码器」;
+                // 无声排查第一句就要看它(发布档也要可见)。
+                log::warn!(
                     target: "yu-kernel",
                     "[movie] 视频解码=系统媒体栈(仅 MediaCodec),不启用 FFmpeg 软解"
                 );
@@ -161,7 +190,7 @@ impl MovieHost for AndroidMovieHosts {
                 Ok(())
             }
             MovieRoute::FfmpegOnly => {
-                log::info!(
+                log::warn!(
                     target: "yu-kernel",
                     "[movie] 视频解码=外置 FFmpeg(全量软解)"
                 );
