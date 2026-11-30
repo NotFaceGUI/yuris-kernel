@@ -19404,3 +19404,48 @@ cargo test -p yu-engine --test movie_audio_log --offline → 1 passed
 
 未解决(另案):OP 结束后回主菜单时 `cmds=9828 / layers=1 / visible=1`
 持续 32 秒无恢复,属既存场景恢复问题,与影片音频无关。
+
+## 成果 MOVIE-AV-SYNC (2026-11-30) · 影片音画同步对齐 ffplay/mpv 模型 + 解码线程
+
+详细报告:`docs/movie-av-sync-report-2026-11-30.md`;
+分歧档案:`docs/divergences/DIV-AND-004-movie-av-sync.md`。
+
+### 根因链(真机日志 + ffplay/mpv 源码取证)
+
+1. **片头 1.8s 无音频**:ASF 把音频包排在 111 个视频包之后,旧喂包路径只有
+   一个 `pending` 槽,视频解码器被 3 帧 RGBA 队列背压时后面的包全读不出来。
+2. **音画不同步**:画面按墙钟呈现,音频要过「影片环 + 300ms 设备环」才出声。
+3. **时钟未生效**:Android 复合后端 `AndroidMovieHosts` 没转发新加的
+   `audio_written_pts`/`set_av_clock`,引擎误判无音轨回退墙钟(`时钟=无`)。
+4. **卡顿**:可听时钟直接取影片环水位,而混音线程按 60ms 一块抽环 → 时钟
+   60ms 阶梯,一次跳过 3~4 帧(`迟到丢帧` 持续增长)。
+5. **120fps 掉到 80**:1080p60 VC-1 软解 4~9ms + 每帧 8.3MB RGBA 拷贝/上传
+   都在 tick 线程,120fps 预算只有 8.3ms。
+
+### 修复
+
+- shim:按解复用顺序的**读前队列**(384 包/32MB),音频不再被视频背压堵住;
+  音视频 PTS 各自按 `AVStream.start_time` 归一(保留 85ms 片头偏移)。
+- 引擎:音频主时钟 `可听 = 已交付 PTS − 影片环 − 设备环`;时钟按 ffplay
+  `pts_drift` 模型**自由运行 + 5% 慢速校正**,消除 60ms 台阶;暂停冻结、
+  单调不回退、无音轨/音频 EOF 回退墙钟。
+- 解码搬到 **worker 线程**(ffplay `video_thread` 模型),有界共享队列;
+  tick 只取已解好的帧。
+- 帧缓冲复用:`take_frame` 移交像素所有权、`insert_rgba` 返回旧缓冲、
+  `recycle_frame_buffer` 交回 worker;1080p 稳态不再每帧分配/释放 8.3MB。
+- 影片音频环 2.7s → 10.9s、解码交付上限 2s → 8s,容得下启动突发。
+
+### 验证(真机 v30/v31,120fps)
+
+- 开播 → 首个 PCM:30505 → 30607(**102ms**;修复前 1835ms);
+- `[movie] 同步`:差 **−7ms**、`迟到丢帧=0`、`时钟=` 为数值;
+- `[ticksplit]`:tick 工作 **2~3ms**,`movie=` **0.0~0.1ms**(修复前 12~14ms);
+- 剩余 `total` 主要是 GPU `render`(5~15ms),已不属于影片路径。
+
+### 验证命令
+
+```bash
+adb pull "/storage/emulated/0/krkr/<game>/debug/yu-kernel.jsonl"
+grep -E "\[movie\] (同步|音频就绪|音频开播)|\[ticksplit\]" yu-kernel.jsonl | tail -40
+```
+
