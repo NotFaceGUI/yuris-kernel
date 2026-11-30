@@ -238,8 +238,34 @@ impl MovieHost for AndroidMovieHosts {
         self.active_mut()?.frame(now_ms)
     }
 
+    fn take_frame(&mut self, now_ms: u64) -> Option<(u32, u32, Vec<u8>)> {
+        self.active_mut()?.take_frame(now_ms)
+    }
+
+    fn recycle_frame_buffer(&mut self, rgba: Vec<u8>) {
+        if let Some(host) = self.active_mut() {
+            host.recycle_frame_buffer(rgba);
+        }
+    }
+
     fn take_audio(&mut self, out: &mut Vec<i16>) -> Option<MovieAudioInfo> {
         self.active_mut()?.take_audio(out)
+    }
+
+    fn audio_written_pts(&self) -> Option<f64> {
+        // 必须转发:复合后端的默认实现返回 None,引擎会误判「本片无音轨」
+        // 而回退墙钟。真机日志实测 `时钟=无` 就是漏了这一步。
+        match self.active {
+            Some(Active::MediaCodec) => self.mc.audio_written_pts(),
+            Some(Active::Libav) => self.libav.audio_written_pts(),
+            None => None,
+        }
+    }
+
+    fn set_av_clock(&mut self, clock_ms: Option<u64>) {
+        if let Some(host) = self.active_mut() {
+            host.set_av_clock(clock_ms);
+        }
     }
 
     fn backend_label(&self) -> &'static str {

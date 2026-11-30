@@ -314,6 +314,8 @@ struct SinkInner {
     stats: Arc<DevStats>,
     rate: Arc<AtomicU32>,
     channels: Arc<AtomicU16>,
+    /// 设备环(mixer 写入、回调读出):水位即"已混入、未播完"的时长。
+    ring: Arc<SpscRing>,
 }
 
 impl Drop for SinkInner {
@@ -325,6 +327,9 @@ impl Drop for SinkInner {
 /// 交给引擎的 [`AudioOut`] 句柄(只操作槽位,不持有设备/线程)。
 pub struct SoundHandle {
     slot: Slot,
+    ring: Arc<SpscRing>,
+    rate: Arc<AtomicU32>,
+    channels: Arc<AtomicU16>,
 }
 
 impl AudioOut for SoundHandle {
@@ -342,6 +347,18 @@ impl AudioOut for SoundHandle {
         if let Ok(mut slot) = self.slot.lock() {
             *slot = None;
         }
+    }
+
+    /// 设备环里尚未播完的时长(毫秒)。
+    ///
+    /// 音画同步的可听时钟用它扣掉"已混入设备、还没出声"的部分。
+    /// 设备自身(oboe/AAudio)的内部缓冲不在环里,量不到;那是固定小量
+    /// (通常 10~40ms),在 ITU 的 ±45ms 容差内。
+    fn latency_ms(&self) -> u32 {
+        let rate = u64::from(self.rate.load(Ordering::Acquire)).max(1);
+        let channels = u64::from(self.channels.load(Ordering::Acquire)).max(1);
+        let frames = self.ring.level() as u64 / channels;
+        (frames.saturating_mul(1000) / rate) as u32
     }
 }
 
@@ -395,6 +412,7 @@ impl SoundSink {
                 stats: shared.stats,
                 rate: shared.rate,
                 channels: shared.channels,
+                ring: shared.ring,
             }),
         })
     }
@@ -460,6 +478,9 @@ impl SoundSink {
     pub fn handle(&self) -> SoundHandle {
         SoundHandle {
             slot: Arc::clone(&self.inner.slot),
+            ring: Arc::clone(&self.inner.ring),
+            rate: Arc::clone(&self.inner.rate),
+            channels: Arc::clone(&self.inner.channels),
         }
     }
 }
