@@ -998,8 +998,18 @@ impl TextureStore {
     /// 用于 `MOVIE` 全屏影片:解码在平台端口之后(pl_mpeg/系统媒体栈),
     /// 像素按帧送进来,渲染端只负责当普通资产采样 —— 与 `LOAD[ID]` 的
     /// 合成资产同一模式。同键重复注入 = 覆盖(帧在变),不新增缓存项。
-    pub fn insert_rgba(&mut self, key: &[u8], width: u32, height: u32, rgba: Vec<u8>) {
+    ///
+    /// 返回被替换的旧纹理缓冲(**仅当没有其它引用时**);影片每帧 8.3MB,
+    /// 调用方把它还给解码线程复用,避免每帧分配/释放。
+    pub fn insert_rgba(
+        &mut self,
+        key: &[u8],
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> Option<Vec<u8>> {
         debug_assert_eq!(rgba.len(), width as usize * height as usize * 4);
+        let spare = self.take_rgba_vec(key);
         let texture = std::rc::Rc::new(Texture {
             width,
             height,
@@ -1012,6 +1022,30 @@ impl TextureStore {
             result: Ok(texture),
         };
         self.insert_cached(key, cached);
+        spare
+    }
+
+    /// 取出同键旧纹理的 RGBA 缓冲(渲染端仍持有时返回 `None`)。
+    ///
+    /// 只对**唯一引用**的 `Rc<Texture>` 生效;取走后原位放一张 1x1 占位,
+    /// 随后 `insert_cached` 会整条替换,占位随即释放。
+    fn take_rgba_vec(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        let entry = self.cache.get_mut(key)?;
+        let slot = match &mut entry.cached.result {
+            Ok(rc) => rc,
+            Err(_) => return None,
+        };
+        let old = std::mem::replace(
+            slot,
+            std::rc::Rc::new(Texture::solid_black_1x1()),
+        );
+        match std::rc::Rc::try_unwrap(old) {
+            Ok(texture) => Some(texture.rgba),
+            Err(old) => {
+                *slot = old;
+                None
+            }
+        }
     }
 
     /// 取影片**常驻容器**(按 `YMV[FILE]` 原字节缓存;缺失/坏容器也缓存)。
@@ -2119,7 +2153,7 @@ mod tests {
     use super::*;
     use image::codecs::png::PngEncoder;
     use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
-    use yu_vfs::MemSource;
+    use yu_vfs::{Codec, MemSource};
 
     /// 造一个 `frames` 帧的 `YSMV` 容器(与官方产物同布局、同 XOR):
     /// 颜色段 = 3×2 的纯色 RGB JPEG,alpha 段 = 同尺寸灰度 JPEG。
@@ -2665,6 +2699,22 @@ mod tests {
             assert_eq!(err.code, code::UNSUPPORTED);
         }
         assert!(store.issues().is_empty(), "非资产 ref 不进入缺失清单");
+    }
+
+    /// 影片纹理覆盖时把旧缓冲还回来(解码线程复用),且新纹理内容正确。
+    #[test]
+    fn insert_rgba_returns_replaced_buffer() {
+        let mut store = TextureStore::new(
+            Box::new(MemSource::new(Codec::Cp932)),
+            Codec::Cp932,
+            Vec::new(),
+        );
+        // 首次注入没有旧缓冲。
+        assert!(store.insert_rgba(b"movie", 1, 1, vec![1, 2, 3, 4]).is_none());
+        let spare = store.insert_rgba(b"movie", 1, 1, vec![5, 6, 7, 8]);
+        assert_eq!(spare.as_deref(), Some(&[1u8, 2, 3, 4][..]));
+        let texture = store.resolve_shared(b"movie").expect("texture");
+        assert_eq!(texture.rgba, vec![5, 6, 7, 8]);
     }
 }
 
