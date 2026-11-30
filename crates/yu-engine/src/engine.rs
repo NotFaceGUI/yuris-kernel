@@ -2687,13 +2687,26 @@ impl Engine {
                     // warn:影片音频是「有没有声音」的主证据,必须在发布档
                     // (logcat 门槛 Warn)也能看到。info 会被 quiet 压掉,
                     // 而用户提 issue 时往往就是发布档。
+                    //
+                    // 同时打**换算后的实际振幅**:官方 COM 路径是
+                    // `amplitude = (v/256)^2`(`yu_sound::mixer::volume_gain`)。
+                    // 「设置里音量拉满、影片还是小声」的口径就在这里——
+                    // 120 对应 22% 振幅,不是 47%。
                     log::warn!(
                         target: "yu-kernel",
-                        "[movie] 音频开播 backend={} 文件={} MOVIE[VOLUME]={}(0..256)",
+                        "[movie] 音频开播 backend={} 文件={} MOVIE[VOLUME]={}(0..256 ⇒ 振幅 {:.0}%)",
                         probe.backend,
                         String::from_utf8_lossy(probe.file.as_deref().unwrap_or(b"?")),
                         probe.volume,
+                        100.0 * yu_sound::mixer::volume_gain(probe.volume),
                     );
+                }
+                // 交付量必须在**声音域之外**统计:它是「后端到底出没出数据」
+                // 的唯一证据,不该因为 `os_sound=false` 就归零。
+                // 旧实现把累加写在 `if let Some(sound)` 里,于是 `--no-sound`
+                // 下收尾恒报「全程未交付任何音频样本」(审计 P2-11)。
+                if probe.info.is_some() && probe.samples > 0 {
+                    self.movie_audio_samples += probe.samples as u64;
                 }
                 if let Some(sound) = &self.sound {
                     let mut state = sound.lock().unwrap();
@@ -2704,7 +2717,6 @@ impl Engine {
                         state.movie_audio_set_volume(probe.volume);
                         if probe.samples > 0 {
                             state.movie_audio_push(info, &buf);
-                            self.movie_audio_samples += probe.samples as u64;
                             if !self.movie_audio_born {
                                 // 源 ↔ 设备采样率必须同一行:两者不等即在重采样,
                                 // 这是「同一部片有人有声音有人没有」的头号嫌疑
@@ -2816,8 +2828,12 @@ impl Engine {
         };
         // 交付量按 i16 计,换算成帧(立体声)更直观;两者都写,免去心算。
         let frames = self.movie_audio_samples / 2;
-        match ended {
-            Some(delta) if delta.pushed > 0 => log::warn!(
+        // 判据用 **`movie_audio_samples`**(后端真实交付量),不是
+        // `ended` 是否为 `Some`。`ended` 是混音侧计数,声音域没挂载
+        // (`os_sound=false` / `--no-sound`)时恒为 `None`,旧写法会把
+        // 「交付了 3 万帧但没挂混音」误报成「全程未交付」(审计 P2-11)。
+        match (ended, frames > 0) {
+            (Some(delta), true) => log::warn!(
                 target: "yu-kernel",
                 "[movie] 音频结束({reason}): 交付 {} 帧,混音 pushed={} played={} under={} drop={}, 源={}Hz 设备={}Hz",
                 frames,
@@ -2828,7 +2844,15 @@ impl Engine {
                 src_rate,
                 out_rate,
             ),
-            // 有音轨但一个样本都没交付 —— 这就是「画面正常、全程无声」。
+            // 交付了样本但混音域没挂载:如实报告「交付量」,不下无声结论。
+            (None, true) => log::warn!(
+                target: "yu-kernel",
+                "[movie] 音频结束({reason}): 交付 {} 帧(声音域未挂载,无混音侧计数), 源={}Hz 设备={}Hz",
+                frames,
+                src_rate,
+                out_rate,
+            ),
+            // 一个样本都没交付 —— 这才是「画面正常、全程无声」。
             _ => log::warn!(
                 target: "yu-kernel",
                 "[movie] 音频结束({reason}): **全程未交付任何音频样本**(本片无声);\
