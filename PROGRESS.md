@@ -19449,3 +19449,30 @@ adb pull "/storage/emulated/0/krkr/<game>/debug/yu-kernel.jsonl"
 grep -E "\[movie\] (同步|音频就绪|音频开播)|\[ticksplit\]" yu-kernel.jsonl | tail -40
 ```
 
+## 成果 VFS-FILENO-LAYER (2026-11-30) · 读档场景号错位:目录合并改为底层优先
+
+### 现象
+
+官方读我们 555 样本的存档进入咖啡厅;我们读自己的/官方的都正常,官方读自己的也正常。
+
+### 根因
+
+- 存档 DNO11 的 `@1019` = `es.SCENARIO.FILENO.GET` 的目录下标(当前剧本文件号)。
+- 基础包 `sc.ypf` 的 `scenario` 表 220 条:咖啡厅 215、序章 218;
+  `update2.ypf` 只有 217 条(缺 `start.txt`/`00_tr.txt`/`scenario_start.txt`),
+  序章 215。
+- `Mount::list` 按上层优先合并,update2 的 217 条整体排前,我们存 215;
+  官方按基础包顺序查 215 = 咖啡厅。
+
+### 修复
+
+- `Mount::list`:先上层→下层判定遮蔽,再底层→上层合并;首次出现的名字保持
+  底层位置,后挂同名项只覆写元数据,新名字追加末尾。
+- 通用规则,无游戏特化;单包 2xx/4xx 不受影响,多层游戏按官方语义纠正。
+
+### 验证
+
+- 真实包枚举:`215 4_har_1002.txt` / `218 0_op_0001.txt` / `total 220`;
+- 修复版新档 `save00005.sd` DNO11=**218**,官方读 5 号槽进序章;
+- `cargo test -p yu-vfs --lib` 55 passed;`cargo build --workspace --all-targets` 通过。
+

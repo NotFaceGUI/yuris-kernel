@@ -76,24 +76,25 @@ impl DataSource for Mount {
     }
 
     fn list(&self, path: &LookupKey) -> Result<Vec<Entry>, Diag> {
-        // 顺序 = 上层优先、层内保持数据源枚举顺序(官方 YPF 包内条目序/文件
-        // 系统序)。**不能按名字排序**:调用方把下标当 `FILENO` 写进存档
-        // (`_DROPFILE` → `es.SCENARIO.FILENO.GET` → `@1019`),排序会让同一个
-        // FILENO 指向另一个剧本文件,读档直接跳错场景
-        // (`<v555-patches>` `save00004`:官方 `1019=136` = 包内第 136 条
-        // `0_op_0002.txt` 第 380 行;字典序第 136 条是 `4_har_4003.txt`)。
-        let mut merged: Vec<Entry> = Vec::new();
-        let mut seen: std::collections::BTreeSet<Vec<u8>> = Default::default();
+        // 顺序 = **底层(基础包)枚举顺序优先**;后挂包只覆写内容/补新名,
+        // 不改变已有名字的位置(官方 YPF 包内条目序/文件系统序)。
+        // **不能按名字排序,也不能上层优先**:调用方把下标当 `FILENO` 写进
+        // 存档(`_DROPFILE` → `es.SCENARIO.FILENO.GET` → `@1019`),排序或
+        // 层序颠倒都会让同一个 FILENO 指向另一个剧本文件,读档直接跳错场景。
+        // 实证:
+        // - `<v555-patches>` `save00004`:官方 `1019=136` = 包内第 136 条
+        //   `0_op_0002.txt` 第 380 行;字典序第 136 条是 `4_har_4003.txt`;
+        // - 另一 555 商业样本:`sc.ypf` 的 `scenario` 表 220 条(序章 218、
+        //   咖啡厅 215),update2 只有 217 条(序章 215);上层优先合并会
+        //   让官方读我们的档时 215 指向咖啡厅。
+        let mut dir_sources = Vec::new();
         let mut saw_dir = false;
+        // 先按上层→下层判定遮蔽关系(上层文件遮下层目录;上层目录遮下层文件)。
         for source in self.sources.iter().rev() {
             match source.list(path) {
                 Ok(entries) => {
                     saw_dir = true;
-                    for entry in entries {
-                        if seen.insert(entry.name.clone()) {
-                            merged.push(entry);
-                        }
-                    }
+                    dir_sources.push(entries);
                 }
                 Err(diag) if diag.code == yu_log::code::vfs::NOT_DIR => {
                     if !saw_dir {
@@ -108,6 +109,21 @@ impl DataSource for Mount {
         }
         if !saw_dir {
             return Err(missing(path, self.source_name()));
+        }
+        // 再按**底层→上层**合并:首次出现的名字保持底层位置,后挂同名项只
+        // 覆写内容(Entry 的 size 取上层),新名字追加在末尾。
+        let mut merged: Vec<Entry> = Vec::new();
+        let mut at: std::collections::BTreeMap<Vec<u8>, usize> = Default::default();
+        for entries in dir_sources.into_iter().rev() {
+            for entry in entries {
+                match at.get(&entry.name) {
+                    Some(&i) => merged[i] = entry,
+                    None => {
+                        at.insert(entry.name.clone(), merged.len());
+                        merged.push(entry);
+                    }
+                }
+            }
         }
         Ok(merged)
     }
@@ -140,14 +156,17 @@ mod tests {
         assert_eq!(mount.open_path(b"only_base.txt").unwrap(), b"b");
         assert_eq!(mount.open_path(b"only_update.txt").unwrap(), b"u");
 
-        // 顺序 = 上层优先、层内保持数据源顺序(不是字典序;`_DROPFILE`
-        // 的下标会被当 FILENO 存进存档,见 `Mount::list` 注释)。
+        // 顺序 = 底层(基础包)优先、层内保持数据源顺序(不是字典序;`_DROPFILE`
+        // 的下标会被当 FILENO 存进存档,见 `Mount::list` 注释)。后挂同名项
+        // 只覆写内容,不改变位置;新名字追加在末尾。
         let root = mount.list_path(b"").unwrap();
         let names: Vec<&[u8]> = root.iter().map(|e| e.name.as_slice()).collect();
         assert_eq!(
             names,
-            vec![b"a.txt".as_slice(), b"only_update.txt", b"only_base.txt"]
+            vec![b"a.txt".as_slice(), b"only_base.txt", b"only_update.txt"]
         );
+        // 同名项位置在底层,元数据(大小)取上层。
+        assert_eq!(root[0].size, Some(6));
     }
 
     #[test]
