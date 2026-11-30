@@ -52,8 +52,20 @@ use yu_rt::event::{MovieAudioInfo, MovieFrame, MovieGeometry, MovieHost};
 
 /// 每 tick 最多读的包数(防一条慢影片把 tick 拖长)。
 const FEED_BUDGET: usize = 24;
-/// 解复用最多提前播放时钟多少秒(同时限制帧队列内存)。
+/// 视频帧队列的喂包提前量(秒)。这是**视频**自己的 lead;音频有独立的
+/// [`AUDIO_FEED_LEAD_SECONDS`],不能用一个值同时卡两条流(见 `pump` 注释)。
 const FEED_LEAD_SECONDS: f64 = 0.35;
+/// 音频解码端的喂包提前量(秒)。
+///
+/// ffplay 的 `read_thread` 按 `audioq.size + videoq.size` 的总包队列水位
+/// 决定是否继续 `av_read_frame`,音频/视频各自有独立 packet queue;不会
+/// 用视频帧队列的 lead 去卡音频喂包。这里没有独立 packet queue(那是 shim
+/// 的下一步),但至少要让**音频解码端**保持在水位之上:低于该值就继续
+/// 喂包,视频包留在 shim 的有界队列里等视频解码器 EAGAIN 解除。
+///
+/// 2.0s 远小于影片音频环(2^20 样本 ≈ 11.9s@44.1k 立体声),给解码抖动
+/// 留余量,又不会让视频包队列无限涨。
+const AUDIO_FEED_LEAD_SECONDS: f64 = 2.0;
 /// 每 tick 最多排空的视频输出数。
 const VIDEO_DRAIN_BUDGET: usize = 8;
 /// 每 tick 最多排空的音频输出数。
@@ -616,11 +628,25 @@ impl Decoder {
         // 视频解码器已经 EOS 后不再喂包:继续喂只会反复拿 `-1/-2`。
         if !self.video_eof {
             for _ in 0..FEED_BUDGET {
-                let back = {
+                let (back, queued_audio_end) = {
                     let state = self.shared.lock();
-                    state.frames.back().map(|frame| frame.pts)
+                    (state.frames.back().map(|frame| frame.pts), state.audio_end)
                 };
-                if back.is_some_and(|pts| pts > lead) {
+                let video_ahead = back.is_some_and(|pts| pts > lead);
+                // ffplay 的 read_thread 按 audioq/videoq 各自的水位决定是否
+                // 继续 av_read_frame;这里至少不能只用视频 lead 卡音频。
+                // 有音轨且未结束时,音频解码端不到目标水位就继续喂;视频包
+                // 由 shim 的有界 packet queue 吸收(视频帧队列仍由
+                // `drain_video` 的 frame_queue_limit 封顶)。
+                let audio_ahead = match self.audio_info {
+                    None => true,
+                    Some(_) if !self.audio_done => self
+                        .audio_out_end
+                        .or(queued_audio_end)
+                        .is_some_and(|end| end >= target + AUDIO_FEED_LEAD_SECONDS),
+                    Some(_) => true,
+                };
+                if video_ahead && audio_ahead {
                     break;
                 }
                 // SAFETY: 句柄由本线程独占(见 `unsafe impl Send for Session`)。

@@ -19476,3 +19476,35 @@ grep -E "\[movie\] (同步|音频就绪|音频开播)|\[ticksplit\]" yu-kernel.j
 - 修复版新档 `save00005.sd` DNO11=**218**,官方读 5 号槽进序章;
 - `cargo test -p yu-vfs --lib` 55 passed;`cargo build --workspace --all-targets` 通过。
 
+## 成果 MOVIE-FEED-WATERMARK (2026-11-30) · 影片音频喂包按自身水位,修复 OP 爆音/卡顿
+
+### 现象
+
+真机播 `op_c.ypf` 两次爆音+卡顿;OP 为 MP4(H.264 1080p30 + MP3 44.1k 立体声),
+不是容器/编码问题。
+
+### 根因
+
+- `movie-libav` 的 `pump` 原来只用**视频帧队列**的 lead(`target+0.35s`)决定
+  是否 `ye_movie_feed`;音频解码被视频节奏卡住。
+- 影片音频环初值 10.8s,随后约 0.76s/s 净流失;约 14s 后只剩 0.13s(欠载),
+  混音补静音/断点 = 爆音;随后 2s 内回填 13.5s,音频时钟前跳,29 帧视频
+  迟到 >100ms 被丢 = 卡顿。
+- ffprobe:OP 视频包/音频包正常交错(连续音频包最多 4 个 / 78ms),排除容器。
+
+### 修复
+
+- `pump` 增加音频独立水位 `AUDIO_FEED_LEAD_SECONDS=2.0s`:有音轨且未 EOF 时,
+  音频解码端不到 `target+2s` 就继续喂;视频包留在 shim 有界 packet queue
+  (384 包 / 32MB)等视频解码器 EAGAIN 解除。
+- 视频帧队列上限(32MB / 12 帧)不变;无音轨/音频 EOF/暂停/seek 均回退原路径。
+
+### 验证
+
+- 修复前:54.2s 环 0.13s → 56.2s 回填 11.28s、迟到丢帧 +29;70.2s 环 0.34s →
+  72.2s 回填 11.77s、丢帧 +28。
+- 修复后真机同一 OP:49 条 `[movie] 同步`(t≈3–99s),`已写−可听` 稳态
+  **~0.95s**(结尾 0.648s),`迟到丢帧` **31 全程不变**;主人确认听感正常。
+- `cargo test -p yu-engine --test movie_audio_log` 通过;Android arm64 debug
+  APK 构建/安装通过。
+
