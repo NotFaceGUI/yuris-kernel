@@ -19318,3 +19318,89 @@ cargo build --workspace --all-targets               → 通过
   底色 `--bgColor-attention-muted` = `#fff8c5`(浅色主题)。
 - 验证:`git diff --stat` 仅 README.md / README.en.md(+10 行);英文版
   段落与中文版逐句对应。
+
+
+## 成果 MOVIE-WMA-AUDIO (2026-11-30) · 影片音频输出缓冲改为按需分配,修复 WMA2 大帧被丢弃导致的整片无声
+
+issue #5 的根因查明并修复:与解码器无关,是**音频输出缓冲的固定容量估算错误**。
+
+### 根因
+
+`shim.c` 的 `ye_movie_audio` 由调用方传入固定 `cap_i16`,超出即丢弃:
+
+```c
+if (max_i16 > cap_i16) { av_frame_free(&frame); return -2; }   // 帧已出队,丢了永久消失
+```
+
+而那个容量按「WMA 一包 ≤ 2048 帧」估算 —— 该假设对 48kHz 的 WMA2 **不成立**。
+用 ffprobe 逐帧统计真实影片(`nb_samples`):
+
+| 样本 | 音频 | 最大帧 | 需要 i16 | 旧 cap(16384) |
+|---|---|---|---|---|
+| 样本 A | wmav2 48000Hz | 30720 | 61440 | 不够 |
+| 样本 B | wmav2 48000Hz | 28672 | 57344 | 不够 |
+| 对照(mp3 44100Hz) | mp3 44100Hz | 1152 | 2304 | 够 |
+
+16384 i16 只能装 8192 采样,于是**绝大多数帧被当作「缓冲不够」丢弃**,且 Rust 侧
+`_ => break` 静默跳过、无日志。
+
+真机日志与该算式逐条吻合:两个样本分别交付 `2048 帧` 与 `32768 帧`,前者等于该文件
+里唯一那个 2048-sample 帧,后者恰好等于 4 个 8192-sample 帧之和 —— 只有「小帧漏过」
+能同时解释这两个数。对照:同一影片在桌面(ffmpeg 子进程后端)交付 1,570,368 帧、
+`under=0 drop=0`,同一份 `yu-sound` 环形缓冲与音量曲线,证明问题只在 Android 的
+shim 路径。
+
+### 修复(FFmpeg 标准流程)
+
+`swr_get_out_samples()` 给出精确上界,shim 据此 `av_realloc` 到「本次需要」与
+「已有容量」的较大者(只增不减,稳态零分配),缓冲由 shim 持有并通过出参指针交付。
+这是 mpv/VLC/ffplay 的同一套流程;**从此不存在「缓冲不够」这个失败态**。
+
+连带修正:`swr_get_out_samples() == 0` 是重采样器攒输入的正常态,原实现计入错误,
+现在返回 0;`abuf` 在 `ye_movie_close` 里 `av_freep`,无泄漏。
+
+**视频解码路径零改动**(`ye_movie_video`、帧队列、`pump` 循环、排空顺序均未触碰)。
+
+### 验证
+
+```
+# Android 目标(含 shim.c 重编译)
+export CC_aarch64_linux_android="<ndk>/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android24-clang.cmd"
+export AR_aarch64_linux_android="<ndk>/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe"
+cargo check -p yu-movie-libav -p yu-host-android --target aarch64-linux-android --offline
+→ 通过,0 warning
+
+# 桌面回归(视频与音频同时验证)
+cargo test -p yu-engine --test movie_audio_log --offline → 1 passed
+```
+
+真机验收:WMA2 48kHz 影片由「整片无声(under=438236)」变为正常出声。
+
+### 附:上一轮回滚的教训
+
+2026-11-29 曾据一份外部审计清单重写解复用/解码队列(870 行),在真机上造成画面糊、
+卡顿、视频放不下去,已整体回滚。教训:**修 bug 与性能优化不得同批**,且像素/解码
+路径的改动必须在真机逐步验证。本轮只动音频输出缓冲一处。
+
+## 回滚记录 (2026-11-29) · movie-libav 队列重写整体回滚
+
+二次审计的整改(解复用/解码队列重写、按流冲刷、budget 模块)在真机上造成
+**画面糊、卡顿、视频放不下去**,已整体回滚到 v0.5.6(`c38e6f8`)。
+
+回滚根因(我引入的四个回归):
+1. `audio_starving` 用 shim 音频包队列深度判断 → 包一送进解码器队列就空,
+   判定恒真 → 读包不停 → 视频包队列长期打满。
+2. 视频队列满「丢最新」→ 队列满说明解码器没消化,丢最新等于扔掉下一帧要
+   显示的画面 → 糊/跳。
+3. RGBA scratch 复用 → 与 `-3`(实际尺寸 > 容器头)分支共享生命周期,
+   同一块内存按两种尺寸读写 → 画面错乱。
+4. 排空顺序改成「音频夹视频两侧」→ 每 tick 视频只排 8 帧、音频抢两轮。
+
+保留(仅日志,不改播放行为):
+- 音量行带实际振幅百分比(`(v/256)^2`,120 → 22%)
+- 交付量统计移到声音域守卫之外(`--no-sound` 下不再误报「全程未交付」)
+- 收尾日志三分支(有混音计数 / 声音域未挂载 / 全程未交付)
+- `Engine::drop` 结算未结束的播放(已在 v0.5.6 提交)
+
+未解决(另案):OP 结束后回主菜单时 `cmds=9828 / layers=1 / visible=1`
+持续 32 秒无恢复,属既存场景恢复问题,与影片音频无关。
