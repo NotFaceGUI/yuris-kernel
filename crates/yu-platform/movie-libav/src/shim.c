@@ -81,6 +81,22 @@ typedef struct YeMovie {
     double duration;
 
     int64_t send_errors;
+
+    /*
+     * 音频输出缓冲:**由 shim 持有,按 swr 实际需要的尺寸分配**。
+     *
+     * 这是 FFmpeg 的标准用法(`swr_get_out_samples()` → `av_samples_alloc()`
+     * → `swr_convert()`),mpv/VLC/ffplay 都是这个流程。旧实现反过来:
+     * 由调用方传一个**写死的容量**,shim 拿 `max_i16 > cap_i16` 判超限并
+     * `av_frame_free` 丢弃已经解码出来的帧 —— 那帧已从解码器取走,丢了就
+     * 永久消失。issue #5 的「96 秒零音频」就是这么来的(见 ye_movie_audio
+     * 里的算式说明)。
+     *
+     * 只增不减:`av_realloc` 到「本次需要」与「已有容量」的较大者,稳态
+     * 零分配。指针在下次调用前保持有效,调用方必须**立即拷贝**。
+     */
+    short *abuf;
+    int abuf_cap_i16;
 } YeMovie;
 
 void ye_movie_close(YeMovie *m);
@@ -485,6 +501,7 @@ void ye_movie_close(YeMovie *m)
     if (m->pending) {
         av_packet_free(&m->pending);
     }
+    av_freep(&m->abuf);
     sws_freeContext(m->sws);
     swr_free(&m->swr);
     avcodec_free_context(&m->vctx);
@@ -682,7 +699,29 @@ int ye_movie_video(YeMovie *m, unsigned char *rgba, int rgba_cap,
  * 取一帧音频并转成交错 s16 立体声。
  * 返回:>0 = 写入的 i16 个数;0 = 暂无输出;-1 = 音频结束;-2 = 错误。
  */
-int ye_movie_audio(YeMovie *m, short *out, int cap_i16, double *out_pts)
+/*
+ * 取一帧音频并转成交错 s16 立体声。
+ *
+ * 返回:>0 = 写入 `*out` 的 i16 个数;0 = 暂无输出;-1 = 音频结束;-2 = 错误。
+ *
+ * # 缓冲由本函数负责(FFmpeg 标准用法,2026-11-30,issue #5)
+ *
+ * `swr_get_out_samples()` 给出精确上界,据此 `av_realloc` 到「本次需要」与
+ * 「已有容量」的较大者 —— 只增不减,稳态零分配。
+ *
+ * 旧实现由调用方传固定 `cap_i16`,超限就 `av_frame_free` 丢弃**已经解码
+ * 出来**的帧(那帧已从 `avcodec_receive_frame` 取走,丢了永久消失)。
+ * 而那个容量是按「WMA 一包 ≤ 2048 帧」估的,对 48kHz WMA2 完全不够:
+ * 实测单帧 14336~30720 samples,需要 28672~61440 个 i16,旧 cap 只有
+ * 16384 → 绝大多数帧被丢 → 整片静音。
+ *
+ * 真机日志与该算式逐条吻合:两个样本(均为 WMA2 48kHz)分别交付 2048 帧
+ * 与 32768 帧 —— 前者等于该文件里唯一那个 2048-sample 帧,后者恰好等于
+ * 该文件里 4 个 8192-sample 帧之和。只有「小帧漏过」能解释这两个数。
+ *
+ * 现在没有「缓冲不够」这个失败态。
+ */
+int ye_movie_audio(YeMovie *m, short **out, int *out_i16, double *out_pts)
 {
     if (!m || m->audio_stream < 0 || !m->actx || !m->swr) {
         return -1;
@@ -709,19 +748,30 @@ int ye_movie_audio(YeMovie *m, short *out, int cap_i16, double *out_pts)
         return -2;
     }
 
+    /* `swr_get_out_samples()` 是**上界**(含重采样器内部延迟),
+     * 严格照它分配,就不会出现「算小了」的情况。 */
     int max_out = swr_get_out_samples(m->swr, frame->nb_samples);
     if (max_out < 0) {
         av_frame_free(&frame);
         return -2;
     }
-    int max_i16 = max_out * m->out_channels;
-    // cap_i16 由 Rust 侧给足(WMA 一包 ≤ 2048 帧 × 2);超出说明调用方
-    // 缓冲太小,直接丢弃本帧,避免跨调用残留半帧。
-    if (max_i16 > cap_i16) {
+    if (max_out == 0) {
+        /* 重采样器要攒够输入才吐数据:正常态,不是错误。 */
         av_frame_free(&frame);
-        return -2;
+        return 0;
     }
-    uint8_t *dst[1] = {(uint8_t *)out};
+    int need = max_out * m->out_channels;
+    if (need > m->abuf_cap_i16) {
+        short *grown = av_realloc(m->abuf, (size_t)need * sizeof(short));
+        if (!grown) {
+            /* OOM:这一帧只能丢(它已出队),但这是内存不足,不是容量估算错。 */
+            av_frame_free(&frame);
+            return -2;
+        }
+        m->abuf = grown;
+        m->abuf_cap_i16 = need;
+    }
+    uint8_t *dst[1] = {(uint8_t *)m->abuf};
     int got = swr_convert(m->swr, dst, max_out,
                           (const uint8_t *const *)frame->extended_data, frame->nb_samples);
     if (got < 0) {
@@ -733,6 +783,15 @@ int ye_movie_audio(YeMovie *m, short *out, int cap_i16, double *out_pts)
         *out_pts = ts == AV_NOPTS_VALUE ? 0.0 : (double)ts * av_q2d(m->atb);
     }
     av_frame_free(&frame);
+    if (got == 0) {
+        return 0;
+    }
+    if (out) {
+        *out = m->abuf;
+    }
+    if (out_i16) {
+        *out_i16 = got * m->out_channels;
+    }
     return got * m->out_channels;
 }
 

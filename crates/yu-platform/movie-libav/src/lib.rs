@@ -54,9 +54,6 @@ const AUDIO_DRAIN_BUDGET: usize = 16;
 const FRAME_QUEUE_LIMIT: usize = 12;
 /// 视频帧队列的常驻字节预算(1080p 的 RGBA 一帧约 8.3MB)。
 const FRAME_QUEUE_BYTES: usize = 32 * 1024 * 1024;
-/// 一次 `ye_movie_audio` 的输出上限(i16 个数;WMA 一包 ≤ 2048 帧 × 2)。
-const AUDIO_CHUNK_I16: usize = 16 * 1024;
-
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C)]
@@ -76,10 +73,14 @@ extern "C" {
         out_w: *mut c_int,
         out_h: *mut c_int,
     ) -> c_int;
+    /// 取一帧音频。缓冲由 shim 按 `swr_get_out_samples()` 精确分配、
+    /// 只增不减复用;`out` 是**出参指针**,调用方必须在下次调用前拷贝。
+    ///
+    /// 返回:>0 = i16 个数;0 = 暂无输出;-1 = 结束;-2 = 错误。
     fn ye_movie_audio(
         movie: *mut YeMovie,
-        out: *mut i16,
-        cap_i16: c_int,
+        out: *mut *mut i16,
+        out_i16: *mut c_int,
         out_pts: *mut f64,
     ) -> c_int;
     fn ye_movie_info(
@@ -488,20 +489,29 @@ impl LibavMovieHost {
         let cap = (info.sample_rate as usize)
             .saturating_mul(2)
             .saturating_mul(2);
+        // 缓冲区由 shim 按 `swr_get_out_samples()` 精确分配(FFmpeg 标准
+        // 用法,mpv/VLC 同款)。这里不再有「容量」这个概念,也就不存在
+        // 「估算偏小 → 丢帧」的失败态(issue #5 的根因)。
+        //
+        // shim 的指针在下次调用前有效,所以这里**立即拷贝**进 `audio_out`,
+        // 不持有引用。
         for _ in 0..budget {
             if self.audio_out.len() > cap {
                 break;
             }
-            let mut buf = vec![0i16; AUDIO_CHUNK_I16];
+            let mut out: *mut i16 = std::ptr::null_mut();
+            let mut out_i16: c_int = 0;
             let mut pts = 0.0f64;
-            // SAFETY: buf 容量与 cap_i16 一致;句柄有效。
-            let ret = unsafe {
-                ye_movie_audio(ptr, buf.as_mut_ptr(), AUDIO_CHUNK_I16 as c_int, &mut pts)
-            };
+            // SAFETY: 句柄在 session 生命周期内有效;`out` 由 shim 填写,
+            // 返回后至少 `out_i16` 个 i16 可读。
+            let ret = unsafe { ye_movie_audio(ptr, &mut out, &mut out_i16, &mut pts) };
             match ret {
-                n if n > 0 => {
-                    buf.truncate(n as usize);
-                    self.audio_out.extend_from_slice(&buf);
+                n if n > 0 && !out.is_null() && out_i16 > 0 => {
+                    let count = (n as usize).min(out_i16 as usize);
+                    // SAFETY: shim 保证 `out` 指向至少 `out_i16` 个 i16,
+                    // 且在下次调用前保持有效;这里同步拷贝出去。
+                    let slice = unsafe { std::slice::from_raw_parts(out, count) };
+                    self.audio_out.extend_from_slice(slice);
                 }
                 0 => break,
                 _ => break,
