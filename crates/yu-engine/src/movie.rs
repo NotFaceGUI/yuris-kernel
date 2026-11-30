@@ -257,8 +257,35 @@ impl MovieHost for MovieHostSelector {
         self.active_host_mut()?.frame(now_ms)
     }
 
+    fn take_frame(&mut self, now_ms: u64) -> Option<(u32, u32, Vec<u8>)> {
+        self.active_host_mut()?.take_frame(now_ms)
+    }
+
+    fn recycle_frame_buffer(&mut self, rgba: Vec<u8>) {
+        if let Some(host) = self.active_host_mut() {
+            host.recycle_frame_buffer(rgba);
+        }
+    }
+
     fn take_audio(&mut self, out: &mut Vec<i16>) -> Option<MovieAudioInfo> {
         self.active_host_mut()?.take_audio(out)
+    }
+
+    fn audio_written_pts(&self) -> Option<f64> {
+        match self.active {
+            Some(Active::Builtin) => self.builtin.audio_written_pts(),
+            Some(Active::External) => self
+                .external
+                .as_deref()
+                .and_then(|host| host.audio_written_pts()),
+            None => None,
+        }
+    }
+
+    fn set_av_clock(&mut self, clock_ms: Option<u64>) {
+        if let Some(host) = self.active_host_mut() {
+            host.set_av_clock(clock_ms);
+        }
     }
 
     fn backend_label(&self) -> &'static str {

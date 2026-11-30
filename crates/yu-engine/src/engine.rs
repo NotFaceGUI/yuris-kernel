@@ -43,6 +43,13 @@ pub trait AudioOut {
     fn attach(&mut self, state: Arc<Mutex<SoundState>>);
     /// 静音(restart 的 boot 期间)。
     fn detach(&mut self);
+    /// 设备侧尚未播完的音频时长(毫秒;0 = 未知/直出)。
+    ///
+    /// 音画同步用它算"此刻可听的音频位置":音频是主时钟,画面跟随
+    /// (ffplay/mpv 模型,见 `docs/divergences/DIV-AND-004-movie-av-sync.md`)。
+    fn latency_ms(&self) -> u32 {
+        0
+    }
 }
 
 /// 实时逻辑时钟:墙钟毫秒、单调、默认**不丢时间**。
@@ -897,6 +904,12 @@ pub struct Engine {
     movie_audio_stats_base: yu_sound::movie::MovieAudioStats,
     /// 已打印过「一直没收到音频」的告警(每片一次)。
     movie_audio_silent_warned: bool,
+    /// 音画同步的可听时钟(自由运行 + 慢速校正;ffplay `pts_drift` 模型)。
+    ///
+    /// `(时钟毫秒, 上次更新时的宿主毫秒)`。**不能**每 tick 直接用
+    /// 「已写 − 环水位」:混音线程按 60ms 一块抽影片环,原始水位是
+    /// 60ms 阶梯,画面会一次跳过 3~4 帧(真机实测卡顿的来源)。
+    movie_clock: Option<(f64, u64)>,
     /// 实时墙钟:`serve`/桌面 `tick_realtime` 用它推进逻辑/声音时间。
     /// 默认不截断(见 [`RealtimeClock`])。
     clock: RealtimeClock,
@@ -1190,6 +1203,7 @@ impl Engine {
             movie_audio_silent_ticks: 0,
             movie_audio_stats_base: yu_sound::movie::MovieAudioStats::default(),
             movie_audio_silent_warned: false,
+            movie_clock: None,
             clock: RealtimeClock::new(Instant::now()),
             last_clock_drop_ms: 0,
             renderer,
@@ -1932,6 +1946,9 @@ impl Engine {
         let t_after_preload = tick_started.elapsed();
         self.sync_movie_overlay(u64::from(now_ms));
         self.sync_movie_audio();
+        // 影片同步单独计时:`text` 段此前把 sync_movie_* 也算进去,
+        // 真机 120fps 下分不清是影片同步还是文本渲染在吃预算。
+        let t_after_movie = tick_started.elapsed();
         // 文本缓冲必须每逻辑帧在**本 tick 最后一条 Text/CLEAR 之后、
         // frame() 之前**同步。证据:手册 `text/text.html`;REA
         // `FUN_004046fc`(每帧推进)`0x4046fc`、`TEXT[CLEAR]` `0x453894`
@@ -1968,15 +1985,16 @@ impl Engine {
             .frame();
         self.last_frame_build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
         let tick_ms = tick_started.elapsed().as_secs_f64() * 1000.0;
-        if self.opts.tuning.tick_split && tick_ms >= 20.0 {
+        if self.opts.tuning.tick_split && tick_ms >= 8.0 {
             log::warn!(
                 target: "yu-kernel",
-                "[ticksplit] frame={} total={:.1}ms vm={:.1} post_vm={:.1} text={:.1} build={:.1} cmds={}",
+                "[ticksplit] frame={} total={:.1}ms vm={:.1} preload={:.1} movie={:.1} text={:.1} build={:.1} cmds={}",
                 self.frame,
                 tick_ms,
                 t_vm.as_secs_f64() * 1e3,
                 (t_after_preload - t_vm).as_secs_f64() * 1e3,
-                (t_after_text - t_after_preload).as_secs_f64() * 1e3,
+                (t_after_movie - t_after_preload).as_secs_f64() * 1e3,
+                (t_after_text - t_after_movie).as_secs_f64() * 1e3,
                 self.last_frame_build_ms,
                 commands_pumped
             );
@@ -2523,6 +2541,64 @@ impl Engine {
             .collect()
     }
 
+    /// 可听音频位置(毫秒,影片时间轴):`已写 PTS − 未播完的缓冲`。
+    ///
+    /// 模型与 ffplay(`sdl_audio_callback` 里
+    /// `audclk = 已写 PTS − 设备缓冲`)和 mpv(`playing_audio_pts =
+    /// written_audio_pts − ao_get_delay`)一致:音频是主时钟,画面跟随。
+    ///
+    /// 缓冲 = 影片环(已解码、尚未混入设备)+ 设备环(已混入、未播完)。
+    /// **不能**用"墙钟 − 缓冲":那会把解码预读量也当成延迟扣掉,画面被
+    /// 多推后一个预读量(上一版补偿的错误)。
+    fn movie_audible_clock_ms(&mut self, written: Option<f64>, now_ms: u64) -> Option<u64> {
+        let written = written?;
+        // 没有声音域(如 `--no-sound`/纯 VM 探针)就没有音频时钟:
+        // 解码预读会让 `written` 远超墙钟,必须回退墙钟,否则画面会
+        // 按解码速度飞跑。
+        let queued_ms = {
+            let sound = self.sound.as_ref()?;
+            let mut queued = 0u64;
+            if let Ok(state) = sound.lock() {
+                let (src, _) = state.movie_audio_rates();
+                if src > 0 {
+                    queued = (state.movie_audio_queued_frames() as u64)
+                        .saturating_mul(1000)
+                        / u64::from(src);
+                }
+            }
+            if let Some(audio) = &self.audio {
+                queued = queued.saturating_add(u64::from(audio.latency_ms()));
+            }
+            queued
+        };
+        let measured = (written.max(0.0) * 1000.0) as f64 - queued_ms as f64;
+        let measured = measured.max(0.0);
+
+        // 自由运行 + 慢速校正(ffplay 的 `pts_drift` 模型)。
+        //
+        // 原始 `measured` 是**阶梯**:混音线程按 60ms 一块从影片环抽数,
+        // 环水位每 60ms 掉一次,直接拿它当显示目标会一次跳过 3~4 帧。
+        // 这里让时钟按墙钟自由走,每 tick 只把误差的 5% 修回去;失锁
+        // 超过 250ms(暂停恢复/设备重建)才直接对齐。
+        let Some((pts, at)) = self.movie_clock else {
+            // 还没真正出声(全在缓冲里)时保持在起点,别让画面先跑。
+            if measured < 50.0 {
+                return Some(measured as u64);
+            }
+            self.movie_clock = Some((measured, now_ms));
+            return Some(measured as u64);
+        };
+        let predicted = pts + now_ms.saturating_sub(at) as f64;
+        let error = measured - predicted;
+        let next = if error.abs() > 250.0 {
+            measured
+        } else {
+            predicted + error * 0.05
+        };
+        self.movie_clock = Some((next, now_ms));
+        Some(next.max(0.0) as u64)
+    }
+
     /// `MOVIE` 全屏影片:每 tick 从端口取当前帧、注入纹理缓存,并把
     /// **投影尺寸**交给图形域(官方 `0x44b418` 的换算)。
     ///
@@ -2539,6 +2615,14 @@ impl Engine {
         // 图形状态与影片解码解耦:音频输出(桌面/Android)不应因为
         // `render=false`(VM-only 探针)而停止推进影片时钟。
         let state = self.state.clone();
+        // 音频主时钟必须在借用 `vm` 之前算:它要读 `self.sound`/`self.audio`。
+        // 模型与 ffplay/mpv 一致:可听位置 = 已写音频 PTS − 未播完的缓冲。
+        let written = self
+            .vm
+            .as_mut()
+            .and_then(|vm| vm.movie_host_mut())
+            .and_then(|host| host.audio_written_pts());
+        let av_clock = self.movie_audible_clock_ms(written, now_ms);
         let Some(vm) = self.vm.as_mut() else {
             if let Some(state) = &state {
                 state.borrow_mut().set_movie_overlay(None);
@@ -2556,19 +2640,27 @@ impl Engine {
         let mut pixels = None;
         if let Some(host) = vm.movie_host_mut() {
             media = host.media_size();
-            // `frame()` 同时推进视频解码与音频预解码;即使无 gfx 状态,
-            // 音频也必须继续(随后由 `sync_movie_audio` 取走)。
-            if let Some(frame) = host.frame(now_ms) {
-                if want_pixels {
-                    pixels = Some((frame.width, frame.height, frame.rgba.to_vec()));
+            host.set_av_clock(av_clock);
+            // 解码已在后端的独立线程里;这里只取"该显示的那一帧"。
+            // `take_frame` 把像素所有权移出(默认实现拷贝),省掉每帧
+            // 8.3MB 的 memcpy;无 gfx 时仍要推进显示状态。
+            if want_pixels {
+                if let Some((width, height, rgba)) = host.take_frame(now_ms) {
+                    pixels = Some((width, height, rgba));
                 }
+            } else {
+                let _ = host.frame(now_ms);
             }
         }
         let Some(state) = state else {
             return;
         };
+        // 纹理存储会把被替换的旧缓冲还回来(仅当无其它引用):交回后端
+        // 的解码线程复用,避免每帧 8.3MB 的分配/释放。
+        let mut spare_frame = None;
         if let Some((width, height, rgba)) = pixels {
-            self.renderer
+            spare_frame = self
+                .renderer
                 .textures_mut()
                 .insert_rgba(MOVIE_KEY, width, height, rgba);
         }
@@ -2590,6 +2682,11 @@ impl Engine {
             asset: MOVIE_KEY.to_vec(),
             rect,
         }));
+        if let Some(spare) = spare_frame {
+            if let Some(host) = vm.movie_host_mut() {
+                host.recycle_frame_buffer(spare);
+            }
+        }
     }
 
     /// 影片音频:每 tick 从影片端口取 PCM,交给声音域混音。
@@ -2658,6 +2755,7 @@ impl Engine {
             None => {
                 // 退出影片模式(含 `MOVIEEND`):收尾统计 + 清队列。
                 self.finish_movie_audio("影片结束");
+                self.movie_clock = None;
             }
             Some(probe) => {
                 let changed = match (
@@ -2679,6 +2777,7 @@ impl Engine {
                     self.movie_audio_rate_pending = false;
                     self.movie_audio_silent_ticks = 0;
                     self.movie_audio_silent_warned = false;
+                    self.movie_clock = None;
                     if let Some(sound) = &self.sound {
                         let mut state = sound.lock().unwrap();
                         state.movie_audio_clear();
