@@ -20,7 +20,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use yu_vfs::{Codec, DataSource, DirSource, Mount, YpfSource};
+use yu_vfs::{ChecksumPolicy, Codec, DataSource, DirSource, Mount, YpfSource};
 
 use crate::{Failure, EXIT_MISSING};
 
@@ -134,6 +134,12 @@ pub struct Project {
     loose: Option<PathBuf>,
     /// 官方脚本源顺序(默认模式 0:loose-first)。
     source_order: SourceOrder,
+    /// 封包负载校验策略(兼容模式在 VFS 层的落点)。
+    ///
+    /// 缺省 [`ChecksumPolicy::Strict`](旧行为);`Engine::new` 在 boot 前
+    /// 按 [`crate::engine::EngineOptions::compat`] 设置,所有
+    /// `open_source()`/`mount()`/`ysc_version()` 等出口自动继承。
+    checksum_policy: ChecksumPolicy,
     /// 运行时合成资产叠层(挂载栈最高优先;`LOAD[ID]` 缩略图)。
     ///
     /// 内容哈希命名 ⇒ 重复写入幂等;所有 `open_source()`/`mount()` 出来的
@@ -314,8 +320,21 @@ impl Project {
             packs,
             loose,
             source_order: SourceOrder::default(),
+            // 缺省严格:直接使用 `Project` 的工具/测试维持旧行为;
+            // 引擎启动路径由 `EngineOptions.compat` 显式改写。
+            checksum_policy: ChecksumPolicy::Strict,
             overlay,
         })
+    }
+
+    /// 当前封包负载校验策略。
+    pub fn checksum_policy(&self) -> ChecksumPolicy {
+        self.checksum_policy
+    }
+
+    /// 改写封包负载校验策略(引擎启动前按兼容模式设置)。
+    pub fn set_checksum_policy(&mut self, policy: ChecksumPolicy) {
+        self.checksum_policy = policy;
     }
 
     pub fn root(&self) -> &Path {
@@ -414,10 +433,10 @@ impl Project {
 
     fn push_packs(&self, mount: &mut Mount) -> Result<(), Failure> {
         for path in &self.packs.base {
-            mount.push(Box::new(open_ypf(path)?));
+            mount.push(Box::new(open_ypf(path, self.checksum_policy)?));
         }
         for path in &self.packs.updates {
-            mount.push(Box::new(open_ypf(path)?));
+            mount.push(Box::new(open_ypf(path, self.checksum_policy)?));
         }
         Ok(())
     }
@@ -544,8 +563,8 @@ fn looks_like_data_root(dir: &Path) -> bool {
             .any(|marker| dir.join(marker).is_dir())
 }
 
-fn open_ypf(path: &Path) -> Result<YpfSource, Failure> {
-    YpfSource::open(path, CODEC)
+fn open_ypf(path: &Path, checksum_policy: ChecksumPolicy) -> Result<YpfSource, Failure> {
+    YpfSource::open_with_policy(path, CODEC, checksum_policy)
         .map_err(|d| Failure::runtime(format!("打开 {} 失败: {d}", path.display())))
 }
 
@@ -595,6 +614,12 @@ mod tests {
 
     /// 最小 v495 包写入器(仅测试;原样存储,布局同 yu-vfs 测试支持)。
     fn write_pack(path: &Path, entries: &[(&[u8], &[u8])]) {
+        write_pack_ex(path, entries, false);
+    }
+
+    /// 同 [`write_pack`],`stale_hash = true` 时索引保留 0 哈希
+    /// (模拟第三方补丁包:负载已替换、索引没重算)。
+    fn write_pack_ex(path: &Path, entries: &[(&[u8], &[u8])], stale_hash: bool) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
@@ -621,7 +646,12 @@ mod tests {
             index[meta + 2..meta + 6].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
             index[meta + 6..meta + 10].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
             index[meta + 10..meta + 14].copy_from_slice(&(offset as u32).to_le_bytes());
-            index[meta + 18..meta + 22].copy_from_slice(&murmur2(bytes, 0).to_le_bytes());
+            let hash = if stale_hash {
+                0
+            } else {
+                murmur2(bytes, 0)
+            };
+            index[meta + 18..meta + 22].copy_from_slice(&hash.to_le_bytes());
             data.extend_from_slice(bytes);
             offset += bytes.len() as u64;
         }
@@ -708,6 +738,32 @@ mod tests {
         assert_eq!(lookup(source.as_ref(), b"shared.txt"), b"loose");
         assert_eq!(lookup(source.as_ref(), b"pack-only.txt"), b"pack");
         assert_eq!(lookup(source.as_ref(), b"ysbin/a.ybn"), b"script");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 兼容模式在工程层的接线:同一包,严格失败、宽松读取补丁后的字节。
+    #[test]
+    fn project_checksum_policy_flows_into_open_source() {
+        let root = temp_root("checksum-policy");
+        write_pack_ex(
+            &root.join("data.ypf"),
+            &[(b"a.txt".as_slice(), b"patched")],
+            true,
+        );
+
+        let mut project = Project::discover(&root, None).unwrap();
+        // 默认严格:失配 = 旧行为(Unimplemented)。
+        assert_eq!(project.checksum_policy(), ChecksumPolicy::Strict);
+        let source = project.open_source().unwrap();
+        let diag = source
+            .open(&LookupKey::new(b"a.txt", CODEC).unwrap())
+            .unwrap_err();
+        assert_eq!(diag.code, vfs::YPF_CHECKSUM);
+
+        // 宽松:同一包读出补丁后的真实字节。
+        project.set_checksum_policy(ChecksumPolicy::Loose);
+        let source = project.open_source().unwrap();
+        assert_eq!(lookup(source.as_ref(), b"a.txt"), b"patched");
         std::fs::remove_dir_all(&root).ok();
     }
 

@@ -10,3 +10,6 @@ yu-log = { path = "../yu-log" }
 # yu-format,本层只调用;DIV-003)。
 yu-format = { path = "../yu-format" }
 flate2.workspace = true
+# 宽松兼容模式:负载校验失配是**读路径事件**(打开时才发生),不能只靠
+# `warnings` 快照返回,因此这里用门面日志留痕。
+log = "0.4"

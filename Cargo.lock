@@ -4463,6 +4463,7 @@ name = "yu-vfs"
 version = "0.5.7"
 dependencies = [
  "flate2",
+ "log",
  "yu-format",
  "yu-log",
 ]

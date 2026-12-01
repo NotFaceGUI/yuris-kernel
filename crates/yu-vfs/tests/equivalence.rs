@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use support::ypf_writer::{write_ypf, TestEntry, TestPack};
 use yu_log::code::vfs;
-use yu_vfs::{Codec, DataSource, DirSource, LookupKey, YpfDialect, YpfSource};
+use yu_vfs::{ChecksumPolicy, Codec, DataSource, DirSource, LookupKey, YpfDialect, YpfSource};
 
 fn temp_dir(tag: &str) -> PathBuf {
     // 缺省落在仓库内 `target/test-tmp`:受限环境只允许写工作区,
@@ -414,6 +414,35 @@ fn payload_hash_mismatch_is_unimplemented_not_silent() {
     let diag = source.open(&key(b"a.bin")).unwrap_err();
     assert_eq!(diag.code, vfs::YPF_CHECKSUM);
     assert_eq!(diag.severity, yu_log::Severity::Unimplemented);
+
+    fs::remove_dir_all(&root).ok();
+}
+
+/// 宽松兼容模式:第三方补丁包常保留原版索引哈希(只替换负载)。
+/// 失配降级为告警,读取结果必须是**补丁后的真实字节**,不是原索引
+/// 对应的旧内容。
+#[test]
+fn payload_hash_mismatch_is_tolerated_in_loose_mode() {
+    let root = temp_dir("checksum-loose");
+    let bytes = write_ypf(
+        &TestPack {
+            corrupt_payload_hash: true,
+            ..TestPack::default()
+        },
+        &[TestEntry {
+            name: b"a.bin".to_vec(),
+            data: vec![1, 2, 3, 4],
+            compress: true,
+            file_type: 0,
+        }],
+    );
+    let path = root.join("patched.ypf");
+    fs::write(&path, &bytes).unwrap();
+
+    let source =
+        YpfSource::open_with_policy(&path, Codec::Cp932, ChecksumPolicy::Loose).unwrap();
+    assert_eq!(source.checksum_policy(), ChecksumPolicy::Loose);
+    assert_eq!(source.open(&key(b"a.bin")).unwrap(), vec![1, 2, 3, 4]);
 
     fs::remove_dir_all(&root).ok();
 }

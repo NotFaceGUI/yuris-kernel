@@ -25,7 +25,9 @@ pub use encoding::{detect as detect_encoding, Decision as EncodingDecision, Text
 pub use key::{normalize_component, split_components, LookupKey};
 pub use mem::{MemSource, SharedMem};
 pub use mount::Mount;
-pub use ypf::{YpfDialect, YpfEntryInfo, YpfHeader, YpfParseStats, YpfSource};
+pub use ypf::{
+    ChecksumPolicy, YpfDialect, YpfEntryInfo, YpfHeader, YpfParseStats, YpfSource,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use yu_log::{code, Boundary, Diag};
