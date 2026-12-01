@@ -14,7 +14,7 @@
 //!
 //! 音频设备回调(`render_and_advance`)只做环形缓冲读取、线性插值与加法:
 //! 无堆分配、无解码、无锁外等待。解码在 tick 线程,写入同一把 `SoundState`
-//! 互斥锁内的环形缓冲(整数索引,容量固定 2^18 样本 ≈ 2.7s@48k 立体声)。
+//! 互斥锁内的环形缓冲(整数索引,容量固定 2^20 样本 ≈ 10.9s@48k 立体声)。
 
 use crate::mixer::volume_gain;
 
@@ -58,6 +58,12 @@ pub struct MovieAudio {
     playing: bool,
     /// 重采样相位 ∈ [0,1)。
     phase: f64,
+    /// 已写入环末端的**源 PTS**(秒,影片时间轴)。
+    ///
+    /// 可听位置 = `end_pts − len/rate`;`len` 是尚未消费的源帧数。
+    /// 这是 ffplay `sdl_audio_callback` 的 `audio_clock − 未播完缓冲`
+    /// 同口径;没有它就只能用环水位猜时钟。
+    end_pts: Option<f64>,
     stats: MovieAudioStats,
 }
 
@@ -80,6 +86,7 @@ impl MovieAudio {
             volume: 256,
             playing: false,
             phase: 0.0,
+            end_pts: None,
             stats: MovieAudioStats::default(),
         }
     }
@@ -92,6 +99,7 @@ impl MovieAudio {
         self.out_rate = 0;
         self.channels = 2;
         self.phase = 0.0;
+        self.end_pts = None;
     }
 
     pub fn set_volume(&mut self, volume: i64) {
@@ -104,6 +112,17 @@ impl MovieAudio {
 
     /// 追加交错 PCM(立体声/单声道)。源采样率变化时清空旧队列。
     pub fn push(&mut self, sample_rate: u32, channels: u16, samples: &[i16]) {
+        self.push_with_pts(sample_rate, channels, samples, None);
+    }
+
+    /// 追加 PCM 并记录该块末端的**源 PTS**(秒)。
+    pub fn push_with_pts(
+        &mut self,
+        sample_rate: u32,
+        channels: u16,
+        samples: &[i16],
+        end_pts: Option<f64>,
+    ) {
         if sample_rate == 0 || channels == 0 || samples.is_empty() {
             return;
         }
@@ -145,6 +164,7 @@ impl MovieAudio {
             self.ring[at + 1] = r;
             self.len += 1;
         }
+        self.end_pts = end_pts;
         self.stats.pushed_frames += frames as u64;
     }
 
@@ -239,6 +259,27 @@ impl MovieAudio {
     #[must_use]
     pub fn queued_frames(&self) -> usize {
         self.len
+    }
+
+    /// 环还能接收多少源帧(供引擎对后端做背压;ffplay 队列满时是阻塞,
+    /// 不是丢最旧样本)。
+    #[must_use]
+    pub fn free_frames(&self) -> usize {
+        (RING_SAMPLES / 2).saturating_sub(self.len)
+    }
+
+    /// 环读头的源 PTS(秒):`end_pts − 未消费源帧/rate`。
+    ///
+    /// 这是 ffplay `sdl_audio_callback` 的 `audio_clock − 未播完缓冲`
+    /// 同口径的可听位置;设备回调消费后 `len` 下降,返回值随之前进。
+    #[must_use]
+    pub fn audible_pts(&self) -> Option<f64> {
+        let end = self.end_pts?;
+        if !end.is_finite() || self.rate == 0 {
+            // 没有可证明的时间轴时 ffplay 的 audclk 是 NAN,不能拿 0 冒充。
+            return None;
+        }
+        Some(end - self.len as f64 / f64::from(self.rate))
     }
 
     #[must_use]

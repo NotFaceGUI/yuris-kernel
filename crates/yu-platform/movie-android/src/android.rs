@@ -1166,10 +1166,24 @@ impl MovieHost for AndroidMovieHost {
     }
 
     fn take_audio(&mut self, out: &mut Vec<i16>) -> Option<MovieAudioInfo> {
+        self.take_audio_limited(out, usize::MAX)
+    }
+
+    fn take_audio_limited(
+        &mut self,
+        out: &mut Vec<i16>,
+        max_frames: usize,
+    ) -> Option<MovieAudioInfo> {
         let session = self.session.as_mut()?;
         let info = session.audio_info()?;
-        out.extend_from_slice(&session.audio_out);
-        session.audio_out.clear();
+        let channels = usize::from(info.channels.max(1));
+        let frames = session.audio_out.len() / channels;
+        let take = max_frames.min(frames);
+        if take > 0 {
+            let samples = take * channels;
+            out.extend_from_slice(&session.audio_out[..samples]);
+            session.audio_out.drain(..samples);
+        }
         Some(info)
     }
 

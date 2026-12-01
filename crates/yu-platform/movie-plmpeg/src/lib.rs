@@ -334,11 +334,27 @@ impl MovieHost for PlmMovieHost {
     }
 
     fn take_audio(&mut self, out: &mut Vec<i16>) -> Option<MovieAudioInfo> {
+        self.take_audio_limited(out, usize::MAX)
+    }
+
+    fn take_audio_limited(
+        &mut self,
+        out: &mut Vec<i16>,
+        max_frames: usize,
+    ) -> Option<MovieAudioInfo> {
         if !self.has_audio || self.audio_rate == 0 {
             return None;
         }
-        out.extend_from_slice(&self.audio_out);
-        self.audio_out.clear();
+        // 与 libav 后端同口径:只交付声音域此刻装得下的帧数,而不是把
+        // 整段 PCM 一次塞进 10.9s 环,让环满后丢最旧样本。
+        let channels = 2usize;
+        let frames = self.audio_out.len() / channels;
+        let take = max_frames.min(frames);
+        if take > 0 {
+            let samples = take * channels;
+            out.extend_from_slice(&self.audio_out[..samples]);
+            self.audio_out.drain(..samples);
+        }
         Some(MovieAudioInfo {
             sample_rate: self.audio_rate,
             channels: 2,

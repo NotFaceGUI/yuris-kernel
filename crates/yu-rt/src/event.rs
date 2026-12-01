@@ -642,6 +642,18 @@ pub trait MovieHost {
         None
     }
 
+    /// 同 [`Self::take_audio`],但最多移交 `max_frames` 个**源帧**。
+    ///
+    /// 引擎用影片环剩余空间做背压,避免环满时 `MovieAudio::push` 丢最旧
+    /// 样本、导致读头 PTS 前跳。默认实现忽略上限(后端不支持分帧交付)。
+    fn take_audio_limited(
+        &mut self,
+        out: &mut Vec<i16>,
+        _max_frames: usize,
+    ) -> Option<MovieAudioInfo> {
+        self.take_audio(out)
+    }
+
     /// 实际生效的后端标签(诊断/状态用;选择器会返回被选中的那一个)。
     ///
     /// 默认 `"custom"`;内置后端返回 `"builtin"`,Android 外置返回

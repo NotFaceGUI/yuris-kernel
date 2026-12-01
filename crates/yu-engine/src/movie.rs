@@ -271,6 +271,14 @@ impl MovieHost for MovieHostSelector {
         self.active_host_mut()?.take_audio(out)
     }
 
+    fn take_audio_limited(
+        &mut self,
+        out: &mut Vec<i16>,
+        max_frames: usize,
+    ) -> Option<MovieAudioInfo> {
+        self.active_host_mut()?.take_audio_limited(out, max_frames)
+    }
+
     fn audio_written_pts(&self) -> Option<f64> {
         match self.active {
             Some(Active::Builtin) => self.builtin.audio_written_pts(),

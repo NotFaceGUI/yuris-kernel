@@ -252,6 +252,14 @@ impl MovieHost for AndroidMovieHosts {
         self.active_mut()?.take_audio(out)
     }
 
+    fn take_audio_limited(
+        &mut self,
+        out: &mut Vec<i16>,
+        max_frames: usize,
+    ) -> Option<MovieAudioInfo> {
+        self.active_mut()?.take_audio_limited(out, max_frames)
+    }
+
     fn audio_written_pts(&self) -> Option<f64> {
         // 必须转发:复合后端的默认实现返回 None,引擎会误判「本片无音轨」
         // 而回退墙钟。真机日志实测 `时钟=无` 就是漏了这一步。

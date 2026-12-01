@@ -1,139 +1,111 @@
-# DIV-AND-004 · 影片音画同步:音频主时钟
+# DIV-AND-004 · 影片音画同步:按 ffplay 架构对齐
 
-状态: 已实现(待真机日志复核)
-日期: 2026-11-30
+状态: 已实现(解复用/解码/音频环对齐完成;呈现保留真机更顺滑的 0.5.7 语义)
+日期: 2026-12-01(取代 2026-11-30 版本)
 影响面: `yu-platform/movie-libav`(Android 软解后端)、`yu-engine` 影片叠加、
-`yu-platform/host-android` 声音设备
+`yu-sound` 影片音频环、`yu-platform/host-android` 声音设备
 
 ## 1. 现象
 
-- 官方引擎(PC,DirectShow/MCI)播放 OP/ED 时,画面与声音同时起播;
-  样本影片开头约 2 秒画面为黑(作品自带),音乐从 0 秒起,属于正常。
-- 本内核 Android 软解路径:画面按墙钟呈现,音频却要经过
-  「影片环 → 混音线程 → 300ms 设备环 → 设备回调」才出声,画面比声音
-  早约一个音频缓冲量;不同设备缓冲水位不同,听感是"音画差一点点"。
-- 手机端还观察到画面不流畅:除解码耗时外,`frame()` 每 tick 都返回
-  同一帧,引擎因此每 tick 拷贝并重传一张 1920x1080 RGBA(8.3MB,
-  60Hz ≈ 500MB/s),且 1080p60 软解在 tick 线程内同步进行。
+- 官方引擎(PC,DirectShow/MCI)播放 OP/ED 时画面与声音同时起播;
+  样本影片开头约 2 秒黑屏是作品自带,音乐从 0 秒起。
+- 本内核 0.5.6 之前:画面按墙钟呈现,音频要经过
+  「影片环 → 混音 → 设备环」才出声,画面比声音早一个缓冲量。
+- 0.5.7 只对齐了半套 ffplay:单 worker、单包队列、应用环水位当时钟、
+  迟到帧全丢。回归:Girls' Dorm(ASF/VC-1 720p60 + WMAv2 48k)加速;
+  Sacrifice(ASF/VC-1 1080p60 + WMA Pro 44.1k)黑屏有声;
+  Hajimeru(MP4/H.264 + MP3)正常。
 
-## 2. 标准做法取证(只学算法,不抄代码)
+## 2. ffplay 参考(只学算法,不抄代码)
 
-参考实现均为独立开源项目;本内核只按算法重写,未复制代码。
+参考源码:`<side-repo>/workbench/tmp/avsync-ref/ffplay.c`。
 
-### ffplay(FFmpeg, LGPL)
+- `read_thread` → per-stream `PacketQueue`(videoq/audioq);
+  总字节 >15MB,或每条流 `nb_packets > 25 && (duration==0 ||
+  duration>1s)` 时停读;暂停也继续预取,10ms 超时轮询。
+- `video_thread` / `audio_thread` 独立解码,分别阻塞在
+  `frame_queue`(3 帧,含上一帧)与 `sample_queue`(9 帧)。
+- `get_clock(Clock)`:`pts + (now − last_updated)`(暂停返回 pts);
+  `audclk = 最后解码音频末端 − (2*hw_buf + write_buf)/bytes_per_sec`。
+- `video_refresh`:
+  - `vp_duration(lastvp, vp) = vp.pts − lastvp.pts`;无效时退回
+    `vp.duration`(stream frame rate 的标称帧长);
+  - `compute_target_delay(last_duration, diff)`:
+    `sync_threshold = clamp(delay, 0.04, 0.1)`;
+    `|diff| >= max_frame_duration` 或 NAN 时不调整;
+  - `frame_timer += delay`;`time − frame_timer > 0.1` 时重锚;
+  - 迟到丢帧:`time > frame_timer + duration` 且队列还有下一帧,
+    丢当前帧;丢弃前已经 `update_video_pts`(vidclk 跟着丢的帧走)。
+- `stream_toggle_pause`:恢复时把暂停时长补回 `frame_timer`,重锚
+  `vidclk`/`extclk`。
 
-- `sdl_audio_callback()`:音频时钟 =
-  **最后写入的音频 PTS − (设备缓冲 + 未拷完部分)/字节率**,
-  即"此刻真正可听的音频位置";随后 `sync_clock_to_slave` 同步外部时钟。
-- `video_refresh()`:每帧用 `frame_timer += delay` 调度;
-  `compute_target_delay()` 计算 `diff = 视频时钟 − 主时钟`:
-  - `diff <= -阈值`(画面落后)→ 缩短停留(必要时立即显示);
-  - `diff >= 阈值`(画面超前)→ 延长停留或重复一帧;
-  - 阈值 = `clamp(帧时长, 0.04s, 0.1s)`。
-- 迟到丢帧:当 `time > frame_timer + duration` 且队列里还有下一帧时,
-  丢弃当前帧(不显示)。
-- `video_thread` 独立解码,帧队列与显示解耦;显示线程从不做解码。
+## 3. 现架构(C 侧 + Rust 侧)
 
-### mpv(GPL)
+- shim 只保留 open / read_packet / send_video / send_audio /
+  video / audio / close;包队列、线程、时钟在 Rust。
+- `demux_loop`:按流路由,总 15MB / 每流 25 包 / 1s 水位;
+  暂停仍预取;EOF 给每条流发一个 null packet。
+- `video_loop`:send/receive,`sws_scale` → RGBA,帧队列
+  `32MB/帧` 预算并 `clamp(2, 12)`(1080p 约 4 帧,720p 约 9 帧);
+  动态分辨率变大时 shim 暂存已解码帧(`-3`),
+  调用方扩容后重试,不再丢帧。
+- `audio_loop`:send/receive,`swr_convert` → S16 立体声,
+  PCM 队列 8s;只按声音域剩余空间交付。
+- 时钟:
+  - 引擎每 tick 读 `MovieAudio::audible_pts() = end_pts − len/rate`
+    (环读头 PTS),减 `AudioOut::latency_ms()`;
+  - 两次读头推进之间按墙钟外推(ffplay `get_clock`),读头推进时只修
+    误差的 5%,失锁 >250ms 才硬对齐;
+  - 音频未就绪(audclk NAN)时 host 主时钟是 NAN,不回退墙钟;
+    只有本片无音轨才回退 external/墙钟。
+- 视频:保留 0.5.7 的呈现语义:tick 把 PTS 已到主时钟的帧全部推进,
+  只保留最新一帧;超过 100ms 仍计 `late_drops`,但不按 ffplay
+  `frame_timer` 逐帧延迟。原因:Android 120Hz tick + 解码抖动下
+  `frame_timer` 会频繁抽帧,真机对比 0.5.7 语义明显更顺滑。
+- 暂停:解码线程不暂停(ffplay 同),队列填满后阻塞;音频环冻结不丢样本。
 
-- `written_audio_pts()` = 已交给 AO 的音频末端 PTS;
-  `playing_audio_pts()` = `written_audio_pts() − ao_get_delay()`。
-- `update_avsync_before_frame()`:
-  `time_frame = buffered_audio − delay`,下一帧的显示时刻由音频缓冲
-  占用量推导;音频播放中即以音频为主时钟。
+## 4. 明确去掉的硬编码/猜测
 
-结论(两个实现一致):**音频是主时钟;视频的显示时刻由
-`已写音频 PTS − 尚未播完的缓冲` 决定;解码与显示分离。**
+- 单包队列 / 单 worker(被 per-stream + 三线程取代);
+- `EAGAIN -11`(改由 shim 暴露 `AVERROR(EAGAIN)`);
+- 音频 600 包 / 500ms 预检;
+- 无 PTS 时 `0` / `30fps` 兜底(改 ffplay `next_pts`,仍未知返回 NAN);
+- 音/视频各自按 `AVStream.start_time` 归一(会消掉两轨原始偏移;
+  改直接使用容器 PTS);
+- 直接拿 60ms 混音台阶的 `measured` 当显示时钟(改为墙钟外推 +
+  5% 误差反馈,失锁 >250ms 硬对齐);
+- ffplay `frame_timer` 逐帧延迟(120Hz tick 下抽帧,保留 0.5.7 呈现)。
 
-## 3. 旧实现的偏差
+## 5. 有意保留的适配(不是逐行对齐)
 
-1. 视频显示目标 = 墙钟(`now − start`),与音频时钟完全无关。
-2. 上一版"补偿"用 `墙钟 − (影片环 + 设备环)` 当画面时钟:把**解码
-   预读量**也当成延迟扣掉,画面被多推后约一个预读量(≈350ms)。
-3. `frame()` 每 tick 返回同一帧 ⇒ 引擎每 tick 重传 8.3MB 纹理。
-4. 视频帧队列按 RGBA 计只有 3 帧(50ms),解码在 tick 线程同步做,
-   一次慢帧会拖住整帧循环。
+- 音频环 10.9s、PCM 队列 8s:Android 解码抖动/暂停恢复余量,
+  比 ffplay 的 9 帧样本队列大;时钟按环读头计算,不靠水位猜。
+- 帧队列按 32MB 预算并 `clamp(2, 12)`:4K 约 2 帧,1080p 约 4 帧,
+  720p 约 9 帧;防止高分辨率下队列内存峰值。
+- 设备内部(oboe/AAudio)延迟未暴露,只减
+  `AudioOut::latency_ms()`(应用层环);已知未知约 10~40ms。
+- 重采样仍在 `yu-sound::MovieAudio` 用线性插值;ffplay 在解码线程用
+  swr 到设备率。时间轴不受影响,音质不是当前问题。
+- 呈现不用 ffplay `frame_timer`:这是真机顺滑度的取舍,不是遗漏;
+  `late_drops` 只计数,不主动丢当前帧。
+- 无 seek(VM `MOVIE` 命令面无 seek)、无 hwaccel、无字幕/滤镜。
 
-## 4. 现架构(对齐标准)
+## 6. 仍存在的风险
 
-### 4.1 音频主时钟
+- `take_audio_limited` 默认实现仍忽略上限;libav/pl_mpeg/MediaCodec
+  已实现限量,桌面 ffmpeg 后端按自身 200ms lead 交付。
+- MediaCodec 后端未实现 `audio_written_pts`,日志里 `时钟=无`;5xx 的
+  ASF/VC-1 由 `auto` 走 libav,不受影响;要让系统栈也有音画主时钟需补
+  每条 PCM 的 end PTS。
+- 音轨能打开但解不出样本时不会自动切 MediaCodec(预检已按 ffplay
+  删除);表现为无声,日志会明确写“有音轨但无可用解码器”。
+- 没有 PTS 的流返回 NAN,画面按标称帧长/刷新节奏走;不会伪造时间轴。
+- PTS 原始值可能非 0(MPEG-PS 常见 0.5~1.2s);日志里的
+  `画面/可听` 是绝对媒体时间,比较差值仍有效。
 
-```
-可听位置(ms) = 已交付音频末端 PTS(ms) − 影片环(ms) − 设备环(ms)
-```
+## 7. 自证与验收
 
-- `已交付` = `take_audio` 真正交给声音域的末尾;解码进度
-  (`audio_out_end`)不算数,否则时钟会超前一个 `audio_out` 缓冲。
-- 影片环 = `SoundState::movie_audio_queued_frames() / 源采样率`。
-- 设备环 = `AudioOut::latency_ms()`(设备环水位 / 设备采样率)。
-- 设备自身(oboe/AAudio)内部缓冲量不到,属固定小量(通常 10~40ms),
-  在 ITU-R BT.1359 的 ±45ms 容差内;留作已知未知。
-- 音频 PTS 与视频 PTS 各自按 `AVStream.start_time` 归一,保留两轨在
-  容器里的相对偏移(ASF 常见音频首帧晚于视频几十毫秒)。
-
-### 4.2 视频呈现
-
-- 解码按墙钟推进(`pump(墙钟目标)`,必须跑在显示前面)。
-- 显示按可听时钟选帧(`advance_current(可听)`),只显示"已经可听"
-  的那一帧;明显迟到(>100ms)的帧直接跳过(ffplay 同阈值)。
-- 无可用音轨 ⇒ 回退墙钟(与旧行为一致)。
-- 暂停 ⇒ 时钟冻结;恢复后单调不回退。
-- 画面未变化 ⇒ `frame()` 返回 `None`,调用方保留上一帧纹理,不再
-  每 tick 重传 8.3MB。
-
-### 4.3 解复用读前队列(2026-11-30 真机日志定位)
-
-真机日志(`[movie] 同步` 与 `音频就绪` 时间戳)暴露了第二个问题:
-**开播 1.8 秒后才有第一块 PCM**。原因是 ASF 把音频包排在 111 个视频包
-之后,而旧喂包路径只有一个 `pending` 槽:视频解码器被 3 帧 RGBA 队列
-背压 EAGAIN 时,后面的包全部读不出来,音频被视频背压堵住。
-
-修法(ffplay 的 demux → packet_queue 简化版):shim 内改为**按解复用
-顺序的单队列**;每个包都读进队列,能送的解码器立刻送(跨流可乱序,
-同一流内保持顺序),送不进的留在队列。队列上限 384 包 / 16MB。
-配套把影片音频环从 2.7s 提到 10.9s(2MB)、解码交付上限从 2s 提到 8s:
-启动瞬间解码器会一次交付数秒音频,旧容量会把最旧的样本(片头音乐)
-丢掉。
-
-### 4.4 复合后端必须转发时钟接口(2026-11-30 真机日志)
-
-真机日志出现 `时钟=无`:音频主时钟没有生效。原因是 Android 注入的是
-`AndroidMovieHosts` 复合后端,它只转发了 open/frame/take_audio 等方法;
-`audio_written_pts`/`set_av_clock` 是 trait 新加方法,复合后端没转发就落到
-默认实现(None/no-op),引擎误判"本片无音轨"并回退墙钟。修法:复合后端
-显式按 active 转发这两个方法。**新增 trait 方法时,所有组合/选择器实现
-都必须检查一遍转发**(`MovieHostSelector`、`AndroidMovieHosts`)。
-
-### 4.5 可听时钟必须自由运行(2026-11-30 真机卡顿定位)
-
-真机日志:`时钟` 已生效、`差` 在 ±13ms,但画面卡顿。原因是可听时钟
-直接取「已写 − 影片环水位」,而混音线程按 `BURST_MS=60ms` 一块从影片环
-抽数——环水位是 **60ms 阶梯**,显示目标每 60ms 跳一次,`advance_current`
-一次跳过 3~4 帧(实测迟到丢帧持续增长)。
-
-修法(ffplay `pts_drift` 模型):时钟按墙钟**自由运行**,每 tick 只把
-「实测可听位置 − 预测位置」误差的 5% 修回去;误差 >250ms(暂停恢复/
-设备重建)才直接对齐。首帧前实测值 <50ms 时保持在起点,避免画面先跑。
-
-### 4.6 解码线程 + 帧缓冲复用(2026-11-30,120fps 掉帧)
-
-真机数据:影片播放期间 tick 均值 13.9ms,120fps 预算只有 8.3ms;
-60fps 下每个 tick 都背一帧视频 → 约 20ms(50fps)。分解后每帧工作 =
-1080p60 VC-1 软解 4~9ms(峰值 20~40ms)+ RGBA 拷贝/上传约 3.5ms。
-
-对齐 ffplay 的 `video_thread` + `frame_queue`:
-
-- **解码搬到独立线程**:worker 独占 C 会话,解码进有界共享队列(视频帧
-  ≤3 帧、音频 ≤8s);渲染 tick 只按音频时钟取帧,不再做解码。暂停/停止
-  用 Condvar 唤醒,`close` join。
-- **帧缓冲复用**:新增 `MovieHost::take_frame`(移交像素所有权,默认实现
-  拷贝)与 `recycle_frame_buffer`;纹理存储 `insert_rgba` 把被替换的旧
-  `Vec` 还给调用方(仅当 `Rc` 唯一),引擎交回 worker 复用。1080p 每帧
-  8.3MB,稳态不再分配/释放。
-
-### 4.7 自证日志
-
-每 2 秒一行(文件档 info):
+`[movie] 同步`(每 2 秒,文件档 info):
 
 ```
 [movie] 同步 画面=12.345s 可听=12.330s 墙钟=12.650s 差=+15ms
@@ -141,24 +113,13 @@
         解码均值=8ms 峰值=21ms 迟到丢帧=0
 ```
 
-- `时钟=无` ⇒ 本片没有音频主时钟、画面走墙钟(同步未生效的直接证据)。
-- `已写` = 已交付音频末端 PTS;`已写 − 时钟` 就是当前缓冲量。
-- `差 = 画面 − 可听`,稳态应在 0 ± 一帧(16.7ms)内。
-- `解码峰值` 是判断"卡顿是否解码慢"的直接证据;若峰值长期超过
-  帧预算(16.7ms),下一阶段按 ffplay 架构上「解码线程 + YUV 帧队列」。
-- 没有这行数据之前不重构解码路径。
+- `差 = 画面 − 可听` 稳态应在 0 ± 一帧;
+- `迟到丢帧` 不应持续增长;
+- `已写 − 时钟` 是环内未播完量;
+- `时钟=无` 只应出现在本片无音轨;有音轨却为无 = 主时钟链路断了。
 
-## 5. 与官方的差异
-
-- 官方 PC 路径由系统媒体栈做同步,音频延迟很小;本内核 Android 路径
-  音频延迟主要来自 300ms 设备环。延迟本身不改变音画相对关系,只改变
-  "两者一起晚多少"。
-- 官方 COM 路径的音量曲线 `(v/256)^2` 不变(见 `yu-sound/movie.rs`)。
-
-## 6. 验证
-
-- 真机播放 OP,抓 `debug/yu-kernel.jsonl`,grep `[movie] 同步`:
-  - `差` 稳态 |差| ≤ 20ms;
-  - `迟到丢帧` 不持续增长;
-  - `解码峰值` 与听感卡顿对照。
-- 若 `解码峰值` 长期超预算,再实施解码线程(见 4.3)。
+格式矩阵探针:`crates/yu-platform/movie-libav/examples/probe_libav.rs`,
+直接驱动 `LibavMovieHost` 并模拟 10.9s 环 + 设备消费,输出
+`frames/audio_frames/written/audible/underrun/drops/last_pts`。
+2026-12-01 Android 10 x86_64 模拟器结果见 `PROGRESS.md` 成果
+MOVIE-FFPLAY-ALIGN。

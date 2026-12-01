@@ -609,6 +609,18 @@ impl SoundState {
             .push(info.sample_rate, info.channels, samples);
     }
 
+    /// 追加影片音频并记录块末端源 PTS(秒);可听位置由读头 PTS 反推。
+    pub fn movie_audio_push_with_pts(
+        &mut self,
+        info: yu_rt::event::MovieAudioInfo,
+        samples: &[i16],
+        end_pts: Option<f64>,
+    ) {
+        self.movie
+            .get_mut()
+            .push_with_pts(info.sample_rate, info.channels, samples, end_pts);
+    }
+
     /// `MOVIE[VOLUME]`(0..256)。
     pub fn movie_audio_set_volume(&mut self, volume: i64) {
         self.movie.get_mut().set_volume(volume);
@@ -634,6 +646,19 @@ impl SoundState {
     #[must_use]
     pub fn movie_audio_queued_frames(&self) -> usize {
         self.movie.borrow().queued_frames()
+    }
+
+    /// 影片环剩余可写源帧数(引擎用它限制一次 `take_audio` 的量,
+    /// 避免环满后丢最旧样本导致可听时钟前跳)。
+    #[must_use]
+    pub fn movie_audio_free_frames(&self) -> usize {
+        self.movie.borrow().free_frames()
+    }
+
+    /// 影片环读头的可听源 PTS(秒);`None` = 无影片音频/未记录 PTS。
+    #[must_use]
+    pub fn movie_audio_audible_pts(&self) -> Option<f64> {
+        self.movie.borrow().audible_pts()
     }
 
     /// 影片音频的 `(源采样率, 设备输出采样率)`(任一为 0 = 尚无该侧信息)。

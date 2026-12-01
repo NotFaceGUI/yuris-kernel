@@ -26,6 +26,7 @@ use yu_sound::{SoundHost, SoundLoader, SoundState};
 
 use crate::project::{Project, CODEC};
 use crate::{CliResult, Failure};
+use yu_vfs::ChecksumPolicy;
 
 /// 宿主与 CLI 共用的影片后端设置(定义在 `yu-rt::event`,与 `MovieHost` 同处)。
 pub use yu_rt::event::{MovieBackend, MovieHostFactory};
@@ -249,6 +250,54 @@ pub enum FontChoice {
     HostFont(usize),
 }
 
+/// 数据兼容模式(跨平台宿主参数)。
+///
+/// 只影响**数据完整性校验**的严格度,不改变 VM/渲染语义:
+/// - [`Strict`](Self::Strict):索引负载校验失配 = 启动失败(旧行为);
+/// - [`Loose`](Self::Loose):失配只告警,继续读取(第三方补丁包常见);
+/// - [`Auto`](Self::Auto)(默认):先严格、失败再宽松重试,哪个能启动
+///   就用哪个。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompatMode {
+    /// 先按严格模式启动;失败再按宽松模式重试(默认)。
+    #[default]
+    Auto,
+    /// 严格校验:索引失配 = 启动失败。
+    Strict,
+    /// 宽松校验:索引失配告警后继续(补丁包/改包)。
+    Loose,
+}
+
+impl CompatMode {
+    /// 取值词表(`auto|strict|loose`;CLI/Android JSON 共用,大小写不敏感)。
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "strict" => Ok(Self::Strict),
+            "loose" => Ok(Self::Loose),
+            other => Err(format!(
+                "未知兼容模式 `{other}`(只接受 auto|strict|loose)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Strict => "strict",
+            Self::Loose => "loose",
+        }
+    }
+
+    /// 落到 VFS 层的校验策略;`Auto` 的首轮尝试 = 严格。
+    fn checksum_policy(self) -> ChecksumPolicy {
+        match self {
+            Self::Auto | Self::Strict => ChecksumPolicy::Strict,
+            Self::Loose => ChecksumPolicy::Loose,
+        }
+    }
+}
+
 /// 引擎运行参数(全部由宿主给值;内核不猜)。
 #[derive(Clone, Debug)]
 pub struct EngineOptions {
@@ -350,6 +399,11 @@ pub struct EngineOptions {
     /// `External` 时播片会得到明确诊断。工厂必须可克隆,因为
     /// `EngineOptions` 会被宿主与 `Engine::restart` 克隆。
     pub movie_external_factory: Option<yu_rt::event::MovieHostFactory>,
+    /// 数据兼容模式(跨平台参数;CLI `--compat-mode`,Android JSON
+    /// `compat_mode`)。默认 [`CompatMode::Auto`]:先按严格启动,失败再按
+    /// 宽松重试;`Strict` 保留旧行为(索引校验失配 = 启动失败);
+    /// `Loose` 容忍第三方补丁包的旧索引哈希(失配告警,继续读取)。
+    pub compat: CompatMode,
 }
 
 impl Default for EngineOptions {
@@ -384,6 +438,7 @@ impl Default for EngineOptions {
             translate: None,
             movie_backend: yu_rt::event::MovieBackend::Auto,
             movie_external_factory: None,
+            compat: CompatMode::Auto,
         }
     }
 }
@@ -595,6 +650,8 @@ struct Probe {
     info: Option<yu_rt::event::MovieAudioInfo>,
     /// 本 tick 交付的 i16 个数。
     samples: usize,
+    /// `take_audio` 之后后端报告的已交付音频末端 PTS(秒)。
+    written: Option<f64>,
 }
 
 /// 一部影片的混音侧计数差值(相对开播时的快照)。
@@ -894,6 +951,10 @@ pub struct Engine {
     movie_audio_file: Option<Vec<u8>>,
     /// 本片累计交付的 i16 样本数(`0` = 全程静音,诊断定位用)。
     movie_audio_samples: u64,
+    /// 后端已确认本片有可用音轨(即使首块 PCM 还没到)。
+    ///
+    /// 有音轨但可听 PTS 未就绪时主时钟保持 0,不能退回墙钟让画面先跑。
+    movie_audio_track: bool,
     /// 已打印过「音频就绪」自证行(每片一次,不刷屏)。
     movie_audio_born: bool,
     /// 已打过「设备采样率待首次混音回调」的占位行(每片一次)。
@@ -904,12 +965,12 @@ pub struct Engine {
     movie_audio_stats_base: yu_sound::movie::MovieAudioStats,
     /// 已打印过「一直没收到音频」的告警(每片一次)。
     movie_audio_silent_warned: bool,
-    /// 音画同步的可听时钟(自由运行 + 慢速校正;ffplay `pts_drift` 模型)。
+    /// 音画同步的可听时钟(ffplay `Clock` 模型:音频设备回调推进读头 PTS,
+    /// 两次回调之间按墙钟外推)。
     ///
-    /// `(时钟毫秒, 上次更新时的宿主毫秒)`。**不能**每 tick 直接用
-    /// 「已写 − 环水位」:混音线程按 60ms 一块抽影片环,原始水位是
-    /// 60ms 阶梯,画面会一次跳过 3~4 帧(真机实测卡顿的来源)。
-    movie_clock: Option<(f64, u64)>,
+    /// `(时钟毫秒, 上次更新时的宿主毫秒, 上次音频读头原始可听毫秒)`。
+    /// 第三项用于检测设备回调是否推进了读头:推进时重新对齐,未推进时外推。
+    movie_clock: Option<(f64, u64, f64)>,
     /// 实时墙钟:`serve`/桌面 `tick_realtime` 用它推进逻辑/声音时间。
     /// 默认不截断(见 [`RealtimeClock`])。
     clock: RealtimeClock,
@@ -975,13 +1036,56 @@ impl Engine {
         self.opts.render = enabled;
     }
 
-    pub fn new(project: Project, mut opts: EngineOptions) -> CliResult<Self> {
+    pub fn new(mut project: Project, mut opts: EngineOptions) -> CliResult<Self> {
         let boot_started = Instant::now();
         // 翻译模式默认打开系统字体缺字回退:CP932 隧道码解出的汉字不一定
         // 在游戏原字体里,没有回退会画成空白。未翻译模式保持既有调参。
         if opts.translate.is_some() {
             opts.tuning.font_fallback = true;
         }
+        // 兼容模式在 boot 前落到工程数据源:`Auto` 先严格启动,失败再按
+        // 宽松重试(补丁包旧索引哈希只在严格失败后才被容忍)。
+        let requested_compat = opts.compat;
+        let (boot_bundle, resolved_compat) = match requested_compat {
+            CompatMode::Auto => {
+                project.set_checksum_policy(CompatMode::Strict.checksum_policy());
+                match boot(&project, &opts) {
+                    Ok(bundle) => (bundle, CompatMode::Strict),
+                    Err(strict_failure) => {
+                        log::warn!(
+                            target: "yu-kernel",
+                            "[boot] compat-mode=auto: 严格启动失败,改用宽松重试: {strict_failure}"
+                        );
+                        project.set_checksum_policy(CompatMode::Loose.checksum_policy());
+                        match boot(&project, &opts) {
+                            Ok(bundle) => (bundle, CompatMode::Loose),
+                            Err(loose_failure) => {
+                                return Err(Failure::new(
+                                    strict_failure.exit,
+                                    format!(
+                                        "兼容模式 auto:严格与宽松均启动失败\n\
+                                         严格: {strict_failure}\n\
+                                         宽松: {loose_failure}"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            mode => {
+                project.set_checksum_policy(mode.checksum_policy());
+                (boot(&project, &opts)?, mode)
+            }
+        };
+        opts.compat = resolved_compat;
+        log::info!(
+            target: "yu-kernel",
+            "[boot] compat-mode: requested={} resolved={} checksum-policy={:?}",
+            requested_compat.as_str(),
+            resolved_compat.as_str(),
+            project.checksum_policy()
+        );
         let BootBundle {
             mut vm,
             state,
@@ -993,7 +1097,7 @@ impl Engine {
             identity,
             display,
             patch_font,
-        } = boot(&project, &opts)?;
+        } = boot_bundle;
         // 补丁字体必须在渲染器创建/任何文字绘制前落入字体选择:补丁正文是
         // CP932 载体字,只有随包字体能映射到目标字形。FONTCHANGER 同型 =
         // 强制全部 FONT 请求,不能只设默认(脚本点名字体/`FONT NO` 会绕过)。
@@ -1198,6 +1302,7 @@ impl Engine {
             movie_audio_buf: Vec::new(),
             movie_audio_file: None,
             movie_audio_samples: 0,
+            movie_audio_track: false,
             movie_audio_born: false,
             movie_audio_rate_pending: false,
             movie_audio_silent_ticks: 0,
@@ -2541,61 +2646,56 @@ impl Engine {
             .collect()
     }
 
-    /// 可听音频位置(毫秒,影片时间轴):`已写 PTS − 未播完的缓冲`。
+    /// 可听音频位置(毫秒):影片环读头 PTS − 设备输出缓冲。
     ///
-    /// 模型与 ffplay(`sdl_audio_callback` 里
-    /// `audclk = 已写 PTS − 设备缓冲`)和 mpv(`playing_audio_pts =
-    /// written_audio_pts − ao_get_delay`)一致:音频是主时钟,画面跟随。
+    /// 读头 PTS 由 `MovieAudio::audible_pts()` 给出(`end_pts − len/rate`),
+    /// 设备回调消费影片环后 `len` 下降,读头自然前进。
     ///
-    /// 缓冲 = 影片环(已解码、尚未混入设备)+ 设备环(已混入、未播完)。
-    /// **不能**用"墙钟 − 缓冲":那会把解码预读量也当成延迟扣掉,画面被
-    /// 多推后一个预读量(上一版补偿的错误)。
-    fn movie_audible_clock_ms(&mut self, written: Option<f64>, now_ms: u64) -> Option<u64> {
-        let written = written?;
-        // 没有声音域(如 `--no-sound`/纯 VM 探针)就没有音频时钟:
-        // 解码预读会让 `written` 远超墙钟,必须回退墙钟,否则画面会
-        // 按解码速度飞跑。
-        let queued_ms = {
+    /// **不能直接拿 `measured` 当显示时钟**:混音线程按 60ms 一块从影片环
+    /// 抽数,`measured` 是 60ms 台阶;旧 0.5.7 已经踩过这个坑(一次跳
+    /// 3~4 帧)。ffplay 的 audclk 由设备回调按更小缓冲更新,所以能直接
+    /// `set_clock`;这里必须用带误差反馈的连续时钟:读头推进时只把误差的
+    /// 5% 修回去,失锁 >250ms 才直接对齐。
+    fn movie_audible_clock_ms(&mut self, now_ms: u64, playing: bool) -> Option<u64> {
+        // ffplay `get_clock`:暂停时直接返回 pts,不做 pts_drift 外推。
+        if !playing {
+            if let Some((pts, _, raw)) = self.movie_clock {
+                self.movie_clock = Some((pts, now_ms, raw));
+                return Some(pts.max(0.0) as u64);
+            }
+            return None;
+        }
+        let audio_track = self.movie_audio_track;
+        let (raw_pts_ms, device_ms) = {
             let sound = self.sound.as_ref()?;
-            let mut queued = 0u64;
-            if let Ok(state) = sound.lock() {
-                let (src, _) = state.movie_audio_rates();
-                if src > 0 {
-                    queued = (state.movie_audio_queued_frames() as u64)
-                        .saturating_mul(1000)
-                        / u64::from(src);
-                }
-            }
-            if let Some(audio) = &self.audio {
-                queued = queued.saturating_add(u64::from(audio.latency_ms()));
-            }
-            queued
+            let state = sound.lock().ok()?;
+            let pts = state.movie_audio_audible_pts().map(|pts| pts * 1000.0);
+            let device_ms = self
+                .audio
+                .as_ref()
+                .map_or(0, |audio| u64::from(audio.latency_ms()));
+            (pts, device_ms)
         };
-        let measured = (written.max(0.0) * 1000.0) as f64 - queued_ms as f64;
-        let measured = measured.max(0.0);
-
-        // 自由运行 + 慢速校正(ffplay 的 `pts_drift` 模型)。
-        //
-        // 原始 `measured` 是**阶梯**:混音线程按 60ms 一块从影片环抽数,
-        // 环水位每 60ms 掉一次,直接拿它当显示目标会一次跳过 3~4 帧。
-        // 这里让时钟按墙钟自由走,每 tick 只把误差的 5% 修回去;失锁
-        // 超过 250ms(暂停恢复/设备重建)才直接对齐。
-        let Some((pts, at)) = self.movie_clock else {
-            // 还没真正出声(全在缓冲里)时保持在起点,别让画面先跑。
-            if measured < 50.0 {
-                return Some(measured as u64);
-            }
-            self.movie_clock = Some((measured, now_ms));
+        // 有音轨但首块 PCM/PTS 还没到:主时钟停在 0,让视频等音频;
+        // 退回墙钟会让画面先白跑一段再冻结(issue #5 的启动段回归)。
+        let Some(raw_pts_ms) = raw_pts_ms.or(if audio_track { Some(0.0) } else { None }) else {
+            return None;
+        };
+        let measured = (raw_pts_ms - device_ms as f64).max(0.0);
+        let Some((pts, at, _raw)) = self.movie_clock else {
+            self.movie_clock = Some((measured, now_ms, raw_pts_ms));
             return Some(measured as u64);
         };
         let predicted = pts + now_ms.saturating_sub(at) as f64;
         let error = measured - predicted;
         let next = if error.abs() > 250.0 {
+            // 暂停恢复/设备重建:允许一次硬对齐。
             measured
         } else {
+            // 5%/tick ≈ 160ms 时间常数,足以抹平 60ms 台阶,又不会长期漂移。
             predicted + error * 0.05
         };
-        self.movie_clock = Some((next, now_ms));
+        self.movie_clock = Some((next, now_ms, raw_pts_ms));
         Some(next.max(0.0) as u64)
     }
 
@@ -2616,13 +2716,13 @@ impl Engine {
         // `render=false`(VM-only 探针)而停止推进影片时钟。
         let state = self.state.clone();
         // 音频主时钟必须在借用 `vm` 之前算:它要读 `self.sound`/`self.audio`。
-        // 模型与 ffplay/mpv 一致:可听位置 = 已写音频 PTS − 未播完的缓冲。
-        let written = self
+        // 可听位置来自影片环读头 PTS(设备回调消费后前进),不是宿主报告的
+        // 解码进度;暂停时冻结,不做墙钟外推。
+        let playing = self
             .vm
-            .as_mut()
-            .and_then(|vm| vm.movie_host_mut())
-            .and_then(|host| host.audio_written_pts());
-        let av_clock = self.movie_audible_clock_ms(written, now_ms);
+            .as_ref()
+            .is_some_and(|vm| vm.movie_state().playing);
+        let av_clock = self.movie_audible_clock_ms(now_ms, playing);
         let Some(vm) = self.vm.as_mut() else {
             if let Some(state) = &state {
                 state.borrow_mut().set_movie_overlay(None);
@@ -2718,6 +2818,18 @@ impl Engine {
         //    后面才能访问 `self.sound` 并打日志)。
         let mut buf = std::mem::take(&mut self.movie_audio_buf);
         buf.clear();
+        // 影片环剩余空间:只取这么多源帧,避免环满后 `MovieAudio::push`
+        // 丢最旧样本、让读头 PTS 前跳(ffplay 队列满时阻塞生产者)。
+        let audio_free = self
+            .sound
+            .as_ref()
+            .and_then(|sound| {
+                sound
+                    .lock()
+                    .ok()
+                    .map(|state| state.movie_audio_free_frames())
+            })
+            .unwrap_or(usize::MAX);
         let probe = {
             let Some(vm) = self.vm.as_mut() else {
                 self.movie_audio_buf = buf;
@@ -2738,7 +2850,12 @@ impl Engine {
                 };
                 // `take_audio` 会推进后端音频队列,必须每 tick 调,哪怕
                 // 声音域没挂载(否则队列会一直涨到上限再丢样本)。
-                let info = vm.movie_host_mut().and_then(|host| host.take_audio(&mut buf));
+                let info = vm
+                    .movie_host_mut()
+                    .and_then(|host| host.take_audio_limited(&mut buf, audio_free));
+                let written = vm
+                    .movie_host_mut()
+                    .and_then(|host| host.audio_written_pts());
                 Some(Probe {
                     playing,
                     volume,
@@ -2746,6 +2863,7 @@ impl Engine {
                     backend,
                     info,
                     samples: buf.len(),
+                    written,
                 })
             }
         };
@@ -2773,6 +2891,7 @@ impl Engine {
                     }
                     self.movie_audio_file = probe.file.clone();
                     self.movie_audio_samples = 0;
+                    self.movie_audio_track = false;
                     self.movie_audio_born = false;
                     self.movie_audio_rate_pending = false;
                     self.movie_audio_silent_ticks = 0;
@@ -2812,10 +2931,11 @@ impl Engine {
                     // `info` 存在 = 后端有一条**可用**音轨(解码器已开)。
                     // `samples` 为 0 只说明这一 tick 还没解出帧,不代表无声。
                     if let Some(info) = probe.info {
+                        self.movie_audio_track = true;
                         state.movie_audio_set_playing(probe.playing);
                         state.movie_audio_set_volume(probe.volume);
                         if probe.samples > 0 {
-                            state.movie_audio_push(info, &buf);
+                            state.movie_audio_push_with_pts(info, &buf, probe.written);
                             if !self.movie_audio_born {
                                 // 源 ↔ 设备采样率必须同一行:两者不等即在重采样,
                                 // 这是「同一部片有人有声音有人没有」的头号嫌疑
@@ -2961,6 +3081,7 @@ impl Engine {
             ),
         }
         self.movie_audio_samples = 0;
+        self.movie_audio_track = false;
         self.movie_audio_born = false;
         self.movie_audio_rate_pending = false;
         self.movie_audio_silent_ticks = 0;
@@ -3318,6 +3439,7 @@ impl Engine {
         self.movie_audio_file = None;
         self.movie_audio_buf.clear();
         self.movie_audio_samples = 0;
+        self.movie_audio_track = false;
         self.movie_audio_born = false;
         self.movie_audio_silent_ticks = 0;
         self.movie_audio_stats_base = yu_sound::movie::MovieAudioStats::default();
@@ -4402,5 +4524,24 @@ mod patch_font_engine_tests {
         apply_patch_font(&mut opts, &font).unwrap();
         assert!(opts.font_lock);
         assert!(opts.font_bytes.is_empty(), "显式锁定的宿主字体优先");
+    }
+
+    #[test]
+    fn compat_mode_parse_and_policy_mapping() {
+        assert_eq!(CompatMode::default(), CompatMode::Auto);
+        assert!(CompatMode::parse(" AUTO ").is_err());
+        for value in ["auto", " Auto ", "strict", "LOOSE"] {
+            assert!(CompatMode::parse(value).is_ok(), "{value}");
+        }
+        assert!(CompatMode::parse("relaxed").is_err());
+        assert_eq!(CompatMode::parse("strict").unwrap(), CompatMode::Strict);
+        assert_eq!(CompatMode::parse("loose").unwrap(), CompatMode::Loose);
+        // `Auto` 首轮严格,失败后才宽松;`Strict` 保留旧行为。
+        assert_eq!(CompatMode::Auto.checksum_policy(), ChecksumPolicy::Strict);
+        assert_eq!(CompatMode::Loose.checksum_policy(), ChecksumPolicy::Loose);
+        assert_eq!(
+            CompatMode::Strict.checksum_policy(),
+            ChecksumPolicy::Strict
+        );
     }
 }

@@ -19,8 +19,8 @@
 //! - 像素:`swscale` → RGBA8(行优先,alpha=255);
 //! - 采样:`swresample` → 交错 s16 立体声。
 //!
-//! 时钟/帧队列/暂停语义与 `yu-movie-android` 保持一致(内核的
-//! `MovieHost` 契约不变)。
+//! 端口契约与 `yu-movie-android` 相同;时钟/队列实现各自独立(本后端
+//! 使用 ffplay 式音频主时钟,系统媒体栈后端仍由宿主换能器驱动)。
 //!
 //! # 线程
 //!
@@ -44,36 +44,43 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use yu_log::{Boundary, Diag};
 use yu_rt::event::{MovieAudioInfo, MovieFrame, MovieGeometry, MovieHost};
 
-/// 每 tick 最多读的包数(防一条慢影片把 tick 拖长)。
-const FEED_BUDGET: usize = 24;
-/// 视频帧队列的喂包提前量(秒)。这是**视频**自己的 lead;音频有独立的
-/// [`AUDIO_FEED_LEAD_SECONDS`],不能用一个值同时卡两条流(见 `pump` 注释)。
-const FEED_LEAD_SECONDS: f64 = 0.35;
-/// 音频解码端的喂包提前量(秒)。
+/// 视频帧队列上限(每帧已转 RGBA;0.5.7 的 12 帧/32MB 旧参数)。
 ///
-/// ffplay 的 `read_thread` 按 `audioq.size + videoq.size` 的总包队列水位
-/// 决定是否继续 `av_read_frame`,音频/视频各自有独立 packet queue;不会
-/// 用视频帧队列的 lead 去卡音频喂包。这里没有独立 packet queue(那是 shim
-/// 的下一步),但至少要让**音频解码端**保持在水位之上:低于该值就继续
-/// 喂包,视频包留在 shim 的有界队列里等视频解码器 EAGAIN 解除。
-///
-/// 2.0s 远小于影片音频环(2^20 样本 ≈ 11.9s@44.1k 立体声),给解码抖动
-/// 留余量,又不会让视频包队列无限涨。
-const AUDIO_FEED_LEAD_SECONDS: f64 = 2.0;
-/// 每 tick 最多排空的视频输出数。
-const VIDEO_DRAIN_BUDGET: usize = 8;
-/// 每 tick 最多排空的音频输出数。
-const AUDIO_DRAIN_BUDGET: usize = 16;
-/// 视频帧队列上限(每帧已转 RGBA)。
+/// 1080p 仍受 32MB 字节预算限制为 3 帧;720p 可到 8 帧,给解码抖动留余量。
 const FRAME_QUEUE_LIMIT: usize = 12;
 /// 视频帧队列的常驻字节预算(1080p 的 RGBA 一帧约 8.3MB)。
 const FRAME_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+/// 后端解码 PCM 的本地背压上限(秒)。
+///
+/// 不是 ffplay 的 `SAMPLE_QUEUE_SIZE`(9 帧);引擎每 tick 取走,正常远低于
+/// 此值。上限只防“无声音域/宿主不取”时无限增长,不是行为语义。
+const AUDIO_QUEUE_SECONDS: usize = 8;
+/// 分线程后 demux 读线程的总包队列预算(ffplay `MAX_QUEUE_SIZE`)。
+const MAX_QUEUE_BYTES: usize = 15 * 1024 * 1024;
+/// 每流至少攒够这么多包再让 read 线程继续(ffplay `MIN_FRAMES`)。
+const MIN_FRAMES: usize = 25;
+/// ffplay `stream_has_enough_packets`:包时长超过 1s 才算“够”。
+const STREAM_ENOUGH_SECONDS: f64 = 1.0;
+
+/// 视频帧队列上限:按媒体尺寸和 32MB 预算计算,上限 12。
+fn frame_queue_limit(media: (u32, u32)) -> usize {
+    let frame_bytes = (media.0 as usize)
+        .saturating_mul(media.1 as usize)
+        .saturating_mul(4)
+        .max(1);
+    (FRAME_QUEUE_BYTES / frame_bytes).clamp(2, FRAME_QUEUE_LIMIT)
+}
+
+/// FFmpeg `AVERROR(EAGAIN)` 由 C 侧宏返回,不在 Rust 里硬编码平台 errno。
+fn av_error_eagain() -> c_int {
+    static VALUE: std::sync::OnceLock<c_int> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| unsafe { ye_movie_error_eagain() })
+}
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C)]
@@ -81,10 +88,15 @@ struct YeMovie {
     _private: [u8; 0],
 }
 
+/// FFmpeg `AVPacket` 不透明句柄(分线程 API 用;只经 shim 读写)。
+#[repr(C)]
+struct AVPacket {
+    _private: [u8; 0],
+}
+
 extern "C" {
     fn ye_movie_open(path: *const c_char, err: *mut c_char, err_len: c_int) -> *mut YeMovie;
     fn ye_movie_close(movie: *mut YeMovie);
-    fn ye_movie_feed(movie: *mut YeMovie) -> c_int;
     fn ye_movie_video(
         movie: *mut YeMovie,
         rgba: *mut u8,
@@ -112,13 +124,25 @@ extern "C" {
         channels: *mut c_int,
         duration: *mut f64,
     ) -> c_int;
+    /// 分线程:demux 线程只读一个包(返回 1 / 0 / -1 EOF / -2 错误)。
+    fn ye_movie_read_packet(movie: *mut YeMovie, out: *mut *mut AVPacket) -> c_int;
+    fn ye_movie_packet_stream(pkt: *const AVPacket) -> c_int;
+    fn ye_movie_packet_size(pkt: *const AVPacket) -> c_int;
+    fn ye_movie_packet_free(pkt: *mut AVPacket);
+    fn ye_movie_send_video(movie: *mut YeMovie, pkt: *mut AVPacket) -> c_int;
+    fn ye_movie_send_audio(movie: *mut YeMovie, pkt: *mut AVPacket) -> c_int;
+    fn ye_movie_video_stream(movie: *const YeMovie) -> c_int;
+    fn ye_movie_audio_stream(movie: *const YeMovie) -> c_int;
+    fn ye_movie_video_threads(movie: *const YeMovie) -> c_int;
+    fn ye_movie_error_eagain() -> c_int;
+    fn ye_movie_packet_duration_sec(movie: *const YeMovie, pkt: *const AVPacket) -> f64;
     /// 容器里是否有音频流(即使解码器打不开)。
     fn ye_movie_audio_present(movie: *const YeMovie) -> c_int;
     /// 是否成功选出一条能解出样本的音频轨。
     fn ye_movie_audio_ready(movie: *const YeMovie) -> c_int;
     /// 音频诊断:`wmapro 44100Hz 2ch fltp` / `unavailable: ...` / `none`。
     fn ye_movie_audio_desc(movie: *const YeMovie, buf: *mut c_char, len: c_int) -> c_int;
-    /// 逐轨选轨摘要:`#0/wmav2=ok #1/mp2=preflight-fail`(空串 = 无音轨)。
+    /// 逐轨选轨摘要:`#0/wmav2=ok #1/mp2=open-fail`(空串 = 无音轨)。
     fn ye_movie_audio_tracks(movie: *const YeMovie, buf: *mut c_char, len: c_int) -> c_int;
     fn ye_movie_version() -> *const c_char;
 }
@@ -194,6 +218,50 @@ struct Session {
 // 这是 ffplay 把 demux/decode 放进独立线程的同一前提。
 unsafe impl Send for Session {}
 
+// SAFETY: 分线程后 demux 线程只调用 `ye_movie_read_packet`(AVFormatContext),
+// video/audio 线程只调用各自的 `ye_movie_send_*`/`ye_movie_video|audio`
+// (vctx/actx、sws/swr、各自 EOF 标志),访问的是 YeMovie 的不相交字段。
+unsafe impl Sync for Session {}
+
+/// 一条待解码的 FFmpeg 包(分线程 PacketQueue 元素)。
+struct Packet {
+    ptr: *mut AVPacket,
+    size: usize,
+    /// 容器给出的包时长(秒);0 = 未给,队列门限退回只看包数。
+    duration: f64,
+}
+
+// SAFETY: 包的所有权在 `Drop`/成功送包后释放;队列由 `Shared` 的 Mutex 保护。
+unsafe impl Send for Packet {}
+
+impl Packet {
+    fn data(ptr: *mut AVPacket, size: usize, duration: f64) -> Self {
+        Self {
+            ptr,
+            size,
+            duration,
+        }
+    }
+
+    /// 解复用 EOF 的冲刷哨兵(`ye_movie_send_*` 接受 NULL = flush)。
+    fn null() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            size: 0,
+            duration: 0.0,
+        }
+    }
+}
+
+impl Drop for Packet {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: 指针来自 `ye_movie_read_packet` 且只释放一次。
+            unsafe { ye_movie_packet_free(self.ptr) };
+        }
+    }
+}
+
 /// 解码线程与渲染线程共享的队列/命令。
 struct Shared {
     state: Mutex<SharedState>,
@@ -202,10 +270,6 @@ struct Shared {
 }
 
 struct SharedState {
-    /// 解码目标(秒,墙钟轴;解码要跑在显示前面)。
-    target: f64,
-    /// 是否在播(`MOVIE[PLAY]`)。
-    playing: bool,
     /// 停止(close/Drop)。
     stop: bool,
     /// 已解码视频帧(RGBA;由 worker 填入,渲染线程取走)。
@@ -217,6 +281,16 @@ struct SharedState {
     audio: Vec<i16>,
     /// `audio` 末端的影片 PTS(秒)。
     audio_end: Option<f64>,
+    /// 按流分开的待解码包(ffplay videoq/audioq)。
+    videoq: VecDeque<Packet>,
+    audioq: VecDeque<Packet>,
+    videoq_bytes: usize,
+    audioq_bytes: usize,
+    videoq_duration: f64,
+    audioq_duration: f64,
+    demux_eof: bool,
+    video_flush_sent: bool,
+    audio_flush_sent: bool,
     /// worker 上报的媒体尺寸。
     media: Option<(u32, u32)>,
     video_eof: bool,
@@ -232,13 +306,20 @@ impl Shared {
     fn new() -> Self {
         Self {
             state: Mutex::new(SharedState {
-                target: 0.0,
-                playing: false,
                 stop: false,
                 frames: VecDeque::new(),
                 free: Vec::new(),
                 audio: Vec::new(),
                 audio_end: None,
+                videoq: VecDeque::new(),
+                audioq: VecDeque::new(),
+                videoq_bytes: 0,
+                audioq_bytes: 0,
+                videoq_duration: 0.0,
+                audioq_duration: 0.0,
+                demux_eof: false,
+                video_flush_sent: false,
+                audio_flush_sent: false,
                 media: None,
                 video_eof: false,
                 audio_done: false,
@@ -345,6 +426,21 @@ impl Session {
             CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
         }
     }
+
+    fn video_stream(&self) -> c_int {
+        // SAFETY: 句柄在 Session 生命周期内有效。
+        unsafe { ye_movie_video_stream(self.handle.ptr) }
+    }
+
+    fn audio_stream(&self) -> c_int {
+        // SAFETY: 同上。
+        unsafe { ye_movie_audio_stream(self.handle.ptr) }
+    }
+
+    fn video_threads(&self) -> c_int {
+        // SAFETY: 句柄在 Session 生命周期内有效。
+        unsafe { ye_movie_video_threads(self.handle.ptr) }
+    }
 }
 
 struct MovieInfo {
@@ -355,14 +451,481 @@ struct MovieInfo {
     duration: f64,
 }
 
+/// ffplay 分线程播放器:demux 线程 + video 解码线程 + audio 解码线程。
+///
+/// 三条线程共享 `Session`(C 会话)与 `Shared`(Rust 队列);访问的 C
+/// 字段互不相交(格式上下文 / vctx / actx),包队列按流分开。
+struct Player {
+    session: Arc<Session>,
+    shared: Arc<Shared>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// 启动一条具名线程;失败时由 `Player::start` 统一回收已启动的线程,
+/// 不让半启动的播放器把 `Session`/队列永远挂住。
+fn spawn_named(
+    name: &str,
+    threads: &mut Vec<std::thread::JoinHandle<()>>,
+    body: impl FnOnce() + Send + 'static,
+) -> Result<(), Diag> {
+    let thread = std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(body)
+        .map_err(|error| fail(format!("启动影片 {name} 线程失败: {error}")))?;
+    threads.push(thread);
+    Ok(())
+}
+
+impl Player {
+    fn start(
+        session: Session,
+        shared: Arc<Shared>,
+        info: &MovieInfo,
+        audio: Option<MovieAudioInfo>,
+    ) -> Result<Self, Diag> {
+        let session = Arc::new(session);
+        let video_stream = session.video_stream();
+        let audio_stream = session.audio_stream();
+        let has_audio = audio.is_some() && audio_stream >= 0;
+        {
+            let mut state = shared.lock();
+            state.media = Some((info.width, info.height));
+        }
+        let mut threads = Vec::new();
+        let spawned = (|| -> Result<(), Diag> {
+            {
+                let session = Arc::clone(&session);
+                let shared = Arc::clone(&shared);
+                spawn_named("demux", &mut threads, move || {
+                    demux_loop(session, shared, video_stream, audio_stream, has_audio)
+                })?;
+            }
+            {
+                let session = Arc::clone(&session);
+                let shared = Arc::clone(&shared);
+                spawn_named("video", &mut threads, move || {
+                    video_loop(session, shared)
+                })?;
+            }
+            if let Some(info) = audio {
+                let session = Arc::clone(&session);
+                let shared = Arc::clone(&shared);
+                spawn_named("audio", &mut threads, move || {
+                    audio_loop(session, shared, info)
+                })?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = spawned {
+            shared.lock().stop = true;
+            shared.wake.notify_all();
+            for thread in threads.drain(..) {
+                let _ = thread.join();
+            }
+            return Err(error);
+        }
+        Ok(Self {
+            session,
+            shared,
+            threads,
+        })
+    }
+
+    fn stop(&mut self) {
+        {
+            let mut state = self.shared.lock();
+            state.stop = true;
+        }
+        self.shared.wake.notify_all();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        // Session 在最后一个线程 join 之后才释放;此处显式保活到 join 结束。
+        let _ = &self.session;
+    }
+}
+
+/// ffplay `read_thread`:只做 `av_read_frame` 并按流路由,按总包队列水位限流。
+fn demux_loop(
+    session: Arc<Session>,
+    shared: Arc<Shared>,
+    video_stream: c_int,
+    audio_stream: c_int,
+    has_audio: bool,
+) {
+    let handle = session.handle.ptr;
+    loop {
+        {
+            let mut state = shared.lock();
+            loop {
+                if state.stop {
+                    break;
+                }
+                // ffplay `read_thread`:总包字节超上限,或**每条流**都
+                // “够用”(包数 > MIN_FRAMES 且时长 > 1s)时才停读。
+                let total = state.videoq_bytes + state.audioq_bytes;
+                // ffplay `stream_has_enough_packets`:流不存在视为“够”;
+                // 否则包数 > MIN_FRAMES 且时长未知或 >1s。
+                let video_enough = video_stream < 0
+                    || (state.videoq.len() > MIN_FRAMES
+                        && (state.videoq_duration <= 0.0
+                            || state.videoq_duration > STREAM_ENOUGH_SECONDS));
+                let audio_enough = !has_audio
+                    || (state.audioq.len() > MIN_FRAMES
+                        && (state.audioq_duration <= 0.0
+                            || state.audioq_duration > STREAM_ENOUGH_SECONDS));
+                // ffplay `read_thread`:队列有界,暂停也继续预取;只有总字节
+                // 超上限,或**每条流**都“够用”时才停读。暂停时停读会让恢复
+                // 瞬间队列已空,产生卡顿。
+                if total <= MAX_QUEUE_BYTES && !(video_enough && audio_enough) {
+                    break;
+                }
+                // ffplay 用 10ms 超时轮询,不依赖每次消费都精准唤醒。
+                state = shared
+                    .wake
+                    .wait_timeout(state, Duration::from_millis(10))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0;
+            }
+            if state.stop {
+                break;
+            }
+        }
+        let mut packet: *mut AVPacket = std::ptr::null_mut();
+        let ret = unsafe { ye_movie_read_packet(handle, &mut packet) };
+        if ret == 1 {
+            let stream = unsafe { ye_movie_packet_stream(packet) };
+            let size = unsafe { ye_movie_packet_size(packet) }.max(0) as usize;
+            let duration = unsafe { ye_movie_packet_duration_sec(handle, packet) };
+            let packet = Packet::data(packet, size, duration);
+            let mut state = shared.lock();
+            if stream == video_stream {
+                state.videoq_bytes = state.videoq_bytes.saturating_add(size);
+                state.videoq_duration += duration;
+                state.videoq.push_back(packet);
+            } else if has_audio && stream == audio_stream {
+                state.audioq_bytes = state.audioq_bytes.saturating_add(size);
+                state.audioq_duration += duration;
+                state.audioq.push_back(packet);
+            } else {
+                drop(packet);
+            }
+            drop(state);
+            shared.wake.notify_all();
+        } else if ret == -1 {
+            let mut state = shared.lock();
+            state.demux_eof = true;
+            if video_stream >= 0 {
+                state.videoq.push_back(Packet::null());
+            }
+            if has_audio {
+                state.audioq.push_back(Packet::null());
+            }
+            drop(state);
+            shared.wake.notify_all();
+            break;
+        } else {
+            let mut state = shared.lock();
+            state.errors = state.errors.saturating_add(1);
+            state.demux_eof = true;
+            if video_stream >= 0 {
+                state.videoq.push_back(Packet::null());
+            }
+            if has_audio {
+                state.audioq.push_back(Packet::null());
+            }
+            drop(state);
+            shared.wake.notify_all();
+            break;
+        }
+    }
+}
+
+/// ffplay `video_thread`:从 videoq 取包、送解码器、把 RGBA 帧投进帧队列。
+fn video_loop(session: Arc<Session>, shared: Arc<Shared>) {
+    let handle = session.handle.ptr;
+    let mut pending: Option<Packet> = None;
+    loop {
+        {
+            let state = shared.lock();
+            if state.stop {
+                break;
+            }
+        }
+        let packet = if let Some(packet) = pending.take() {
+            packet
+        } else {
+            let mut state = shared.lock();
+            let packet = if let Some(packet) = state.videoq.pop_front() {
+                state.videoq_bytes = state.videoq_bytes.saturating_sub(packet.size);
+                state.videoq_duration = (state.videoq_duration - packet.duration).max(0.0);
+                // 队列里的 null 就是 demux 的冲刷哨兵;标记后不再补发第二个。
+                if packet.ptr.is_null() {
+                    state.video_flush_sent = true;
+                }
+                shared.wake.notify_all();
+                packet
+            } else if state.demux_eof && !state.video_flush_sent {
+                state.video_flush_sent = true;
+                Packet::null()
+            } else {
+                let eof = state.video_eof;
+                drop(state);
+                if eof {
+                    break;
+                }
+                let state = shared.lock();
+                let _ = shared
+                    .wake
+                    .wait_timeout(state, Duration::from_millis(5))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                continue;
+            };
+            drop(state);
+            packet
+        };
+        let started = std::time::Instant::now();
+        let mut wait_us = 0u128;
+        let ret = unsafe { ye_movie_send_video(handle, packet.ptr) };
+        if ret == av_error_eagain() {
+            pending = Some(packet);
+        } else {
+            drop(packet);
+            if ret < 0 {
+                let mut state = shared.lock();
+                state.errors = state.errors.saturating_add(1);
+            }
+        }
+        let mut produced = false;
+        loop {
+            let media = {
+                let state = shared.lock();
+                state.media.unwrap_or((0, 0))
+            };
+            if media.0 == 0 || media.1 == 0 {
+                break;
+            }
+            let need = (media.0 as usize)
+                .saturating_mul(media.1 as usize)
+                .saturating_mul(4);
+            let mut rgba = {
+                let mut state = shared.lock();
+                state.free.pop().unwrap_or_default()
+            };
+            rgba.resize(need, 0);
+            let mut pts = 0.0;
+            let mut fw = 0;
+            let mut fh = 0;
+            let ret = unsafe {
+                ye_movie_video(
+                    handle,
+                    rgba.as_mut_ptr(),
+                    need as c_int,
+                    &mut pts,
+                    &mut fw,
+                    &mut fh,
+                )
+            };
+            match ret {
+                1 => {
+                    let used = (fw.max(0) as usize)
+                        .saturating_mul(fh.max(0) as usize)
+                        .saturating_mul(4);
+                    if used == 0 || used > rgba.len() {
+                        let mut state = shared.lock();
+                        state.free.push(rgba);
+                        break;
+                    }
+                    rgba.truncate(used);
+                    let mut state = shared.lock();
+                    let limit = frame_queue_limit((fw.max(0) as u32, fh.max(0) as u32));
+                    // 帧队列满时解码线程在等渲染消费;这段是背压,不是解码耗时。
+                    // 旧实现把它算进 `解码均值`,真机日志因此显示 30ms,误导了
+                    // 「软解跑满」的判断。
+                    let wait_started = std::time::Instant::now();
+                    while !state.stop && state.frames.len() >= limit {
+                        state = shared
+                            .wake
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    wait_us = wait_us.saturating_add(wait_started.elapsed().as_micros());
+                    if state.stop {
+                        break;
+                    }
+                    state.media = Some((fw.max(0) as u32, fh.max(0) as u32));
+                    state.frames.push_back(Frame {
+                        pts,
+                        width: fw.max(0) as u32,
+                        height: fh.max(0) as u32,
+                        rgba,
+                    });
+                    drop(state);
+                    shared.wake.notify_all();
+                    produced = true;
+                }
+                0 => {
+                    let mut state = shared.lock();
+                    state.free.push(rgba);
+                    break;
+                }
+                -1 => {
+                    let mut state = shared.lock();
+                    state.video_eof = true;
+                    state.free.push(rgba);
+                    break;
+                }
+                -3 => {
+                    let mut state = shared.lock();
+                    state.media = Some((fw.max(0) as u32, fh.max(0) as u32));
+                    state.free.push(rgba);
+                    continue;
+                }
+                _ => {
+                    let mut state = shared.lock();
+                    state.errors = state.errors.saturating_add(1);
+                    state.video_eof = true;
+                    state.free.push(rgba);
+                    break;
+                }
+            }
+        }
+        let us = started
+            .elapsed()
+            .as_micros()
+            .saturating_sub(wait_us)
+            .min(u128::from(u64::MAX)) as u64;
+        {
+            let mut state = shared.lock();
+            state.decode_us_sum = state.decode_us_sum.saturating_add(us);
+            state.decode_us_max = state.decode_us_max.max(us);
+            state.decode_ticks = state.decode_ticks.saturating_add(1);
+        }
+        if !produced {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// ffplay `audio_thread`:从 audioq 取包、解码/重采样、把 PCM 投进共享队列。
+fn audio_loop(session: Arc<Session>, shared: Arc<Shared>, info: MovieAudioInfo) {
+    let handle = session.handle.ptr;
+    let rate = info.sample_rate.max(1);
+    let channels = usize::from(info.channels.max(1));
+    let cap = rate as usize * AUDIO_QUEUE_SECONDS * channels;
+    let mut pending: Option<Packet> = None;
+    loop {
+        {
+            let state = shared.lock();
+            if state.stop {
+                break;
+            }
+        }
+        let packet = if let Some(packet) = pending.take() {
+            packet
+        } else {
+            let mut state = shared.lock();
+            let packet = if let Some(packet) = state.audioq.pop_front() {
+                state.audioq_bytes = state.audioq_bytes.saturating_sub(packet.size);
+                state.audioq_duration = (state.audioq_duration - packet.duration).max(0.0);
+                // 队列里的 null 就是 demux 的冲刷哨兵;标记后不再补发第二个。
+                if packet.ptr.is_null() {
+                    state.audio_flush_sent = true;
+                }
+                shared.wake.notify_all();
+                packet
+            } else if state.demux_eof && !state.audio_flush_sent {
+                state.audio_flush_sent = true;
+                Packet::null()
+            } else {
+                let done = state.audio_done;
+                drop(state);
+                if done {
+                    break;
+                }
+                let state = shared.lock();
+                let _ = shared
+                    .wake
+                    .wait_timeout(state, Duration::from_millis(5))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                continue;
+            };
+            drop(state);
+            packet
+        };
+        let started = std::time::Instant::now();
+        let ret = unsafe { ye_movie_send_audio(handle, packet.ptr) };
+        if ret == av_error_eagain() {
+            pending = Some(packet);
+        } else {
+            drop(packet);
+            if ret < 0 {
+                let mut state = shared.lock();
+                state.errors = state.errors.saturating_add(1);
+            }
+        }
+        let mut produced = false;
+        loop {
+            let mut out: *mut i16 = std::ptr::null_mut();
+            let mut count: c_int = 0;
+            let mut pts = 0.0;
+            let ret = unsafe { ye_movie_audio(handle, &mut out, &mut count, &mut pts) };
+            if count > 0 && !out.is_null() {
+                let count = count as usize;
+                // SAFETY: shim 保证 `out` 在下次调用前有效且至少 count 个 i16。
+                let slice = unsafe { std::slice::from_raw_parts(out, count) };
+                let frames = count / channels;
+                let end = pts + frames as f64 / f64::from(rate);
+                let mut state = shared.lock();
+                while !state.stop && state.audio.len() > cap {
+                    state = shared
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                if state.stop {
+                    break;
+                }
+                state.audio.extend_from_slice(slice);
+                state.audio_end = Some(end);
+                drop(state);
+                shared.wake.notify_all();
+                produced = true;
+            } else if ret == -1 {
+                let mut state = shared.lock();
+                state.audio_done = true;
+                drop(state);
+                break;
+            } else if ret == 0 {
+                break;
+            } else {
+                let mut state = shared.lock();
+                state.errors = state.errors.saturating_add(1);
+                state.audio_done = true;
+                break;
+            }
+        }
+        if !produced {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        {
+            let mut state = shared.lock();
+            state.decode_us_sum = state.decode_us_sum.saturating_add(us);
+            state.decode_us_max = state.decode_us_max.max(us);
+            state.decode_ticks = state.decode_ticks.saturating_add(1);
+        }
+    }
+}
+
 /// Android 上的 libav 影片后端(渲染线程侧)。
 ///
 /// 只持有显示状态与共享队列;C 会话与全部解码在 worker 线程里
 /// (ffplay 的 `video_thread` 模型:解码不占渲染 tick)。
 pub struct LibavMovieHost {
     temp_dir: PathBuf,
-    /// 解码线程(持有 Session;close/Drop 时 join)。
-    worker: Option<JoinHandle<()>>,
+    /// 分线程播放器(demux/video/audio);close/Drop 时 stop + join。
+    worker: Option<Player>,
     /// 与 worker 共享的帧/音频队列与命令。
     shared: Arc<Shared>,
     audio: Option<MovieAudioInfo>,
@@ -448,28 +1011,42 @@ impl LibavMovieHost {
         self.audio.is_some()
     }
 
-    /// 从共享队列取走所有已到显示时刻的帧(只保留最新一帧)。
+    /// 真机/探针自证计数:迟到丢帧、最后呈现 PTS、帧队列与视频包队列深度。
     ///
-    /// 换下的旧帧缓冲回收到 `free` 池,worker 下一帧直接复用 ——
-    /// 1080p 每帧 8.3MB,不能每帧分配/释放。
-    fn advance_from_shared(&mut self, target: f64) {
+    /// 只读诊断,不影响播放;`examples/probe_libav.rs` 用它输出格式矩阵结果。
+    #[doc(hidden)]
+    #[must_use]
+    pub fn probe_counters(&self) -> (u64, Option<f64>, usize, usize) {
+        let state = self.shared.lock();
+        (
+            self.late_drops,
+            self.last_shown_pts,
+            state.frames.len(),
+            state.videoq.len(),
+        )
+    }
+
+    /// 取所有 PTS 已到可听时钟的帧,显示最新一帧。
+    ///
+    /// 这是 0.5.7 的呈现语义:tick 只推进,不为每帧造 `frame_timer`;
+    /// 只把解码已交付且时间已到的帧替换到 `current`,超过 100ms 才计迟到。
+    /// ffplay 的 `frame_timer` 在 120Hz tick/decode 抖动下会频繁丢帧,
+    /// 真机对比 0.5.7(这版语义)明显更顺滑。
+    fn refresh_frame(&mut self, master: f64) {
         let mut state = self.shared.lock();
         while let Some(front) = state.frames.front() {
-            if front.pts <= target + 1e-6 {
-                // 明显迟到(>100ms,ffplay 的 AV_SYNC_THRESHOLD_MAX)的帧
-                // 不再显示,直接跳到最新的一帧;正常 tick 抖动不算丢帧。
-                if front.pts + 0.1 < target {
-                    self.late_drops = self.late_drops.saturating_add(1);
-                }
-                let frame = state.frames.pop_front().expect("checked front");
-                self.last_shown_pts = Some(frame.pts);
-                if let Some(old) = self.current.replace(frame) {
-                    state.free.push(old.rgba);
-                }
-                self.present_seq = self.present_seq.saturating_add(1);
-            } else {
+            if front.pts > master + 1e-6 {
                 break;
             }
+            if front.pts + 0.1 < master {
+                self.late_drops = self.late_drops.saturating_add(1);
+            }
+            let frame = state.frames.pop_front().expect("checked front");
+            self.last_shown_pts = Some(frame.pts);
+            if let Some(old) = self.current.replace(frame) {
+                state.free.push(old.rgba);
+            }
+            self.present_seq = self.present_seq.saturating_add(1);
         }
         drop(state);
         self.shared.wake.notify_all();
@@ -538,321 +1115,6 @@ impl Drop for LibavMovieHost {
     }
 }
 
-/// 解码线程:独占 C 会话,把 RGBA 帧与 PCM 放进共享队列。
-///
-/// **解码绝不持有共享锁**:只在取缓冲/投递结果时短暂加锁,渲染 tick
-/// 不会因为解码而阻塞。
-struct Decoder {
-    session: Session,
-    shared: Arc<Shared>,
-    media: Option<(u32, u32)>,
-    audio_info: Option<MovieAudioInfo>,
-    video_eof: bool,
-    audio_done: bool,
-    errors: u8,
-    warned: bool,
-    /// 已解出、尚未投递到共享队列的 PCM(交错 i16)。
-    audio_out: Vec<i16>,
-    audio_out_end: Option<f64>,
-}
-
-impl Decoder {
-    fn frame_queue_limit(&self) -> usize {
-        let (w, h) = self.media.unwrap_or((0, 0));
-        let frame_bytes = (w as usize)
-            .saturating_mul(h as usize)
-            .saturating_mul(4)
-            .max(1);
-        (FRAME_QUEUE_BYTES / frame_bytes).clamp(2, FRAME_QUEUE_LIMIT)
-    }
-
-    /// 帧缓冲回收(共享池有上限,避免异常路径把内存撑爆)。
-    ///
-    /// 1080p 一块 8.3MB;稳态只需要 1~2 块备用,上限 4 块 ≈ 33MB。
-    /// 旧上限 `FRAME_QUEUE_LIMIT+2`(14 块)是按帧数写的,1080p 下会到
-    /// 116MB —— 手机上不可接受。
-    fn recycle(&self, rgba: Vec<u8>) {
-        let mut state = self.shared.lock();
-        if state.free.len() < 2 {
-            state.free.push(rgba);
-        }
-    }
-
-    fn run(mut self) {
-        loop {
-            let (target, playing, stop) = {
-                let state = self.shared.lock();
-                (state.target, state.playing, state.stop)
-            };
-            if stop {
-                break;
-            }
-            if !playing {
-                self.wait(50);
-                continue;
-            }
-            let started = std::time::Instant::now();
-            let progress = self.pump(target);
-            let us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            {
-                let mut state = self.shared.lock();
-                state.decode_us_sum = state.decode_us_sum.saturating_add(us);
-                state.decode_us_max = state.decode_us_max.max(us);
-                state.decode_ticks = state.decode_ticks.saturating_add(1);
-                state.media = self.media.or(state.media);
-                state.video_eof = self.video_eof;
-                // 只有本地尾巴也交完才报 audio_done:否则主线程会提前
-                // 回退墙钟,把最后一段音频甩在时钟外。
-                state.audio_done = self.audio_done && self.audio_out.is_empty();
-                state.errors = u32::from(self.errors);
-            }
-            if !progress {
-                self.wait(5);
-            }
-        }
-    }
-
-    fn wait(&self, ms: u64) {
-        let state = self.shared.lock();
-        let _ = self
-            .shared
-            .wake
-            .wait_timeout(state, Duration::from_millis(ms));
-    }
-
-    /// 推进到 `target` 秒:喂包 → 排空输出 → 投递。
-    fn pump(&mut self, target: f64) -> bool {
-        let ptr = self.session.handle.ptr;
-        let mut progress = false;
-        let lead = target + FEED_LEAD_SECONDS;
-        // 视频解码器已经 EOS 后不再喂包:继续喂只会反复拿 `-1/-2`。
-        if !self.video_eof {
-            for _ in 0..FEED_BUDGET {
-                let (back, queued_audio_end) = {
-                    let state = self.shared.lock();
-                    (state.frames.back().map(|frame| frame.pts), state.audio_end)
-                };
-                let video_ahead = back.is_some_and(|pts| pts > lead);
-                // ffplay 的 read_thread 按 audioq/videoq 各自的水位决定是否
-                // 继续 av_read_frame;这里至少不能只用视频 lead 卡音频。
-                // 有音轨且未结束时,音频解码端不到目标水位就继续喂;视频包
-                // 由 shim 的有界 packet queue 吸收(视频帧队列仍由
-                // `drain_video` 的 frame_queue_limit 封顶)。
-                let audio_ahead = match self.audio_info {
-                    None => true,
-                    Some(_) if !self.audio_done => self
-                        .audio_out_end
-                        .or(queued_audio_end)
-                        .is_some_and(|end| end >= target + AUDIO_FEED_LEAD_SECONDS),
-                    Some(_) => true,
-                };
-                if video_ahead && audio_ahead {
-                    break;
-                }
-                // SAFETY: 句柄由本线程独占(见 `unsafe impl Send for Session`)。
-                let fed = unsafe { ye_movie_feed(ptr) };
-                if fed == -2 {
-                    // 解复用/解码的致命错误必须收敛成“结束”:否则
-                    // `video_eof` 永远不置位,`MOVIEINFO[PLAY]` 的等待
-                    // 循环会卡死。剩余已解出的帧照常播完。
-                    self.video_eof = true;
-                    if !self.warned {
-                        self.warned = true;
-                        log::warn!(
-                            target: "yu-kernel",
-                            "[movie] libav 解复用/解码出错,按播放结束处理"
-                        );
-                    }
-                    break;
-                }
-                progress |= self.drain_video(VIDEO_DRAIN_BUDGET);
-                progress |= self.drain_audio(AUDIO_DRAIN_BUDGET);
-                if fed == -1 {
-                    break;
-                }
-            }
-        }
-        progress |= self.drain_video(VIDEO_DRAIN_BUDGET);
-        progress |= self.drain_audio(AUDIO_DRAIN_BUDGET);
-        progress
-    }
-
-    fn drain_video(&mut self, budget: usize) -> bool {
-        let ptr = self.session.handle.ptr;
-        let mut any = false;
-        for _ in 0..budget {
-            // 共享队列满 → 停(渲染线程消费后再继续)。
-            let mut buf = {
-                let mut state = self.shared.lock();
-                if state.frames.len() >= self.frame_queue_limit() {
-                    break;
-                }
-                state.free.pop()
-            };
-            let (w, h) = self.media.unwrap_or((0, 0));
-            if w == 0 || h == 0 {
-                if let Some(buf) = buf.take() {
-                    self.recycle(buf);
-                }
-                break;
-            }
-            let need = (w as usize)
-                .saturating_mul(h as usize)
-                .saturating_mul(4);
-            let mut rgba = buf.take().unwrap_or_default();
-            rgba.resize(need, 0);
-            let (mut pts, mut fw, mut fh) = (0.0f64, 0, 0);
-            // SAFETY: rgba 至少 need 字节;句柄由本线程独占。
-            let ret = unsafe {
-                ye_movie_video(
-                    ptr,
-                    rgba.as_mut_ptr(),
-                    need as c_int,
-                    &mut pts,
-                    &mut fw,
-                    &mut fh,
-                )
-            };
-            match ret {
-                1 => {
-                    let (fw, fh) = (fw.max(0) as u32, fh.max(0) as u32);
-                    let used = (fw as usize)
-                        .saturating_mul(fh as usize)
-                        .saturating_mul(4);
-                    if used == 0 || used > rgba.len() {
-                        self.recycle(rgba);
-                        continue;
-                    }
-                    rgba.truncate(used);
-                    if self.media != Some((fw, fh)) {
-                        log::info!(
-                            target: "yu-kernel",
-                            "[movie] libav 视频尺寸变更:{}x{} → {fw}x{fh}",
-                            w,
-                            h
-                        );
-                        self.media = Some((fw, fh));
-                    }
-                    self.errors = 0;
-                    let mut state = self.shared.lock();
-                    state.frames.push_back(Frame {
-                        pts,
-                        width: fw,
-                        height: fh,
-                        rgba,
-                    });
-                    drop(state);
-                    self.shared.wake.notify_all();
-                    any = true;
-                }
-                0 => {
-                    self.recycle(rgba);
-                    break;
-                }
-                -1 => {
-                    self.recycle(rgba);
-                    self.video_eof = true;
-                    break;
-                }
-                -3 => {
-                    // 实际帧比码流头报的尺寸大:扩大后重试下一帧(丢这一帧)。
-                    let (fw, fh) = (fw.max(0) as u32, fh.max(0) as u32);
-                    if fw > 0 && fh > 0 {
-                        self.media = Some((fw, fh));
-                    }
-                    self.recycle(rgba);
-                    if !self.warned {
-                        self.warned = true;
-                        log::warn!(
-                            target: "yu-kernel",
-                            "[movie] libav 帧尺寸 {fw}x{fh} 超过预估缓冲,已调整"
-                        );
-                    }
-                }
-                _ => {
-                    // 单个坏帧让 FFmpeg 自己跳过;连续多次才认定解码结束,
-                    // 避免 `MOVIEINFO[PLAY]` 的等待循环永远退不出去。
-                    self.recycle(rgba);
-                    self.errors = self.errors.saturating_add(1);
-                    if self.errors >= 8 {
-                        self.video_eof = true;
-                        if !self.warned {
-                            self.warned = true;
-                            log::warn!(
-                                target: "yu-kernel",
-                                "[movie] libav 连续视频解码错误,按播放结束处理"
-                            );
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        any
-    }
-
-    fn drain_audio(&mut self, budget: usize) -> bool {
-        let Some(info) = self.audio_info else {
-            return false;
-        };
-        let ptr = self.session.handle.ptr;
-        // 启动瞬间读前队列会让解码器一次交付数秒音频;8s 上限避免丢片头。
-        let cap = (info.sample_rate as usize)
-            .saturating_mul(8)
-            .saturating_mul(2);
-        let mut any = false;
-        for _ in 0..budget {
-            if self.audio_out.len() > cap {
-                break;
-            }
-            let mut out: *mut i16 = std::ptr::null_mut();
-            let mut out_i16: c_int = 0;
-            let mut pts = 0.0f64;
-            // SAFETY: 句柄由本线程独占;`out` 由 shim 填写,返回后至少
-            // `out_i16` 个 i16 可读,且在下次调用前有效。
-            let ret = unsafe { ye_movie_audio(ptr, &mut out, &mut out_i16, &mut pts) };
-            match ret {
-                n if n > 0 && !out.is_null() && out_i16 > 0 => {
-                    let count = (n as usize).min(out_i16 as usize);
-                    // SAFETY: 同上;立即拷贝,不持有 shim 缓冲。
-                    let slice = unsafe { std::slice::from_raw_parts(out, count) };
-                    self.audio_out.extend_from_slice(slice);
-                    // 记「解出到哪」:末样本之后 = 帧起点 + 帧时长。
-                    // 主时钟只按**真正交付**的末尾推进(见 take_audio)。
-                    let frames = count / usize::from(info.channels.max(1));
-                    if info.sample_rate > 0 {
-                        self.audio_out_end =
-                            Some(pts + frames as f64 / f64::from(info.sample_rate));
-                    }
-                    any = true;
-                }
-                0 => break,
-                -1 => {
-                    // 音频轨结束。剩余缓冲交完后由 `audio_written_pts`
-                    // 回退墙钟,避免时钟停在音频末尾把画面冻死。
-                    self.audio_done = true;
-                    break;
-                }
-                _ => break,
-            }
-        }
-        if !self.audio_out.is_empty() {
-            let mut state = self.shared.lock();
-            let space = cap.saturating_sub(state.audio.len());
-            // 共享为空时无条件投递:本地缓冲可能比 cap 多一帧(最后一次
-            // 追加),否则它会永远等不到 `space >= len`(软上限允许超出
-            // 一帧,音频内存很小)。
-            if space >= self.audio_out.len() || state.audio.is_empty() {
-                state.audio.append(&mut self.audio_out);
-                state.audio_end = self.audio_out_end;
-                drop(state);
-                self.shared.wake.notify_all();
-            }
-        }
-        any
-    }
-}
-
 impl MovieHost for LibavMovieHost {
     fn open(&mut self, file: &[u8], bytes: &[u8]) -> Result<(), Diag> {
         self.close();
@@ -885,11 +1147,12 @@ impl MovieHost for LibavMovieHost {
         // 发布档(logcat 门槛 Warn)也必须能看到。
         log::warn!(
             target: "yu-kernel",
-            "[movie] libav {version} 解码:{} ({}x{}, fps={:.3}, 时长={:.1}s, 音频={audio}, 逐轨={})",
+            "[movie] libav {version} 解码:{} ({}x{}, fps(容器)={:.3}, 线程={}, 时长={:.1}s, 音频={audio}, 逐轨={})",
             String::from_utf8_lossy(file),
             info.width,
             info.height,
             if info.fps > 0.0 { info.fps } else { 0.0 },
+            session.video_threads(),
             info.duration,
             if tracks.is_empty() { "无音轨" } else { &tracks },
         );
@@ -914,24 +1177,9 @@ impl MovieHost for LibavMovieHost {
             let mut state = shared.lock();
             state.media = Some((info.width, info.height));
         }
-        let decoder = Decoder {
-            session,
-            shared: Arc::clone(&shared),
-            media: Some((info.width, info.height)),
-            audio_info: self.audio,
-            video_eof: false,
-            audio_done: false,
-            errors: 0,
-            warned: false,
-            audio_out: Vec::new(),
-            audio_out_end: None,
-        };
-        let worker = std::thread::Builder::new()
-            .name("yu-movie-dec".to_string())
-            .spawn(move || decoder.run())
-            .map_err(|error| fail(format!("启动影片解码线程失败: {error}")))?;
+        let player = Player::start(session, Arc::clone(&shared), &info, self.audio)?;
         self.shared = shared;
-        self.worker = Some(worker);
+        self.worker = Some(player);
         self.playing = false;
         self.ended = false;
         self.position_ms = 0;
@@ -955,16 +1203,8 @@ impl MovieHost for LibavMovieHost {
         // 暂停:把当前进度留在 position_ms(由 frame 最后写入);恢复时
         // 用 now - position 重新锚定。
         self.start_ms = None;
-        {
-            let mut state = self.shared.lock();
-            state.playing = playing;
-            if !playing {
-                // 暂停:丢掉已解码未播的音频,恢复时从当前位置重新补。
-                state.audio.clear();
-                state.audio_end = None;
-            }
-        }
-        self.shared.wake.notify_all();
+        // 解码线程不看暂停位(ffplay video/audio_thread 一直解到队列满),
+        // 所以这里不需要唤醒它们;暂停只冻结显示/混音时钟。
         Ok(())
     }
 
@@ -998,14 +1238,11 @@ impl MovieHost for LibavMovieHost {
                 .get_or_insert(now_ms.saturating_sub(self.position_ms));
             let target = now_ms.saturating_sub(start) as f64 / 1000.0;
             self.position_ms = (target * 1000.0) as u64;
-            {
-                let mut state = self.shared.lock();
-                state.target = target;
-            }
             self.shared.wake.notify_all();
-            // 解码按墙钟推进(worker 里跑在显示前面),显示按音频主时钟选帧。
+            // 与 0.5.7 一致:音频时钟就绪就用它,未就绪先按墙钟推进;
+            // 不用 frame_timer 的逐帧延迟,避免 120Hz tick 下频繁抽帧。
             let display = self.av_clock_ms.map_or(target, |ms| ms as f64 / 1000.0);
-            self.advance_from_shared(display);
+            self.refresh_frame(display);
             self.log_sync(now_ms, target, display);
             let (eof, empty) = {
                 let state = self.shared.lock();
@@ -1051,48 +1288,57 @@ impl MovieHost for LibavMovieHost {
     }
 
     fn audio_written_pts(&self) -> Option<f64> {
-        {
-            let state = self.shared.lock();
-            // 音频轨已结束且缓冲交完:回退墙钟,别把画面冻在音频末尾。
-            if state.audio_done && state.audio.is_empty() {
-                return None;
-            }
-        }
         // 有可用音轨就从 0 起算(首帧解码前 written=0):画面在声音真正
-        // 开始前保持不动,而不是按墙钟先跑。
+        // 开始前保持不动。音频 EOF 后仍返回最后末端,让下游影片环按自己的
+        // 读头把剩余样本播完;真正清空由引擎的 `finish_movie_audio` 负责。
         self.audio.map(|_| self.audio_written.unwrap_or(0.0))
     }
 
     fn set_av_clock(&mut self, clock_ms: Option<u64>) {
-        let Some(raw) = clock_ms else {
+        if clock_ms.is_none() {
             self.av_clock_ms = None;
             return;
-        };
+        }
         // 暂停:冻结在暂停时刻(官方 `MOVIE[PLAY=0]` 画面停在最后一帧)。
         if !self.playing {
             return;
         }
-        // 单调:设备环重新填充/水位抖动会让原始值小幅回退,画面不能因此
-        // 倒退(ffplay 的时钟同样单调)。但**大幅回退**必须接受:音频欠载/
-        // 卡顿后引擎会 snap 回实测位置,主机若仍取 max 会把画面永久留在
-        // 声音前面,失去重新锁相的机会。
-        self.av_clock_ms = Some(match self.av_clock_ms {
-            Some(prev) if raw + 250 >= prev => prev.max(raw),
-            _ => raw,
-        });
+        // ffplay `set_clock` 直接接受音频回调推进的位置;小幅回退也必须接受,
+        // 否则设备环水位抖动会让画面永久留在声音前面,失去重新锁相的机会。
+        self.av_clock_ms = clock_ms;
     }
 
     fn take_audio(&mut self, out: &mut Vec<i16>) -> Option<MovieAudioInfo> {
+        self.take_audio_limited(out, usize::MAX)
+    }
+
+    fn take_audio_limited(
+        &mut self,
+        out: &mut Vec<i16>,
+        max_frames: usize,
+    ) -> Option<MovieAudioInfo> {
         let info = self.audio?;
-        {
-            let mut state = self.shared.lock();
-            if !state.audio.is_empty() {
-                // 主时钟只按**真正交给声音域**的末尾推进;解码进度留在
-                // worker 的 `audio_out_end`,等这一 tick 交付后才算数。
-                out.append(&mut state.audio);
-                self.audio_written = state.audio_end;
+        let channels = usize::from(info.channels.max(1));
+        let rate = info.sample_rate.max(1);
+        let mut state = self.shared.lock();
+        if state.audio.is_empty() {
+            return Some(info);
+        }
+        let total_frames = state.audio.len() / channels;
+        let take_frames = max_frames.min(total_frames);
+        if take_frames > 0 {
+            let take_samples = take_frames * channels;
+            out.extend_from_slice(&state.audio[..take_samples]);
+            state.audio.drain(..take_samples);
+            let remaining = state.audio.len() / channels;
+            if let Some(end) = state.audio_end {
+                // 前缀末端 = 整段末端 − 剩余源帧/源率;主时钟只按真正
+                // 交给声音域的末尾推进。
+                self.audio_written = Some(end - remaining as f64 / f64::from(rate));
             }
         }
+        drop(state);
+        self.shared.wake.notify_all();
         Some(info)
     }
 
@@ -1106,8 +1352,8 @@ impl MovieHost for LibavMovieHost {
             state.stop = true;
         }
         self.shared.wake.notify_all();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if let Some(mut worker) = self.worker.take() {
+            worker.stop();
         }
         // worker 已退出:C 会话与临时文件已在那边释放;换一份干净的共享态。
         self.shared = Arc::new(Shared::new());
