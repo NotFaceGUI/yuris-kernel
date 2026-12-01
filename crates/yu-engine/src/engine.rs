@@ -4529,7 +4529,7 @@ mod patch_font_engine_tests {
     #[test]
     fn compat_mode_parse_and_policy_mapping() {
         assert_eq!(CompatMode::default(), CompatMode::Auto);
-        assert!(CompatMode::parse(" AUTO ").is_err());
+        assert!(CompatMode::parse("AUDO").is_err());
         for value in ["auto", " Auto ", "strict", "LOOSE"] {
             assert!(CompatMode::parse(value).is_ok(), "{value}");
         }
