@@ -31,12 +31,14 @@ yu-cli run  <project-root> [--mode headless|desktop] [--backend soft|wgpu]
                            [--entry LABEL] [--frames N] [--patch MODE]
                            [--save-root DIR] [--save-codec zlib|snappy]
                            [--movie-backend auto|builtin|external]
+                           [--compat-mode auto|strict|loose]
                            [--wgpu-backend NAME] [--log-level LVL]
                            [--until-visible] [--shot PATH] [--json PATH]
                            [--record-events on|off] [--script-key HEX]
 yu-cli serve <project-root> [--backend soft|wgpu] [--port 4173] [--no-open]
                            [--entry LABEL] [--fps 60] [--record-events on|off]
-                           [--patch MODE] [--pause-at N]
+                           [--patch MODE] [--compat-mode auto|strict|loose]
+                           [--pause-at N]
 yu-cli dev  <project-root> [--port 4173] [--no-open] [--backend soft|wgpu]
 yu-cli case <project-root> --all | --case NAME [--update]
 yu-cli bench <project-root>
@@ -46,6 +48,11 @@ yu-cli bench <project-root>
 
 `--patch` 取值 `auto|original|gbk|big5|cp949|cp1252|utf8|tunnel`，与 Android 配置界面共用
 `yu_engine::patch::PatchKind::parse`（唯一取值表见 `docs/cross-platform.md`）。
+
+`--compat-mode` 取值 `auto|strict|loose`（缺省 `auto`）：`strict` 保留旧的严格
+校验（YPF 索引负载哈希失配 = 启动失败）；`loose` 对失配只告警并继续读取，
+用于第三方翻译补丁（常见做法是只替换负载、不重算索引哈希）；`auto` 先按
+`strict` 启动，失败再按 `loose` 重试，哪个能启动就用哪个。
 
 数据入口唯一约定(`AGENTS.md` §2):`<project-root>/data.ypf` 优先,
 `<project-root>/data/` 为备;`<project-root>` 也可以是 `.ypf` 文件

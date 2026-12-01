@@ -11068,7 +11068,7 @@ UNIMP [gfx] gfx.window.unsupported @ s9 pc99: WINDOW: 窗口参数未分类: MIN
 ### 取证
 
 1. **参数表(工程自证,真值层级 3)**:用新增探针
-   `cargo run -p yu-engine --example probe_cmd_params -- <root> WINDOW WINDOWINFO`
+   `cargo run -p yu-engine --example probe_libav_cmd_params -- <root> WINDOW WINDOWINFO`
    从两个样本工程的 `ysc.ybn` 直接读出声明序 —— 两者一致:
    - `WINDOW`:… 14 `MINIMIZE` / 15 `MAXIMIZE` / **16 `MAXMODE` / 17 `MINMODE`**
      / 18 `CLOSEMODE` / 19 `FLASH` / 20 `FLASHTIME` / 25 `RESIZE`;
@@ -16673,11 +16673,11 @@ YURIS_SAMPLE_SDK0495=<sdk-0.495>/システム \
 cargo test -p yu-save --lib
 # → 31 passed; 0 failed
 PROBE_VM_DIAG= \
-cargo run -q -p yu-engine --example probe_vm -- <v555-2> 1500
+cargo run -q -p yu-engine --example probe_libav_vm -- <v555-2> 1500
 # → 无 Fatal;无 rt.cmd.unimplemented;layers=119/vis=26,
 #   停在 es_select2.yst pc130(语言选择输入循环)
 TRACE_ALL=1 \
-cargo run -q -p yu-engine --example probe_dialog -- <v555-2> 30
+cargo run -q -p yu-engine --example probe_libav_dialog -- <v555-2> 30
 # → f3 s57 pc13 → s61 pc81 → s60 pc1
 #   TEXT scenario/scenario_start.txt
 ```
@@ -16710,11 +16710,11 @@ cargo test -p yu-rt --lib scenario
 cargo test -p yu-rt --lib
 # → 131 passed
 TRACE_CMD=1 \
-  cargo run -q -p yu-engine --example probe_dialog -- <v555-2> 30
+  cargo run -q -p yu-engine --example probe_libav_dialog -- <v555-2> 30
 # → f3 s57 pc15 → s61 pc81 → s60 pc1
 #   TEXT scenario/scenario_start.txt;ERR=0
 PROBE_VM_DIAG= \
-  cargo run -q -p yu-engine --example probe_vm -- <v555-2> 1500
+  cargo run -q -p yu-engine --example probe_libav_vm -- <v555-2> 1500
 # → 无 Fatal / 无 rt.cmd.unimplemented;aligned_stub 2→1;
 #   layers=119 vis=26,停在 es_select2 pc130(输入循环)
 ```
@@ -16766,11 +16766,11 @@ cargo test -p yu-rt --lib
 # → 131 passed(含 Big5 字面量/词法器用例)
 # 本样本显式 Big5(语言由游戏选择;此处只给执行 codec)
 PROBE_VM_PATCH=big5 TRACE_CMD=1 \
-  cargo run -q -p yu-engine --example probe_dialog -- <v555-2> 30
+  cargo run -q -p yu-engine --example probe_libav_dialog -- <v555-2> 30
 # → ERR=0;f3 s57 pc15 → s61 pc81 → s60 pc1
 #   TEXT scenario/scenario_start.txt
 PROBE_VM_PATCH=big5 PROBE_VM_DIAG= \
-  cargo run -q -p yu-engine --example probe_vm -- <v555-2> 1500
+  cargo run -q -p yu-engine --example probe_libav_vm -- <v555-2> 1500
 # → 无 Fatal / 无 rt.cmd.unimplemented;layers=119 vis=26
 ```
 未执行 git 写操作。未闭合:三语言数组(`$2868/2869/2870`)与
@@ -16820,7 +16820,7 @@ cargo test -p yu-gfx --test info_query
 YURIS_SAMPLE_ERIS_ROOT=... YURIS_SAMPLE_SDK0495=... cargo test -p yu-save
 # → 31 passed
 PROBE_VM_PATCH=big5 TRACE_CMD=1 \
-  cargo run -q -p yu-engine --example probe_dialog -- <v555-2> 60
+  cargo run -q -p yu-engine --example probe_libav_dialog -- <v555-2> 60
 # → 无 Fatal / 无 unimplemented;f3 s60 pc1/2/3 TEXT scenario/scenario_start.txt,
 #   三数组 $2868/$2869/$2870 各 122 行
 ```
@@ -19508,3 +19508,128 @@ grep -E "\[movie\] (同步|音频就绪|音频开播)|\[ticksplit\]" yu-kernel.j
 - `cargo test -p yu-engine --test movie_audio_log` 通过;Android arm64 debug
   APK 构建/安装通过。
 
+
+## 成果 COMPAT-MODE (2026-12-01) · 新增跨平台数据兼容模式,第三方补丁包不再被索引哈希挡在启动前
+
+### 现象
+
+西语翻译补丁(仅 `bn.ypf`,无 exe)在官方引擎可启动;本内核报
+`Fatal[table.missing] ... caused by: Unimplemented[vfs.ypf.checksum]`,
+卡在 `ysbin/yst00148.ybn`。
+
+### 根因
+
+- 补丁包结构完全可解析:YPF v0x1F4、238 条、Meta22、名字 key 0xC9、索引在
+  0x29DA 闭合;解压出的脚本是合法 `YSTB+`。
+- 逐条核对索引 `payloadHash`:只有 7 条系统脚本(`yscfg/yst/yse/yst_list/ysc/ysv/ysl`,
+  翻译不会改动)与存储字节 murmur2 相等;231 条场景脚本全部失配。
+- 索引里存的应是**原版负载**的哈希 —— 补丁工具替换了负载却没重算索引
+  (或刻意保留)。官方 exe 未随补丁分发,说明官方读取路径不据此拒绝启动;
+  本内核把失配直接判为 Fatal `Unimplemented`,比官方严格。
+
+### 修复
+
+- `yu-vfs`:新增 `ChecksumPolicy { Strict, Loose }` 与
+  `YpfSource::open_with_policy`;宽松模式失配只告警(每数据源首个 warn,
+  其余 debug),读取补丁后的真实字节。`YpfSource::open` 保持严格默认。
+- `yu-engine`:新增 `CompatMode { Auto, Strict, Loose }`(唯一取值解析,
+  CLI/Android 共用);`EngineOptions.compat` 跨平台参数;`Project` 携带校验
+  策略,`open_source()`/`mount()`/密钥/补丁识别等全部出口自动继承。
+  `Auto` = 先严格 boot,失败再宽松 boot,哪个能启动用哪个。
+- 宿主接入:CLI `--compat-mode`(run/desktop/serve)、Android JSON
+  `compat_mode` + Intent extra + 设置界面 + Tyranor schema;文档同步
+  `docs/cross-platform.md`、`android/NATIVE_API.md`、`crates/yu-cli/README.md`。
+
+### 验证
+
+- 真实补丁包(`<games>` 之外的 `Kanojo.patch.spanish.zip` → `bn.ypf`):
+  - `--compat-mode strict`:复现原错误(checksum 0xa4320698 != 0xa9c50482);
+  - `--compat-mode loose` / `auto`:boot 通过,headless 渲染 1 帧成功
+    (`viewport 1152x720`, `rgba sha256 5093c7d6…`),仅缺 `cgsys` 资产(未随补丁提供);
+  - 启动日志:`[boot] compat-mode: requested=auto resolved=loose checksum-policy=Loose`。
+- `cargo test -p yu-vfs`:55 lib + 16 equivalence + 15 其他,全通过
+  (新增 `payload_hash_mismatch_is_tolerated_in_loose_mode`);
+- `cargo test -p yu-engine --lib compat_mode`:通过;
+- `cargo build --workspace --all-targets`:通过;
+- Android `gradle --offline --no-daemon :app:compileDebugKotlin` 与
+  `:app:compileDebugJavaWithJavac`:BUILD SUCCESSFUL。
+
+## 成果 MOVIE-FFPLAY-ALIGN (2026-12-01) · 影片解复用/解码/音频环按 ffplay 重构,呈现保留真机语义
+
+### 背景
+
+0.5.7 的影片修复只对齐了半套 ffplay:单 worker、单包队列、应用环水位当
+时钟、迟到帧全丢。Girls' Dorm(ASF/VC-1 720p60 + WMAv2)加速、
+Sacrifice(ASF/VC-1 1080p60 + WMA Pro 44.1k)黑屏有声。
+
+### 修复
+
+- `movie-libav`:demux/video/audio 三线程;per-stream PacketQueue
+  (15MB / 25 包 / 1s 水位,暂停也预取);视频帧队列按 32MB 预算
+  `clamp(2,12)`(1080p 约 4 帧);
+  PCM 队列 8s;呈现保留 0.5.7 语义(tick 推进到点帧、只保留最新,
+  超过 100ms 计迟到),不引入 ffplay `frame_timer` 的逐帧延迟。
+- `shim.c`:PTS 直接使用容器值,不再按 `AVStream.start_time` 逐流归零;
+  无 PTS 时按 ffplay `next_pts`,仍未知返回 NAN(不伪造 0/30fps);
+  动态分辨率变大时暂存已解码帧(`-3` 不丢帧);删除死字段/预检。
+- `yu-sound/yu-engine`:可听位置 = 环读头 PTS(`end_pts − len/rate`) −
+  设备延迟;两次读头推进之间按墙钟外推,读头推进只修误差的 5%,
+  失锁 >250ms 才硬对齐;按环剩余空间向后端背压;音频未就绪时主时钟
+  NAN,只有无音轨才回退墙钟。
+- `pl_mpeg`/`MediaCodec`:实现 `take_audio_limited`,不再一次灌满环。
+
+### 验证
+
+- `cargo check -p yu-engine`:通过;
+  `cargo check -p yu-movie-libav -p yu-movie-plmpeg -p yu-movie-android
+  --target aarch64-linux-android`:通过;
+- Android debug APK(`org.yuris.kernel.debug`,0.5.7-test-dev):
+  arm64-v8a + x86_64 构建成功;
+- Android 10 x86_64 模拟器:`examples/probe_libav.rs` 直接驱动
+  `LibavMovieHost`,模拟 10.9s 环 + 设备消费 + 可听 PTS 主时钟:
+
+| 样本 | 容器/编码 | 分辨率/帧率 | 结果 |
+|---|---|---|---|
+| `sacrifice_op8.asf` | ASF/VC-1 + WMA Pro | 1920x1080 / 30(容器标 59.94 场频) | 240 帧/8s,0 丢帧,音频 44.1k |
+| `girldorm8.asf` | ASF/VC-1 + WMAv2 | 1280x720 / 30(容器标 60 场频) | 240 帧/8s,0 丢帧,音频 48k |
+| `vc1_wmav2.wmv` | ASF/VC-1 + WMAv2 | 1920x1080 / 30 | 240 帧/8s,0 丢帧,音频 48k |
+| `kuro_full8.wmv` | ASF/VC-1 + WMA Pro | 1280x960 / 30 | 240 帧/8s,0 丢帧,音频 44.1k |
+| `wmv3_wmav2.wmv` | ASF/WMV3 + WMAv2 | 1920x1080 / 60 | 480 帧/8s,0 丢帧 |
+| `mpeg1_mp2.mpg` | MPEG-PS/MPEG-1 + MP2 | 1920x1080 / 30 | 239 帧/8s,0 丢帧,音频 48k |
+| `h264_aac_mp4.mp4` | MP4/H.264 + AAC | 800x600 / 30 | 209 帧/7s,0 丢帧,音频 44.1k |
+| `h264_aac_mono.mp4` | MP4/H.264 + AAC 单声道 | 1280x720 / 30 | 193 帧/7s,0 丢帧,6.5s EOF 正常 |
+| `h264_mp3.mp4` | MP4/H.264 + MP3 | 800x600 / 30 | 209 帧/7s,0 丢帧,音频 44.1k |
+
+- `sacrifice_op8.asf` 与 `girldorm8.asf` 分别是 issue #5 里 Sacrifice 的
+  OP(`op.ypf`)和 Girls' Dorm 本地化影片(`Movie01_en.ypf`),这两个
+  `.ypf` 实际就是裸 ASF。
+- 首帧 19~38ms;视频 `last_pts` 与模拟可听 PTS 稳态差 ≤ 一帧
+  (Girls' Dorm 约 40ms,Sacrifice 约 16~20ms);
+  初始欠载 205~536 帧(约 5~12ms,首块 PCM 到达前)。
+
+### 其他播放器/后端对照(同一组样本,Android 10 x86_64)
+
+| 后端/播放器 | MP4 H.264+AAC | MPEG-PS/MPEG-1 | ASF/VC-1+WMA |
+|---|---|---|---|
+| `libav`(本内核 auto 首选) | ok | ok | ok |
+| MediaCodec(系统栈) | ok(2/2) | 容器打不开 | 容器打不开 |
+| `pl_mpeg`(内置兜底) | 容器打不开 | ok(1080p 很慢) | 容器打不开 |
+| ffplay 9.0.1(桌面参考) | ok | ok | ok |
+| Android 相册 | 启动 `MovieActivity` | 无 Activity | 无 Activity |
+
+- 结论:YU-RIS 5xx 的 ASF/VC-1/WMA 只有 libav 路由能播;设置里的
+  `system` 路由会丢掉 5xx OP/ED,`auto`(libav 优先)必须保持默认。
+- MediaCodec 探针按 tick 取当前帧,`frames` 会计重复帧,不用于帧率结论;
+  MP4 能打开/出帧/出 PCM 是结论。
+- `pl_mpeg` 的 1080p MPEG-1 在桌面探针 2s 只换了 6 帧(纯 Rust 解码),
+  只适合兜底,不是性能路径。
+- 未做:真机设备延迟标定、暂停/恢复真机、完整游戏工程播放。
+
+### 复现
+
+```bash
+cargo build -p yu-movie-libav --example probe_libav \
+  --target x86_64-linux-android --release
+adb push target/x86_64-linux-android/release/examples/probe /data/local/tmp/
+adb shell /data/local/tmp/probe /data/local/tmp/movies/op.wmv 8
+```

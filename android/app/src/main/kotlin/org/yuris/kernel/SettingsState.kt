@@ -30,6 +30,7 @@ class SettingsState(
     var fontPath by mutableStateOf<String?>(null)
     var importedFontName by mutableStateOf<String?>(null)
     var fontFamily by mutableStateOf("")
+    var fontLock by mutableStateOf(true)
     var mouseMode by mutableStateOf(false)
     var fps by mutableStateOf(60)
     var backend by mutableStateOf("wgpu")
@@ -37,6 +38,7 @@ class SettingsState(
     var patch by mutableStateOf("auto")
     var saveCodec by mutableStateOf("")
     var movieBackend by mutableStateOf("auto")
+    var compatMode by mutableStateOf("auto")
     var debugLog by mutableStateOf(false)
     var showHud by mutableStateOf(false)
     var versionBadge by mutableStateOf(true)
@@ -93,6 +95,7 @@ class SettingsState(
     fun snapshot(): SettingsSnapshot = SettingsSnapshot(
         fontPath = fontPath,
         fontFamily = fontFamily,
+        fontLock = fontLock,
         mouseMode = mouseMode,
         fps = fps,
         backend = backend,
@@ -100,6 +103,7 @@ class SettingsState(
         patch = patch,
         saveCodec = saveCodec,
         movieBackend = movieBackend,
+        compatMode = compatMode,
         debugLog = debugLog,
         showHud = showHud,
         versionBadge = versionBadge,
@@ -137,6 +141,7 @@ class SettingsState(
         fontPath = settings.fontPath
         importedFontName = settings.fontPath?.let { File(it).name }
         fontFamily = settings.fontFamily
+        fontLock = settings.fontLock
         mouseMode = settings.mouseMode
         fps = settings.fps
         backend = settings.backend
@@ -144,6 +149,7 @@ class SettingsState(
         patch = settings.patch
         saveCodec = settings.saveCodec
         movieBackend = settings.movieBackend
+        compatMode = settings.compatMode
         debugLog = settings.debugLog
         showHud = settings.showHud
         versionBadge = settings.versionBadge

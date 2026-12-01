@@ -109,6 +109,7 @@ class SetupActivity : AppCompatActivity() {
                 settings.saveDir ?: File(gameDir, "save").absolutePath,
             )
             intent.putExtra(MainActivity.EXTRA_FONT_FAMILY, settings.fontFamily)
+            intent.putExtra(MainActivity.EXTRA_FONT_LOCK, settings.fontLock)
             settings.fontPath?.takeIf { it.isNotEmpty() }?.let {
                 intent.putExtra(MainActivity.EXTRA_FONT_PATH, it)
             }
@@ -118,6 +119,7 @@ class SetupActivity : AppCompatActivity() {
             )
             intent.putExtra(MainActivity.EXTRA_GPU_BACKEND, settings.gpuBackend)
             intent.putExtra(MainActivity.EXTRA_MOVIE_BACKEND, settings.movieBackend)
+            intent.putExtra(MainActivity.EXTRA_COMPAT_MODE, settings.compatMode)
             intent.putExtra(MainActivity.EXTRA_MOUSE_MODE, settings.mouseMode)
             intent.putExtra(MainActivity.EXTRA_FPS, settings.fps)
             intent.putExtra(MainActivity.EXTRA_DEBUG_LOG, settings.debugLog)
@@ -282,8 +284,13 @@ class SetupActivity : AppCompatActivity() {
             val file = File(result.path)
             state.fontPath = file.absolutePath
             state.importedFontName = file.name
-            state.fontFamily = file.name
+            // 文件名不是 font family:传 "simsun.ttc" 会让内核按不存在的
+            // family 解析,正文空白。留空,让内核从字体字节读真实 family。
+            state.fontFamily = ""
             state.status = ""
+            // 选择器返回会触发 onResume 的 reload;不在这里立即落盘,
+            // 刚导入的字体就会被旧的 SharedPreferences 值冲掉。
+            state.saveOverrides()
         }
     }
 
@@ -435,9 +442,11 @@ class SetupActivity : AppCompatActivity() {
         intent.putExtra(MainActivity.EXTRA_GAME_DIR, gameDir)
         intent.putExtra(MainActivity.EXTRA_SAVE_DIR, effectiveSave)
         intent.putExtra(MainActivity.EXTRA_FONT_FAMILY, state.fontFamily)
+        intent.putExtra(MainActivity.EXTRA_FONT_LOCK, state.fontLock)
         intent.putExtra(MainActivity.EXTRA_BACKEND, state.backend)
         intent.putExtra(MainActivity.EXTRA_GPU_BACKEND, state.gpuBackend)
         intent.putExtra(MainActivity.EXTRA_MOVIE_BACKEND, state.movieBackend)
+        intent.putExtra(MainActivity.EXTRA_COMPAT_MODE, state.compatMode)
         intent.putExtra(MainActivity.EXTRA_MOUSE_MODE, state.mouseMode)
         intent.putExtra(MainActivity.EXTRA_FPS, state.fps)
         intent.putExtra(MainActivity.EXTRA_DEBUG_LOG, state.debugLog)
@@ -594,7 +603,13 @@ class SetupActivity : AppCompatActivity() {
         optString(values, "movie_backend")?.takeIf {
             it == "auto" || it == "builtin" || it == "external"
         }?.let { state.movieBackend = it }
+        optString(values, "compat_mode")?.takeIf {
+            it == "auto" || it == "strict" || it == "loose"
+        }?.let { state.compatMode = it }
         optString(values, "font")?.let(::applyTyranorFont)
+        if (values.opt("font_lock") is Boolean) {
+            state.fontLock = values.optBoolean("font_lock", state.fontLock)
+        }
     }
 
     private fun applyTyranorFont(value: String) {
@@ -611,7 +626,8 @@ class SetupActivity : AppCompatActivity() {
             if (file.isFile) {
                 state.fontPath = file.absolutePath
                 state.importedFontName = file.name
-                state.fontFamily = file.name
+                // 同上:文件名不是 family,交给内核从字节解析。
+                state.fontFamily = ""
             } else {
                 state.fontPath = null
                 state.importedFontName = null

@@ -452,6 +452,8 @@ fn run_case(
         tuning: host.render,
         gpu_backend: host.gpu_backend,
         gpu_adapter: host.gpu_adapter.clone(),
+        // golden/用例必须保持严格校验,不能继承 auto 的宽松回退。
+        compat: yu_engine::engine::CompatMode::Strict,
         ..EngineOptions::default()
     };
     let mut engine = Engine::new(project.clone(), opts)?;

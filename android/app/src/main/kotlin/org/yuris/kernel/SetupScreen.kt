@@ -63,6 +63,7 @@ fun SetupScreen(activity: SetupActivity) {
     var showBackend by remember { mutableStateOf(false) }
     var showFps by remember { mutableStateOf(false) }
     var showMovie by remember { mutableStateOf(false) }
+    var showCompat by remember { mutableStateOf(false) }
     var showPatch by remember { mutableStateOf(false) }
     var showCodec by remember { mutableStateOf(false) }
     var showLanguage by remember { mutableStateOf(false) }
@@ -238,6 +239,12 @@ fun SetupScreen(activity: SetupActivity) {
                         trailing = { Chevron() },
                     )
                     SettingsDivider()
+                    SwitchRow(
+                        t("强制字体"),
+                        t("传入字体会覆盖存档中选择的字体"),
+                        state.fontLock,
+                    ) { state.fontLock = it }
+                    SettingsDivider()
                     DropdownRow(
                         label = t("操作方式"),
                         value = if (state.mouseMode) t("虚拟光标") else t("触摸"),
@@ -322,6 +329,12 @@ fun SetupScreen(activity: SetupActivity) {
                         label = t("视频解码"),
                         value = movieLabel(state.movieBackend),
                         onClick = { showMovie = true },
+                    )
+                    SettingsDivider()
+                    DropdownRow(
+                        label = t("兼容模式"),
+                        value = compatLabel(state.compatMode),
+                        onClick = { showCompat = true },
                     )
                     SettingsDivider()
                     DropdownRow(
@@ -478,7 +491,9 @@ fun SetupScreen(activity: SetupActivity) {
             onSelect = { value ->
                 when {
                     value == "file" -> {
-                        state.fontFamily = imported ?: ""
+                        // 已导入的字体文件:保持 fontPath,family 必须为空,
+                        // 否则文件名会被当成不存在的 family。
+                        state.fontFamily = ""
                     }
                     value.startsWith("f:") -> {
                         state.fontPath = null
@@ -556,6 +571,19 @@ fun SetupScreen(activity: SetupActivity) {
             selected = state.movieBackend,
             onDismiss = { showMovie = false },
             onSelect = { state.movieBackend = it },
+        )
+    }
+    if (showCompat) {
+        ChoiceDialog(
+            title = t("兼容模式"),
+            options = listOf(
+                "auto" to t("自动模式(推荐)"),
+                "loose" to t("兼容模式"),
+                "strict" to t("严格模式"),
+            ),
+            selected = state.compatMode,
+            onDismiss = { showCompat = false },
+            onSelect = { state.compatMode = it },
         )
     }
     if (showPatch) {
@@ -758,6 +786,12 @@ private fun movieLabel(value: String): String = when (value) {
     "media" -> t("系统媒体解码(硬解)")
     "ffmpeg" -> t("外置 FFmpeg(软解)")
     else -> t("自动(推荐)")
+}
+
+private fun compatLabel(value: String): String = when (value) {
+    "loose" -> t("兼容模式")
+    "strict" -> t("严格模式")
+    else -> t("自动模式(推荐)")
 }
 
 private fun codecLabel(value: String): String = when (value) {

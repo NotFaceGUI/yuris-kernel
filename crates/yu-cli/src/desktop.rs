@@ -103,6 +103,8 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     // 全屏影片解码后端;桌面当前没有外置后端,`external` 会在播片时
     // 显式报诊断(启动与普通场景不受影响)。
     let movie_backend = crate::args::movie_backend_flag(args.flag("movie-backend"))?;
+    // 数据兼容模式:auto(先严格、失败再宽松)/ strict / loose。
+    let compat = crate::args::compat_mode_flag(args.flag("compat-mode"))?;
     let patch = match args.flag("patch") {
         Some(value) => yu_engine::patch::PatchSelection::parse(&value)
             .map_err(|d| Failure::usage(format!("--patch: {d}")))?,
@@ -248,6 +250,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         // 非 MPEG-1 的开场片);ffmpeg 缺失时 open 返回可恢复诊断,
         // `Auto` 选择器回退内置 pl_mpeg(MPEG-1 语料仍可播)。
         movie_backend,
+        compat,
         movie_external_factory: Some(yu_engine::engine::MovieHostFactory::new(|| {
             Box::new(yu_movie_ffmpeg::FfmpegMovieHost::new())
         })),

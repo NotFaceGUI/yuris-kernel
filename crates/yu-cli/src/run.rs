@@ -88,6 +88,8 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     let save_codec = crate::args::save_codec_flag(args.flag("save-codec"))?;
     // 全屏影片解码后端:auto(外置优先、回退内置)/ builtin / external。
     let movie_backend = crate::args::movie_backend_flag(args.flag("movie-backend"))?;
+    // 数据兼容模式:auto(先严格、失败再宽松)/ strict / loose。
+    let compat = crate::args::compat_mode_flag(args.flag("compat-mode"))?;
     // 补丁编码:缺省按工具产出自动识别;显式 `original` 关闭识别,
     // `cp932`/`gbk` 强制三域 codec(诊断未知工具用)。
     let patch = match args.flag("patch") {
@@ -141,6 +143,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         patch,
         translate,
         movie_backend,
+        compat,
         tuning: host.render,
         gpu_backend: host.gpu_backend,
         gpu_adapter: host.gpu_adapter,

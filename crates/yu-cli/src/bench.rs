@@ -359,6 +359,8 @@ fn measure_boot(
             tuning: tuning.render,
             gpu_backend: tuning.gpu_backend,
             gpu_adapter: tuning.gpu_adapter.clone(),
+            // 基准/金标必须保持严格校验,不能继承 auto 的宽松回退。
+            compat: yu_engine::engine::CompatMode::Strict,
             ..EngineOptions::default()
         },
     )?;

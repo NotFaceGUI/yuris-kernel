@@ -64,7 +64,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use yu_backend_wgpu::GpuBackend;
-use yu_engine::engine::{Backend, BlockCodec, Engine, EngineOptions};
+use yu_engine::engine::{Backend, BlockCodec, CompatMode, Engine, EngineOptions};
 use yu_engine::host_ui::{
     self, HostAlertQueue, HostDialog, HostDialogAnswer, HostDialogSource, HOST_DIALOG_ID_BASE,
 };
@@ -630,13 +630,17 @@ pub struct RunConfig {
     pub debug_mode: bool,
     /// 显式脚本密钥(8 位十六进制)。缺省 = 启动时自动解析。
     pub script_key: Option<[u8; 4]>,
-    /// 宿主默认字体 family(等价 CLI `--font`)。脚本未指定/引擎默认名
-    /// 映射到它;游戏内明确选择其它字体仍生效。
+    /// 宿主显式字体 family(等价 CLI `--font`)。Android 壳选了字体时,
+    /// 作为默认字体/游戏字体清单第一项;游戏内仍可切换其它字体。
     pub force_font: Option<String>,
     /// 宿主附加字体字节(用户导入的字体文件内容)。
     pub font_bytes: Vec<Vec<u8>>,
     /// 用户导入的字体文件路径(JSON 键 `font_file`;读不到显式报错)。
     pub font_file: Option<PathBuf>,
+    /// 强制字体(JSON 键 `font_lock`;默认 `true`)。
+    ///
+    /// 等价 CLI `--font-lock`:传入字体覆盖脚本/游戏存档里的字体选择。
+    pub font_lock: bool,
     /// 文本编码路线(JSON 键 `patch`:`auto|original|gbk|big5|cp949|cp1252|utf8|tunnel`)。
     ///
     /// 与 CLI `--patch` 同义;`auto` 才会读产物签名。
@@ -703,6 +707,12 @@ pub struct RunConfig {
     /// - `media`:引擎按 `external` 处理,宿主只走系统媒体栈;
     /// - `ffmpeg`:引擎按 `external` 处理,宿主只走 APK 内置 FFmpeg 软解。
     pub movie_backend: yu_engine::engine::MovieBackend,
+    /// 数据兼容模式(JSON `compat_mode`:`auto|strict|loose`)。
+    ///
+    /// 缺省 `auto`:先按严格校验启动,失败再按宽松重试;`strict` 保留
+    /// 旧行为(索引校验失配 = 启动失败);`loose` 容忍第三方补丁包的
+    /// 旧索引哈希(失配告警后继续读取)。
+    pub compat_mode: CompatMode,
     /// `movie_backend=media|ffmpeg` 时外置后端的具体实现路由。
     ///
     /// 与 `movie_backend` 分开是为了不改跨平台引擎枚举:引擎只认识
@@ -743,6 +753,7 @@ impl Default for RunConfig {
             patch: yu_engine::patch::PatchKind::Auto,
             translate: None,
             font_file: None,
+            font_lock: true,
             os_sound: true,
             audio_output: true,
             screen_color: 32,
@@ -760,6 +771,7 @@ impl Default for RunConfig {
             audio_rate: None,
             render: true,
             movie_backend: yu_engine::engine::MovieBackend::Auto,
+            compat_mode: CompatMode::Auto,
             movie_route: MovieRoute::Auto,
             cache_dir: None,
             tuning: yu_render_core::RenderTuning::default(),
@@ -773,9 +785,10 @@ impl RunConfig {
     ///
     /// 支持的键(全部可选):
     /// `data_root` `save_root` `entry` `debug_mode` `script_key` `font`
-    /// `font_file` `patch` `translate` `os_sound` `audio` `backend` `fps`
+    /// `font_file` `font_lock` `patch` `translate` `os_sound` `audio` `backend` `fps`
     /// `screen_color` `dx_mode`
     /// `save_codec` `media_readonly` `record_events` `log_file` `log_level`
+    /// `compat_mode`(auto|strict|loose)
     /// `prefetch` `prefetch_mb` `prefetch_window` `asset_cache_mb`
     /// `asset_name_fallback` `bilinear_scale` `snapshot_defer`
     /// `text_base_cache` `text_gpu` `font_fallback` `pipeline_prewarm` `png_backend`
@@ -831,6 +844,9 @@ impl RunConfig {
                 config.font_file = Some(PathBuf::from(v));
             }
         }
+        if let Some(v) = object.get("font_lock").and_then(|v| v.as_bool()) {
+            config.font_lock = v;
+        }
         if let Some(v) = object.get("patch").and_then(|v| v.as_str()) {
             config.patch = yu_engine::patch::PatchKind::parse(v)?;
         }
@@ -865,6 +881,9 @@ impl RunConfig {
         }
         if let Some(v) = object.get("render").and_then(|v| v.as_bool()) {
             config.render = v;
+        }
+        if let Some(v) = object.get("compat_mode").and_then(|v| v.as_str()) {
+            config.compat_mode = CompatMode::parse(v)?;
         }
         if let Some(v) = object.get("movie_backend").and_then(|v| v.as_str()) {
             let raw = v.trim().to_ascii_lowercase();
@@ -1014,10 +1033,8 @@ fn apply_tuning_json(
 
 /// [`init_session`] + 宿主字体(用户导入的字体字节 / 用户选的字体族)。
 ///
-/// `font_family` 非空时走 [`EngineOptions::font`] 的默认字体语义:脚本未
-/// 指定、或点名引擎默认日文字体(ＭＳ ゴシック,Android 上没有)时解析到
-/// 它;游戏内明确选择的其它 family 仍按原名解析。需要旧“锁死所有 FONT”
-/// 行为时用 CLI `--font-lock`。
+/// `font_family` 非空时走 [`EngineOptions::font`] 的默认字体语义:字体加入
+/// 游戏字体清单第一项,游戏启动选中它;游戏内切换其它字体仍然生效。
 pub fn init_session_with_fonts(
     data_root: PathBuf,
     save_root: PathBuf,
@@ -1359,6 +1376,7 @@ pub fn start_engine(
         force_font,
         mut font_bytes,
         font_file,
+        font_lock,
         patch,
         translate,
         backend,
@@ -1378,6 +1396,7 @@ pub fn start_engine(
         audio_rate,
         render,
         movie_backend,
+        compat_mode,
         movie_route,
         cache_dir,
         tuning,
@@ -1421,8 +1440,8 @@ pub fn start_engine(
     // 用户导入的字体文件:读不到就显式失败(不静默忽略 —— 否则用户会
     // 以为换上了其实没换)。
     let mut host_font_index = None;
-    if let Some(path) = font_file {
-        let bytes = std::fs::read(&path)
+    if let Some(path) = font_file.as_ref() {
+        let bytes = std::fs::read(path)
             .map_err(|e| format!("字体读取失败 {}: {e}", path.display()))?;
         host_font_index = Some(font_bytes.len());
         font_bytes.push(bytes);
@@ -1433,11 +1452,23 @@ pub fn start_engine(
     let host_fonts = load_host_fonts(&data_root);
     let host_font_count = host_fonts.len();
     font_bytes.extend(host_fonts);
-    // 统一字体选择:显式 family 优先;只给了字体文件则强制该文件的 face;
-    // 两者都没有时,把首个已注入字体的第一 family 设为默认 —— 否则脚本
-    // 未点名时 Default 解析失败(`Default(script gave no font) ->
-    // unresolvable`),导入的字体不会成为正文默认字体。
+    // 统一字体选择:显式 family 优先;只给了字体文件则用该文件的 face
+    // 作为默认(进清单第一项);两者都没有时,把首个已注入字体的第一
+    // family 设为默认 —— 否则脚本未点名时 Default 解析失败
+    // (`Default(script gave no font) -> unresolvable`),导入的字体不会
+    // 成为正文默认字体,游戏内切换也看不到它。
     let mut force_font = force_font.filter(|name| !name.trim().is_empty());
+    // 旧版导入字体时把文件名当 family 存进了配置(如 "simsun.ttc"),
+    // 内核会优先按 Family("simsun.ttc") 解析,失败后宿主默认字体不存在,
+    // 正文空白。`font_file` 已给出时,文件名不是 family,清掉让它走
+    // `HostFont` 从字体字节读真实 family。
+    if let (Some(path), Some(name)) = (font_file.as_ref(), force_font.as_deref()) {
+        if path.file_name().is_some_and(|file| file.to_string_lossy() == name) {
+            force_font = None;
+        }
+    }
+    // 「强制字体」(默认开):传入字体覆盖存档/脚本里的字体选择,等价
+    // 桌面 `--font-lock`。只有显式给了字体才有意义。
     if force_font.is_none() && host_font_index.is_none() && !font_bytes.is_empty() {
         force_font = font_bytes
             .iter()
@@ -1531,12 +1562,14 @@ pub fn start_engine(
         path_overrides,
         font_bytes,
         font,
+        font_lock,
         patch: yu_engine::patch::PatchSelection::new(patch),
         translate,
         // `@_TIME` 注入系统本地时间(存档菜单的现实日期)。以前这里缺省
         // `None` ⇒ Android 上恒 1970,与桌面出现脚本可见的行为分歧。
         local_time: yu_engine::host_clock::local_now(),
         movie_backend,
+        compat: compat_mode,
         ..EngineOptions::default()
     };
     // Android 注入外置后端工厂:每次 boot/restart 创建一个新的

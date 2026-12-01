@@ -65,10 +65,14 @@ public final class MainActivity extends Activity
     static final String EXTRA_ENTRY = "entry";
     static final String EXTRA_FONT_PATH = "font_path";
     static final String EXTRA_FONT_FAMILY = "font_family";
+    /** 强制字体:传入字体覆盖存档/脚本选择(等价 --font-lock);默认开。 */
+    static final String EXTRA_FONT_LOCK = "font_lock";
     static final String EXTRA_BACKEND = "backend";
     static final String EXTRA_GPU_BACKEND = "gpu_backend";
     /** 全屏影片解码后端:auto(外置优先、失败回退内置)/ builtin / external。 */
     static final String EXTRA_MOVIE_BACKEND = "movie_backend";
+    /** 数据兼容模式:auto(先严格、失败再宽松)/ strict / loose。 */
+    static final String EXTRA_COMPAT_MODE = "compat_mode";
     /**
      * 启动时的输入方式(true = 虚拟光标,false = 直接触摸)。
      *
@@ -731,6 +735,11 @@ public final class MainActivity extends Activity
             if (movieBackend != null && !movieBackend.trim().isEmpty()) {
                 config.put("movie_backend", movieBackend.trim());
             }
+            // 数据兼容模式:缺省 auto(先严格、失败再宽松重试)。
+            String compatMode = getIntent().getStringExtra(EXTRA_COMPAT_MODE);
+            if (compatMode != null && !compatMode.trim().isEmpty()) {
+                config.put("compat_mode", compatMode.trim());
+            }
             // 外置后端要把整段影片落临时文件(extractor 只接 fd/URI);放 app
             // cache,不污染用户可见的游戏/存档目录。
             config.put("cache_dir", getCacheDir().getAbsolutePath());
@@ -758,6 +767,10 @@ public final class MainActivity extends Activity
             if (!fontPath.isEmpty()) {
                 config.put("font_file", fontPath);
             }
+            config.put(
+                "font_lock",
+                getIntent().getBooleanExtra(EXTRA_FONT_LOCK, true)
+            );
             // ---- 新增参数(与 CLI 旗标一一对应;缺省不写键 = 用内核缺省) ----
             // 文本编码路线:汉化补丁的整包编码(原版/GBK/Big5/CP949/CP1252/UTF-8/SJIS 隧道)。
             String patch = getIntent().getStringExtra(EXTRA_PATCH);

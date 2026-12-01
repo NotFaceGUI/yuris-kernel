@@ -81,6 +81,7 @@ so 的 ABI:`arm64-v8a`(真机)、`x86_64`(模拟器)。so 的 `backend` 缺省�
   // ---- 字体 ----
   "font": "Noto Sans CJK JP",                     // 宿主默认 family(等价 --font)
   "font_file": "/sdcard/fonts/msgothic.ttc",      // 导入的字体文件
+  "font_lock": true,                              // 强制字体(等价 --font-lock;默认 true)
   // ---- 声音 ----
   "os_sound": true,   // @_OS_SOUND 注入值(对拍口径恒 true)
   "audio": true,      // 是否真的输出音频;false 只静音,不影响 os_sound
@@ -93,6 +94,9 @@ so 的 ABI:`arm64-v8a`(真机)、`x86_64`(模拟器)。so 的 `backend` 缺省�
   // auto:先试设备系统解码(MediaExtractor + MediaCodec),打不开当前文件
   //       回退内置 pl_mpeg;builtin:只用内置;external:只用设备解码(不静默回退)。
   "movie_backend": "auto", // auto | builtin | external
+  // 数据兼容模式:auto 先严格、失败再宽松;strict 校验失配即启动失败;
+  // loose 只告警并继续读取(翻译补丁常保留原版索引哈希)。
+  "compat_mode": "auto", // auto | strict | loose
   // 外置后端临时文件目录(extractor 只接 fd/URI);省略 = save_root/.movie-cache。
   "cache_dir": "/data/user/0/org.yuris.kernel/cache",
   // ---- 存档/媒体 ----
@@ -138,9 +142,11 @@ so 的 ABI:`arm64-v8a`(真机)、`x86_64`(模拟器)。so 的 `backend` 缺省�
 | `--entry LABEL` | `entry` |
 | `--debug-mode on` | `debug_mode` |
 | `--script-key 0x…` | `script_key` |
-| `--font FAMILY` | `font`(宿主默认;游戏内选择仍生效) |
+| `--font FAMILY` | `font`(默认字体;`font_lock=false` 时游戏内选择仍生效) |
+| `--font-lock` | `font_lock`(默认 true:传入字体覆盖存档/脚本选择) |
 | `--save-codec zlib\|snappy` | `save_codec` |
 | `--movie-backend auto\|builtin\|external` | `movie_backend`(+ `cache_dir`) |
+| `--compat-mode auto\|strict\|loose` | `compat_mode` |
 | `--record-events on` | `record_events` |
 | `--no-sound` | `audio: false`(不是 `os_sound`) |
 | `--backend soft` / `--backend wgpu` | `backend` |
@@ -284,5 +290,7 @@ Android 没有 Windows 日文字体(ＭＳ ゴシック 等),两条来源:
 2. **导入字体**:`font_file` 指向 ttf/otf/ttc,或把字体放进
    `<data_root>/fonts/`(自动加载)。
 
-`font` 键会**强制**所有 `FONT` 请求解析到该 family;查不到即硬失败,
-不静默回落(否则用户会以为换上了其实没换)。
+`font` / `font_file` 指定宿主字体；`font_lock` 默认开启(等价
+`--font-lock`)，所有 `FONT` 请求都解析到它，覆盖游戏存档里选中的字体。
+需要游戏内切换字体时把 `font_lock` 设为 `false`，此时只作为默认字体。
+查不到即硬失败，不静默回落(否则用户会以为换上了其实没换)。

@@ -89,6 +89,7 @@ mixer 线程(THREAD_PRIORITY_AUDIO)    oboe 回调(实时线程)
 | `gpu_backend` | `yu_backend_wgpu::GpuBackend` | CLI `--wgpu-backend`、Android `gpu_backend` 键、`EngineOptions.gpu_backend` |
 | `save_codec` | `yu_format::yssd::BlockCodec::parse` | CLI `--save-codec`、Android `save_codec` 键 |
 | `movie_backend` | `yu_rt::event::MovieBackend::parse` | CLI `--movie-backend auto\|builtin\|external`、Android `movie_backend` 键、`EngineOptions.movie_backend` |
+| `compat_mode` | `yu_engine::engine::CompatMode::parse` | CLI `--compat-mode auto\|strict\|loose`、Android `compat_mode` 键、`EngineOptions.compat` |
 | `script_key` | `yu_engine::keys::ScriptKey::parse_hex` | CLI `--script-key`、Android `script_key` 键 |
 | `patch` | `yu_engine::patch::PatchKind::parse` | CLI `--patch`、Android `patch` 键、serve `--patch` |
 | `on|off` 旗标 | `yu_cli::args::parse_on_off_flag` | headless / desktop / serve |

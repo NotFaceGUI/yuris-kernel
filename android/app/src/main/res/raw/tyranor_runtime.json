@@ -78,12 +78,30 @@
         ]
       },
       {
+        "key": "compat_mode",
+        "type": "enum",
+        "title": "兼容模式",
+        "default": "auto",
+        "options": [
+          { "value": "auto", "title": "自动模式（推荐）" },
+          { "value": "loose", "title": "兼容模式" },
+          { "value": "strict", "title": "严格模式" }
+        ]
+      },
+      {
         "key": "font",
         "type": "text",
         "title": "字体",
         "default": "",
         "maxLength": 1024,
         "description": "留空 = 自动（优先使用本游戏 fonts/ 下导入的字体）；可填字体族名或 .ttf/.otf/.ttc 绝对路径"
+      },
+      {
+        "key": "font_lock",
+        "type": "boolean",
+        "title": "强制字体",
+        "default": true,
+        "description": "开启后传入字体会覆盖游戏存档中选择的字体；关闭则只作为默认字体"
       },
       {
         "key": "debug_log",

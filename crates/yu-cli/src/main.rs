@@ -260,6 +260,8 @@ yu-cli run · 跑工程(缺省 headless;--mode desktop 开原生窗口)
   --save-root DIR      存档根重定向(缺省工程根 save/)
   --save-codec zlib|snappy  强制存档块压缩层(缺省 = 盘上既有存档 →
                        引擎代号 YSSnp.dll → zlib;只影响写盘)
+  --compat-mode auto|strict|loose  数据兼容模式(缺省 auto:先严格启动,
+                       失败再宽松;loose 容忍补丁包旧索引哈希,只告警)
   --patch MODE         文本编码路线:auto(缺省,按产物识别)|
                        original | gbk | big5 | cp949 | cp1252 | utf8 |
                        tunnel(需 sjis_ext.bin)
@@ -340,7 +342,7 @@ yu-cli serve · 本地服务:服务端读数据并执行内核,浏览器只做�
                [--entry LABEL] [--fps 60] [--record-events on|off]
                [--debug-mode on|off] [--data PATH] [--www DIR] [--diag-ws]
                [--font FAMILY|PATH] [--font-lock] [--log-file PATH] [--max-step-ms N]
-               [--patch MODE] [--translate PATH]
+               [--patch MODE] [--translate PATH] [--compat-mode auto|strict|loose]
 
 说明:
   启动后打印 http://127.0.0.1:<port>/,默认打开浏览器。
@@ -349,6 +351,7 @@ yu-cli serve · 本地服务:服务端读数据并执行内核,浏览器只做�
   --log-file JSONL 日志(内核 Diag + 门面行;每轮截断;关闭时打汇总)。
   --max-step-ms 调试用:实时逻辑时钟单步上限(默认关 = 不截断,墙钟语义)。
   --translate PATH 运行时翻译文件(translate.json;文件外文本保持原样)。
+  --compat-mode 数据兼容模式(auto 先严格、失败再宽松;loose 只告警)。
   服务端读数据并执行内核;浏览器不下载整包。
 ";
 

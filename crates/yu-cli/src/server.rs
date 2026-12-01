@@ -63,6 +63,8 @@ pub struct ServeOptions {
     /// 全屏影片解码后端(`auto|builtin|external`;serve 当前无外置工厂,
     /// `auto` 等价 `builtin`)。
     pub movie_backend: yu_engine::engine::MovieBackend,
+    /// 数据兼容模式(`auto|strict|loose`;与 run/desktop 同一份取值表)。
+    pub compat: yu_engine::engine::CompatMode,
     /// JSONL 日志路径(Q1 R4;`None` = 不落盘,关闭时只打 stderr 汇总)。
     pub log_file: Option<PathBuf>,
     /// 调试用:实时 tick 的单步上限(毫秒)。`None` = 不截断(默认,
@@ -129,6 +131,7 @@ impl ServeOptions {
         };
         let translate = args.flag("translate").map(PathBuf::from);
         let movie_backend = crate::args::movie_backend_flag(args.flag("movie-backend"))?;
+        let compat = crate::args::compat_mode_flag(args.flag("compat-mode"))?;
         let log_file = args.flag("log-file").map(PathBuf::from);
         let max_step_ms = match args.flag("max-step-ms") {
             Some(value) => Some(parse_u32("max-step-ms", &value)?.max(1)),
@@ -155,6 +158,7 @@ impl ServeOptions {
             patch,
             translate,
             movie_backend,
+            compat,
             log_file,
             max_step_ms,
             tuning: host.render,
@@ -205,6 +209,7 @@ pub fn run(opts: ServeOptions) -> CliResult<()> {
         patch: yu_engine::patch::PatchSelection::new(opts.patch),
         translate: opts.translate.clone(),
         movie_backend: opts.movie_backend,
+        compat: opts.compat,
         tuning: opts.tuning,
         gpu_backend: opts.gpu_backend,
         gpu_adapter: opts.gpu_adapter.clone(),

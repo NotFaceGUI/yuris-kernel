@@ -117,11 +117,13 @@ impl FontSource {
 ### 3.1.1 宿主默认字体与游戏内选择器
 
 - 宿主 `--font` / Android 导入字体默认走 **default** 语义
-  (`TextComposer::set_default_font`)：脚本 `FONT[NAME]` 为空、或请求的是
-  引擎默认 family（`ENGINE_DEFAULT_FAMILIES` 及其本地化别名）时解析到宿主
-  默认字体；脚本明确请求其它 family 时照常解析 —— 游戏自带
-  「設定→フォント」选中后立即生效。`--font-lock` 保留旧的全量强制语义
-  （诊断用）。
+  (`TextComposer::set_default_font`)：字体加入 `FONTINFO` 清单第一项，
+  脚本 `FONT[NAME]` 为空、或请求的是引擎默认 family
+  （`ENGINE_DEFAULT_FAMILIES` 及其本地化别名）时解析到它；脚本明确请求
+  其它 family 时照常解析 —— 游戏自带「設定→フォント」选中后立即生效。
+  `--font-lock` 保留旧的全量强制语义（诊断用）。
+- Android 壳的「强制字体」(`font_lock`) 默认开，等价 `--font-lock`：
+  传入字体覆盖存档/脚本里选中的字体；关闭后回到上面的 default 语义。
 - `FONTINFO[NUM/NAME NO=n/LANG]` 注入完整目录：宿主默认字体第一项 + 本机
   系统字体；引擎默认 family 的目录条目改名为宿主默认名并去重。
 - `FONTINFO[NAME]`（不带 `NO`）在脚本名称为空或属于引擎默认 family 时回报

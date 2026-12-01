@@ -129,6 +129,19 @@ v555 单轮诊断 6–9 万条 Verbose。
 
 #### Z1-01 · `LET` 左值窗口的注定失败求值（本任务书最大单点）
 
+> **状态：`撤回`（2026-11-28，实测否证）。**
+>
+> release 实测：ERIS 语料同一帧 527,755 次 `LET`，HEAD `0.076µs/op`（39.9ms，占 42.0%）
+> vs 改动后 `0.081µs/op`（42.9ms）——**无收益**。
+>
+> 根因：`LET` 是 `HandlerKind::Let` 的独立处理器（`vm/handlers/variables.rs::op_let`），
+> **根本不经过 `eval_arg_windows`**；后者只服务 `CGINFO`/`FILEINFO` 等域/媒体命令
+> （调用点：`media_info.rs` ×3、`file_io.rs`、`handlers/mod.rs`）。
+>
+> 教训：本条前提（「`LET` 的左值窗口就是该形态」）是推断未验证。凡以「某命令走
+> 某通用路径」为前提的优化，落地前必须先确认该命令的 `HandlerKind` 与调用点。
+> 原文保留如下，供评审参考。
+
 - **位置**：`crates/yu-rt/src/vm/handlers/mod.rs` · `Vm::eval_arg_windows`
   （现工作树约 494–536 行；插入点在 ref 槽分支之后、`if let Ok(v) = self.eval_window(st, w)` 之前）
 - **热度**：per-opcode。`LET` 单帧 52.7 万次（场景构建帧实测）。

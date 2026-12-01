@@ -171,6 +171,21 @@ pub fn movie_backend_flag(
     }
 }
 
+/// `--compat-mode`:数据兼容模式(`auto|strict|loose`)。
+///
+/// 取值解析只有 [`yu_engine::engine::CompatMode::parse`] 一份(headless /
+/// desktop / serve / Android JSON 共用)。缺省 `auto`:先严格启动,失败
+/// 再严格重试。
+pub fn compat_mode_flag(
+    value: Option<String>,
+) -> CliResult<yu_engine::engine::CompatMode> {
+    match value {
+        Some(value) => yu_engine::engine::CompatMode::parse(&value)
+            .map_err(|error| Failure::usage(format!("--compat-mode: {error}"))),
+        None => Ok(yu_engine::engine::CompatMode::default()),
+    }
+}
+
 /// 宿主运行参数(渲染/诊断)。与 `backend`/`gpu_backend` 一样直接进
 /// [`yu_engine::engine::EngineOptions`],不再要求用户先 export 环境变量。
 #[derive(Clone, Debug, Default)]

@@ -21,6 +21,8 @@ import org.json.JSONObject
 data class SettingsSnapshot(
     val fontPath: String? = null,
     val fontFamily: String = "",
+    /** 强制字体:传入字体覆盖存档/脚本选择(等价 `--font-lock`);默认开。 */
+    val fontLock: Boolean = true,
     val mouseMode: Boolean = false,
     val fps: Int = 60,
     val backend: String = "wgpu",
@@ -28,6 +30,8 @@ data class SettingsSnapshot(
     val patch: String = "auto",
     val saveCodec: String = "",
     val movieBackend: String = "auto",
+    /** 数据兼容模式(auto|strict|loose;与 Rust `CompatMode::parse` 同词表)。 */
+    val compatMode: String = "auto",
     val debugLog: Boolean = false,
     val showHud: Boolean = false,
     val versionBadge: Boolean = true,
@@ -59,6 +63,7 @@ object SettingsPrefs {
 
     private const val K_FONT_PATH = "font_path"
     private const val K_FONT_FAMILY = "font_family"
+    private const val K_FONT_LOCK = "font_lock"
     private const val K_MOUSE = "launch_mouse_mode"
     private const val K_FPS = "fps"
     private const val K_BACKEND = "backend"
@@ -66,6 +71,7 @@ object SettingsPrefs {
     private const val K_PATCH = "patch"
     private const val K_CODEC = "save_codec"
     private const val K_MOVIE = "movie_backend"
+    private const val K_COMPAT = "compat_mode"
     private const val K_DEBUG_LOG = "debug_log"
     private const val K_SHOW_HUD = "show_hud"
     private const val K_VERSION_BADGE = "version_badge"
@@ -82,6 +88,7 @@ object SettingsPrefs {
     fun global(prefs: SharedPreferences): SettingsSnapshot = SettingsSnapshot(
         fontPath = prefs.getString(K_FONT_PATH, null)?.takeIf { it.isNotEmpty() },
         fontFamily = prefs.getString(K_FONT_FAMILY, "") ?: "",
+        fontLock = prefs.getBoolean(K_FONT_LOCK, true),
         mouseMode = prefs.getBoolean(K_MOUSE, false),
         fps = validateFps(prefs.getInt(K_FPS, 60)),
         backend = validateBackend(prefs.getString(K_BACKEND, "wgpu")),
@@ -89,6 +96,7 @@ object SettingsPrefs {
         patch = validatePatch(prefs.getString(K_PATCH, "auto")),
         saveCodec = validateCodec(prefs.getString(K_CODEC, "")),
         movieBackend = validateMovie(prefs.getString(K_MOVIE, "auto")),
+        compatMode = validateCompat(prefs.getString(K_COMPAT, "auto")),
         debugLog = prefs.getBoolean(K_DEBUG_LOG, false),
         showHud = prefs.getBoolean(K_SHOW_HUD, false),
         versionBadge = prefs.getBoolean(K_VERSION_BADGE, true),
@@ -107,6 +115,7 @@ object SettingsPrefs {
         prefs.edit()
             .putString(K_FONT_PATH, snapshot.fontPath)
             .putString(K_FONT_FAMILY, snapshot.fontFamily)
+            .putBoolean(K_FONT_LOCK, snapshot.fontLock)
             .putBoolean(K_MOUSE, snapshot.mouseMode)
             .putInt(K_FPS, snapshot.fps)
             .putString(K_BACKEND, snapshot.backend)
@@ -114,6 +123,7 @@ object SettingsPrefs {
             .putString(K_PATCH, snapshot.patch)
             .putString(K_CODEC, snapshot.saveCodec)
             .putString(K_MOVIE, snapshot.movieBackend)
+            .putString(K_COMPAT, snapshot.compatMode)
             .putBoolean(K_DEBUG_LOG, snapshot.debugLog)
             .putBoolean(K_SHOW_HUD, snapshot.showHud)
             .putBoolean(K_VERSION_BADGE, snapshot.versionBadge)
@@ -174,6 +184,7 @@ object SettingsPrefs {
             json.put(K_FONT_PATH, current.fontPath ?: "")
             json.put(K_FONT_FAMILY, current.fontFamily)
         }
+        if (current.fontLock != global.fontLock) json.put(K_FONT_LOCK, current.fontLock)
         if (current.mouseMode != global.mouseMode) json.put(K_MOUSE, current.mouseMode)
         if (current.fps != global.fps) json.put(K_FPS, current.fps)
         if (current.backend != global.backend) json.put(K_BACKEND, current.backend)
@@ -182,6 +193,9 @@ object SettingsPrefs {
         if (current.saveCodec != global.saveCodec) json.put(K_CODEC, current.saveCodec)
         if (current.movieBackend != global.movieBackend) {
             json.put(K_MOVIE, current.movieBackend)
+        }
+        if (current.compatMode != global.compatMode) {
+            json.put(K_COMPAT, current.compatMode)
         }
         if (current.debugLog != global.debugLog) json.put(K_DEBUG_LOG, current.debugLog)
         if (current.showHud != global.showHud) json.put(K_SHOW_HUD, current.showHud)
@@ -226,6 +240,7 @@ object SettingsPrefs {
         prefs.edit()
             .remove(K_FONT_PATH)
             .remove(K_FONT_FAMILY)
+            .remove(K_FONT_LOCK)
             .remove(K_MOUSE)
             .remove(K_FPS)
             .remove(K_BACKEND)
@@ -233,6 +248,7 @@ object SettingsPrefs {
             .remove(K_PATCH)
             .remove(K_CODEC)
             .remove(K_MOVIE)
+            .remove(K_COMPAT)
             .remove(K_DEBUG_LOG)
             .remove(K_SHOW_HUD)
             .remove(K_VERSION_BADGE)
@@ -322,6 +338,7 @@ object SettingsPrefs {
             } else {
                 base.fontFamily
             },
+            fontLock = bool(json, K_FONT_LOCK, base.fontLock),
             mouseMode = bool(json, K_MOUSE, base.mouseMode),
             fps = if (json.has(K_FPS)) validateFps(json.optInt(K_FPS, base.fps)) else base.fps,
             backend = if (json.has(K_BACKEND)) {
@@ -348,6 +365,11 @@ object SettingsPrefs {
                 validateMovie(json.optString(K_MOVIE, base.movieBackend))
             } else {
                 base.movieBackend
+            },
+            compatMode = if (json.has(K_COMPAT)) {
+                validateCompat(json.optString(K_COMPAT, base.compatMode))
+            } else {
+                base.compatMode
             },
             debugLog = bool(json, K_DEBUG_LOG, base.debugLog),
             showHud = bool(json, K_SHOW_HUD, base.showHud),
@@ -415,6 +437,12 @@ object SettingsPrefs {
         // pl_mpeg(MPEG-1)。历史值 external 与 auto 的宿主组合行为一致,
         // 统一归到 auto,避免下拉里出现语义重复的第五项。
         "builtin", "media", "ffmpeg" -> value
+        else -> "auto"
+    }
+
+    /** 兼容模式词表与 Rust `CompatMode::parse` 同源(auto|strict|loose)。 */
+    private fun validateCompat(value: String?): String = when (value?.trim()?.lowercase()) {
+        "strict", "loose" -> value.trim().lowercase()
         else -> "auto"
     }
 
