@@ -105,6 +105,8 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     let movie_backend = crate::args::movie_backend_flag(args.flag("movie-backend"))?;
     // 数据兼容模式:auto(先严格、失败再宽松)/ strict / loose。
     let compat = crate::args::compat_mode_flag(args.flag("compat-mode"))?;
+    // MATH3D 位置缩放(引擎构建级常量;0.474 HD 构建 = 1.28)。
+    let math3d_scale = crate::args::math3d_scale_flag(args.flag("math3d-scale"))?;
     let patch = match args.flag("patch") {
         Some(value) => yu_engine::patch::PatchSelection::parse(&value)
             .map_err(|d| Failure::usage(format!("--patch: {d}")))?,
@@ -251,6 +253,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         // `Auto` 选择器回退内置 pl_mpeg(MPEG-1 语料仍可播)。
         movie_backend,
         compat,
+        math3d_position_scale: math3d_scale,
         movie_external_factory: Some(yu_engine::engine::MovieHostFactory::new(|| {
             Box::new(yu_movie_ffmpeg::FfmpegMovieHost::new())
         })),

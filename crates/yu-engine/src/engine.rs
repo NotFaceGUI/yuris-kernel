@@ -326,6 +326,9 @@ pub struct EngineOptions {
     /// 用例/服务注入的可写根(存档域宿主在该目录下允许 FILEACT 落盘;
     /// SAVE 刷盘仍受 DIV-RT-042 契约门禁)。
     pub save_root: Option<std::path::PathBuf>,
+    /// `MATH3D` 位置缩放(引擎构建级常量;官方 0.474 HD 构建 = 1.28,
+    /// 0.495 SDK = 1.0)。见 `yu_rt::BootConfig::math3d_position_scale`。
+    pub math3d_position_scale: f64,
     /// 宿主预建的 GPU 上下文(跨平台注入口)。
     ///
     /// `Some` = 直接用(宿主决定底层接口与回退顺序:Android 模拟器的
@@ -425,6 +428,7 @@ impl Default for EngineOptions {
             media_readonly: false,
             reconcile: false,
             save_root: None,
+            math3d_position_scale: 1.0,
             gpu_context: None,
             font_bytes: Vec::new(),
             warm_text: false,
@@ -3905,6 +3909,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         codecs: patch_profile.codecs(),
         display: display.clone(),
         translation,
+        math3d_position_scale: opts.math3d_position_scale,
         ..BootConfig::default()
     };
     crate::host_ui::report_boot_progress("tables", "装载脚本与表…");

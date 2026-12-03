@@ -39,6 +39,7 @@ class SettingsState(
     var saveCodec by mutableStateOf("")
     var movieBackend by mutableStateOf("auto")
     var compatMode by mutableStateOf("auto")
+    var math3dScale by mutableStateOf("1.0")
     var debugLog by mutableStateOf(false)
     var showHud by mutableStateOf(false)
     var versionBadge by mutableStateOf(true)
@@ -104,6 +105,7 @@ class SettingsState(
         saveCodec = saveCodec,
         movieBackend = movieBackend,
         compatMode = compatMode,
+        math3dScale = math3dScale,
         debugLog = debugLog,
         showHud = showHud,
         versionBadge = versionBadge,
@@ -150,6 +152,7 @@ class SettingsState(
         saveCodec = settings.saveCodec
         movieBackend = settings.movieBackend
         compatMode = settings.compatMode
+        math3dScale = settings.math3dScale
         debugLog = settings.debugLog
         showHud = settings.showHud
         versionBadge = settings.versionBadge

@@ -713,6 +713,13 @@ pub struct RunConfig {
     /// 旧行为(索引校验失配 = 启动失败);`loose` 容忍第三方补丁包的
     /// 旧索引哈希(失配告警后继续读取)。
     pub compat_mode: CompatMode,
+    /// MATH3D 位置缩放(JSON `math3d_scale`,界面名「3D 缩放系数」)。
+    ///
+    /// 官方 0.474 HD 构建(官方 0.474 HD 构建的 `FUN_00441a2c`)把 MATH3D
+    /// 位置项乘 1.28(= 1024/800;脚本 `es_Sprite` 的 `MAC.FOUT` 用
+    /// `/1.28` 抵消);0.495 SDK 与其它 800×600 构建无此缩放。缺省 1.0。
+    /// 可给 JSON 数字或数字字符串(壳的设置项是文本框)。
+    pub math3d_scale: f64,
     /// `movie_backend=media|ffmpeg` 时外置后端的具体实现路由。
     ///
     /// 与 `movie_backend` 分开是为了不改跨平台引擎枚举:引擎只认识
@@ -772,6 +779,7 @@ impl Default for RunConfig {
             render: true,
             movie_backend: yu_engine::engine::MovieBackend::Auto,
             compat_mode: CompatMode::Auto,
+            math3d_scale: 1.0,
             movie_route: MovieRoute::Auto,
             cache_dir: None,
             tuning: yu_render_core::RenderTuning::default(),
@@ -788,7 +796,7 @@ impl RunConfig {
     /// `font_file` `font_lock` `patch` `translate` `os_sound` `audio` `backend` `fps`
     /// `screen_color` `dx_mode`
     /// `save_codec` `media_readonly` `record_events` `log_file` `log_level`
-    /// `compat_mode`(auto|strict|loose)
+    /// `compat_mode`(auto|strict|loose) `math3d_scale`(3D 缩放系数)
     /// `prefetch` `prefetch_mb` `prefetch_window` `asset_cache_mb`
     /// `asset_name_fallback` `bilinear_scale` `snapshot_defer`
     /// `text_base_cache` `text_gpu` `font_fallback` `pipeline_prewarm` `png_backend`
@@ -884,6 +892,18 @@ impl RunConfig {
         }
         if let Some(v) = object.get("compat_mode").and_then(|v| v.as_str()) {
             config.compat_mode = CompatMode::parse(v)?;
+        }
+        // 3D 缩放系数(MATH3D 位置缩放):数字或数字字符串。
+        if let Some(v) = object.get("math3d_scale") {
+            let parsed = v
+                .as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+            if let Some(scale) = parsed {
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err("math3d_scale 必须是有限正数".to_string());
+                }
+                config.math3d_scale = scale;
+            }
         }
         if let Some(v) = object.get("movie_backend").and_then(|v| v.as_str()) {
             let raw = v.trim().to_ascii_lowercase();
@@ -1397,6 +1417,7 @@ pub fn start_engine(
         render,
         movie_backend,
         compat_mode,
+        math3d_scale,
         movie_route,
         cache_dir,
         tuning,
@@ -1570,6 +1591,7 @@ pub fn start_engine(
         local_time: yu_engine::host_clock::local_now(),
         movie_backend,
         compat: compat_mode,
+        math3d_position_scale: math3d_scale,
         ..EngineOptions::default()
     };
     // Android 注入外置后端工厂:每次 boot/restart 创建一个新的

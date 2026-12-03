@@ -89,6 +89,14 @@
         ]
       },
       {
+        "key": "math3d_scale",
+        "type": "text",
+        "title": "3D 缩放系数",
+        "default": "1.0",
+        "maxLength": 16,
+        "description": "MATH3D 位置缩放；0.474 HD 复刻构建填 1.28，其它游戏留 1.0"
+      },
+      {
         "key": "font",
         "type": "text",
         "title": "字体",

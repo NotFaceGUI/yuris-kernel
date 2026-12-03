@@ -120,6 +120,7 @@ class SetupActivity : AppCompatActivity() {
             intent.putExtra(MainActivity.EXTRA_GPU_BACKEND, settings.gpuBackend)
             intent.putExtra(MainActivity.EXTRA_MOVIE_BACKEND, settings.movieBackend)
             intent.putExtra(MainActivity.EXTRA_COMPAT_MODE, settings.compatMode)
+            intent.putExtra(MainActivity.EXTRA_MATH3D_SCALE, settings.math3dScale)
             intent.putExtra(MainActivity.EXTRA_MOUSE_MODE, settings.mouseMode)
             intent.putExtra(MainActivity.EXTRA_FPS, settings.fps)
             intent.putExtra(MainActivity.EXTRA_DEBUG_LOG, settings.debugLog)
@@ -447,6 +448,7 @@ class SetupActivity : AppCompatActivity() {
         intent.putExtra(MainActivity.EXTRA_GPU_BACKEND, state.gpuBackend)
         intent.putExtra(MainActivity.EXTRA_MOVIE_BACKEND, state.movieBackend)
         intent.putExtra(MainActivity.EXTRA_COMPAT_MODE, state.compatMode)
+        intent.putExtra(MainActivity.EXTRA_MATH3D_SCALE, state.math3dScale)
         intent.putExtra(MainActivity.EXTRA_MOUSE_MODE, state.mouseMode)
         intent.putExtra(MainActivity.EXTRA_FPS, state.fps)
         intent.putExtra(MainActivity.EXTRA_DEBUG_LOG, state.debugLog)
@@ -606,6 +608,9 @@ class SetupActivity : AppCompatActivity() {
         optString(values, "compat_mode")?.takeIf {
             it == "auto" || it == "strict" || it == "loose"
         }?.let { state.compatMode = it }
+        optString(values, "math3d_scale")?.let {
+            state.math3dScale = SettingsPrefs.validateMath3dScale(it)
+        }
         optString(values, "font")?.let(::applyTyranorFont)
         if (values.opt("font_lock") is Boolean) {
             state.fontLock = values.optBoolean("font_lock", state.fontLock)

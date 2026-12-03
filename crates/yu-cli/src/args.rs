@@ -186,6 +186,29 @@ pub fn compat_mode_flag(
     }
 }
 
+/// `--math3d-scale`:MATH3D 位置缩放(引擎构建级常量)。
+///
+/// 官方 0.474 HD 构建在 `FUN_00441a2c` 里把 `F3/F4/F13/F14/F22/F23`
+/// 乘 1.28(`0x00572570`;脚本 `es_Sprite` 的 `MAC.FOUT` 用 `/1.28`
+/// 抵消);0.495 SDK 无此缩放。缺省 1.0 = 不缩放。
+pub fn math3d_scale_flag(value: Option<String>) -> CliResult<f64> {
+    match value {
+        Some(value) => {
+            let scale: f64 = value
+                .trim()
+                .parse()
+                .map_err(|_| Failure::usage(format!("--math3d-scale: 不是浮点数: {value}")))?;
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(Failure::usage(format!(
+                    "--math3d-scale: 必须是有限正数: {value}"
+                )));
+            }
+            Ok(scale)
+        }
+        None => Ok(1.0),
+    }
+}
+
 /// 宿主运行参数(渲染/诊断)。与 `backend`/`gpu_backend` 一样直接进
 /// [`yu_engine::engine::EngineOptions`],不再要求用户先 export 环境变量。
 #[derive(Clone, Debug, Default)]

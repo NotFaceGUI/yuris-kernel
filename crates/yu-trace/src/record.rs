@@ -688,6 +688,9 @@ impl BootSummary {
             // 现有 trace 头没有该字段,按 CP932 回放(不是静默兜底,是记录缺失)。
             codecs: yu_rt::CodecConfig::default(),
             display: yu_rt::DisplayConfig::default(),
+            // `math3d_position_scale` 尚未进入 trace 头(现有样本恒为 1.0,
+            // 0.474 HD 构建的 1.28 回放闭环待补;见 DIV-GFX-103)。
+            math3d_position_scale: 1.0,
             // trace 回放按录制时的原始字节比较,不叠加运行时翻译。
             translation: None,
         })

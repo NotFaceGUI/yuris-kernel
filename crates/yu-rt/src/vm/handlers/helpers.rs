@@ -888,18 +888,22 @@ pub(super) fn math3d_project(
     wsx: f64,
     wsy: f64,
     tip: i64,
+    pos_scale: f64,
     f: &dyn Fn(i64) -> f64,
 ) -> (f64, f64, f64, f64) {
-    let cam_x = f(3) + f(28);
-    let cam_y = f(4) + f(29);
+    // 官方 0.474 HD 构建对位置项乘 1.28(`0x00572570`;6 处引用全在
+    // `FUN_00441a2c`):相机 F3/F4、本层 F13/F14、父层 F22/F23。
+    // 中心 F18/F19、缩放 F16/F17、尺寸与背景 F6/F7 不乘。
+    let cam_x = f(3) * pos_scale + f(28);
+    let cam_y = f(4) * pos_scale + f(29);
     let cam_z = f(5) + f(30);
     let def_z = f(27);
     let mx = f(20) / 100.0;
     let my = f(21) / 100.0;
     if tip != 0 {
         // 官方 else 分支:TIP 非 0 时不做透视,只保留图层内偏移/缩放。
-        let x = f(13) - f(18) * f(16) / 100.0;
-        let y = f(14) - f(19) * f(17) / 100.0;
+        let x = f(13) * pos_scale - f(18) * f(16) / 100.0;
+        let y = f(14) * pos_scale - f(19) * f(17) / 100.0;
         return (x, y, f(16), f(17));
     }
     // 背景与父层的透视比例(官方:fVar15/fVar16 = `pow(2.0, (…)/100)`)。
@@ -913,13 +917,13 @@ pub(super) fn math3d_project(
         let bx = f(9) * z_bg + x;
         let by = y + f(10) * z_bg;
         if parent == 0 {
-            x = bx + (f(13) * mx - f(18)) * z_layer;
-            y = by + (f(14) * my - f(19)) * z_layer;
+            x = bx + (f(13) * pos_scale * mx - f(18)) * z_layer;
+            y = by + (f(14) * pos_scale * my - f(19)) * z_layer;
         } else {
             // 父层存在时比例改用父层 Z(官方在同一局部变量上覆写 fVar16)。
             z_layer = ((cam_z + def_z - f(24)) / 100.0).exp2();
-            x = bx + (((f(13) + f(22)) * mx - f(18)) - f(25)) * z_layer;
-            y = by + (((f(14) + f(23)) * my - f(19)) - f(26)) * z_layer;
+            x = bx + (((f(13) + f(22)) * pos_scale * mx - f(18)) - f(25)) * z_layer;
+            y = by + (((f(14) + f(23)) * pos_scale * my - f(19)) - f(26)) * z_layer;
         }
     }
     x += f(18) * (100.0 - f(16)) * z_layer / 100.0;

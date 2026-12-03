@@ -533,7 +533,16 @@ impl Vm {
         let wsx = rd_i(&self.store, 5) as f64;
         let wsy = rd_i(&self.store, 6) as f64;
         let tip = rd_i(&self.store, 7);
-        let (x, y, zx, zy) = math3d_project(i1, i2, i4, wsx, wsy, tip, &|n| rd_f(&self.store, n));
+        let (x, y, zx, zy) = math3d_project(
+            i1,
+            i2,
+            i4,
+            wsx,
+            wsy,
+            tip,
+            self.math3d_position_scale,
+            &|n| rd_f(&self.store, n),
+        );
         let out_ty = self
             .store
             .shape(flt_var)
@@ -812,7 +821,7 @@ mod math3d_tests {
     #[test]
     fn background_is_centered_and_unscaled() {
         let f = sample(|_| {});
-        let (x, y, zx, zy) = math3d_project(2, 2, 0, 800.0, 600.0, 0, &|n| f[n as usize]);
+        let (x, y, zx, zy) = math3d_project(2, 2, 0, 800.0, 600.0, 0, 1.0, &|n| f[n as usize]);
         assert_eq!((x, y), (0.0, 0.0));
         assert_eq!((zx, zy), (100.0, 100.0));
     }
@@ -825,7 +834,7 @@ mod math3d_tests {
             f[18] = 200.0; // center X
             f[19] = 150.0; // center Y
         });
-        let (x, y, zx, zy) = math3d_project(6, 2, 0, 800.0, 600.0, 0, &|n| f[n as usize]);
+        let (x, y, zx, zy) = math3d_project(6, 2, 0, 800.0, 600.0, 0, 1.0, &|n| f[n as usize]);
         // 背景中心 (400,300) + (图层XY - 图层中心)
         assert_eq!((x, y), (300.0, 200.0));
         assert_eq!((zx, zy), (100.0, 100.0));
@@ -839,8 +848,26 @@ mod math3d_tests {
             f[18] = 200.0;
             f[19] = 150.0;
         });
-        let (x, y, zx, zy) = math3d_project(6, 2, 0, 800.0, 600.0, 1, &|n| f[n as usize]);
+        let (x, y, zx, zy) = math3d_project(6, 2, 0, 800.0, 600.0, 1, 1.0, &|n| f[n as usize]);
         assert_eq!((x, y), (10.0 - 200.0, 20.0 - 150.0));
+        assert_eq!((zx, zy), (100.0, 100.0));
+    }
+
+    /// 官方 0.474 HD 构建的 1.28 位置缩放:脚本按 800×600 逻辑屏摆位
+    /// (`MAC.FOUT` 的 `/1.28`),引擎在 MATH3D 里乘回。全屏幕在
+    /// (400,300) 投影后应为 (0,0);官方运行时 SPL101 实测
+    /// `size=(1025,769) pos=(0,0)`(DIV-GFX-103)。
+    #[test]
+    fn hd_build_scales_positions_by_1_28() {
+        let f = sample(|f| {
+            f[13] = 400.0;
+            f[14] = 300.0;
+            f[18] = 512.0;
+            f[19] = 384.0;
+        });
+        let (x, y, zx, zy) = math3d_project(1, 2, 0, 1024.0, 768.0, 1, 1.28, &|n| f[n as usize]);
+        assert!((x - 0.0).abs() < 1e-9, "x={x}");
+        assert!((y - 0.0).abs() < 1e-9, "y={y}");
         assert_eq!((zx, zy), (100.0, 100.0));
     }
 }

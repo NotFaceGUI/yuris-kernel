@@ -19699,3 +19699,42 @@ location: data\script\eris\button\es_button.yst:es.ScenarioScript@1706 (IF)
 - GO 跳到更深静态块时无法补齐块帧(样本标签基址全 0,不触发);
 - 旧版写出的 SCRIPTPOS 可能携带泄漏 IF 帧,受污染存档需官方存档或
   修复后新存档复验。
+
+## 成果 MATH3D-HD-SCALE (2026-12-03) · MATH3D 位置项按官方 0.474 HD 构建乘 1.28,修复片头幕/logo 的 911×683 偏移
+
+### 证据
+
+- 官方 0.474 HD 构建 exe(sha256 `e77a1148…`)`FUN_00441a2c`(0x441a2c)
+  反编译:`local_e0 *= 1.28`(F13)、`local_d8 *= 1.28`(F14)、相机
+  `local_d0*1.28`/`local_c8*1.28`、父层 `fVar13*1.28`/`fVar14*1.28`;
+  常量 `0x00572570`(double 1.28)全 exe 仅 6 处引用,全在该函数内。
+- 脚本侧 `es_sprite`(s26)MAC.FOUT:`X.SET PFLT2=((@1033/2)/1.28f)`、
+  `Y.SET PFLT2=((@1034/2)/1.28f)` → 400/300;`1.28 = 1024/800`。
+- 官方运行时只读内存探针(`target/tmp/issue7/scan_layer.py`):层树
+  `SPL101`/`SPL1101` → 层对象 `pos=(0,0) size=(1025,769)`。
+- 官方屏幕采集 150 帧:淡黑帧中心/右/下亮度一致(整屏覆盖)。
+- 核心 MATH3D 临时 trace:黑幕 `i1=1 tip=1 f13=400 f14=300 f18=512
+  f19=384`;未缩放 → (-112,-84) → SIZECHECK 911×683;缩放后 → (0,0)
+  → 1025×769。
+
+### 改动
+
+- `yu_rt::BootConfig`/`Vm` 新增 `math3d_position_scale`(默认 1.0);
+- `math3d_project` 对 F3/F4/F13/F14/F22/F23 乘该系数(官方 0.474 HD
+  构建 = 1.28;0.495 SDK 无缩放 = 1.0);
+- `EngineOptions` + CLI `--math3d-scale N`(headless/desktop 共用);
+- 回归:`hd_build_scales_positions_by_1_28`。
+
+### 验证
+
+- `cargo test -p yu-rt --lib math3d`:4 passed;
+- `yu-cli run <EW> --mode desktop --debug-ui --math3d-scale 1.28 --step-to 220`
+  的 `frames.jsonl`:`SPLBUF101→SPL101 size sx=1025 sy=769 x=0 y=0
+  x2=1024 y2=768`(修复前 `sx=911 sy=683 x=113 y=85`);
+- 不传 `--math3d-scale` 时默认 1.0,其它游戏行为不变。
+
+### 使用
+
+- 本作(0.474 HD 构建)启动加 `--math3d-scale 1.28`(或 Android JSON `math3d_scale: 1.28`,
+  设置项「3D 缩放系数」);其它游戏不加。
+- 取证档案:`docs/divergences/DIV-GFX-103-math3d-hd-position-scale.md`。

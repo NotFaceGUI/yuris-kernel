@@ -32,6 +32,8 @@ data class SettingsSnapshot(
     val movieBackend: String = "auto",
     /** 数据兼容模式(auto|strict|loose;与 Rust `CompatMode::parse` 同词表)。 */
     val compatMode: String = "auto",
+    /** MATH3D 位置缩放(「3D 缩放系数」;0.474 HD 复刻 = 1.28,其它 = 1.0)。 */
+    val math3dScale: String = "1.0",
     val debugLog: Boolean = false,
     val showHud: Boolean = false,
     val versionBadge: Boolean = true,
@@ -72,6 +74,7 @@ object SettingsPrefs {
     private const val K_CODEC = "save_codec"
     private const val K_MOVIE = "movie_backend"
     private const val K_COMPAT = "compat_mode"
+    private const val K_MATH3D = "math3d_scale"
     private const val K_DEBUG_LOG = "debug_log"
     private const val K_SHOW_HUD = "show_hud"
     private const val K_VERSION_BADGE = "version_badge"
@@ -97,6 +100,7 @@ object SettingsPrefs {
         saveCodec = validateCodec(prefs.getString(K_CODEC, "")),
         movieBackend = validateMovie(prefs.getString(K_MOVIE, "auto")),
         compatMode = validateCompat(prefs.getString(K_COMPAT, "auto")),
+        math3dScale = validateMath3dScale(prefs.getString(K_MATH3D, "1.0")),
         debugLog = prefs.getBoolean(K_DEBUG_LOG, false),
         showHud = prefs.getBoolean(K_SHOW_HUD, false),
         versionBadge = prefs.getBoolean(K_VERSION_BADGE, true),
@@ -124,6 +128,7 @@ object SettingsPrefs {
             .putString(K_CODEC, snapshot.saveCodec)
             .putString(K_MOVIE, snapshot.movieBackend)
             .putString(K_COMPAT, snapshot.compatMode)
+            .putString(K_MATH3D, snapshot.math3dScale)
             .putBoolean(K_DEBUG_LOG, snapshot.debugLog)
             .putBoolean(K_SHOW_HUD, snapshot.showHud)
             .putBoolean(K_VERSION_BADGE, snapshot.versionBadge)
@@ -197,6 +202,9 @@ object SettingsPrefs {
         if (current.compatMode != global.compatMode) {
             json.put(K_COMPAT, current.compatMode)
         }
+        if (current.math3dScale != global.math3dScale) {
+            json.put(K_MATH3D, current.math3dScale)
+        }
         if (current.debugLog != global.debugLog) json.put(K_DEBUG_LOG, current.debugLog)
         if (current.showHud != global.showHud) json.put(K_SHOW_HUD, current.showHud)
         if (current.versionBadge != global.versionBadge) {
@@ -249,6 +257,7 @@ object SettingsPrefs {
             .remove(K_CODEC)
             .remove(K_MOVIE)
             .remove(K_COMPAT)
+            .remove(K_MATH3D)
             .remove(K_DEBUG_LOG)
             .remove(K_SHOW_HUD)
             .remove(K_VERSION_BADGE)
@@ -371,6 +380,11 @@ object SettingsPrefs {
             } else {
                 base.compatMode
             },
+            math3dScale = if (json.has(K_MATH3D)) {
+                validateMath3dScale(json.optString(K_MATH3D, base.math3dScale))
+            } else {
+                base.math3dScale
+            },
             debugLog = bool(json, K_DEBUG_LOG, base.debugLog),
             showHud = bool(json, K_SHOW_HUD, base.showHud),
             versionBadge = bool(json, K_VERSION_BADGE, base.versionBadge),
@@ -444,6 +458,16 @@ object SettingsPrefs {
     private fun validateCompat(value: String?): String = when (value?.trim()?.lowercase()) {
         "strict", "loose" -> value.trim().lowercase()
         else -> "auto"
+    }
+
+    /** 3D 缩放系数:有限正数;空/非法 = 1.0。 */
+    fun validateMath3dScale(value: String?): String {
+        val raw = value?.trim().orEmpty()
+        if (raw.isEmpty()) {
+            return "1.0"
+        }
+        val parsed = raw.toDoubleOrNull() ?: return "1.0"
+        return if (parsed.isFinite() && parsed > 0.0) raw else "1.0"
     }
 
     private fun gamesPrefs(context: Context): SharedPreferences =

@@ -262,6 +262,8 @@ yu-cli run · 跑工程(缺省 headless;--mode desktop 开原生窗口)
                        引擎代号 YSSnp.dll → zlib;只影响写盘)
   --compat-mode auto|strict|loose  数据兼容模式(缺省 auto:先严格启动,
                        失败再宽松;loose 容忍补丁包旧索引哈希,只告警)
+  --math3d-scale N     MATH3D 位置缩放(引擎构建级常量;官方 0.474 HD
+                       构建 = 1.28,缺省 1.0 = 不缩放)
   --patch MODE         文本编码路线:auto(缺省,按产物识别)|
                        original | gbk | big5 | cp949 | cp1252 | utf8 |
                        tunnel(需 sjis_ext.bin)
