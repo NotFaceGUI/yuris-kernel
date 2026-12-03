@@ -71,11 +71,16 @@ impl Vm {
         frame.loop_depth = st.loops.len();
         st.frames.push(frame);
         let from_pc = cmd.pc;
+        // 引擎 GOSUB 只在帧里保存调用点的 `task+0x3e/0x244`,**不改**当前
+        // 深度(0.495 0x445c10..0x445c2a 写帧后直接装载目标);标签的
+        // base_a/base_b 要等到 GO 时再加进深度。这里传当前 base_a 保持
+        // “GOSUB 不重置块深度”的引擎语义。
+        let base_a = st.base_a;
         self.jump_to(
             st,
             label.script_id as u32,
             label.pc,
-            label.base_a,
+            base_a,
             JumpKind::Gosub,
             from_pc,
         )?;
@@ -132,16 +137,48 @@ impl Vm {
     /// 变量初值为空(YSVR slot 空串),官方引擎仍能启动 ⇒ 官方对空目标
     /// 不按“标签不存在”Fatal;此处按无操作处理,避免误杀整条任务。
     /// 非空但查不到的标签仍走 `rt.label` Fatal。
+    ///
+    /// **块深度重置**(REA v494 `0x4456e0..0x44571e`,`task+0x3e/0x244`):
+    /// `base_a = 标签 byte+0x0e + 当前 GOSUB 帧 byte[0]`,
+    /// `base_b = 标签 byte+0x0f + 当前 GOSUB 帧 byte[1]`;两者 `>= 0x40`
+    /// 报错。GOSUB 帧里的两个字节 = 调用点的 IF/LOOP 深度,所以 `GO` 跳到
+    /// 静态基址更浅的标签时,**被跳过的 IFEND/LOOPEND 不再计入深度** ——
+    /// 编译器用 `GO #End` 做“跳出 IF 块”的早退(`es_button.yst` pc1479
+    /// 即此形态,`es.BT.GO.MAIN.LEnd` base=0)。本实现必须同步截断
+    /// `if_stack`/`loops`,否则每条早退路径漏一帧,64 次后误报 `rt.nesting`。
     pub(super) fn op_go(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
         let Some(label) = self.label_from_window_opt(st, cmd, 0, true)? else {
             return Ok(StepOutcome::Continue);
         };
+        // 引擎在 base 帧(GOSUB 深度 0)不加帧基址;本实现 `frames` 恒含基帧,
+        // 基帧的 if_depth/loop_depth 都是 0,直接相加等价。
+        let (frame_if_depth, frame_loop_depth) = st
+            .frames
+            .last()
+            .map(|f| (f.if_depth, f.loop_depth))
+            .unwrap_or((0, 0));
+        let if_depth = usize::from(label.base_a) + frame_if_depth;
+        let loop_depth = usize::from(label.base_b) + frame_loop_depth;
+        if if_depth >= NEST_LIMIT {
+            return Err(crate::task::nesting_error("GO", if_depth, NEST_LIMIT).into());
+        }
+        if loop_depth >= NEST_LIMIT {
+            return Err(crate::task::nesting_error("GO", loop_depth, NEST_LIMIT).into());
+        }
+        // 只可能截断:合法脚本不会 GO 到尚未进入的更深块级(引擎那边
+        // 对应记录项为 NULL,同样不可用)。
+        if if_depth < st.if_stack.len() {
+            st.if_stack.truncate(if_depth);
+        }
+        if loop_depth < st.loops.len() {
+            st.loops.truncate(loop_depth);
+        }
         let from_pc = cmd.pc;
         self.jump_to(
             st,
             label.script_id as u32,
             label.pc,
-            label.base_a,
+            if_depth as u8,
             JumpKind::Go,
             from_pc,
         )?;
@@ -192,6 +229,10 @@ impl Vm {
             // 引擎 IF 帧 `+0` = 进入时的 LOOP 深度(0x4462f5)。
             loop_depth: st.loops.len(),
         });
+        // 引擎 IF 处理体在压帧后 `task+0x3e++`(0.495 `0x446311..0x446316`):
+        // `task+0x3e` 同时是块深度与变量域基址 A,这里保持
+        // `base_a == if_stack.len()`,GO/RETURN 才能按引擎公式复原深度。
+        st.base_a = st.if_stack.len() as u8;
         // 条件求值:可恢复失败(Unimplemented)⇒ 记诊断并按「假」处理;
         // Fatal 照常抛出(任务终止)。
         let truthy = self.eval_condition(st, &cmd.windows[0])?;
@@ -297,6 +338,8 @@ impl Vm {
             )
             .into());
         }
+        // 引擎 0x446526..0x446527:`task+0x3e--`(块深度 = 变量域基址 A)。
+        st.base_a = st.if_stack.len() as u8;
         Ok(StepOutcome::Continue)
     }
 
@@ -339,7 +382,6 @@ impl Vm {
         let keep = st.if_stack.len() - lv;
         let target = &st.if_stack[keep];
         let to = if cont { target.entry_pc } else { target.end_pc };
-        let base = target.base_a;
         if cont {
             // IFCONTINUE(REA 0x446490):引擎把深度设为 `depth-LV`,pc = 目标层
             // `+4`(入口 pc);目标 IF 会在入口处**重新压帧**。所以这里必须
@@ -352,7 +394,9 @@ impl Vm {
             // 即**保留**目标层,由目标 IFEND 弹掉它。
             st.if_stack.truncate(keep + 1);
         }
-        st.base_a = base;
+        // 深度跟随引擎的 `task+0x3e`(截断结果),不要再写目标层记录的
+        // 进入基址:IFBREAK 时它比引擎深度少 1。
+        st.base_a = st.if_stack.len() as u8;
         self.emit_flow(VmEvent::Jump {
             frame: self.frame(),
             script: st.script_id,

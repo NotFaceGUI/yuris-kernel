@@ -499,6 +499,7 @@ pub struct LabelTarget {
     pub script_id: u32,
     pub pc: u32,
     pub base_a: u8,
+    pub base_b: u8,
 }
 
 /// 实时宿主的命令时刻墙钟锚点。
@@ -3251,7 +3252,7 @@ impl Vm {
 
     /// 标签按名解析为**无堆分配的跳转目标**(`LabelTarget` 是 `Copy`)。
     ///
-    /// `GOSUB`/`GO`/`LABELINFO EXIST` 只需脚本号/pc/base_a;旧路径
+    /// `GOSUB`/`GO`/`LABELINFO EXIST` 只需脚本号/pc/base_a/base_b;旧路径
     /// `find_label` 会把 `Label` 的两个堆字符串各克隆一次。
     pub(crate) fn find_label_target(&self, name: &[u8]) -> Option<LabelTarget> {
         let label = self.tables.boot.labels.get_bytes(name)?;
@@ -3259,6 +3260,7 @@ impl Vm {
             script_id: u32::from(label.script_id),
             pc: label.pc,
             base_a: label.base_a,
+            base_b: label.base_b,
         })
     }
 

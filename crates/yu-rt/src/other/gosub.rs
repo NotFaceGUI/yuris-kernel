@@ -139,11 +139,14 @@ impl Vm {
             }
             frames.push(frame);
         }
+        // 与共享 GOSUB 同口径:帧里保存当前块深度,跳转本身不改深度
+        // (引擎 0.495 0x445c10..0x445c2a)。
+        let base_a = st.base_a;
         self.jump_to(
             st,
             label.script_id as u32,
             label.pc,
-            label.base_a,
+            base_a,
             JumpKind::Gosub,
             cmd.pc,
         )?;

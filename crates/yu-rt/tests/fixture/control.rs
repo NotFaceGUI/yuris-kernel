@@ -869,6 +869,107 @@ fn ifcontinue_does_not_accumulate_if_frames() {
     assert!(ev.contains("\"kind\":\"frame_end\""), "帧应正常结束");
 }
 
+/// `GO` 跳出 `IF` 块必须按引擎语义**重置块深度**,不能把被跳过的
+/// `IFEND` 留在栈上累积。
+///
+/// REA v494 `0x4456e8..0x4456eb` / 0.495 `0x4458a8..0x4458ab`:
+/// `task+0x3e = 标签 byte+0x0e + 当前 GOSUB 帧 byte[0]`;
+/// `task+0x244 = 标签 byte+0x0f + 帧 byte[1]`。编译器把 `GO #End` 当
+/// “早退”用(`es_scenario.yst` / `es_button.yst` 共 37 处,标签静态基址
+/// 实测全 0)。修复前本实现只改 pc、不截断 `if_stack`:每执行一条早退就
+/// 漏一帧,64 条之后在任意正常 `IF` 处误报 `rt.nesting`
+/// (Kotoneiro issue #8)。
+#[test]
+fn go_early_exits_do_not_accumulate_if_frames() {
+    const BLOCKS: usize = 80;
+    let mut b = ProjectBuilder::new();
+    let name = |i: usize| -> &'static str { Box::leak(format!("L{i}").into_boxed_str()) };
+    let mut labels: Vec<(&'static str, u32, u16, u8)> = vec![("SYSTEM_START", 0, 0, 0)];
+    for i in 1..=BLOCKS {
+        labels.push((name(i), (3 * i) as u32, 0, 0));
+    }
+    b.labels = labels;
+    b.entry(0, 0);
+    let mut groups = Vec::new();
+    for i in 0..BLOCKS {
+        let ifend = (3 * i + 2) as u32;
+        // IF[1] ELSE→IFEND 出口→IFEND
+        groups.push(GroupSpec::new(OP_IF).window(0, ex::i8_(1)).jump(ifend).jump(ifend));
+        // GO #L(i+1):跳到 IFEND 之后(标签基址 0)
+        groups.push(GroupSpec::new(OP_GO).window(0, ex::s(name(i + 1))));
+        // IFEND(被 GO 跳过)
+        groups.push(GroupSpec::new(OP_IFEND));
+    }
+    // 收尾再压一层 IF:修复前这里深度已 == 64,Fatal;修复后深度 0。
+    let last = (3 * BLOCKS + 1) as u32;
+    groups.push(GroupSpec::new(OP_IF).window(0, ex::i8_(1)).jump(last).jump(last));
+    groups.push(GroupSpec::new(OP_IFEND));
+    groups.push(GroupSpec::new(OP_END));
+    b.scripts = vec![groups];
+    let mut vm = boot(b);
+    let r = vm.tick_at(0, &no_input());
+    assert!(
+        r.errors.is_empty(),
+        "GO 早退不得累积 IF 帧: {:?}",
+        r.errors
+    );
+}
+
+/// `GO` 在被调脚本里重置深度时,必须保留 **GOSUB 进入点的调用方深度**
+/// (`标签基址 + 帧基址`),不能把调用方的 `IF`/`LOOP` 一并丢掉。
+///
+/// 真实形态:`es.ScenarioScript` 在场景循环/`IF` 内 GOSUB 进
+/// `es_button.yst`,被调脚本里的 `GO #…LEnd` 早退后 RETURN 回调用方。
+#[test]
+fn go_inside_gosub_keeps_caller_block_depth() {
+    let mut b = ProjectBuilder::new();
+    let v = with_int_var(&mut b, 0, 0);
+    b.labels = vec![
+        ("SYSTEM_START", 0, 0, 0),
+        ("SUB", 6, 0, 0),
+        ("SUB_AFTER", 9, 0, 0),
+    ];
+    b.entry(0, 0);
+    b.scripts = vec![vec![
+        // 0: LOOP[SET=100] → 4
+        GroupSpec::new(OP_LOOP).window(0, ex::i16_(100)).jump(4),
+        // 1: IF[1] ELSE→3 出口→3(调用点块深度 = 1)
+        GroupSpec::new(OP_IF).window(0, ex::i8_(1)).jump(3).jump(3),
+        // 2: GOSUB #SUB(调用点循环深度 = 1)
+        GroupSpec::new(OP_GOSUB).window(0, ex::s("SUB")),
+        // 3: IFEND
+        GroupSpec::new(OP_IFEND),
+        // 4: LOOPEND
+        GroupSpec::new(OP_LOOPEND),
+        // 5: END
+        GroupSpec::new(OP_END),
+        // 6: IF[1] ELSE→8 出口→8
+        GroupSpec::new(OP_IF).window(0, ex::i8_(1)).jump(8).jump(8),
+        // 7: GO #SUB_AFTER(跳过 8 的 IFEND)
+        GroupSpec::new(OP_GO).window(0, ex::s("SUB_AFTER")),
+        // 8: IFEND
+        GroupSpec::new(OP_IFEND),
+        // 9: LET[@v=@v+1](SUB_AFTER)
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, v.id))
+            .window(0, ex::cat(&[ex::get(0x40, v.id), ex::i8_(1), ex::op(0x2b)])),
+        // 10: RETURN
+        GroupSpec::new(OP_RETURN),
+    ]];
+    let mut vm = boot(b);
+    let r = vm.tick_at(0, &no_input());
+    assert!(
+        r.errors.is_empty(),
+        "被调脚本 GO 必须保留调用方的 IF/LOOP 深度: {:?}",
+        r.errors
+    );
+    assert_eq!(
+        vm.store().read(user_var(&vm, 0), &[]).unwrap(),
+        Value::Int(100),
+        "调用方循环完整跑完,IFEND/LOOPEND 正常配对"
+    );
+}
+
 /// 主线正常走到 `END` 时 `ChainReport::main_finished` 必须为真(R2 的邻居
 /// 断言:结束路径不只覆盖错误路径)。
 #[test]

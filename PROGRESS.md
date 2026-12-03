@@ -19633,3 +19633,69 @@ cargo build -p yu-movie-libav --example probe_libav \
 adb push target/x86_64-linux-android/release/examples/probe /data/local/tmp/
 adb shell /data/local/tmp/probe /data/local/tmp/movies/op.wmv 8
 ```
+
+## 成果 GO-BLOCK-DEPTH (2026-12-03) · GO 跳转按引擎语义重置 IF/LOOP 块深度,修复早退累积误报 rt.nesting
+
+### 现象
+
+`<game-b>`(v494)推进到中段后 Fatal:
+
+```text
+code: rt.nesting
+detail: IF 嵌套超过上限:当前 64,引擎上限 64
+location: data\script\eris\button\es_button.yst:es.ScenarioScript@1706 (IF)
+```
+
+`pc1706` 静态块深度只有 5;59 帧来自历史早退。
+
+### 根因
+
+官方 `GO` 会重设块深度(`task+0x3e`/`task+0x244`),本实现只改 pc/
+`base_a`,没有截断 `if_stack`/`loops`。编译器把 `GO #End` 当“跳出 IF
+块”的早退(目标标签在 IFEND 之后),被跳过的 IFEND 不执行,旧实现于是
+每条早退漏一帧:
+
+- `es_button.yst` 4 条 GO(`pc427/430/1095/1479`)下一条都是 IFEND;
+- `yst00130.ybn` 33 条 GO,按静态深度累计可漏 48 帧;
+- 累积到 64 后,`es_button.yst` pc1706 的正常 IF 报 `rt.nesting`。
+
+### 取证
+
+- v494 `<game-b>` exe `0x4456e0..0x44571e`:
+  `base_a = 标签+0x0e + 当前 GOSUB 帧[0]`、
+  `base_b = 标签+0x0f + 帧[1]`,两者 `>= 0x40` 报错;
+- 0.495 SDK `0x4458a0..0x4458e7` 逐指令同构(整体 +0x1c0);
+- 0.495 GOSUB `0x4459c4` 只把调用点深度写进帧(`0x445c10`/`0x445c23`),
+  跳转不改当前深度;
+- 官方 IF `0x4462d0` 压帧后 `task+0x3e++`、新深度 `>=0x40` 报错
+  (`0x446323`),IFEND `0x446518` 再 `dec` —— 64 是官方上限,不是本实现加严;
+- 0.292 上限是 0x10(手册「最大16回」),0.450 起为 0x40(手册「最大64回」);
+- ysl 标签 `base_a/base_b` 实测全 0(ERIS 1941 条、`<game-b>` 2132 条),
+  所以 `GO #End` 等价于恢复到 GOSUB 进入点深度。
+
+### 修法
+
+- `op_go`:目标深度 = 标签基址 + 当前 GOSUB 帧深度;`>= NEST_LIMIT`
+  报 `rt.nesting`;否则截断 `if_stack`/`loops` 后跳转(跨脚本同);
+- `op_if`/`op_ifend`/`if_break_to`:维护 `base_a == if_stack.len()`
+  (引擎 `task+0x3e`;IFBREAK 修正旧实现少 1);
+- `GOSUB`(共享与 `other`):跳转保留当前 `base_a`,不再用
+  `label.base_a` 覆盖;
+- `LabelTarget` 补 `base_b`。
+
+### 验证
+
+- `cargo test -p yu-rt`(带 `YURIS_SAMPLE_ERIS_YSBIN` /
+  `YURIS_SAMPLE_ERIS_ROOT`):全绿(含 ERIS 启动链 E2E);
+- 新增回归:
+  `go_early_exits_do_not_accumulate_if_frames`(80 条早退)、
+  `go_inside_gosub_keeps_caller_block_depth`(被调 GO 保留调用方 IF/LOOP 深度);
+- release 版 `<game-b>` headless 启动 240/1200 帧到标题正常。
+
+### 残余
+
+- 上限硬编码 64:0.292 官方是 16,后续按引擎版本取;
+- IF/GOSUB 边界比官方宽松一层(官方新深度 64 即报);
+- GO 跳到更深静态块时无法补齐块帧(样本标签基址全 0,不触发);
+- 旧版写出的 SCRIPTPOS 可能携带泄漏 IF 帧,受污染存档需官方存档或
+  修复后新存档复验。
