@@ -190,8 +190,10 @@ pub fn compat_mode_flag(
 ///
 /// 官方 0.474 HD 构建在 `FUN_00441a2c` 里把 `F3/F4/F13/F14/F22/F23`
 /// 乘 1.28(`0x00572570`;脚本 `es_Sprite` 的 `MAC.FOUT` 用 `/1.28`
-/// 抵消);0.495 SDK 无此缩放。缺省 1.0 = 不缩放。
-pub fn math3d_scale_flag(value: Option<String>) -> CliResult<f64> {
+/// 抵消);0.495 SDK 无此缩放。缺省 `None` = 自动扫描工程根官方 exe 的
+/// 构建指纹(唯一 double 1.28 + 恰好 6 处引用,见
+/// `yu_engine::math3d_scale`);显式给值则覆盖。
+pub fn math3d_scale_flag(value: Option<String>) -> CliResult<Option<f64>> {
     match value {
         Some(value) => {
             let scale: f64 = value
@@ -203,9 +205,9 @@ pub fn math3d_scale_flag(value: Option<String>) -> CliResult<f64> {
                     "--math3d-scale: 必须是有限正数: {value}"
                 )));
             }
-            Ok(scale)
+            Ok(Some(scale))
         }
-        None => Ok(1.0),
+        None => Ok(None),
     }
 }
 

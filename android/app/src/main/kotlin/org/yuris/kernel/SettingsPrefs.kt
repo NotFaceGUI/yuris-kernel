@@ -32,8 +32,8 @@ data class SettingsSnapshot(
     val movieBackend: String = "auto",
     /** 数据兼容模式(auto|strict|loose;与 Rust `CompatMode::parse` 同词表)。 */
     val compatMode: String = "auto",
-    /** MATH3D 位置缩放(「3D 缩放系数」;0.474 HD 复刻 = 1.28,其它 = 1.0)。 */
-    val math3dScale: String = "1.0",
+    /** MATH3D 位置缩放(「3D 缩放系数」;留空 = 自动识别构建指纹)。 */
+    val math3dScale: String = "",
     val debugLog: Boolean = false,
     val showHud: Boolean = false,
     val versionBadge: Boolean = true,
@@ -100,7 +100,7 @@ object SettingsPrefs {
         saveCodec = validateCodec(prefs.getString(K_CODEC, "")),
         movieBackend = validateMovie(prefs.getString(K_MOVIE, "auto")),
         compatMode = validateCompat(prefs.getString(K_COMPAT, "auto")),
-        math3dScale = validateMath3dScale(prefs.getString(K_MATH3D, "1.0")),
+        math3dScale = validateMath3dScale(prefs.getString(K_MATH3D, "")),
         debugLog = prefs.getBoolean(K_DEBUG_LOG, false),
         showHud = prefs.getBoolean(K_SHOW_HUD, false),
         versionBadge = prefs.getBoolean(K_VERSION_BADGE, true),
@@ -460,14 +460,14 @@ object SettingsPrefs {
         else -> "auto"
     }
 
-    /** 3D 缩放系数:有限正数;空/非法 = 1.0。 */
+    /** 3D 缩放系数:有限正数;空/非法 = 留空(自动识别)。 */
     fun validateMath3dScale(value: String?): String {
         val raw = value?.trim().orEmpty()
         if (raw.isEmpty()) {
-            return "1.0"
+            return ""
         }
-        val parsed = raw.toDoubleOrNull() ?: return "1.0"
-        return if (parsed.isFinite() && parsed > 0.0) raw else "1.0"
+        val parsed = raw.toDoubleOrNull() ?: return ""
+        return if (parsed.isFinite() && parsed > 0.0) raw else ""
     }
 
     private fun gamesPrefs(context: Context): SharedPreferences =

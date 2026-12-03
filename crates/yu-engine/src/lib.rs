@@ -23,6 +23,7 @@ pub mod host_ui;
 pub mod identity;
 pub mod json;
 pub mod keys;
+pub mod math3d_scale;
 pub mod movie;
 pub mod output;
 pub mod patch;

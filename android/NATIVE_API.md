@@ -97,9 +97,10 @@ so 的 ABI:`arm64-v8a`(真机)、`x86_64`(模拟器)。so 的 `backend` 缺省�
   // 数据兼容模式:auto 先严格、失败再宽松;strict 校验失配即启动失败;
   // loose 只告警并继续读取(翻译补丁常保留原版索引哈希)。
   "compat_mode": "auto", // auto | strict | loose
-  // MATH3D 位置缩放（「3D 缩放系数」）：官方 0.474 HD 构建 = 1.28
-  // （1024/800；脚本 es_Sprite 的 MAC.FOUT 用 /1.28 抵消），其它游戏 = 1.0。
-  "math3d_scale": 1.0, // 数字或数字字符串
+  // MATH3D 位置缩放（「3D 缩放系数」）：留空/省略 = 自动扫描官方 exe
+  // 构建指纹（唯一 double 1.28 + 恰好 6 处引用；0.474 HD 构建 = 1.28）。
+  // 显式给值可覆盖；数字或数字字符串都收。
+  // "math3d_scale": 1.28,
   // 外置后端临时文件目录(extractor 只接 fd/URI);省略 = save_root/.movie-cache。
   "cache_dir": "/data/user/0/org.yuris.kernel/cache",
   // ---- 存档/媒体 ----

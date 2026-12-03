@@ -19735,6 +19735,8 @@ location: data\script\eris\button\es_button.yst:es.ScenarioScript@1706 (IF)
 
 ### 使用
 
-- 本作(0.474 HD 构建)启动加 `--math3d-scale 1.28`(或 Android JSON `math3d_scale: 1.28`,
-  设置项「3D 缩放系数」);其它游戏不加。
+- 默认自动识别:扫描工程根官方 exe 的构建指纹(唯一 double 1.28 + 恰好
+  6 处引用)给 1.28,否则 1.0;也可用 `--math3d-scale 1.28`(或 Android
+  JSON `math3d_scale`)显式覆盖。样本库 144 个 exe 普查:3 个命中(本 HD
+  引擎),其余零误报。
 - 取证档案:`docs/divergences/DIV-GFX-103-math3d-hd-position-scale.md`。

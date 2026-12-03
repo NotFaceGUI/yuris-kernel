@@ -75,9 +75,13 @@ SPL1101 pos=(0,0) size=(1025,769)
 
 - `math3d_project` 增加 `pos_scale`,只乘 F3/F4/F13/F14/F22/F23
   (中心 F18/F19、缩放 F16/F17、背景 F6/F7 不乘),与官方 0x441a2c 逐项一致;
-- `BootConfig::math3d_position_scale` 默认 1.0;本作由宿主显式给 1.28;
+- `BootConfig::math3d_position_scale` 默认 1.0;
 - CLI `--math3d-scale N`(headless/desktop 共用);
-- 跨平台 JSON `math3d_scale`(Android 设置项「3D 缩放系数」,数字或数字字符串)。
+- 跨平台 JSON `math3d_scale`(Android 设置项「3D 缩放系数」,数字或数字字符串);
+- **自动识别**:未显式给值时扫描工程根官方 exe 的构建指纹——唯一
+  double 1.28 + 恰好 6 处 4 字节绝对引用(`yu_engine::math3d_scale`)。
+  样本库 144 个 exe 普查:3 个命中(全部为本 HD 引擎,`1.28×1 refs=6
+  VA=0x572570`),其余 141 个零误报;0.479 SDK 无该常量。显式参数优先。
 
 ## 复核
 
