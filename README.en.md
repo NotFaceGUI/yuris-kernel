@@ -215,13 +215,6 @@ target/release/yu-cli run "<project>" --mode desktop --backend wgpu \
 > the language number in `config.sd`, with CP932 / GBK / Big5 codecs respectively;
 > `--patch gbk` is only for translation patches / legacy projects.
 
-<table>
-<tr>
-<td align="center"><img src="docs/assets/patch/gbk.png" alt="GBK patch"><br><sub><b>GBK patch</b></sub></td>
-<td align="center"><img src="docs/assets/patch/tunnel.png" alt="SJIS tunnel"><br><sub><b>SJIS tunnel</b></sub></td>
-</tr>
-</table>
-
 ## Android
 
 .so + lightweight Java shell
@@ -230,8 +223,6 @@ target/release/yu-cli run "<project>" --mode desktop --backend wgpu \
 - After installation, pick a game directory to run; saves go to `<game-dir>/save/`, and `.sd` files are byte-identical with desktop.
 - Input: touch = left mouse button, two-finger vertical swipe = wheel, bottom-right corner toggles the virtual cursor.
 - Exit: after the script `END`, return to the configuration screen.
-
-<p align="center"><img src="docs/assets/android/title.jpg" alt="Android host running on a real device" width="720"></p>
 
 ## Architecture
 

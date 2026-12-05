@@ -281,13 +281,6 @@ flowchart LR
 > `sc_tw_scenario/` 三份变体由 `config.sd` 的语言号选择，codec 分别为
 > CP932 / GBK / Big5；`--patch gbk` 只用于汉化补丁/旧工程。
 
-<table>
-<tr>
-<td align="center"><img src="docs/assets/patch/gbk.png" alt="GBK 汉化"><br><sub><b>GBK 汉化</b></sub></td>
-<td align="center"><img src="docs/assets/patch/tunnel.png" alt="SJIS 隧道"><br><sub><b>SJIS 隧道</b></sub></td>
-</tr>
-</table>
-
 ## Android
 
 so + 轻量 Java 壳
@@ -296,8 +289,6 @@ so + 轻量 Java 壳
 - 安装后选游戏目录即可运行；存档写 `<游戏目录>/save/`，`.sd` 与桌面字节一致。
 - 输入：触摸 = 鼠标左键，双指上下滑 = 滚轮，右下角切换虚拟光标。
 - 退出：脚本 `END` 后回到配置界面。
-
-<p align="center"><img src="docs/assets/android/title.jpg" alt="Android 宿主实机运行" width="720"></p>
 
 ## 架构
 
