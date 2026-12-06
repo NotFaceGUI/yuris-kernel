@@ -19768,3 +19768,34 @@ location: data\script\eris\button\es_button.yst:es.ScenarioScript@1706 (IF)
 - `yu-cli.exe run "<v486-exstiaf>" --mode desktop --patch gbk`:
   窗口标题 `<v486-exstiaf> · YU-RIS 0.486 · yuris-kernel 0.5.9`,
   wgpu 1024x768,NVIDIA RTX 5070,运行正常。
+
+## 成果 YPF-NO-ADLER (2026-12-06) · 兼容「zlib 头 + 裸 deflate,无 Adler 尾」的 v500 包
+
+### 证据
+
+- `<v555-yurilove>` 的 `pac/ysbin.ypf`(v500):`ysbin/ysc.ybn`
+  csize=4113、usize=11102;从 +2 裸 deflate 正好消费 4111 字节并输出
+  11102 字节,末尾没有 4 字节 Adler 尾;索引 payloadHash = murmur2(存储
+  字节) 已通过。
+- 游戏目录带 `YSZLB.DLL`(zlib 1.2.3);标准 `ZlibDecoder` 因缺 Adler 尾
+  报 `incomplete deflate stream`。`ysc.ybn` 是启动必需的命令表,于是
+  boot 在挂表阶段中止。
+- 同一份数据官方 exe 可正常启动(引擎按裸 deflate / 不要求 Adler)。
+
+### 改动
+
+- `decompress_payload`:标准 zlib 失败后,若载荷是合法 zlib 头
+  (CM=8、CINFO<=7、FCHECK 闭合、无 FDICT),按「跳过 2 字节 + 裸
+  deflate」重试;要求输出长度等于 usize,且裸 deflate 吃完全部输入,
+  否则拒绝,避免放宽标准 zlib 的 Adler 校验。
+- WZ 反变换分支同样补一次无尾尝试。
+- 回归:`decompress_payload_accepts_zlib_header_without_adler`、
+  `decompress_payload_rejects_standard_zlib_with_bad_adler`。
+
+### 验证
+
+- `cargo test -p yu-vfs`:全部通过(含 real_sample 11 passed);
+- headless 实测 `<v555-yurilove>`:
+  `yu-cli run <project> --until-visible` 进入首帧,identity yuris=0.555,
+  packs=8,boot_ms=868ms,渲染 1 帧;
+- 现有 0.1.6 APK 尚未包含此修复,需要下一次外置模块构建。
