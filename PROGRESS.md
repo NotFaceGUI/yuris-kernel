@@ -19740,3 +19740,31 @@ location: data\script\eris\button\es_button.yst:es.ScenarioScript@1706 (IF)
   JSON `math3d_scale`)显式覆盖。样本库 144 个 exe 普查:3 个命中(本 HD
   引擎),其余零误报。
 - 取证档案:`docs/divergences/DIV-GFX-103-math3d-hd-position-scale.md`。
+
+## 成果 YPF-EMPTY-PACK (2026-12-06) · 零条目 YPF 按合法空挂载,修复 `<v486-exstiaf>` 被 pac/config.ypf 拒绝启动
+
+### 证据
+
+- 官方商业样本 `<v486-exstiaf>`(2025-05-06)`pac/config.ypf` 仅
+  32 字节:魔数 `YPF\0`、version=486、entryCount=0、`+0x0C=0x20`、
+  保留区全 0;官方 exe 随该包正常启动(游戏带官方存档与补丁目录)。
+  手册无页。
+- 内核旧行为:`open_with_policy` 对 `entryCount=0` 直接
+  `Unimplemented[vfs.ypf.unsupported]`,严格/宽松两路启动都失败。
+
+### 改动
+
+- `yu-vfs` `YpfDialect` 新增 `Empty`(零条目包;`is_verified` 恒 false,
+  `as_str`=`"empty"`);
+- `YpfSource::open_with_policy` 对 `entryCount=0` 按合法空挂载返回:
+  零条目/零查找表/closed=true,`+0x0C` 原样保留(无索引可判定绝对
+  dataStart 还是相对长度),profile 仅作占位、不参与裁决;
+- 回归:`open_zero_entry_pack_as_empty_mount`。
+
+### 验证
+
+- `cargo test -p yu-vfs --lib open_zero_entry_pack_as_empty_mount`:1 passed;
+- `cargo test -p yu-vfs`:全部通过(含 real_sample 11 passed);
+- `yu-cli.exe run "<v486-exstiaf>" --mode desktop --patch gbk`:
+  窗口标题 `<v486-exstiaf> · YU-RIS 0.486 · yuris-kernel 0.5.9`,
+  wgpu 1024x768,NVIDIA RTX 5070,运行正常。

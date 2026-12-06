@@ -602,6 +602,13 @@ pub enum YpfDialect {
     /// 旧参考实现的 NUL 结尾 XOR 名字方言。**本机无真样本**(DIV-002);
     /// 本版本**不会产出**该变体(结构不匹配一律 Err)。
     NulXor { index_start: usize, key: u8 },
+    /// 零条目包(`entryCount=0`):没有索引可裁决,也没有条目可校验。
+    ///
+    /// 证据:官方商业样本 `<v486-exstiaf>`(2025-05-06)的
+    /// `pac/config.ypf` 只有 32 字节头(version=486、entryCount=0、
+    /// +0x0C=0x20),官方 exe 随包正常启动;故按「合法空挂载」处理。
+    /// 该形态没有布局证据,`is_verified` 恒 false;手册无页。
+    Empty,
 }
 
 impl YpfDialect {
@@ -611,6 +618,7 @@ impl YpfDialect {
             YpfDialect::Crc32U32 { .. } => "crc32-u32",
             YpfDialect::Other { .. } => "other",
             YpfDialect::NulXor { .. } => "nul-xor",
+            YpfDialect::Empty => "empty",
         }
     }
 
@@ -816,13 +824,48 @@ impl YpfSource {
         // 版本号只记录到 `YpfHeader`;布局由固定候选 + 结构校验裁决。
         let _ = VERIFIED_MAX_VERSION;
         if entry_count == 0 {
-            return Err(
-                Diag::unimplemented(code::vfs::YPF_UNSUPPORTED, Boundary::Data)
-                    .at_data(path_bytes(&path), 8)
-                    .with_detail(
-                        "entryCount=0: empty-pack semantics are unobserved; refusing to guess",
-                    ),
-            );
+            // 空包 = 合法空挂载。证据:官方商业样本 `<v486-exstiaf>`
+            // (2025-05-06)pac/config.ypf 仅 32 字节头(version=486、
+            // entryCount=0、+0x0C=0x20),官方 exe 随包正常启动。
+            // 没有条目可参与布局裁决,profile 仅作占位;+0x0C 原样保留
+            // (无索引可判定它是绝对 dataStart 还是相对索引长度)。
+            let profile = candidate_profiles()[0];
+            return Ok(Self {
+                path,
+                codec,
+                base_offset,
+                header: YpfHeader {
+                    version,
+                    entry_count,
+                    data_start: dir_or_index,
+                    reserved,
+                    file_len,
+                },
+                dialect: YpfDialect::Empty,
+                profile,
+                stats: YpfParseStats {
+                    declared_entries: 0,
+                    parsed_entries: 0,
+                    index_start: HEADER_LEN,
+                    index_bytes: 0,
+                    consumed_bytes: 0,
+                    closed: true,
+                    name_hash_matches: 0,
+                    name_key: 0xFF,
+                    profile,
+                    meta_len: profile.meta_len(),
+                    type_counts: Vec::new(),
+                    compressed_entries: 0,
+                },
+                entries: Vec::new(),
+                lookup: HashMap::new(),
+                lookup_ci: HashMap::new(),
+                tree: DirTree::new(),
+                file: Mutex::new(file),
+                warnings: Vec::new(),
+                checksum_policy,
+                loose_warned: AtomicBool::new(false),
+            });
         }
         // V7:条目数上限 = 引擎的 99,999。
         if entry_count as usize > MAX_ENTRY_COUNT {
@@ -2091,6 +2134,48 @@ mod tests {
         let key = LookupKey::new(name, Codec::Cp932).unwrap();
         assert_eq!(source.open(&key).unwrap(), payload);
         assert_eq!(source.header().data_start, data_start);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 零条目包:官方商业样本 `pac/config.ypf` 的 32 字节头必须按空挂载
+    /// 打开(不是 Unimplemented),且不产出任何条目、查找落空。
+    #[test]
+    fn open_zero_entry_pack_as_empty_mount() {
+        use std::fs;
+
+        let base = std::env::var_os("YURIS_TEST_TMP")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp")
+            });
+        let dir = base.join(format!("yu-vfs-empty-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.ypf");
+
+        // 官方样本逐字节形态:YPF\0 + version=486 + entryCount=0 +
+        // +0x0C=0x20 + 16 字节保留。
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"YPF\0");
+        bytes.extend_from_slice(&486u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&(HEADER_LEN as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+        assert_eq!(bytes.len(), HEADER_LEN);
+        fs::write(&path, &bytes).unwrap();
+
+        let source = YpfSource::open(&path, Codec::Cp932).unwrap();
+        assert_eq!(source.dialect(), YpfDialect::Empty);
+        assert_eq!(source.dialect().as_str(), "empty");
+        assert!(!source.dialect().is_verified());
+        assert_eq!(source.header().version, 486);
+        assert_eq!(source.header().entry_count, 0);
+        assert_eq!(source.header().data_start, HEADER_LEN as u32);
+        assert!(source.entries().is_empty());
+        assert_eq!(source.stats().parsed_entries, 0);
+        assert!(source.stats().closed);
+        let key = LookupKey::new(br"ysbin\yst00001.ybn", Codec::Cp932).unwrap();
+        assert!(source.open(&key).is_err(), "空包不能命中任何条目");
 
         fs::remove_dir_all(&dir).ok();
     }
