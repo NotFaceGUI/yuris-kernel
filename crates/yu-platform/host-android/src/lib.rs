@@ -253,11 +253,7 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// 把会话里的待答 DIALOG 与宿主消息合并进线程安全快照(仅在变化时重建)。
 fn refresh_dialog_snapshot(engine: &Engine) {
-    let script: Vec<HostDialog> = engine
-        .pending_dialogs()
-        .iter()
-        .map(HostDialog::from_request)
-        .collect();
+    let script: Vec<HostDialog> = engine.host_dialogs();
     // 先把宿主消息取出来再锁 DIALOG_SNAPSHOT:两条锁永不嵌套,避免
     // UI 线程 answer_dialog 与本函数形成 ABBA。
     let host_dialogs = { lock_or_recover(&ALERT_SNAPSHOT).dialogs.clone() };

@@ -125,6 +125,8 @@ pub struct PatchProfile {
     pub tunnel: Option<TunnelTable>,
     /// 补丁自带的重映射字体(FONTCHANGER 同型;与编码路线正交)。
     pub font: Option<PatchFont>,
+    /// UniversalInjectorFramework 配置数据层适配(字符映射/整串规则/字体)。
+    pub uif: Option<crate::uif::UifProfile>,
     /// 决策来源:`cli` / `manifest` / `heuristic` / `default`。
     pub source: PatchSource,
     /// 识别证据(供日志/诊断)。
@@ -165,6 +167,7 @@ impl Default for PatchProfile {
             name: Codec::Cp932,
             tunnel: None,
             font: None,
+            uif: None,
             source: PatchSource::Default,
             evidence: Vec::new(),
         }
@@ -185,6 +188,9 @@ pub struct PatchFont {
     pub declared_name: Option<String>,
     /// 检测证据(进 profile.evidence)。
     pub source: String,
+    /// 是否强制全部 `FONT` 请求。`hook.ini` 补丁恒 true;UIF 只有
+    /// `spoof_creation.enable` + `override_face` 时才强制,否则只加入字体清单。
+    pub force: bool,
 }
 
 impl PatchFont {
@@ -313,6 +319,7 @@ impl PatchSelection {
             PatchKind::Auto => return detect(project),
         };
         attach_patch_font(&mut profile, project)?;
+        attach_uif(&mut profile, project)?;
         Ok(profile)
     }
 }
@@ -327,12 +334,19 @@ impl PatchProfile {
         }
     }
 
-    /// 显示层配置:全局 codec + 隧道(与官方 CHS 同构,不逐文件区分)。
+    /// 显示层配置:全局 codec + 隧道 + UIF 文本变换。
     #[must_use]
     pub fn display(&self) -> DisplayConfig {
+        let transform = self
+            .uif
+            .as_ref()
+            .map(|uif| &uif.render)
+            .filter(|transform| !transform.is_empty())
+            .map(|transform| std::sync::Arc::new(transform.clone()));
         DisplayConfig {
             default: self.text_default,
             tunnel: self.tunnel.clone(),
+            transform,
         }
     }
 
@@ -360,7 +374,51 @@ impl PatchProfile {
 pub fn detect(project: &Project) -> Result<PatchProfile, Failure> {
     let mut profile = detect_route(project)?;
     attach_patch_font(&mut profile, project)?;
+    attach_uif(&mut profile, project)?;
     Ok(profile)
+}
+
+/// 把 UIF 数据层配置挂到最终 profile。
+///
+/// 识别只看工程根的 `uif_config.json` 与 UIF 顶层键,不看游戏名。
+/// `font_manager` 的字体与 `hook.ini` 补丁字体同时存在时 UIF 优先;
+/// 隧道表只在当前编码仍是 CP932 时采用(隧道是 CP932 + 查表)。
+fn attach_uif(profile: &mut PatchProfile, project: &Project) -> Result<(), Failure> {
+    let Some(uif) = crate::uif::detect(project)? else {
+        return Ok(());
+    };
+    if let Some(font) = uif.font.clone() {
+        if let Some(existing) = profile.font.as_ref() {
+            log::warn!(
+                target: "yu-font",
+                "[uif] hook.ini 补丁字体 {} 与 UIF font_manager {} 同时存在;UIF 优先",
+                existing.path.display(),
+                font.path.display()
+            );
+        }
+        profile.font = Some(font);
+    }
+    if let Some(tunnel) = uif.tunnel.clone() {
+        if profile.tunnel.is_none() {
+            if profile.execution == Codec::Cp932 {
+                profile.tunnel = Some(tunnel);
+            } else {
+                log::warn!(
+                    target: "yu-engine::uif",
+                    "[uif] tunnel_mapping 存在,但当前执行编码 {} 不是 CP932;忽略隧道",
+                    profile.execution.as_str()
+                );
+            }
+        }
+    }
+    profile.evidence.extend(uif.evidence.clone());
+    log::info!(
+        target: "yu-engine::uif",
+        "[uif] 识别到 UniversalInjectorFramework 补丁: {}",
+        uif.summary()
+    );
+    profile.uif = Some(uif);
+    Ok(())
 }
 
 fn detect_route(project: &Project) -> Result<PatchProfile, Failure> {
@@ -1063,6 +1121,7 @@ pub(crate) fn detect_patch_font_in(root: &Path) -> Result<Option<PatchFont>, Fai
         path,
         declared_name: parsed.name,
         source,
+        force: true,
     }))
 }
 

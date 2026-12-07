@@ -138,7 +138,15 @@ impl Engine {
     pub fn host_dialogs(&self) -> Vec<HostDialog> {
         self.pending_dialogs()
             .iter()
-            .map(HostDialog::from_request)
+            .map(|request| {
+                let mut dialog = HostDialog::from_request(request);
+                if let Some(uif) = self.uif_profile() {
+                    dialog.caption = uif.apply_ui(&dialog.caption);
+                    dialog.text = uif.apply_ui(&dialog.text);
+                    dialog.default_input = uif.apply_ui(&dialog.default_input);
+                }
+                dialog
+            })
             .collect()
     }
 

@@ -864,6 +864,23 @@ impl Renderer {
         }
     }
 
+    /// 注入显示层字符映射/整串规则(UIF 等补丁;两端同口径)。
+    fn set_text_transform(&mut self, transform: std::sync::Arc<yu_format::text::TextTransform>) {
+        match self {
+            Renderer::Soft(renderer) => renderer.text_composer().set_transform(Some(transform)),
+            Renderer::Wgpu {
+                renderer, check, ..
+            } => {
+                renderer
+                    .text_composer()
+                    .set_transform(Some(transform.clone()));
+                if let Some(soft) = check.as_mut() {
+                    soft.text_composer().set_transform(Some(transform));
+                }
+            }
+        }
+    }
+
     /// 纹理缓存(`MOVIE` 影片帧注入等宿主合成资产用)。
     fn textures_mut(&mut self) -> &mut TextureStore {
         match self {
@@ -931,6 +948,8 @@ pub struct Engine {
     opts: EngineOptions,
     /// 游戏身份(游戏名/窗口图标/版本变量;宿主可读,不参与 VM 语义)。
     identity: crate::identity::Identity,
+    /// UIF 数据层配置(窗口标题/对话框的 UI 规则;无 = None)。
+    uif: Option<crate::uif::UifProfile>,
     vm: Option<Vm>,
     state: Option<Rc<RefCell<GfxState>>>,
     /// 自动文本 step 增量游标(已应用步数 / 当前层 / 换页代数)。
@@ -1105,7 +1124,17 @@ impl Engine {
             identity,
             display,
             patch_font,
+            uif,
+            font_fallback,
         } = boot_bundle;
+        // 非 CP932 补丁:首帧前打开缺字回退(SDK 日文字体通常缺简体字)。
+        if font_fallback {
+            opts.tuning.font_fallback = true;
+            log::info!(
+                target: "yu-font",
+                "[patch] 非 CP932 补丁路线:开启逐字形缺字回退"
+            );
+        }
         // 补丁字体必须在渲染器创建/任何文字绘制前落入字体选择:补丁正文是
         // CP932 载体字,只有随包字体能映射到目标字形。FONTCHANGER 同型 =
         // 强制全部 FONT 请求,不能只设默认(脚本点名字体/`FONT NO` 会绕过)。
@@ -1179,6 +1208,10 @@ impl Engine {
         // 显示层隧道表必须在首帧文本前注入;后端初始化时还没有 profile。
         if display.tunnel.is_some() {
             renderer.set_text_tunnel(display.tunnel.clone());
+        }
+        // UIF 等补丁的字符映射/整串规则同样必须在首帧文本前注入。
+        if let Some(transform) = display.transform.clone() {
+            renderer.set_text_transform(transform);
         }
         // 宿主附加字体字节(跨平台注入口):必须在任何字体枚举/文本解析前
         // 注入 —— 无系统字体的目标(浏览器)只有这一条来源;Android 用它
@@ -1295,6 +1328,7 @@ impl Engine {
             project,
             opts,
             identity,
+            uif,
             vm: Some(vm),
             state: Some(state),
             text_applied: 0,
@@ -1410,6 +1444,26 @@ impl Engine {
     /// `/api/status.identity`;内核语义不读它。
     pub fn identity(&self) -> &crate::identity::Identity {
         &self.identity
+    }
+
+    /// UIF 数据层配置(无 = None);供宿主 UI 文案变换。
+    #[must_use]
+    pub fn uif_profile(&self) -> Option<&crate::uif::UifProfile> {
+        self.uif.as_ref()
+    }
+
+    /// 窗口标题:UIF 的 `window_manager.overwrite_title` 优先;否则把
+    /// `text_processor` 的 UI 规则应用到展示名,再拼内核后缀。
+    #[must_use]
+    pub fn window_title(&self) -> String {
+        let Some(uif) = self.uif.as_ref() else {
+            return self.identity.window_title();
+        };
+        if let Some(title) = uif.window_title.as_deref() {
+            return title.to_string();
+        }
+        let display = uif.apply_ui(self.identity.display_title());
+        self.identity.window_title_for(&display)
     }
 
     pub fn backend(&self) -> &'static str {
@@ -3677,6 +3731,18 @@ fn apply_patch_font(
                 font.path.display()
             ))
         })?;
+    if !font.force {
+        // UIF spoof_creation 未开启:资源字体只是“可用”,不覆盖游戏的 face 选择。
+        if !font_bytes_has_family(opts, &family) {
+            opts.font_bytes.push(bytes);
+        }
+        log::info!(
+            target: "yu-font",
+            "[patch] 补丁字体 {} -> family \"{family}\";只加入字体清单(未强制)",
+            font.path.display()
+        );
+        return Ok(());
+    }
     match host_font_family(opts) {
         None => {
             let index = opts.font_bytes.len();
@@ -3766,6 +3832,10 @@ struct BootBundle {
     display: yu_format::text::DisplayConfig,
     /// 补丁自带的重映射字体(FONTCHANGER 同型;渲染器初始化前强制注入)。
     patch_font: Option<crate::patch::PatchFont>,
+    /// UIF 数据层配置(窗口标题/对话框变换;无 UIF = None)。
+    uif: Option<crate::uif::UifProfile>,
+    /// 补丁文本不是 CP932(UIF 载体字除外):首帧前打开逐字形缺字回退。
+    font_fallback: bool,
 }
 
 /// `CGINFO[ONMOUSE*]` 的像素采样面。
@@ -3897,6 +3967,12 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     // 补丁字体与编码路线正交(FONTCHANGER 同型):由宿主在渲染器初始化前
     // 强制注入;profile 只带路径与证据,不在这里读 9MiB 字体。
     let patch_font = patch_profile.font.clone();
+    let uif = patch_profile.uif.clone();
+    // 非 CP932 补丁(GBK/Big5/CP949/CP1252/UTF-8)的汉字不一定在原版
+    // 日文字体里;UIF 走自己的强制字体,普通数据补丁(如 YURIS_TOOLS
+    // ChangeFont)依赖运行时换字体。内核不执行 DLL,对“文本编码变了”的
+    // 路线统一用逐字形缺字回退兜底;CP932/UIF 保持官方缺字行为。
+    let font_fallback = patch_profile.execution != yu_format::Codec::Cp932;
     let boot = BootConfig {
         entry_label: opts.entry.clone(),
         fps: opts.fps,
@@ -4139,6 +4215,8 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         identity,
         display,
         patch_font,
+        uif,
+        font_fallback,
     })
 }
 

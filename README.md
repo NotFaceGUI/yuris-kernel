@@ -40,7 +40,7 @@
 >
 > E-mote 家族因未找到非官方语料、只能以官方 DLL 为 oracle，主线暂缓，依赖 E-mote 的角色可能不显示。
 
-> **支持的补丁形式**：散盘 `ysbin/` 数据补丁（`--patch original|gbk|big5|cp949|cp1252|utf8|tunnel`）、运行时 `translate.json`、`hook.ini` + ttf 补丁字体、v555 `config.sd` 原生多语言；不支持 exe/DLL 注入与自动打包（回写 YPF 封包），详见[文本编码](#文本编码)。
+> **支持的补丁形式**：散盘 `ysbin/` 数据补丁（`--patch original|gbk|big5|cp949|cp1252|utf8|tunnel`）、运行时 `translate.json`、`hook.ini` + ttf 补丁字体、UIF 数据层（`uif_config.json` / `uif_config.dat`）、v555 `config.sd` 原生多语言；不支持 exe/DLL 注入与自动打包（回写 YPF 封包），详见[文本编码](#文本编码)。
 
 ## 简介
 
@@ -121,7 +121,7 @@ Linux / macOS 桌面与真 wasm（内存数据源 + 浏览器存档）的缺口�
 | 位图字形（v555 官方中文/多语言） | 正文用预制字形页：`cgsys_cn/font/font_c20/fnt_s20_nNN` → `CGACT[COPY2]` 按 30 px 字格抠格（X/X2、Y/Y2 含端点，纹理 31×31）→ `MEIDO` 着色 → `MERGE2` 盖到正文/人名层；内核逐轮重新抠格并降级为持久文本图像，避免跨帧外字链丢失（8b58feb，`<v555-4>` 取证） |
 | 传统位图字体 `.fnt/.fon` | 参考工程与官方产物都没有这类独立位图字库文件；本内核不实现该文件格式，遇到也不静默回退（显式不支持） |
 | 补丁字体 | `hook.ini` + ttf 的 CP932 载体字重映射补丁由 `yu-engine` 启动时检测并强制注入全部 `FONT` 请求 |
-| 缺字回退 | 翻译模式自动开启系统字体缺字回退；`--font` 指定默认字体，`--font-lock` 强制锁定 |
+| 缺字回退 | 翻译模式与非 CP932 补丁路线（GBK/Big5/CP949/CP1252/UTF-8）自动开启系统字体缺字回退；`--font` 指定默认字体，`--font-lock` 强制锁定 |
 
 
 ## 下载
@@ -275,6 +275,7 @@ flowchart LR
 | 运行时翻译 | `--translate` + `translate.json`（CP932 自动扩隧道，UTF-8 直写） | 只替换文件内条目，不写回数据；目标 codec 跟随当前 `--patch` |
 | 补丁字体  | `hook.ini` + ttf（自动检测）          | CP932 载体字重映射；启动时强制注入全部 `FONT` 请求                            |
 | v555 原生多语言 | `config.sd` 语言号 → `scenario/` / `sc_cn_scenario/` / `sc_tw_scenario/` | CP932 / GBK / Big5；不是 `--patch` 汉化路线 |
+| UIF 数据层 | `uif_config.json` / `uif_config.dat`（自动识别） | UniversalInjectorFramework 的字符替换、文本规则、SJIS 隧道、补丁字体、窗口标题在渲染层生效；代理 DLL 注入不执行 |
 | 不支持    | —                                     | exe / DLL 注入类补丁（如 `setdll` 挂 `MyDll.dll` 换字体）；自动打包（回写 YPF 封包）——本内核只读封包，补丁走散盘 `ysbin/` 或运行时 `translate.json` |
 
 > v555 原生多语言不是 `--patch` 汉化路线：`scenario/`、`sc_cn_scenario/`、

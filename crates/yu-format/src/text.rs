@@ -4,6 +4,7 @@
 //! 渲染字形、声音文件名都只能通过这里选 codec，禁止各自写 CP932 区间。
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use yu_log::{Boundary, Diag};
 
@@ -90,6 +91,10 @@ impl CodecConfig {
 pub struct DisplayConfig {
     pub default: Codec,
     pub tunnel: Option<TunnelTable>,
+    /// 显示文本的字符映射/整串规则(UniversalInjectorFramework 等补丁)。
+    ///
+    /// 在 `codec` 解码之后、字形栅格化之前应用;`None` = 原样。
+    pub transform: Option<Arc<TextTransform>>,
 }
 
 impl Default for DisplayConfig {
@@ -97,6 +102,7 @@ impl Default for DisplayConfig {
         Self {
             default: Codec::Cp932,
             tunnel: None,
+            transform: None,
         }
     }
 }
@@ -105,6 +111,151 @@ impl DisplayConfig {
     #[must_use]
     pub const fn codec(&self) -> Codec {
         self.default
+    }
+}
+
+/// 逐字符替换表(source → target)。
+///
+/// 证据:UniversalInjectorFramework 的 `character_substitution` 与
+/// `text_processor.rules[type=replace_chars]` 都使用等长的
+/// `source_characters` / `target_characters` 字符串。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CharMap {
+    map: BTreeMap<char, char>,
+}
+
+impl CharMap {
+    /// 按等长字符串构造;长度不一致显式报错。
+    pub fn from_pairs(source: &str, target: &str) -> Result<Self, String> {
+        let source: Vec<char> = source.chars().collect();
+        let target: Vec<char> = target.chars().collect();
+        if source.len() != target.len() {
+            return Err(format!(
+                "字符映射长度不一致: source={} target={}",
+                source.len(),
+                target.len()
+            ));
+        }
+        let mut map = BTreeMap::new();
+        for (from, to) in source.into_iter().zip(target) {
+            map.insert(from, to);
+        }
+        Ok(Self { map })
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[must_use]
+    pub fn map_char(&self, ch: char) -> char {
+        self.map.get(&ch).copied().unwrap_or(ch)
+    }
+
+    #[must_use]
+    pub fn map_str(&self, text: &str) -> String {
+        text.chars().map(|ch| self.map_char(ch)).collect()
+    }
+}
+
+/// 文本变换规则(UIF `text_processor` / `character_substitution`)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextRule {
+    /// 逐字映射(等价 UIF `replace_chars` / `character_substitution`)。
+    ReplaceChars(CharMap),
+    /// 整个字符串相等才替换,按 pair 顺序取第一个命中。
+    ReplaceFull(Vec<(String, String)>),
+    /// 子串替换,按 pair 顺序依次作用于上一步结果。
+    ReplaceSubstring(Vec<(String, String)>),
+    /// 无条件覆盖成常量。
+    Overwrite(String),
+}
+
+impl TextRule {
+    #[must_use]
+    pub fn apply(&self, text: &str) -> String {
+        match self {
+            TextRule::ReplaceChars(map) => map.map_str(text),
+            TextRule::ReplaceFull(pairs) => {
+                for (from, to) in pairs {
+                    if text == from {
+                        return to.clone();
+                    }
+                }
+                text.to_string()
+            }
+            TextRule::ReplaceSubstring(pairs) => {
+                let mut out = text.to_string();
+                for (from, to) in pairs {
+                    if from.is_empty() {
+                        continue;
+                    }
+                    out = out.replace(from.as_str(), to.as_str());
+                }
+                out
+            }
+            TextRule::Overwrite(value) => value.clone(),
+        }
+    }
+}
+
+/// 显示层文本变换:规则按配置顺序依次应用。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextTransform {
+    /// 规则顺序即 UIF `text_processor.rules` 的顺序(与 `character_substitution`
+    /// 的先后关系由解析方决定)。
+    pub rules: Vec<TextRule>,
+}
+
+impl TextTransform {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// 只应用逐字映射规则(逐字形路径用:整串规则需要上下文)。
+    #[must_use]
+    pub fn map_char(&self, ch: char) -> char {
+        let mut ch = ch;
+        for rule in &self.rules {
+            if let TextRule::ReplaceChars(map) = rule {
+                ch = map.map_char(ch);
+            }
+        }
+        ch
+    }
+
+    /// 整串变换(全部规则按顺序)。
+    #[must_use]
+    pub fn apply(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for rule in &self.rules {
+            out = rule.apply(&out);
+        }
+        out
+    }
+
+    /// 已解码字符序列的变换。全是逐字映射时走快路径。
+    #[must_use]
+    pub fn apply_chars(&self, chars: Vec<char>) -> Vec<char> {
+        if self.rules.is_empty() {
+            return chars;
+        }
+        if self
+            .rules
+            .iter()
+            .all(|rule| matches!(rule, TextRule::ReplaceChars(_)))
+        {
+            return chars.into_iter().map(|ch| self.map_char(ch)).collect();
+        }
+        let text: String = chars.into_iter().collect();
+        self.apply(&text).chars().collect()
     }
 }
 
@@ -498,5 +649,30 @@ mod tests {
         };
         assert_eq!(cfg.for_domain(StringDomain::Script), Codec::Gbk);
         assert_eq!(cfg.for_domain(StringDomain::Text), Codec::Cp932);
+    }
+
+    #[test]
+    fn char_map_and_text_rules_compose() {
+        let map = CharMap::from_pairs("abc", "甲乙丙").unwrap();
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.map_str("abc"), "甲乙丙");
+        let transform = TextTransform {
+            rules: vec![
+                TextRule::ReplaceChars(map),
+                TextRule::ReplaceFull(vec![("XYZ".to_string(), "整串替换".to_string())]),
+                TextRule::ReplaceSubstring(vec![("foo".to_string(), "bar".to_string())]),
+            ],
+        };
+        assert_eq!(transform.apply("XYZ"), "整串替换");
+        assert_eq!(transform.apply("abcfoo"), "甲乙丙bar");
+        assert_eq!(
+            transform.apply_chars("abc".chars().collect()),
+            "甲乙丙".chars().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn char_map_rejects_length_mismatch() {
+        assert!(CharMap::from_pairs("東絲", "东").is_err());
     }
 }

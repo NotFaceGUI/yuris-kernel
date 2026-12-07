@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use rustc_hash::FxHashMap;
@@ -30,7 +31,7 @@ use yu_font::{
     ENGINE_DEFAULT_FAMILIES,
 };
 use yu_font::{StylePolicy, TextStyle as FontStyle};
-use yu_format::text::{TextCodec, TunnelTable};
+use yu_format::text::{TextCodec, TextTransform, TunnelTable};
 use yu_format::Codec;
 use yu_gfx::{LayerId, TextDraw, TextDrawKey, TextLayoutFrame, TextureRef};
 
@@ -189,6 +190,8 @@ pub struct TextComposer {
     catalog_faces: Option<Vec<yu_font::FaceId>>,
     /// SJIS 隧道表(`sjis_ext.bin`;补丁路线 C)。`None` = 无隧道。
     tunnel: Option<TunnelTable>,
+    /// 解码后的字符映射/整串规则(UIF 等补丁)。`None` = 原样。
+    transform: Option<Arc<TextTransform>>,
     /// 合成缓存当前字节占用(`ComposeCacheEntry::bytes` 之和)。
     cache_bytes: u64,
     /// 文本基面 CPU 像素缓存:键 = (层, 基面身份 `raw.hash`)。
@@ -564,6 +567,7 @@ impl TextComposer {
             catalog_cache: None,
             catalog_faces: None,
             tunnel: None,
+            transform: None,
             cache_bytes: 0,
             base_cache: BTreeMap::new(),
             base_cache_bytes: 0,
@@ -601,6 +605,7 @@ impl TextComposer {
             catalog_cache: None,
             catalog_faces: None,
             tunnel: None,
+            transform: None,
             cache_bytes: 0,
             base_cache: BTreeMap::new(),
             base_cache_bytes: 0,
@@ -735,20 +740,46 @@ impl TextComposer {
         self.base_cache_bytes = 0;
     }
 
-    /// 按显示 codec + 隧道解码整段文本。
+    /// 注入显示文本变换(UIF 字符替换/整串规则);`None` = 关闭。
+    ///
+    /// 变换改变“字符 → 字形”,已合成/基面/解码缓存必须整体作废。
+    pub fn set_transform(&mut self, transform: Option<Arc<TextTransform>>) {
+        if self.transform == transform {
+            return;
+        }
+        self.transform = transform;
+        self.compose_cache.clear();
+        self.base_cache.clear();
+        self.decode_cache.clear();
+        self.cache_bytes = 0;
+        self.base_cache_bytes = 0;
+    }
+
+    /// 按显示 codec + 隧道解码整段文本,再应用显示变换。
     fn decode_display(&self, codec: Codec, bytes: &[u8]) -> (Vec<char>, usize) {
-        match &self.tunnel {
+        let (chars, invalid) = match &self.tunnel {
             Some(tunnel) => TextCodec::with_tunnel(codec, tunnel).decode_lossy(bytes),
             None => TextCodec::new(codec).decode_lossy(bytes),
+        };
+        match &self.transform {
+            Some(transform) => (transform.apply_chars(chars), invalid),
+            None => (chars, invalid),
         }
     }
 
-    /// 单个字形单元(1/2 字节)按显示 codec + 隧道解码。
+    /// 单个字形单元(1/2 字节)按显示 codec + 隧道解码,再应用逐字映射。
+    ///
+    /// 整串规则需要上下文,只在 [`Self::decode_display`] 的整段路径应用;
+    /// 逐字路径至少保证字符替换(载体字)不会漏。
     fn decode_display_char(&self, codec: Codec, bytes: &[u8]) -> Option<char> {
-        match &self.tunnel {
+        let ch = match &self.tunnel {
             Some(tunnel) => TextCodec::with_tunnel(codec, tunnel).decode_char(bytes),
             None => TextCodec::new(codec).decode_char(bytes),
-        }
+        }?;
+        Some(match &self.transform {
+            Some(transform) => transform.map_char(ch),
+            None => ch,
+        })
     }
 
     /// [`Self::decode_display`] 的缓存版本(`(codec, 字节)` → 解码结果)。
@@ -2440,6 +2471,25 @@ pub struct ComposedLayer {
 mod tests {
     use super::*;
     use crate::texture::Texture;
+
+    #[test]
+    fn display_transform_maps_carrier_chars_and_rules() {
+        let mut text = TextComposer::new();
+        let map = yu_format::text::CharMap::from_pairs("abc", "甲乙丙").unwrap();
+        text.set_transform(Some(std::sync::Arc::new(yu_format::text::TextTransform {
+            rules: vec![
+                yu_format::text::TextRule::ReplaceChars(map),
+                yu_format::text::TextRule::ReplaceFull(vec![(
+                    "甲乙丙".to_string(),
+                    "映射成功".to_string(),
+                )]),
+            ],
+        })));
+        let bytes = yu_format::Codec::Cp932.encode("abc", b"t").unwrap();
+        let (chars, invalid) = text.decode_display(yu_format::Codec::Cp932, &bytes);
+        assert_eq!(invalid, 0);
+        assert_eq!(chars.iter().collect::<String>(), "映射成功");
+    }
 
     #[test]
     fn base_cache_hits_by_layer_and_hash_and_forgets() {

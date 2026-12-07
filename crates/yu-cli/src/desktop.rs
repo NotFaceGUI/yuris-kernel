@@ -298,7 +298,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     }
 
     let identity = engine.identity();
-    let title = title_override.unwrap_or_else(|| identity.window_title());
+    let title = title_override.unwrap_or_else(|| engine.window_title());
     let icon = identity.icon.clone();
     console.emit_host(
         yu_log::console::HostLevel::Info,

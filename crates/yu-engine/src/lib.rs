@@ -28,6 +28,7 @@ pub mod movie;
 pub mod output;
 pub mod patch;
 pub mod translation;
+pub mod uif;
 pub mod project;
 pub mod sha;
 

@@ -19799,3 +19799,66 @@ location: data\script\eris\button\es_button.yst:es.ScenarioScript@1706 (IF)
   `yu-cli run <project> --until-visible` 进入首帧,identity yuris=0.555,
   packs=8,boot_ms=868ms,渲染 1 帧;
 - 现有 0.1.6 APK 尚未包含此修复,需要下一次外置模块构建。
+
+## 成果 UIF-ADAPTER (2026-12-07) · UniversalInjectorFramework 数据层适配(识别 + 字符映射/字体/标题)
+
+### 识别特征
+
+- 工程根向上查找 `uif_config.json`(优先)/ `uif_config.dat`,与 UIF 的
+  proxy DLL 查找顺序一致;`.dat` 按 UIF 规则先逐字节 XOR 0xFF,再解
+  BSON 子集(document/array/string/int32/int64/double/bool/null)。
+- 顶层必须含 UIF feature 键(`injector` / `character_substitution` /
+  `text_processor` / `font_manager` / `window_manager` /
+  `memory_patcher` / `custom_feature` …);`injector.enable=false` 跳过。
+
+### 支持
+
+- `character_substitution` 与 `text_processor.rules[replace_chars]` →
+  渲染字符映射;`replace_full_string` / `replace_substring` /
+  `overwrite` → 渲染/宿主 UI 整串规则(按配置顺序)。
+- 默认 API 集合、`custom api_sets`、`*`、`enabled_apis` 与 rule `apis`
+  按源码 `parse_mask` 语义裁决;`@MSG` 只含 `NCCREATE` / `SETTEXT`。
+- `tunnel_decoder` / `text_processor.use_tunnel_decoder` → SJIS 隧道
+  (后者要求 conversion_codepage=932,与源码一致)。
+- `font_manager.resource_files` + `spoof_creation.override_face` →
+  补丁字体;force 只在 `spoof_creation.enable` 时生效,否则只加入字体清单。
+- `window_manager.overwrite_title` → 窗口标题;UI 规则也应用到宿主
+  对话框 caption/text。
+
+### 识别但未模拟(显式告警)
+
+- `file_monitor` 文件重定向、`memory_patcher` 内存补丁、
+  `custom_feature` 自定义 DLL、`locale_emulator`;
+- `replace_regex`(无正则引擎);`spoof_enumeration` / `override_charset`
+  只记录不影响渲染;多个 `resource_files` 当前只接管一个。
+
+### 验证
+
+- `<v466-riho>`:`render_rules=1 ui_rules=2 font=<uif resource font>
+  codepage=932`;窗口标题与关闭确认框均按 UI 规则替换;
+- `cargo test -p yu-format --lib text::`、`-p yu-render-core --lib
+  display_transform`、`-p yu-engine --lib uif::` 全通过;
+- `cargo build --workspace --all-targets` 通过。
+
+## 成果 PATCH-FONT-FALLBACK (2026-12-07) · 非 CP932 补丁自动开启逐字形缺字回退
+
+### 证据
+
+- `<v466-riho>` 的 YURIS_TOOLS 版(`MyDll.dll` 的 `ChangeFont` + GBK
+  `ysbin`):正文按 GBK 解码后 2,442 个不同字符,宋体全部覆盖(缺 0);
+  按 CP932 误解码则出现 63 个半角片假名 + 534 个宋体没有的字符,表现为
+  “缺字/空框”。
+- 内核不执行 `MyDll.dll` 的 `CreateFontIndirectA` 换字体,原版日文字体
+  缺简体字形;旧逻辑只在 `--translate` 时自动开缺字回退。
+
+### 改动
+
+- `BootBundle` 增加 `font_fallback`;`Engine::new` 在渲染器创建前对
+  **非 CP932 补丁路线**(GBK/Big5/CP949/CP1252/UTF-8)自动设置
+  `tuning.font_fallback = true`。CP932/UIF 路线保持官方缺字行为。
+
+### 验证
+
+- `<v466-riho>` YURIS_TOOLS 版 headless/桌面启动,日志:
+  `[patch] 非 CP932 补丁路线:开启逐字形缺字回退`;
+- 同一份文本按 GBK 解码后宋体覆盖率为 100%;CP932 误解码时可复现缺字。

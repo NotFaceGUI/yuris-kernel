@@ -128,9 +128,15 @@ impl Identity {
     /// 窗口标题:游戏真名 · YU-RIS 版本 · 内核版本。
     #[must_use]
     pub fn window_title(&self) -> String {
+        self.window_title_for(self.display_title())
+    }
+
+    /// 指定展示名时的窗口标题(UIF 的 UI 规则会替换游戏名)。
+    #[must_use]
+    pub fn window_title_for(&self, display: &str) -> String {
         format!(
             "{} · YU-RIS {} · {} {}",
-            self.display_title(),
+            display,
             self.engine_version_text(),
             KERNEL_NAME,
             self.kernel_version

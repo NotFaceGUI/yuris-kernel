@@ -81,7 +81,10 @@ pub use ystb::Segments;
 pub use ystl::ScriptList;
 pub use ysvr::{Init, VarDecl, VarDecls};
 pub use ystd::YstdHeader;
-pub use text::{CodecConfig, DisplayConfig, StringDomain, TextCodec, TunnelTable};
+pub use text::{
+    CharMap, CodecConfig, DisplayConfig, StringDomain, TextCodec, TextRule, TextTransform,
+    TunnelTable,
+};
 
 /// 与 yu-rt 的接口契约(冻结):一个解码后的脚本。
 ///
