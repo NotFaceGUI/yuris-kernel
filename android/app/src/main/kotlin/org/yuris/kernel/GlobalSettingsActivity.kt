@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -129,14 +130,21 @@ class GlobalSettingsActivity : ComponentActivity() {
     }
 
     fun onFontPicked(uri: Uri) {
-        val result = StoragePaths.resolveFile(this, uri)
+        // 与详情页同一口径:先复制进 app 私有目录,内核只读沙盒内副本。
+        Log.i("yu-android", "global: onFontPicked uri=$uri")
+        val result = StoragePaths.importFont(this, uri)
+        Log.i(
+            "yu-android",
+            "global: onFontPicked result path=${result.path} error=${result.error}",
+        )
         if (result.path == null) {
-            val message = result.error ?: t("无法解析该位置的路径")
+            val message = result.error ?: t("无法读取所选字体")
             state.status = message
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         } else {
             state.setFontPath(result.path)
             state.status = ""
+            Log.i("yu-android", "global: fontPath=${result.path}")
         }
     }
 
@@ -244,9 +252,8 @@ private fun GlobalSettingsScreen(activity: GlobalSettingsActivity) {
                         label = t("导入字体文件"),
                         value = t("设置一次,所有游戏默认沿用"),
                         onClick = {
-                            activity.ensureStorageThen {
-                                fontPicker.launch(arrayOf("*/*"))
-                            }
+                            // 字体走 SAF 复制进 app 私有目录,不需要「所有文件访问」。
+                            fontPicker.launch(arrayOf("*/*"))
                         },
                         trailing = {
                             Icon(
@@ -485,7 +492,7 @@ private fun GlobalSettingsScreen(activity: GlobalSettingsActivity) {
             footerLabel = t("导入自己的字体"),
             onFooter = {
                 showFont = false
-                activity.ensureStorageThen { fontPicker.launch(arrayOf("*/*")) }
+                fontPicker.launch(arrayOf("*/*"))
             },
         )
     }

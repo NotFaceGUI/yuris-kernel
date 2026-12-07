@@ -7,10 +7,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
 
 /**
  * SAF/真实路径解析(配置页与库页共用)。
@@ -21,6 +24,9 @@ import java.io.File
  */
 object StoragePaths {
     private const val TAG = "yu-android"
+
+    /** 导入字体的体积上限(防止误选超大文件把内存/私有目录打满)。 */
+    private const val MAX_FONT_BYTES = 64L * 1024 * 1024
 
     data class PathResult(val path: String?, val error: String?)
 
@@ -69,7 +75,7 @@ object StoragePaths {
         return PathResult(picked.absolutePath, null)
     }
 
-    /** 选中的文件 → 真实路径(导入字体)。 */
+    /** 选中的文件 → 真实路径(导入翻译等内核按路径读的普通文件)。 */
     fun resolveFile(context: Context, uri: Uri): PathResult {
         val path = realPathOf(context, uri)
             ?: return PathResult(
@@ -78,6 +84,200 @@ object StoragePaths {
             )
         return PathResult(path, null)
     }
+
+    /**
+     * 选中的字体 → app 私有副本(内核只读这个副本)。
+     *
+     * <p>SAF 的 `content://` URI 只对当前进程有临时授权;裸路径在 Android 11+
+     * 还取决于「所有文件访问」,且 OEM 文件管理器(vivo 等)的 `_data`/docId
+     * 常常解析不到内核可读的真实路径。导入时立刻把字节复制进
+     * `filesDir/fonts/`,内核拿到的永远是应用自己沙盒里的稳定文件,与
+     * ROM/Android 版本/授权状态无关。
+     */
+    fun importFont(context: Context, uri: Uri): PathResult {
+        val dir = File(context.filesDir, "fonts")
+        if (!dir.isDirectory && !dir.mkdirs()) {
+            return PathResult(null, t("无法创建字体目录"))
+        }
+        val display = displayNameOf(context, uri) ?: "font"
+        val base = display
+            .substringBeforeLast('.', display)
+            .let { name ->
+                // 只替换文件系统非法字符;中文/日文字体名原样保留,
+                // 「导入字体」行的显示名与以前一致。
+                buildString {
+                    for (ch in name) {
+                        append(
+                            if (ch.isISOControl() || ch in "/\\:*?\"<>|") '_' else ch,
+                        )
+                    }
+                }
+            }
+            .trim()
+            .trim('.', ' ')
+            .take(60)
+            .ifEmpty { "font" }
+
+        val digest = MessageDigest.getInstance("SHA-256")
+        var head = ByteArray(0)
+        var total = 0L
+        val tmp = File.createTempFile("import-", ".tmp", dir)
+        val startedAt = System.currentTimeMillis()
+        val mime = try {
+            context.contentResolver.getType(uri)
+        } catch (_: Exception) {
+            null
+        }
+        Log.i(
+            TAG,
+            "font-import: start uri=$uri mime=$mime display=$display" +
+                " sizeHint=${queryLong(context, uri, OpenableColumns.SIZE)}" +
+                " dir=${dir.absolutePath} existing=${dir.list()?.size ?: 0}",
+        )
+        try {
+            val input = context.contentResolver.openInputStream(uri)
+            if (input == null) {
+                Log.w(TAG, "font-import: rejected, openInputStream returned null uri=$uri")
+                return PathResult(null, t("无法打开所选字体文件"))
+            }
+            input.use { stream ->
+                FileOutputStream(tmp).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n < 0) {
+                            break
+                        }
+                        if (total + n > MAX_FONT_BYTES) {
+                            Log.w(TAG, "font-import: rejected, too large (> $MAX_FONT_BYTES) uri=$uri")
+                            return PathResult(null, t("字体文件过大(超过 64 MB)"))
+                        }
+                        if (head.size < 4) {
+                            head += buf.copyOfRange(0, minOf(n, 4 - head.size))
+                        }
+                        total += n
+                        digest.update(buf, 0, n)
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            if (total == 0L) {
+                Log.w(TAG, "font-import: rejected, empty file uri=$uri")
+                return PathResult(null, t("所选字体文件为空"))
+            }
+            val ext = fontExtension(head)
+            if (ext == null) {
+                Log.w(
+                    TAG,
+                    "font-import: rejected, not sfnt/ttc head=${hex(head)} bytes=$total uri=$uri",
+                )
+                return PathResult(null, t("所选文件不是字体(支持 ttf/otf/ttc)"))
+            }
+            val sha = digest.digest().joinToString("") { "%02x".format(it) }
+            val short = sha.take(8)
+            Log.i(
+                TAG,
+                "font-import: copied bytes=$total head=${hex(head)} ext=$ext" +
+                    " sha=${sha.take(16)} elapsedMs=${System.currentTimeMillis() - startedAt}",
+            )
+            // 同名同内容直接复用(重复导入/换游戏复用同一字体不产生新文件);
+            // 同名不同内容才加哈希后缀,显示名尽量保持原文件名。
+            var dst = File(dir, "$base$ext")
+            var reused = sameFont(dst, total, sha)
+            if (!reused) {
+                if (dst.exists()) {
+                    Log.i(TAG, "font-import: name collision with different content: ${dst.name}")
+                    dst = File(dir, "$base-$short$ext")
+                }
+                reused = sameFont(dst, total, sha)
+                if (!reused) {
+                    if (dst.exists()) {
+                        dst.delete()
+                    }
+                    if (!tmp.renameTo(dst)) {
+                        Log.w(TAG, "font-import: rename failed, copying instead -> ${dst.absolutePath}")
+                        tmp.copyTo(dst, overwrite = true)
+                    }
+                }
+            }
+            Log.i(
+                TAG,
+                "font-import: success path=${dst.absolutePath} size=${dst.length()}" +
+                    " reused=$reused readable=${dst.canRead()}",
+            )
+            return PathResult(dst.absolutePath, null)
+        } catch (error: Throwable) {
+            Log.w(TAG, "font-import: exception uri=$uri", error)
+            return PathResult(
+                null,
+                t("字体导入失败:%s", error.message ?: t("未知错误")),
+            )
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    /** 字体文件头 → 规范扩展名;不是 sfnt/TTC 返回 null。 */
+    private fun fontExtension(head: ByteArray): String? {
+        if (head.size < 4) {
+            return null
+        }
+        val tag = String(head, Charsets.ISO_8859_1)
+        return when {
+            head[0] == 0.toByte() && head[1] == 1.toByte() &&
+                head[2] == 0.toByte() && head[3] == 0.toByte() -> ".ttf"
+            tag == "true" || tag == "typ1" -> ".ttf"
+            tag == "OTTO" -> ".otf"
+            tag == "ttcf" -> ".ttc"
+            else -> null
+        }
+    }
+
+    /** 已有副本与传入字节同内容(长度 + 全量 SHA-256)。 */
+    private fun sameFont(file: File, size: Long, sha: String): Boolean =
+        file.isFile && file.length() == size && sha256Of(file) == sha
+
+    private fun sha256Of(file: File): String? = try {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) {
+                    break
+                }
+                md.update(buf, 0, n)
+            }
+        }
+        md.digest().joinToString("") { "%02x".format(it) }
+    } catch (_: Exception) {
+        null
+    }
+
+    /** 选择器里的原始文件名(仅用于生成可读的副本文件名)。 */
+    private fun displayNameOf(context: Context, uri: Uri): String? =
+        try {
+            context.contentResolver
+                .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                }
+        } catch (_: Exception) {
+            null
+        }
+
+    /** 选择器列的 Long 值(字体大小提示;没有/provider 不支持时为 null)。 */
+    private fun queryLong(context: Context, uri: Uri, column: String): Long? =
+        try {
+            context.contentResolver.query(uri, arrayOf(column), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+    private fun hex(bytes: ByteArray): String =
+        bytes.joinToString("") { "%02x".format(it) }
 
     /** 从选中位置向上找能当数据入口的目录;找不到回 null。 */
     fun findGameRoot(start: File): String? {

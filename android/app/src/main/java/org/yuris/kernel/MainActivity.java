@@ -844,6 +844,11 @@ public final class MainActivity extends Activity
             setResultAndReturn();
             return;
         }
+        Log.i(TAG, "font-config: font_file='" + config.optString("font_file", "")
+                + "' font='" + config.optString("font", "")
+                + "' lock=" + config.optBoolean("font_lock", true)
+                + " fallback=" + config.optBoolean("font_fallback", false)
+                + " game=" + gameDir.getAbsolutePath());
         String init = NativeHost.nativeInitJson(config.toString());
         Log.i(TAG, "init: " + init);
         // GPU 后端下尝试零拷贝上屏:把 TextureView 的 Surface 交给内核。

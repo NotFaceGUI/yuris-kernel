@@ -220,7 +220,8 @@ fun SetupScreen(activity: SetupActivity) {
                         label = t("导入字体文件"),
                         value = t("推荐:导入自己的字体(等宽)"),
                         onClick = {
-                            activity.ensureStorageThen { fontPicker.launch(arrayOf("*/*")) }
+                            // 字体走 SAF 复制进 app 私有目录,不需要「所有文件访问」。
+                            fontPicker.launch(arrayOf("*/*"))
                         },
                         trailing = {
                             Icon(
@@ -505,7 +506,7 @@ fun SetupScreen(activity: SetupActivity) {
             footerLabel = t("导入自己的字体"),
             onFooter = {
                 showFont = false
-                activity.ensureStorageThen { fontPicker.launch(arrayOf("*/*")) }
+                fontPicker.launch(arrayOf("*/*"))
             },
         )
     }
