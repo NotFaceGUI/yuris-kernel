@@ -1459,16 +1459,40 @@ pub fn start_engine(
     // 以为换上了其实没换)。
     let mut host_font_index = None;
     if let Some(path) = font_file.as_ref() {
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("字体读取失败 {}: {e}", path.display()))?;
-        host_font_index = Some(font_bytes.len());
-        font_bytes.push(bytes);
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let families = yu_font::families_from_bytes(&bytes);
+                log::info!(
+                    target: "yu-font",
+                    "[font] import file {}: {} bytes families={:?}",
+                    path.display(),
+                    bytes.len(),
+                    &families[..families.len().min(4)]
+                );
+                host_font_index = Some(font_bytes.len());
+                font_bytes.push(bytes);
+            }
+            Err(error) => {
+                log::error!(
+                    target: "yu-font",
+                    "[font] import file {} read failed: {error}",
+                    path.display()
+                );
+                return Err(format!("字体读取失败 {}: {error}", path.display()));
+            }
+        }
     }
     // 宿主字体:`dataRoot/fonts/` 必须对**所有**启动入口生效。JSON 入口
     // (`nativeInitJson`) 不经过 `init_session_with_fonts`,以前只有老接口
     // 会装载它,Tyranor 的「导入字体」因此在 JSON 路径上完全不生效。
     let host_fonts = load_host_fonts(&data_root);
     let host_font_count = host_fonts.len();
+    log::info!(
+        target: "yu-font",
+        "[font] host fonts in {}/fonts: {} file(s)",
+        data_root.display(),
+        host_font_count
+    );
     font_bytes.extend(host_fonts);
     // 统一字体选择:显式 family 优先;只给了字体文件则用该文件的 face
     // 作为默认(进清单第一项);两者都没有时,把首个已注入字体的第一
@@ -1504,6 +1528,13 @@ pub fn start_engine(
         yu_engine::engine::FontChoice::HostFont(index) => format!(" font=host[{index}]"),
         yu_engine::engine::FontChoice::Script => " font=script".to_string(),
     };
+    log::info!(
+        target: "yu-font",
+        "[font] selection:{} host_file={:?} lock={font_lock} fallback={}",
+        font_note,
+        font_file.as_ref().map(|path| path.display().to_string()),
+        tuning.font_fallback
+    );
     let font_bytes_count = font_bytes.len();
     // 自证:日志链路一旦装好就立刻打一条。新日志器**单一路径双写**
     // (logcat + 文件),所以这一条必然两边都出现,不再需要「两条出口
