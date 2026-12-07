@@ -102,8 +102,9 @@ impl AdapterSummary {
 /// `gles`/`gl` 同义,`dx12`/`metal` 等按名字直接映射到 `wgpu::Backends`。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GpuBackend {
-    /// 平台最优顺序:桌面按 wgpu 默认(`PRIMARY`),Android 先 GLES 再
-    /// Vulkan(模拟器 Vulkan 不稳,见 `DIV-AND-*`)。
+    /// 平台最优顺序:桌面按 wgpu 默认(`PRIMARY`),Android 先 Vulkan 再
+    /// GLES(GLES 的 `read_write` storage image 翻译不完整,GPU 文本管线
+    /// 会建失败;Vulkan 正常)。
     #[default]
     Auto,
     /// wgpu 默认后端集(`PRIMARY`:Windows DX12+Vulkan,macOS Metal)。
@@ -164,8 +165,8 @@ impl GpuBackend {
     ///
     /// `Some` 项 = 只试这一个(显式选择不许静默换后端);`Auto` = 按平台
     /// 给顺序:
-    /// - `cfg(target_os = "android")`:GLES → Vulkan(模拟器 gfxstream 的
-    ///   Vulkan 在 `vkQueueSubmit` 空指针崩溃,真机 GLES 也够用);
+    /// - `cfg(target_os = "android")`:Vulkan → GLES(GLES 的
+    ///   `read_write` storage image 翻译不完整,GPU 文本管线建失败);
     /// - 其余:`PRIMARY` 单步(wgpu 自己排序)。
     pub fn ladder(self) -> Vec<(&'static str, wgpu::Backends)> {
         if let Some(backends) = self.backends() {
@@ -173,12 +174,24 @@ impl GpuBackend {
         }
         #[cfg(target_os = "android")]
         {
-            vec![("gles", wgpu::Backends::GL), ("vulkan", wgpu::Backends::VULKAN)]
+            Self::android_auto_ladder()
         }
         #[cfg(not(target_os = "android"))]
         {
             vec![("primary", wgpu::Backends::PRIMARY)]
         }
+    }
+
+    /// Android `auto` 的固定顺序:Vulkan 优先,GLES 兜底。
+    ///
+    /// GLES 的 `read_write` storage image 在 naga→GLSL 路径上缺访问限定符,
+    /// GPU 文本管线会建失败(`text glyph pipeline invalid`);Vulkan 正常。
+    #[cfg(any(target_os = "android", test))]
+    fn android_auto_ladder() -> Vec<(&'static str, wgpu::Backends)> {
+        vec![
+            ("vulkan", wgpu::Backends::VULKAN),
+            ("gles", wgpu::Backends::GL),
+        ]
     }
 }
 
@@ -490,6 +503,13 @@ mod tests {
         ] {
             assert_eq!(GpuBackend::parse(backend.as_str()), Ok(backend));
         }
+    }
+
+    #[test]
+    fn android_auto_prefers_vulkan_then_gles() {
+        let ladder = GpuBackend::android_auto_ladder();
+        assert_eq!(ladder[0], ("vulkan", wgpu::Backends::VULKAN));
+        assert_eq!(ladder[1], ("gles", wgpu::Backends::GL));
     }
 
     #[test]
