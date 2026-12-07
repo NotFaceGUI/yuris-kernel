@@ -19862,3 +19862,55 @@ location: data\script\eris\button\es_button.yst:es.ScenarioScript@1706 (IF)
 - `<v466-riho>` YURIS_TOOLS 版 headless/桌面启动,日志:
   `[patch] 非 CP932 补丁路线:开启逐字形缺字回退`;
 - 同一份文本按 GBK 解码后宋体覆盖率为 100%;CP932 误解码时可复现缺字。
+
+## 成果 ANDROID-FONT-IMPORT (2026-12-07) · 导入字体复制进 app 私有目录,摆脱裸路径与 ROM 差异
+
+### 证据
+
+- 壳把选择器 URI 还原成裸路径后只存 SharedPreferences(`StoragePaths.resolveFile`),
+  内核 `std::fs::read(font_file)` 直接读该路径。Android 11+ 裸路径取决于
+  「所有文件访问」,且 OEM 文件管理器(vivo 等)的 `_data`/docId 常解析不到
+  应用可读的真实路径 → 同一份字体在本地正常、在 vivo 上加载失败或不可用。
+- SAF 的临时授权只覆盖 `content://` 读取,不覆盖裸路径;`resolveFile` 也不校验
+  文件真实存在/可读。
+
+### 改动
+
+- `StoragePaths.importFont()`:导入时用 `ContentResolver.openInputStream` 把
+  字体字节复制到 `filesDir/fonts/<原文件名>`(流式 + 64 MB 上限 + sfnt/TTC
+  魔数校验 + 临时文件原子改名;同名同内容直接复用,同名不同内容才加
+  `-<sha256前8>` 后缀,显示名与导入前一致)。
+- 详情页与全局设置页的 `onFontPicked` 改为调用 `importFont`,内核只读
+  app 私有副本;字体选择器不再先索要「所有文件访问」(SAF 自身即可读选中文件)。
+- 旧配置里的裸路径保持不变,需重新导入一次字体。
+
+### 排查日志(2026-12-07 增补)
+
+- Kotlin(tag `yu-android`):
+  - `font-import: start uri=… mime=… display=… sizeHint=… dir=… existing=N`
+  - `font-import: copied bytes=… head=… ext=… sha=… elapsedMs=…`
+  - `font-import: name collision…` / `rename failed…` / `success path=… size=… reused=… readable=…`
+  - `font-import: rejected, …` / `font-import: exception …`(拒绝原因/异常栈)
+  - `setup:/global: onFontPicked uri=… result path=… error=…`
+  - `setup: launchGame …`、`library: intent …`、`font-config: font_file='…' font='…' lock=… fallback=…`
+- Rust(tag `yu-kernel`,target `yu-font`):
+  - `[font] import file <path>: <bytes> bytes families=[…]`
+  - `[font] import file <path> read failed: <err>`
+  - `[font] host fonts in <root>/fonts: N file(s)`
+  - `[font] selection: font=… host_file=… lock=… fallback=…`
+  - 渲染侧既有 `[font] locked by host: … -> family "…"` / `[font] FONT… -> exact …`
+- 采集:`adb logcat -c && adb logcat -v time -s yu-android yu-kernel > font-test.log`
+
+### 验证
+
+```text
+cd android && gradle :app:compileDebugKotlin --offline --no-daemon
+  → BUILD SUCCESSFUL
+gradle :app:assembleDebug --offline --no-daemon
+  → BUILD SUCCESSFUL (app-debug.apk 70,452,315 bytes)
+tools/android/build.sh arm64-v8a(含上述日志)
+  → BUILD SUCCESSFUL (app-debug.apk 96,450,618 bytes)
+```
+
+- 真机(vivo)重装后重新导入字体,`/data/user/0/org.yuris.kernel/files/fonts/`
+  下出现副本;内核日志 `font_file=` 指向该副本,不再依赖存储授权/ROM provider。
