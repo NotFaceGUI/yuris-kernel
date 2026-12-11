@@ -810,6 +810,32 @@ fn group_literals(
         .collect()
 }
 
+/// 按运行时**求值序号**返回 `GOSUB` 各参数窗口的首个字符串字面量。
+///
+/// 与 VM `op_gosub` 的 `arg_ord` 一致:标签窗口不计数,`rec.length == 0`
+/// 的缺省窗口不计数;空字符串字面量 `""` 仍占一个位置(返回 `Some("")`),
+/// 非字面量表达式保留 `None` 但占位。这样 `\CHAR.NAME("名","","c01")`
+/// 的第 2 参数是空串、第 3 参数才是 CG,不会把 `c01` 误当显示名。
+fn group_arg_literals(
+    group: &yu_format::Group,
+    args: &[u8],
+    codec: yu_format::Codec,
+    tunnel: Option<&yu_format::text::TunnelTable>,
+) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    for window in group.windows.iter().skip(1) {
+        if window.bytes[4..8] == [0, 0, 0, 0] {
+            continue;
+        }
+        let literal = window_payload(&window.bytes, args)
+            .filter(|payload| payload.first() == Some(&b'M'))
+            .and_then(|payload| quoted_segments(codec, payload).into_iter().next())
+            .map(|raw| decode_text(codec, tunnel, raw).0);
+        out.push(literal);
+    }
+    out
+}
+
 fn decode_text(
     codec: yu_format::Codec,
     tunnel: Option<&yu_format::text::TunnelTable>,
@@ -1693,9 +1719,13 @@ fn character_variant(path: &str, fallback: yu_format::Codec) -> (String, yu_form
 
 /// 从 `es.CHAR.NAME` / `es.CHAR.NAME.MARK.SET` 调用提取角色名与括号标记。
 ///
-/// 定义脚本的一组调用形如:
-/// `GOSUB("es.CHAR.NAME", "【優理】", "優理", "", …)`;要求至少两段非方法
-/// 字面量,只有方法名的框架调用不会被误判。
+/// 官方参数(游戏 `キャラ名定義.txt` 注释 + SDK 0.495 `es_CharName.yst`):
+/// `\CHAR.NAME( スクリプト上の文字, 名前ウィンドウに表示される文字, 名前画像,
+/// GVAR, LVAR, 色…)`。第 1 参数是**正文行首匹配串**(可含二段真名
+/// `表示名／真名`),第 2 参数才是名签显示串;第 3 参数是名签 CG,不能当名字。
+///
+/// 因此这里必须按**窗口位置**取参数:空字符串 `""` 占位保留,非字面量
+/// 表达式(变量/CG 之外的动态名)保留 `None`,不能让后面的字面量前移。
 fn extract_character_rows(
     script: &yu_format::DecodedScript,
     args: &[u8],
@@ -1714,19 +1744,20 @@ fn extract_character_rows(
         let has_name = literals.iter().any(|text| text == "es.CHAR.NAME");
         let has_mark = literals.iter().any(|text| text == "es.CHAR.NAME.MARK.SET");
         if has_name {
-            let rest: Vec<String> = literals
-                .into_iter()
-                .filter(|text| !text.is_empty() && !text.starts_with("es."))
-                .collect();
-            if rest.len() < 2 {
+            let params = group_arg_literals(group, args, codec, tunnel);
+            let display = params.first().cloned().flatten().unwrap_or_default();
+            let name = params.get(1).cloned().flatten().unwrap_or_default();
+            // 空匹配串无法命中任何台词(SEARCH 的 lenA=0),不产出条目;
+            // 第 2 参数为空是合法的(名签用 CG/GVAR/LVAR)。
+            if display.is_empty() {
                 continue;
             }
             rows.push([
                 variant.to_string(),
                 table.to_string(),
                 index.to_string(),
-                rest[0].clone(),
-                rest[1].clone(),
+                display,
+                name,
                 sid.to_string(),
                 pc.to_string(),
                 codec.as_str().to_string(),
@@ -1902,7 +1933,7 @@ fn write_translate_json(
     let number = |value: &str| -> Value { Value::Number(value.parse::<f64>().unwrap_or(0.0)) };
 
     let mut root = BTreeMap::new();
-    root.insert("schema".into(), Value::String("yuris-translate-1".into()));
+    root.insert("schema".into(), Value::String("yuris-translate-2".into()));
     let mut meta = BTreeMap::new();
     meta.insert(
         "project_root".into(),
@@ -1955,12 +1986,15 @@ fn write_translate_json(
         item.insert("variant".into(), Value::String(row[0].clone()));
         item.insert("table".into(), Value::String(row[1].clone()));
         item.insert("index".into(), number(&row[2]));
-        item.insert("display".into(), Value::String(row[3].clone()));
+        item.insert("match".into(), Value::String(row[3].clone()));
         item.insert("name".into(), Value::String(row[4].clone()));
         item.insert("script_id".into(), number(&row[5]));
         item.insert("pc".into(), number(&row[6]));
         item.insert("codec".into(), Value::String(row[7].clone()));
-        item.insert("display_translation".into(), Value::String(String::new()));
+        item.insert(
+            "match_translation".into(),
+            Value::String(String::new()),
+        );
         item.insert("name_translation".into(), Value::String(String::new()));
         characters.push(Value::Object(item));
     }
@@ -2280,6 +2314,66 @@ mod tests {
         let payload = vec![b'M', 0x06, 0x00, 0x60, b'a', 0x60, 0x27, b'b', 0x27];
         let segments = quoted_segments(yu_format::Codec::Cp932, &payload);
         assert_eq!(segments, vec![&b"a"[..], &b"b"[..]]);
+    }
+
+    #[test]
+    fn gosub_arg_literals_keep_positions_for_empty_and_dynamic_params() {
+        let mut args = Vec::new();
+        let mut push = |text: &str| -> (u32, u32) {
+            let encoded = yu_format::Codec::Cp932.encode_lossy(text, b"test");
+            let mut quoted = vec![b'"'];
+            quoted.extend_from_slice(&encoded);
+            quoted.push(b'"');
+            let mut payload = vec![b'M'];
+            payload.extend(u16::try_from(quoted.len()).unwrap().to_le_bytes());
+            payload.extend_from_slice(&quoted);
+            let offset = u32::try_from(args.len()).unwrap();
+            let len = u32::try_from(payload.len()).unwrap();
+            args.extend_from_slice(&payload);
+            (len, offset)
+        };
+        let window = |len: u32, offset: u32| {
+            let mut bytes = [0u8; 12];
+            bytes[0..2].copy_from_slice(&1u16.to_le_bytes());
+            bytes[4..8].copy_from_slice(&len.to_le_bytes());
+            bytes[8..12].copy_from_slice(&offset.to_le_bytes());
+            yu_format::Window { bytes }
+        };
+
+        let (label_len, label_off) = push("es.CHAR.NAME");
+        let (display_len, display_off) = push("【優理】");
+        let (name_len, name_off) = push("");
+        let (cg_len, cg_off) = push("c01");
+        let dynamic_off = u32::try_from(args.len()).unwrap();
+        args.extend_from_slice(b"H\0\0\0");
+        let group = yu_format::Group {
+            command: "GOSUB".into(),
+            windows: vec![
+                window(label_len, label_off),
+                window(display_len, display_off),
+                window(name_len, name_off),
+                window(cg_len, cg_off),
+                // 缺省参数窗口(rec.length == 0):不占求值序号。
+                window(0, 0),
+                // 非字面量表达式:占位 None,不能把后面的参数前移。
+                window(4, dynamic_off),
+            ],
+        };
+        let params = group_arg_literals(
+            &group,
+            &args,
+            yu_format::Codec::Cp932,
+            None,
+        );
+        assert_eq!(
+            params,
+            vec![
+                Some("【優理】".to_string()),
+                Some(String::new()),
+                Some("c01".to_string()),
+                None
+            ]
+        );
     }
 
     #[test]

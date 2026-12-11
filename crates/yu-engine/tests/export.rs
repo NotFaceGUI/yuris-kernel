@@ -133,7 +133,7 @@ fn translate_json_contains_only_translation_arrays() {
     let value = yu_engine::json::parse(&text).expect("translate.json 解析");
     assert_eq!(
         value.get("schema").and_then(|v| v.as_str()),
-        Some("yuris-translate-1")
+        Some("yuris-translate-2")
     );
     let characters = value.get("characters").and_then(|v| v.as_array()).unwrap();
     let choices = value.get("choices").and_then(|v| v.as_array()).unwrap();
@@ -157,8 +157,13 @@ fn translate_json_contains_only_translation_arrays() {
         characters.iter().all(|item| {
             item.get("script_id").and_then(|v| v.as_u64()).is_some()
                 && item.get("pc").and_then(|v| v.as_u64()).is_some()
+                && item.get("match").and_then(|v| v.as_str()).is_some()
+                && item.get("name").and_then(|v| v.as_str()).is_some()
+                && item.get("match_translation").and_then(|v| v.as_str()) == Some("")
+                && item.get("name_translation").and_then(|v| v.as_str()) == Some("")
+                && item.get("display").is_none()
         }),
-        "角色条目必须带运行期 script_id/pc"
+        "角色条目必须是 v2 match/name 字段并带 script_id/pc"
     );
     assert_eq!(body.len(), report.text_units as usize);
     assert_eq!(body.len(), 464);

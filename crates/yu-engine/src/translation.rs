@@ -126,9 +126,13 @@ pub fn load(
     let document = json::parse(text)
         .map_err(|e| Failure::runtime(format!("翻译文件 {} JSON 解析失败: {e}", path.display())))?;
 
-    if document.get("schema").and_then(Value::as_str) != Some("yuris-translate-1") {
+    let schema = document
+        .get("schema")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if schema != "yuris-translate-1" && schema != "yuris-translate-2" {
         return Err(Failure::runtime(format!(
-            "翻译文件 {} 的 schema 不是 `yuris-translate-1`",
+            "翻译文件 {} 的 schema 不是 `yuris-translate-1` 或 `yuris-translate-2`",
             path.display()
         )));
     }
@@ -136,7 +140,7 @@ pub fn load(
     let mut report = TranslationReport::default();
     let codec = profile.text_default;
     let mut pending = Vec::new();
-    read_characters(&document, &mut pending, &mut report)?;
+    read_characters(&document, schema, &mut pending, &mut report)?;
     read_choices(&document, &mut pending, &mut report)?;
     read_literals(&document, &mut pending)?;
     read_text(&document, &mut pending, &mut report)?;
@@ -298,11 +302,18 @@ pub fn load(
 
 fn read_characters(
     document: &Value,
+    schema: &str,
     pending: &mut Vec<Pending>,
     report: &mut TranslationReport,
 ) -> Result<(), Failure> {
     let Some(items) = document.get("characters").and_then(Value::as_array) else {
         return Ok(());
+    };
+    // v2 把两个参数拆成 match/name;v1 的 display 实际是 arg0(匹配串)。
+    let match_field = if schema == "yuris-translate-2" {
+        "match_translation"
+    } else {
+        "display_translation"
     };
     for item in items {
         let key = item
@@ -321,38 +332,38 @@ fn read_characters(
                 .push(format!("character {key}: 缺 pc(旧版导出),角色名替换已跳过"));
             continue;
         };
-        let display = item
-            .get("display_translation")
+        // arg0 是行首匹配串,空格也参与 `es.CHAR.NAME.SEARCH` 的前缀比较,
+        // 不能 trim;只在判空时用 trim 视图。arg1 只写名字窗,同样保留空格。
+        let match_raw = item
+            .get(match_field)
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let name = item
+            .unwrap_or("");
+        let name_raw = item
             .get("name_translation")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if display.is_empty() && name.is_empty() {
+            .unwrap_or("");
+        let match_empty = match_raw.trim().is_empty();
+        let name_empty = name_raw.trim().is_empty();
+        if match_empty && name_empty {
             continue;
         }
         let script_id = u32::try_from(script_id)
             .map_err(|_| Failure::runtime(format!("character {key}: script_id 超出 u32")))?;
         let pc = u32::try_from(pc)
             .map_err(|_| Failure::runtime(format!("character {key}: pc 超出 u32")))?;
-        if !display.is_empty() {
+        if !match_empty {
             pending.push(Pending {
-                origin: format!("character {key} display"),
+                origin: format!("character {key} match"),
                 target: PendingTarget::Call {
                     script_id,
                     pc,
                     arg: 0,
                 },
-                text: display,
+                text: match_raw.to_string(),
                 codec: entry_codec(item),
             });
         }
-        if !name.is_empty() {
+        if !name_empty {
             pending.push(Pending {
                 origin: format!("character {key} name"),
                 target: PendingTarget::Call {
@@ -360,7 +371,7 @@ fn read_characters(
                     pc,
                     arg: 1,
                 },
-                text: name,
+                text: name_raw.to_string(),
                 codec: entry_codec(item),
             });
         }
@@ -790,6 +801,36 @@ mod tests {
         let emoji = encode_text("🎮", Codec::Utf8, None, "t", &mut report).unwrap();
         assert_eq!(emoji, "🎮".as_bytes());
         assert!(report.warnings.is_empty());
+    }
+
+    #[test]
+    fn character_translations_keep_match_string_whitespace() {
+        let document = json::parse(
+            r#"{"characters":[{"key":"c1","script_id":7,"pc":3,"match_translation":" ？？？／恵輔 ","name_translation":" ？？？ "},{"key":"c2","script_id":8,"pc":4,"match_translation":"   ","name_translation":""}]}"#,
+        )
+        .unwrap();
+        let mut pending = Vec::new();
+        let mut report = TranslationReport::default();
+        read_characters(&document, "yuris-translate-2", &mut pending, &mut report).unwrap();
+        assert_eq!(pending.len(), 2, "空白译文条目应被跳过");
+        assert_eq!(pending[0].text, " ？？？／恵輔 ");
+        assert_eq!(pending[1].text, " ？？？ ");
+        assert!(matches!(pending[0].target, PendingTarget::Call { arg: 0, .. }));
+        assert!(matches!(pending[1].target, PendingTarget::Call { arg: 1, .. }));
+    }
+
+    #[test]
+    fn legacy_v1_character_translation_still_maps_display_to_match() {
+        let document = json::parse(
+            r#"{"characters":[{"key":"c1","script_id":7,"pc":3,"display_translation":"惠辅","name_translation":"惠辅"}]}"#,
+        )
+        .unwrap();
+        let mut pending = Vec::new();
+        let mut report = TranslationReport::default();
+        read_characters(&document, "yuris-translate-1", &mut pending, &mut report).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].text, "惠辅");
+        assert_eq!(pending[1].text, "惠辅");
     }
 
     #[test]

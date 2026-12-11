@@ -378,7 +378,8 @@ class SetupActivity : AppCompatActivity() {
         Thread({
             val error = try {
                 val json = JSONObject(File(path).readText())
-                if (json.optString("schema") != "yuris-translate-1") {
+                val schema = json.optString("schema")
+                if (schema != "yuris-translate-1" && schema != "yuris-translate-2") {
                     t("不是 yuris-translate-1 翻译文件")
                 } else {
                     null
