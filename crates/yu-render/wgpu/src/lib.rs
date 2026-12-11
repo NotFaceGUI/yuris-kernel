@@ -182,6 +182,8 @@ struct WgpuSnapshotSource {
     ctx: GpuContext,
     readback: readback::ReadbackCache,
     registry: Rc<RefCell<BTreeMap<CopyId, Rc<surfaces::TexRef>>>>,
+    /// 渲染器每帧维护的“上次呈现帧”GPU 屏幕面。
+    screen_surface: Rc<RefCell<Option<surfaces::TexRef>>>,
 }
 
 impl yu_render_core::SnapshotSource for WgpuSnapshotSource {
@@ -200,6 +202,26 @@ impl yu_render_core::SnapshotSource for WgpuSnapshotSource {
         self.readback
             .read_now(&self.ctx, &texture, width, height, encoder)
             .ok()
+    }
+
+    fn read_screen(&mut self) -> Option<Surface> {
+        let (width, height, texture) = {
+            let screen = self.screen_surface.borrow();
+            let target = screen.as_ref()?;
+            (target.width, target.height, target.texture.clone())
+        };
+        let encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("yu-backend-wgpu screen source"),
+            });
+        let mut surface = self
+            .readback
+            .read_now(&self.ctx, &texture, width, height, encoder)
+            .ok()?;
+        force_opaque(&mut surface);
+        Some(surface)
     }
 }
 
@@ -227,13 +249,14 @@ pub struct WgpuRenderer {
     text_uploads: plan::TextUploads,
     /// 上一帧呈现内容(`COPY ID=:/W0/` 读后缓冲;EVID-J3-06)。
     backbuffer: Option<Arc<Surface>>,
+    /// 上次呈现帧的真实 GPU 屏幕面(`_DXMODE=0` 的 `:/W0/` 复制源)。
+    ///
+    /// 每帧呈现时从屏幕目标 GPU 拷贝;`COPY2 ID=:/W0/` 与
+    /// `SnapshotSource::read_screen` 共用。共享到 `WgpuSnapshotSource`,
+    /// 让 SAVE 命令时刻在 streaming 下也能读到真实画面。
+    screen_surface: Rc<RefCell<Option<surfaces::TexRef>>>,
     /// 后缓冲 GPU 纹理缓存:`(content_hash, gpu_id)`。
     backbuffer_gpu: Option<(u64, u64)>,
-    /// 上次呈现帧的**真实 GPU 像素**(`_DXMODE=0` 的 `:/W0/` 复制源)。
-    ///
-    /// 每帧呈现时从屏幕目标 GPU 拷贝；`COPY2 ID=:/W0/` 的命令时刻读它。
-    /// 桌面 streaming 路径不再依赖滞后的 CPU 后缓冲（点击帧淡出黑屏的根因）。
-    screen_surface: Option<surfaces::TexRef>,
     /// 文本栅格化/合成器(与 soft 同一实现;懒加载系统字体)。
     text: yu_render_core::TextComposer,
     /// GPU 文本 pass(字形直接写层表面;能力不支持时为 `None` → CPU 回退)。
@@ -335,6 +358,7 @@ impl WgpuRenderer {
             ctx: self.ctx.clone(),
             readback: readback::ReadbackCache::new(),
             registry: Rc::clone(&self.snapshot_registry),
+            screen_surface: Rc::clone(&self.screen_surface),
         })
     }
 
@@ -418,7 +442,7 @@ impl WgpuRenderer {
             text_uploads: plan::TextUploads::default(),
             backbuffer: None,
             backbuffer_gpu: None,
-            screen_surface: None,
+            screen_surface: Rc::new(RefCell::new(None)),
             text: yu_render_core::TextComposer::with_tuning(tuning),
             text_gpu,
             snapshot_registry: Rc::new(RefCell::new(BTreeMap::new())),
@@ -521,7 +545,7 @@ impl WgpuRenderer {
     pub fn reset(&mut self) {
         self.backbuffer = None;
         self.backbuffer_gpu = None;
-        self.screen_surface = None;
+        *self.screen_surface.borrow_mut() = None;
         self.surfaces.reset();
         for id in self.text_uploads.clear() {
             self.gpu_textures.remove(id, &mut self.pipelines);
@@ -841,7 +865,7 @@ impl WgpuRenderer {
             &mut self.text_uploads,
             self.backbuffer.as_deref(),
             &mut self.backbuffer_gpu,
-            self.screen_surface.as_ref(),
+            self.screen_surface.borrow().as_ref(),
             &mut self.text,
             &mut self.text_gpu,
             self.force_bilinear_scale,
@@ -1466,6 +1490,7 @@ impl WgpuRenderer {
         }
         let needs_new = self
             .screen_surface
+            .borrow()
             .as_ref()
             .is_none_or(|s| s.width != width || s.height != height);
         if needs_new {
@@ -1486,7 +1511,7 @@ impl WgpuRenderer {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.screen_surface = Some(surfaces::TexRef {
+            *self.screen_surface.borrow_mut() = Some(surfaces::TexRef {
                 id: 0,
                 width,
                 height,
@@ -1503,8 +1528,10 @@ impl WgpuRenderer {
         };
         let dst = self
             .screen_surface
+            .borrow()
             .as_ref()
-            .expect("screen surface just ensured");
+            .expect("screen surface just ensured")
+            .clone();
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &screen_texture,

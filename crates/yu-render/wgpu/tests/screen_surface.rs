@@ -282,6 +282,32 @@ fn wgpu_main_window_copy_reads_last_presented_screen_without_cpu_readback() {
     );
 }
 
+/// `SAVE[ID]` 的屏幕兜底端口:streaming 下没有 CPU 回读时,
+/// `SnapshotSource::read_screen()` 仍要返回真实上一呈现帧(issue #12)。
+#[test]
+fn wgpu_snapshot_source_reads_real_screen_surface() {
+    let (f1, f2, _copy_id) = click_frame_fixture();
+    let Some(mut gpu) = renderer_or_skip(store(&[(
+        b"title.png",
+        png_bytes_for(8, 8, Rgba(TITLE)),
+    )])) else {
+        return;
+    };
+    gpu.render_frame_streaming(&f1)
+        .expect("frame 1 streaming render");
+    gpu.render_frame_streaming(&f2)
+        .expect("frame 2 streaming render");
+    let mut source = gpu.snapshot_source();
+    let screen = source
+        .read_screen()
+        .expect("streaming 下也必须能读回真实屏幕面");
+    assert_eq!(
+        screen.pixel(1, 1),
+        Some(TITLE),
+        "read_screen 必须返回上一呈现帧,不能是黑 Surface"
+    );
+}
+
 /// P2 任务书验收 1：点击帧之后 CGS 幕布 25 帧淡出，逐帧内容变化，
 /// 首帧是上一帧标题而不是黑。
 ///

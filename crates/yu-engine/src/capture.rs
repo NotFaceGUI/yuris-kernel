@@ -164,8 +164,10 @@ impl GfxCapture {
     ///
     /// 沿层复制链找到根;根是主组拷贝时,命令时刻还没有 GPU 像素可用
     /// (复制要到帧末才执行),整帧软回放又太慢(debug 1.5s,会吃掉同一帧
-    /// 开始的淡入/淡出)。上一帧屏幕是玩家此刻看到的画面,缩略图语义足够。
-    fn screen_frame_for(&self, id: CopyId, state: &GfxState) -> Option<Rc<Texture>> {
+    /// 开始的淡入/淡出)。GPU 后端优先读其常驻 screen surface:流式 CPU
+    /// 后缓冲可能滞后或为空(streaming 无 CPU 消费者时不回读);CPU 后端
+    /// 没有该端口时仍退回 `last_screen`,语义是“玩家此刻看到的画面”。
+    fn screen_frame_for(&mut self, id: CopyId, state: &GfxState) -> Option<Rc<Texture>> {
         let mut current = id;
         for _ in 0..8 {
             let copy =
@@ -173,9 +175,16 @@ impl GfxCapture {
                     copy.id == current && copy.status == yu_gfx::OpStatus::Executable
                 })?;
             match &copy.source {
-                // 屏幕源是类型化的 `:/W0/`：上一帧呈现面即可（抓帧回退）。
+                // 屏幕源是类型化的 `:/W0/`:优先读后端保存的真实上一帧。
                 CopySource::Screen(_) => {
-                    let screen = self.last_screen.as_ref()?;
+                    let screen = match self
+                        .source
+                        .as_mut()
+                        .and_then(|source| source.read_screen())
+                    {
+                        Some(surface) => Arc::new(surface),
+                        None => Arc::clone(self.last_screen.as_ref()?),
+                    };
                     return Some(Rc::new(Texture {
                         width: screen.width,
                         height: screen.height,

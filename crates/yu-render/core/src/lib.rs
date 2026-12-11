@@ -40,6 +40,15 @@ pub use surface::{blit, blit_rgba, Surface};
 /// 后端可在内部维护快照句柄表。
 pub trait SnapshotSource {
     fn read(&mut self, id: yu_gfx::CopyId) -> Option<Surface>;
+
+    /// 读回后端保存的“上一呈现帧”屏幕(命令时刻的真实像素)。
+    ///
+    /// `COPY2 ID=:/W0/` 的命令时刻快照被省略时,存档缩略图仍必须拿到
+    /// 真实画面;CPU 后端没有常驻 GPU 屏幕面,返回 `None`,由
+    /// `GfxCapture` 退回 `last_screen`。
+    fn read_screen(&mut self) -> Option<Surface> {
+        None
+    }
 }
 pub use text::{
     content_hash_rgba, text_base_key, texture_content_hash, ComposedLayer, GlyphPlacement,

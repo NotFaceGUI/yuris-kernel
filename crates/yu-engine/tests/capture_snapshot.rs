@@ -124,6 +124,22 @@ impl yu_render_core::SnapshotSource for FakeSource {
     }
 }
 
+struct ScreenSource {
+    surface: Option<Surface>,
+    calls: Rc<RefCell<u32>>,
+}
+
+impl yu_render_core::SnapshotSource for ScreenSource {
+    fn read(&mut self, _id: CopyId) -> Option<Surface> {
+        None
+    }
+
+    fn read_screen(&mut self) -> Option<Surface> {
+        *self.calls.borrow_mut() += 1;
+        self.surface.clone()
+    }
+}
+
 fn capture_with(source_id: CopyId) -> (GfxCapture, Rc<RefCell<u32>>) {
     let store = TextureStore::new(
         Box::new(MemSource::new(Codec::Cp932)),
@@ -303,4 +319,65 @@ fn same_tick_group_copy_then_save_uses_last_screen() {
     assert_eq!((image.width, image.height), (4, 4));
     assert_eq!(&image.rgba[..4], [9, 8, 7, 255]);
     assert_eq!(capture.snapshot_replays, 0, "上一帧屏幕直取,不再整帧回放");
+}
+
+/// `:/W0/` 兜底优先读后端真实屏幕面:流式 CPU 后缓冲可能滞后/为空,
+/// 不能被它覆盖(issue #12)。
+#[test]
+fn same_tick_screen_copy_prefers_backend_screen_surface() {
+    let table = table();
+    let store = TextureStore::new(
+        Box::new(MemSource::new(Codec::Cp932)),
+        Codec::Cp932,
+        Vec::new(),
+    );
+    let mut capture = GfxCapture::new(store, SharedMem::new(Codec::Cp932));
+    capture.set_last_screen(Some(std::sync::Arc::new(Surface::new(
+        4,
+        4,
+        [9, 8, 7, 255],
+    ))));
+    let calls = Rc::new(RefCell::new(0));
+    capture.set_source(Box::new(ScreenSource {
+        surface: Some(Surface::new(4, 4, [200, 100, 50, 255])),
+        calls: Rc::clone(&calls),
+    }));
+    capture.set_eager(false);
+
+    let mut config = GfxConfig::new(Viewport::new(800, 600));
+    config.image_probe_order = vec![yu_gfx::ImageFormat::Png];
+    let mut gfx = GfxState::new(table.clone(), config);
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 1 },
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", Value::Str(b"THUMB".to_vec())),
+                arg(&table, "CG", "FILE", Value::Str(Vec::new())),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", Value::Str(b":/W0/".to_vec())),
+                arg(&table, "CGACT", "ID2", Value::Str(b"THUMB".to_vec())),
+                arg(&table, "CGACT", "COPY2", Value::Int(1)),
+            ],
+        ),
+        VmEvent::FrameEnd { frame: 1 },
+    ]);
+
+    let image = capture
+        .capture(&gfx, b"THUMB")
+        .expect("capture")
+        .expect("屏幕源必须产出快照");
+    assert_eq!((image.width, image.height), (4, 4));
+    assert_eq!(
+        &image.rgba[..4],
+        [200, 100, 50, 255],
+        "必须用后端真实屏幕面,不能用黑的 last_screen"
+    );
+    assert_eq!(*calls.borrow(), 1, "read_screen 只读一次");
 }
