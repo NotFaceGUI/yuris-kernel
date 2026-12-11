@@ -444,7 +444,7 @@ pub fn export_project(
     )?;
 
     // ---- 角色表 ----
-    let character_rows = export_characters(
+    let (character_rows, character_marks) = export_characters(
         source.as_ref(),
         &scripts,
         &table,
@@ -482,6 +482,7 @@ pub fn export_project(
             &text_rows,
             &scenario_rows,
             &character_rows,
+            &character_marks,
             &choice_rows,
             &literal_rows,
         )?;
@@ -1418,7 +1419,7 @@ fn export_characters(
     format: ExportFormat,
     out: &Path,
     report: &mut ExportReport,
-) -> Result<Vec<[String; 8]>, Failure> {
+) -> Result<(Vec<[String; 8]>, Vec<[String; 5]>), Failure> {
     let origin = b"yu-cli export characters";
     let mut all_rows: Vec<[String; 8]> = Vec::new();
     let mut marks: Vec<[String; 5]> = Vec::new();
@@ -1487,7 +1488,7 @@ fn export_characters(
     //    收窄(`userdefine` / `char`)避免全量重解码,再用结构确认。
     let Some(list_bytes) = read_optional(source, "ysbin/yst_list.ybn")? else {
         write_character_outputs(out, &all_rows, &marks, report, format == ExportFormat::Csv)?;
-        return Ok(all_rows);
+        return Ok((all_rows, marks));
     };
     let list = ystl::ScriptList::parse(&list_bytes, origin)
         .map_err(|e| Failure::runtime(format!("yst_list.ybn 解析失败: {e}")))?;
@@ -1565,7 +1566,7 @@ fn export_characters(
     }
     write_character_outputs(out, &all_rows, &marks, report, format == ExportFormat::Csv)?;
     report.character_variants = variants.len() as u32;
-    Ok(all_rows)
+    Ok((all_rows, marks))
 }
 
 /// 运行时角色名验证:boot → 跑启动链 → 扫描字符串数组,按静态角色名匹配注册表。
@@ -1927,6 +1928,7 @@ fn write_translate_json(
     text_rows: &[[String; 7]],
     scenario_rows: &[[String; 10]],
     character_rows: &[[String; 8]],
+    character_marks: &[[String; 5]],
     choice_rows: &[[String; 5]],
     literal_rows: &[[String; 9]],
 ) -> Result<(), Failure> {
@@ -1974,6 +1976,19 @@ fn write_translate_json(
     counts.insert("choices".into(), Value::Number(choice_rows.len() as f64));
     counts.insert("literals".into(), Value::Number(literal_rows.len() as f64));
     meta.insert("counts".into(), Value::Object(counts));
+    // 游戏通过 es.CHAR.NAME.MARK.SET 注册的识别符号;validator 用这份数据
+    // 检查正文前缀,不再硬编码 `「`/`『`/`（`。
+    let mut mark_seen = std::collections::BTreeSet::new();
+    let mut mark_items = Vec::new();
+    for row in character_marks {
+        if mark_seen.insert((row[0].clone(), row[4].clone())) {
+            let mut item = BTreeMap::new();
+            item.insert("variant".into(), Value::String(row[0].clone()));
+            item.insert("mark".into(), Value::String(row[4].clone()));
+            mark_items.push(Value::Object(item));
+        }
+    }
+    meta.insert("character_marks".into(), Value::Array(mark_items));
     root.insert("meta".into(), Value::Object(meta));
 
     let mut characters = Vec::with_capacity(character_rows.len());

@@ -136,6 +136,13 @@ fn translate_json_contains_only_translation_arrays() {
         Some("yuris-translate-2")
     );
     let characters = value.get("characters").and_then(|v| v.as_array()).unwrap();
+    let meta = value.get("meta").and_then(|v| v.as_object()).unwrap();
+    assert!(
+        meta.get("character_marks")
+            .and_then(|v| v.as_array())
+            .is_some(),
+        "translate.json meta 必须带 es.CHAR.NAME.MARK.SET 注册的识别符号"
+    );
     let choices = value.get("choices").and_then(|v| v.as_array()).unwrap();
     let literals = value
         .get("literals")
