@@ -221,7 +221,13 @@ Options:
 --no-cp932-tunnel             require direct CP932 encoding (data-layer patch)
 --strict                      treat empty translations as errors (default: warning)
 --max-ratio 2.0               length-ratio warning threshold
+--ruby-open ≪ --ruby-mid ／ --ruby-close ≫   game's es.TX.RUBY.STR.SET markers
+--two-part-separator ／       separator in two-part match strings
 ```
+
+The recognition marks come from `meta.character_marks` (exported from
+`es.CHAR.NAME.MARK.SET`). Only the ruby/two-part defaults are CLI options; pass
+the game's configured values when the game overrides them.
 
 Fix every **ERROR**. Warnings are decisions you must explain:
 

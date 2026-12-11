@@ -68,6 +68,10 @@ python .agents/skills/yuris-translation/scripts/validate_translate.py \
 | `--allow-unencodable` | 编码失败降为 warning |
 | `--strict` | 空译文视为 error |
 | `--max-ratio 2.0` | 译文/原文长度比 warning 阈值 |
+| `--ruby-open/--ruby-mid/--ruby-close` | ruby 标记(默认 `≪`/`／`/`≫`;游戏用 `es.TX.RUBY.STR.SET` 覆盖时传入) |
+| `--two-part-separator` | 二段匹配串分隔符(默认 `／`) |
+
+识别符号来自 `meta.character_marks`(导出器从 `es.CHAR.NAME.MARK.SET` 收集)。
 
 检查项:
 

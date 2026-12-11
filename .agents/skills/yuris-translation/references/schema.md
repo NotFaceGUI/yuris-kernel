@@ -32,6 +32,7 @@ this mode.
 | `text_codec_source` | `auto` / `cli` / `default` |
 | `text_tunnel` | `true` = `sjis_ext.bin` was loaded and used to decode extended characters |
 | `script_key`, `script_key_source` | YSTB XOR key and how it was resolved |
+| `character_marks` | `es.CHAR.NAME.MARK.SET` registered recognition marks, per variant (read-only; the validator uses them for prefix checks) |
 | `counts` | `characters`, `choices`, `literals`, `word_units`, `scenario_units`, `text` (= word + scenario) |
 
 `counts` must match array lengths; the validator checks it.

@@ -19930,14 +19930,16 @@ tools/android/build.sh arm64-v8a(含上述日志)
 - `yu-engine::export`: 角色参数按窗口位置抽取(arg0=match, arg1=name,
   arg2=CG),空串保留位置,不再把 CG/变量后的字面量前移;`translate.json`
   升级 `yuris-translate-2`,字段 `match`/`match_translation` 与
-  `name`/`name_translation`。
+  `name`/`name_translation`;`meta.character_marks` 导出
+  `es.CHAR.NAME.MARK.SET` 实际注册的识别符号。
 - `yu-engine::translation`: 同时接受 v1(`display`=arg0)与 v2;匹配串不再
   trim;空串仅按 trim 视图判空。
 - 翻译 skill: 明确 `match` 是正文前缀、`name` 只画名签;二段名保留 `／`;
   ruby 标记/分隔符必须保留;读音可翻成中文/拼音/罗马字(引擎不要求假名);
   填了 `match_translation` 后所有同前缀正文条目必须同时填。
 - validator: 二段名 `／`、正文前缀、ruby 段数/分隔符/标记数、未翻译行在
-  `match_translation` 变更时直接报错;v1/v2 schema 均接受。
+  `match_translation` 变更时直接报错;v1/v2 schema 均接受;识别符号读
+  `meta.character_marks`,ruby/二段分隔符可用 CLI 覆盖。
 - Android: 翻译导入接受 `yuris-translate-2`。
 
 ### 验证

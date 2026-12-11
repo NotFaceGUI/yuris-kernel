@@ -31,10 +31,15 @@ from pathlib import Path
 SCHEMAS = {"yuris-translate-1", "yuris-translate-2"}
 CONTROL_RE = re.compile(r"(?:\\[A-Za-z0-9]|%[-+ 0#]*[0-9]*(?:\.[0-9]+)?[sdifxX]|\$[A-Za-z_][A-Za-z0-9_]*)")
 SPEAKER_RE = re.compile(r"^【([^】]*)】")
-RUBY_RE = re.compile(r"≪([^≪≫]*)≫")
-# es.CHAR.NAME.MARK.SET 常见的识别符号;正文前缀必须与匹配串后紧邻其中之一。
-RECOGNITION_MARKS = ("「", "『", "（")
-RUBY_MIDDLE = "／"
+# es.CHAR.NAME.MARK.SET 的常见默认值;translate.json v2 的 meta.character_marks
+# 会提供游戏实际注册的符号,缺失时(v1/旧导出)才回退到这三个。
+DEFAULT_RECOGNITION_MARKS = ("「", "『", "（")
+# Defaults match the common ERIS setup; override from the CLI for games that
+# call es.TX.RUBY.STR.SET with different marker characters.
+RUBY_OPEN = "≪"
+RUBY_MID = "／"
+RUBY_CLOSE = "≫"
+TWO_PART_SEPARATOR = "／"
 BRACKET_PAIRS = [
     ("【", "】"),
     ("「", "」"),
@@ -94,9 +99,9 @@ def bracket_pair(text: str):
 
 def split_two_part(display: str):
     """Return (left, right) for the game convention `表示名／真名`, else None."""
-    if RUBY_MIDDLE not in display:
+    if TWO_PART_SEPARATOR not in display:
         return None
-    left, right = display.rsplit(RUBY_MIDDLE, 1)
+    left, right = display.rsplit(TWO_PART_SEPARATOR, 1)
     if left and right:
         return left, right
     return None
@@ -197,13 +202,13 @@ def check_character(character: dict, report: Report) -> None:
             )
         two = split_two_part(match)
         if two:
-            if RUBY_MIDDLE not in match_translation_raw:
+            if TWO_PART_SEPARATOR not in match_translation_raw:
                 report.error(
                     f"character {key}: two-part match string {match!r} must keep "
-                    f"{RUBY_MIDDLE!r} in match_translation"
+                    f"{TWO_PART_SEPARATOR!r} in match_translation"
                 )
             elif name == two[0] and name_translation_raw:
-                left = match_translation_raw.rsplit(RUBY_MIDDLE, 1)[0]
+                left = match_translation_raw.rsplit(TWO_PART_SEPARATOR, 1)[0]
                 if left != name_translation_raw:
                     report.warning(
                         f"character {key}: name_translation {name_translation_raw!r} "
@@ -274,7 +279,10 @@ def check_ui_width(source: str, translation: str, key: str, report: Report) -> N
 
 
 def ruby_spans(text: str) -> list[str]:
-    return RUBY_RE.findall(text)
+    if not (RUBY_OPEN and RUBY_CLOSE):
+        return []
+    pattern = re.compile(re.escape(RUBY_OPEN) + "(.*?)" + re.escape(RUBY_CLOSE))
+    return pattern.findall(text)
 
 
 def check_ruby(source: str, translation: str, key: str, report: Report) -> None:
@@ -291,31 +299,34 @@ def check_ruby(source: str, translation: str, key: str, report: Report) -> None:
     for index, (source_span, target) in enumerate(
         zip(source_spans, target_spans), 1
     ):
-        if RUBY_MIDDLE in source_span and RUBY_MIDDLE not in target:
+        if RUBY_MID and RUBY_MID in source_span and RUBY_MID not in target:
             report.error(
-                f"text {key}: ruby span {index} lost the {RUBY_MIDDLE!r} separator"
+                f"text {key}: ruby span {index} lost the {RUBY_MID!r} separator"
             )
             continue
-        if RUBY_MIDDLE in target:
-            base, reading = target.rsplit(RUBY_MIDDLE, 1)
+        if RUBY_MID and RUBY_MID in target:
+            base, reading = target.rsplit(RUBY_MID, 1)
             if not base.strip() or not reading.strip():
                 report.warning(
                     f"text {key}: ruby span {index} has an empty base or reading"
                 )
-    if source.count("≪") != translation.count("≪") or source.count(
-        "≫"
-    ) != translation.count("≫"):
+    source_open = source.count(RUBY_OPEN)
+    target_open = translation.count(RUBY_OPEN)
+    source_close = source.count(RUBY_CLOSE)
+    target_close = translation.count(RUBY_CLOSE)
+    if (source_open, source_close) != (target_open, target_close):
         report.error(
             f"text {key}: ruby marker count differs "
-            f"(≪ {source.count('≪')}->{translation.count('≪')}, "
-            f"≫ {source.count('≫')}->{translation.count('≫')})"
+            f"({RUBY_OPEN} {source_open}->{target_open}, "
+            f"{RUBY_CLOSE} {source_close}->{target_close})"
         )
 
 
 def match_speaker_prefix(source: str, variant: str, glossary: dict):
-    """Longest character `match` + recognition mark at the start of `source`."""
+    """Longest character `match` + registered recognition mark at line start."""
     pairs = list(glossary["match_variants"].get(variant, []))
     pairs.extend(glossary["match_any"])
+    marks = glossary.get("recognition_marks", DEFAULT_RECOGNITION_MARKS)
     seen = set()
     for source_prefix, target_prefix in pairs:
         if source_prefix in seen:
@@ -324,20 +335,23 @@ def match_speaker_prefix(source: str, variant: str, glossary: dict):
         if not source.startswith(source_prefix):
             continue
         position = len(source_prefix)
-        if position < len(source) and source[position] in RECOGNITION_MARKS:
-            return source_prefix, target_prefix, source[position]
+        for mark in marks:
+            if mark and source.startswith(mark, position):
+                return source_prefix, target_prefix, mark
     return None
 
 
 def unmatched_name_prefix(source: str, variant: str, glossary: dict):
     """A registered name-window string + mark, without its match string."""
     names = set(glossary["name_variants"].get(variant, {})) | set(glossary["name_any"])
+    marks = glossary.get("recognition_marks", DEFAULT_RECOGNITION_MARKS)
     for name in sorted(names, key=len, reverse=True):
         if not name or not source.startswith(name):
             continue
         position = len(name)
-        if position < len(source) and source[position] in RECOGNITION_MARKS:
-            return name, source[position]
+        for mark in marks:
+            if mark and source.startswith(mark, position):
+                return name, mark
     return None
 
 
@@ -478,6 +492,7 @@ def check_text(
 
 
 def main() -> int:
+    global RUBY_OPEN, RUBY_MID, RUBY_CLOSE, TWO_PART_SEPARATOR
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path, help="translate.json")
     parser.add_argument(
@@ -507,8 +522,32 @@ def main() -> int:
         default=2.0,
         help="length-ratio warning threshold (default 2.0)",
     )
+    parser.add_argument(
+        "--ruby-open",
+        default=RUBY_OPEN,
+        help="ruby opening marker (default ≪; use the game's es.TX.RUBY.STR.SET value)",
+    )
+    parser.add_argument(
+        "--ruby-mid",
+        default=RUBY_MID,
+        help="ruby middle separator (default ／)",
+    )
+    parser.add_argument(
+        "--ruby-close",
+        default=RUBY_CLOSE,
+        help="ruby closing marker (default ≫)",
+    )
+    parser.add_argument(
+        "--two-part-separator",
+        default=TWO_PART_SEPARATOR,
+        help="separator in two-part match strings (default ／)",
+    )
     parser.add_argument("--max-report", type=int, default=100)
     args = parser.parse_args()
+    RUBY_OPEN = args.ruby_open
+    RUBY_MID = args.ruby_mid
+    RUBY_CLOSE = args.ruby_close
+    TWO_PART_SEPARATOR = args.two_part_separator
 
     report = Report(args.max_report)
     try:
@@ -545,6 +584,19 @@ def main() -> int:
     if not isinstance(meta, dict):
         report.error("meta must be an object")
         meta = {}
+
+    registered_marks = set(DEFAULT_RECOGNITION_MARKS)
+    raw_marks = meta.get("character_marks")
+    if isinstance(raw_marks, list):
+        found_marks = {
+            item.get("mark")
+            for item in raw_marks
+            if isinstance(item, dict)
+            and isinstance(item.get("mark"), str)
+            and item.get("mark")
+        }
+        if found_marks:
+            registered_marks = found_marks
 
     counts = meta.get("counts") if isinstance(meta.get("counts"), dict) else {}
     if counts:
@@ -603,6 +655,7 @@ def main() -> int:
                         tunnel_chars,
                     )
     glossary = build_glossary(characters, report)
+    glossary["recognition_marks"] = registered_marks
 
     for entry in choices:
         key = entry.get("key", "<no key>")
