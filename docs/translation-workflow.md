@@ -13,7 +13,9 @@ yu-cli export "<project>" "<out>" --format translate-json
 
 产物只有一个 `<out>/translate.json`(UTF-8,无 BOM):
 
-- `characters`:角色显示名/本名 + 运行期调用坐标(`script_id`/`pc`)+ 空译文槽;
+- `characters`:官方 `es.CHAR.NAME` 的**匹配串**(arg0,正文行首 `表示名／真名`,
+  可带括号)+ **名签显示串**(arg1)+ 运行期调用坐标(`script_id`/`pc`)+ 空译文槽;
+  两个字符串语义不同,匹配串必须与正文前缀一致,名签串只负责名字窗显示;
 - `choices`:`ES.SEL.SET`/`ES.CSEL.SET` 的选项字符串 + 调用坐标;
 - `literals`:脚本字符串常量(按钮/菜单/对话框/提示 + 内部 ID),带
   `context`(`es.BT.NAME.SET`/`DIALOG`/`CG` 等)用于区分显示文本与资源/图层 ID;
@@ -38,9 +40,14 @@ yu-cli export "<project>" "<out>" --format translate-json
 - 在 ZCode 中,项目内 `.agents/skills/` 会被自动发现;也可整目录复制到其它
   AI 工具的 skills 目录,或复制到 `~/.agents/skills/` 供全局使用。
 - Skill 的硬规则:
-  - 先翻 `characters`,建立 `(variant, name) -> 译文名` 词汇表;
-  - 正文里所有 `【名字】`/`名字「…」` 必须用词汇表的同一译名;
-  - 只填 `translation` / `display_translation` / `name_translation`;
+  - 先翻 `characters`,建立 `(variant, 匹配串 match) -> 译文匹配串` 词汇表;
+  - 正文行首前缀必须是 `match_translation` + 原识别符号(`「`/`『`/`（`);
+    `name_translation` 只影响名字窗,不能拿来拼正文前缀;
+  - 一旦填了某个角色的 `match_translation`,所有以该 `match` 开头的
+    正文条目都必须同时填译文;留空会保留旧前缀,匹配会断;
+  - 二段名 `表示名／真名` 必须保留 `／` 和右段,例如 `？？？／叶「…」`;
+  - ruby 保留 `≪表记／読み≫` 标记与分隔符,不要压平成普通文本;
+  - 只填 `translation` / `match_translation` / `name_translation`;
   - 不改 `key`/`meta`/`codec`/坐标,不合并/拆分行;
   - 保留 `\n`/`\r`/`%s`/`$VAR` 等控制符,保留 `【】「」『』（）` 等标记;
   - `cn` = 简体(通常 GBK),`tw` = 繁体(通常 Big5);`cp932` 条目翻中文
@@ -66,7 +73,7 @@ python .agents/skills/yuris-translation/scripts/validate_translate.py \
 
 - schema / 数组类型 / `meta.counts` 与条目数一致;
 - `key` 在 characters + choices + text 内全局唯一;
-- 角色表译文非空(警告)、`display` 的括号对在译文中保留;
+- 角色表译文非空(警告)、`match` 的括号对在译文中保留;
 - 正文说话人前缀与角色词汇表一致;
 - 控制符多重集一致、不新增换行;裸剧本正文不得引入 `//`/`/*`/行首 `#`/`\`;
 - 按条目 codec 检查可编码性(CP932 默认按运行期隧道估算;`--no-cp932-tunnel`
@@ -93,9 +100,13 @@ Android 在 `run-config.json`(或 intent extra)里给 `"translate": "<绝对路�
 |---|---|---|
 | `text.source=word` | `op_word` | `(script_id, pc)` |
 | `text.source=scenario` | v555 `TEXT[FILE]` 写 LET 之前 | `(file, line, seq)` |
-| `characters` | `GOSUB` 字符串参数 | `(script_id, pc, arg 0/1)` |
+| `characters` | `GOSUB` 字符串参数 | `(script_id, pc, arg 0/1)`;arg0=匹配串,arg1=名签显示串 |
 | `choices` | `GOSUB` 字符串参数 | `(script_id, pc, arg)` |
 | `literals` | 脚本字符串常量(`0x4D` 记录) | `(script_id, pc, window, segment)` |
+
+`characters` 的两个参数不能互换:arg0(`match`)是 `es.CHAR.NAME.SEARCH`
+逐行前缀匹配用的脚本文字,arg1(`name`)只写名字窗。二段名保留在 arg0,
+`match_translation` 必须与正文前缀逐字一致。
 
 编码:
 

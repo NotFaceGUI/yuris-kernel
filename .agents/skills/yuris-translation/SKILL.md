@@ -13,12 +13,12 @@ scripts, packs, or exported CSV files.
 
 ```bash
 yu-cli export <project-root> <out-dir> --format translate-json
-# => <out-dir>/translate.json   (schema: yuris-translate-1)
+# => <out-dir>/translate.json   (schema: yuris-translate-2)
 ```
 
 `translate.json` contains four arrays:
 
-- `characters`: the in-game character-name table (`display` + `name`);
+- `characters`: the in-game character-name table (`match` + `name`);
 - `choices`: option labels passed to `ES.SEL.SET` / `ES.CSEL.SET`;
 - `literals`: script string constants (buttons, menus, dialogs, messages, and
   internal IDs — see §2.5);
@@ -28,13 +28,20 @@ Every entry has a stable `key`. Translation fields are:
 
 | Entry | Fields you fill |
 |---|---|
-| `characters[i]` | `display_translation`, `name_translation` |
+| `characters[i]` | `match_translation`, `name_translation` |
 | `choices[i]` | `translation` |
 | `literals[i]` | `translation` (only display/message entries) |
 | `text[i]` | `translation` |
 
 If an entry is left empty, the game keeps the original text. Never edit `key`,
 `meta`, `schema`, `codec`, coordinates, or counts.
+
+**Match-string exception:** if you fill `match_translation` for a character,
+every `text` entry whose source starts with that `match` string must also be
+filled. An empty text entry keeps the original prefix, which no longer equals
+the translated match string, so `es.CHAR.NAME.SEARCH` misses. If you only want
+to translate the name plate, leave `match_translation` empty and fill only
+`name_translation`.
 
 ## 1. Inspect `meta` first
 
@@ -59,28 +66,51 @@ a single character:
 Translate `characters` before `text`, then build a glossary in memory:
 
 ```text
-(variant, source name) -> canonical translated name
+(variant, source match string) -> translated match string
 ```
+
+The official `es.CHAR.NAME` takes two different strings:
+
+- `match` = **match string** (arg 1): the dialogue-line prefix searched by
+  `es.CHAR.NAME.SEARCH`. It may carry brackets/honorific, or a two-part
+  `表示名／真名`.
+- `name` = **name-window display string** (arg 2): what the name plate shows.
+  It never participates in line matching.
 
 Rules:
 
-1. One canonical translation per `name`. All later speaker prefixes must use it.
-2. `display` may carry brackets/honorific (`【優理】`, `優理ちゃん`). Keep the
-   bracket style; translate only the inner text. `display_translation` must keep
+1. The matching invariant: if a source line starts with `match` + a
+   recognition mark (`「`, `『`, `（`), the translation must start with
+   `match_translation` + the same mark. Otherwise the name plate stays empty
+   and the whole prefix leaks into the body. If you fill `match_translation`,
+   fill **every** text line that starts with that match string; an empty line is
+   not safe because it keeps the old prefix.
+2. `match` may carry brackets/honorific (`【優理】`, `優理ちゃん`). Keep the
+   bracket style; translate only the inner text. `match_translation` must keep
    the same opening/closing marks.
-3. If `display == name` (common in older works), `display_translation` and
+3. `name` only controls the name plate. Translate it as an independent display
+   string; do not use it for line prefixes. If `name` is empty (name plate uses a
+   CG or a variable), leave `name_translation` empty — never write a CG filename
+   or asset path.
+4. If `match == name` (common in older works), `match_translation` and
    `name_translation` should be the same string unless the user asks otherwise.
-4. Do not translate names phonetically differently in different lines. If a
+5. Two-part names: `match = 表示名／真名` (e.g. `？？？／叶`) with
+   `name = 表示名` (`？？？`). Keep the `／` and both segments in
+   `match_translation`; `name_translation` is the left segment shown on the
+   plate. Do not drop the right segment from the match string or from text
+   prefixes — that is the whole purpose of the two-part form.
+6. Do not translate names phonetically differently in different lines. If a
    character is missing from `characters`, create a sidecar glossary note
    (`glossary.md` next to `translate.json`) and reuse that spelling everywhere.
-5. `cn` and `tw` are separate variants: use Simplified for `cn`, Traditional for
+7. `cn` and `tw` are separate variants: use Simplified for `cn`, Traditional for
    `tw`; never copy one variant's names into the other.
-6. Preserve honorific information when it matters to the relationship
+8. Preserve honorific information when it matters to the relationship
    (`さん`/`ちゃん`/`先輩` → natural Chinese such as 小姐/先生/前辈/小…, or keep the
    Japanese suffix if the project's style guide says so). Be consistent per
    character, not per line.
-7. The glossary is the source of truth for speaker prefixes:
+9. The glossary is the source of truth for speaker prefixes:
    `【Big Sister】「…」` → `【大姐姐】「…」` (cn) / `【大姊姊】「…」` (tw).
+   Use the `match_translation` side of the pair here, not `name_translation`.
 
 ## 2.5 UI literals and choices (按钮/菜单/选项)
 
@@ -129,7 +159,21 @@ Translate `choices` first where they occur, then `text` entries line by line:
   consistent with the character glossary when a name appears.
 - Keep speaker prefixes and quotation marks exactly as in the source:
   `【…】`, `「…」`, `『…』`, `（…）`, `“…”`. Translate the words inside; keep the
-  marks and the prefix name from the glossary.
+  marks. The prefix name must be the glossary's `match_translation` (the match
+  string), never the `name_translation` used for the name plate.
+- Two-part prefixes: `？？？／叶「…」` keeps `／叶` in the translated prefix; do
+  not collapse it to `？？？「…」`.
+- Ruby: keep the source notation `≪表記／読み≫` intact. Translate the base
+  `表記` and the reading `読み` inside the markers, keep both marker characters
+  and the `／` separator, and never drop or rewrite the markers to `《》`,
+  `«»`, etc. The engine's `es.TX.RUBY.CHK` silently treats unmatched markers as
+  normal text, so a flattened ruby loses the reading without an error. The
+  reading is plain text: the engine does not require kana, so Chinese, pinyin,
+  or romaji readings are allowed. Keep readings short — the renderer assumes
+  each ruby character uses the configured ruby width, so long or half-width
+  readings can look spaced out or overlap. Chinese readings use the CP932
+  tunnel; pinyin is directly encodable. If the user explicitly wants ruby
+  removed, flatten it and record that decision.
 - Preserve control tokens verbatim: `\n`, `\r`, `\t`, `\\xNN`-style escapes,
   `%s`/`%d`/`%02d`-style format specifiers, and `$VARIABLE` references. Count
   them; do not translate, add, or drop them.
@@ -204,7 +248,14 @@ codec: gbk (cn) / big5 (tw) / cp949 (ko) / cp1252 (es/western) / cp932 (runtime 
 
 - Editing `key`, `meta`, `codec`, or coordinates → breaks the importer/hook.
 - Translating `【】`/`「」` marks or dropping them → speaker/name parsing breaks.
-- Using two different Chinese names for the same `name` → breaks 角色统一.
+- Using two different Chinese names for the same `match` match string → breaks
+  the line-prefix match (`es.CHAR.NAME.SEARCH`), not just consistency.
+- Collapsing a two-part `表示名／真名` prefix to the left segment → the name plate
+  stays empty and the prefix leaks into the body.
+- Using `name_translation` (name-window display) as the line prefix instead of
+  `match_translation` (match string) → same failure.
+- Dropping or rewriting ruby markers (`≪…／…≫` → plain text/`《》`) → the reading
+  disappears silently; `es.TX.RUBY.CHK` only recognizes the configured markers.
 - Mixing Simplified into `tw` or Traditional into `cn`.
 - Mixing half-width ASCII into a full-width UI label (breaks fixed-cell centering).
 - Translating internal IDs (`■SAVE`, `■Page01`, layer/asset names) instead of

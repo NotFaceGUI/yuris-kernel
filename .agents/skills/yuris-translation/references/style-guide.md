@@ -31,10 +31,21 @@ Rules with examples:
 | `優理「あ、こんにちは……」` | `优理「啊，你好……」` | `優理「啊，你好……」` (name not localized) |
 | `【Big Sister】「……」` | `【大姐姐】「……」` | `【Big Sister】「……」` (untranslated name) |
 | `【大姊姊】` (tw source) | `【大姊姊】` | `【大姐姐】` (wrong variant) |
+| `？？？／叶「……」` | `？？？／叶「……」` | `？？？「……」` (true-name segment dropped) |
 
-- If `display == name`, translate both fields to the same string.
-- If `display` has an honorific (`優理ちゃん`), translate the honorific once and
-  keep it in `display_translation`; `name_translation` stays the bare name.
+- `match` is the **match string**: the exact prefix before the recognition mark
+  in dialogue lines. `match_translation` must stay identical to the prefix you
+  write in every `text` line of that speaker.
+- `name` is the **name-window display string**; it does not participate in
+  matching. Translate it independently.
+- If `match == name`, translate both fields to the same string.
+- If `match` is two-part `表示名／真名` (e.g. `？？？／叶`), keep `／` and both
+  segments in `match_translation`; translate `name_translation` as the left
+  segment shown on the name plate (`？？？`).
+- If `name` is empty (name plate uses a CG/variable), leave `name_translation`
+  empty; never put an asset path there.
+- If `match` has an honorific (`優理ちゃん`), translate the honorific once and
+  keep it in `match_translation`; `name_translation` stays the bare name.
 - When a speaker is not in `characters`, write the chosen spelling in a sidecar
   `glossary.md`; use exactly that spelling in every line.
 
@@ -57,7 +68,39 @@ source: 優理「そんなことないよ」
 cn:     优理「才没有那种事呢」
 ```
 
+Two-part prefixes keep the true-name segment:
+
+```text
+source: ？？？／叶「……そういうことか」
+cn:     ？？？／叶「……原来是这样」
+bad:    ？？？「……原来是这样」        (true name dropped -> match fails)
+```
+
 Never move the speaker into the dialogue or add a speaker where none exists.
+
+### Ruby (ルビ)
+
+Ruby is a script-layer feature of the game's `es_Text.yst`; the markers and the
+reading are plain text in the line. Keep the notation exactly:
+
+```text
+source: ≪叶／かなえ≫と≪恵輔／けいすけ≫だ。
+cn:     ≪叶／yè≫和≪惠辅／huì fǔ≫。
+bad:    叶和惠辅。                    (markers dropped, reading lost)
+bad:    《叶／かなえ》と…              (marker changed)
+```
+
+- Keep the opening/middle/closing characters the source uses (commonly
+  `≪`, `／`, `≫`); do not substitute `《》`, `«»`, parentheses, or spaces.
+- Translate both the base text and the reading inside the markers. A reading
+  may stay Japanese (furigana), become Chinese, pinyin, or romaji; the engine
+  does not require kana. Keep it short: the renderer assumes each ruby
+  character uses the configured ruby width, so long or half-width readings can
+  look spaced out or overlap. Chinese readings use the CP932 tunnel; pinyin is
+  directly encodable.
+- One line may contain several ruby spans; keep them in the same order.
+- If the user explicitly wants plain text, flatten the ruby and record that
+  decision; the engine will not warn about missing markers.
 
 ### Control tokens
 
@@ -165,9 +208,12 @@ Translate them consistently:
 ## Quick self-check before writing back
 
 - [ ] Every `characters` entry has non-empty `name_translation` (and
-      `display_translation` if `display` is non-empty).
-- [ ] `display_translation` keeps the original bracket pair.
-- [ ] Every speaker prefix uses the glossary spelling.
+      `match_translation` if `match` is non-empty).
+- [ ] `match_translation` keeps the original bracket pair.
+- [ ] Two-part `表示名／真名` keeps `／` and both segments in `match_translation`.
+- [ ] Every speaker prefix uses the glossary's `match_translation`, not
+      `name_translation`.
+- [ ] Ruby `≪表記／読み≫` spans keep their markers, separator, and order.
 - [ ] Control tokens match the source (validator checks the multiset).
 - [ ] No line merged/split; no new newline unless the source had one.
 - [ ] No Simplified in `tw`, no Traditional in `cn`.
