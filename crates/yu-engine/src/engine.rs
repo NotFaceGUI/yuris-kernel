@@ -1466,6 +1466,35 @@ impl Engine {
         self.identity.window_title_for(&display)
     }
 
+    /// 取走脚本 `WINDOW[NO=0 CAPTION=]` 的待上屏标题(原始字节)。
+    ///
+    /// 官方 `WINDOW` 的 CAPTION 同时更新窗口状态和原生标题栏;gfx 状态
+    /// 已由 [`yu_gfx::GfxState`] 保存,这里给宿主一个一次性取件口。
+    pub fn take_window_caption(&mut self) -> Option<Vec<u8>> {
+        let state = self.state.clone()?;
+        let caption = state.borrow_mut().take_window_caption();
+        caption
+    }
+
+    /// 同 [`Self::take_window_caption`],按窗口标题的 CP932 语义解码成
+    /// 宿主可直接 `set_title` 的字符串。UTF-8 优先(本地化构建),否则
+    /// 按 CP932 lossy 解码。
+    pub fn take_window_caption_text(&mut self) -> Option<String> {
+        let bytes = self.take_window_caption()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let text = match String::from_utf8(bytes.clone()) {
+            Ok(text) => text,
+            Err(_) => {
+                let (chars, _) = yu_format::Codec::Cp932.decode_lossy(&bytes);
+                chars.into_iter().collect()
+            }
+        };
+        let text = text.trim_end_matches('\0').trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
     pub fn backend(&self) -> &'static str {
         self.renderer.backend_name()
     }
@@ -4062,7 +4091,17 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         .with_display(display.clone())
         // `CGINFO[LINT/LINT2]` 回读:0.500 的 CGINFO 处理体与 v555 同形
         // (3552B、归一化反编译逐行一致),按钮脚本同一套 `es_button*.yst`。
-        .with_button_number_info(vm.semantics().is_v555_family());
+        .with_button_number_info(vm.semantics().is_v555_family())
+        // `WINDOWINFO[CAPTION=1]` 读的是引擎已创建窗口的标题;官方
+        // `es_First.yst:133` 启动期把它写入 `$es.WindowCaption1`,
+        // 存档 DNO=9 原样落盘。标题用 yscfg 的**原始字节**(CP932,
+        // 与官方窗口标题/存档一致),不走显示 codec,避免 GBK/UTF-8
+        // 补丁把日文标题转成 `?`。
+        .with_window_caption(if vm.tables().boot.config.title.is_empty() {
+            yu_format::Codec::Cp932.encode_lossy(identity.display_title(), b"window caption")
+        } else {
+            vm.tables().boot.config.title.clone()
+        });
     // 0.255 的 62 字节 YSCF 短头没有扩展名优先序字段(布局已判定为
     // "无该字段");此时把宿主自己的探测序**显式注入**,而不是让内核
     // 在 GfxState 里静默兜底(A5)。V5/V292 仍只认工程 yscfg。

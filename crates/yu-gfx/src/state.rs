@@ -92,6 +92,13 @@ pub struct GfxConfig {
     /// 按钮号查询策略:启用 `CGINFO[LINT/LINT2]` 的字段回读。
     /// 引擎只对精确 555 置位;旧版默认 false,保持原先的未取证报错路径。
     pub button_number_info: bool,
+    /// 主窗口(`WINDOW[NO=0]`)的初始 CAPTION 字节(当前显示 codec)。
+    ///
+    /// 官方 `WINDOWINFO[CAPTION=1 LET=$es.WindowCaption1]` 读的是引擎
+    /// 已创建的窗口标题;`es_First.yst:133` 在启动期把它写进
+    /// `$es.WindowCaption1`,后续存档 DNO=9 原样落盘。宿主应注入
+    /// yscfg 标题(见 `Identity::display_title`),缺省空串。
+    pub window_caption: Vec<u8>,
 }
 
 impl GfxConfig {
@@ -107,12 +114,19 @@ impl GfxConfig {
             display: DisplayConfig::default(),
             cg_timing: false,
             button_number_info: false,
+            window_caption: Vec::new(),
         }
     }
 
     /// 注入显示层 codec 配置(链式构造)。
     pub fn with_display(mut self, display: DisplayConfig) -> Self {
         self.display = display;
+        self
+    }
+
+    /// 注入主窗口初始 CAPTION(当前显示 codec 的字节)。
+    pub fn with_window_caption(mut self, caption: Vec<u8>) -> Self {
+        self.window_caption = caption;
         self
     }
 
@@ -541,6 +555,11 @@ pub struct GfxState {
     /// 代次只由 [`Self::apply_window`]/[`Self::apply_windowend`] 递增,
     /// 不随普通 CG/文本事件失效。
     windows_rev: u64,
+    /// 主窗口 CAPTION 的待上屏更新(宿主取走并设置原生窗口标题)。
+    ///
+    /// `WINDOW[NO=0 CAPTION=]` 是宿主动作;gfx 只负责保存窗口状态与
+    /// `WINDOWINFO` 读回,真正的标题栏由宿主消费本字段。
+    window_caption_update: Option<Vec<u8>>,
     windows_cache: std::cell::RefCell<Option<(u64, Vec<WindowState>)>>,
     /// `diags` 投影缓存(按代次;`FrameStart` 清空与每次 `push_diag` 递增)。
     ///
@@ -755,7 +774,9 @@ impl GfxState {
 
     pub fn new(params: ParamTable, config: GfxConfig) -> Self {
         let mut windows = BTreeMap::new();
-        windows.insert(0, WindowState::new(0, Some(config.main_layer_set.clone())));
+        let mut main_window = WindowState::new(0, Some(config.main_layer_set.clone()));
+        main_window.caption = config.window_caption.clone();
+        windows.insert(0, main_window);
         // 工程 ysc 没有 `CG` 命令 ⇒ 脚本不可能产生 CG 事件,空表即正确;
         // 这里刻意不用 `unwrap_or_default`(审计会把未分类兜底计为静默回退)。
         let cg_names = alias_legacy_layer_names(match params.names_for("CG") {
@@ -837,6 +858,7 @@ impl GfxState {
             last_screen_key: std::cell::Cell::new(None),
             last_screen_capture: None,
             windows_rev: 0,
+            window_caption_update: None,
             windows_cache: std::cell::RefCell::new(None),
             diags_rev: 0,
             diags_cache: std::cell::RefCell::new(None),
@@ -3405,6 +3427,14 @@ impl GfxState {
         })
     }
 
+    /// 取走主窗口标题的待上屏更新(宿主每帧消费一次)。
+    ///
+    /// 官方 `WINDOW[NO=0 CAPTION=]` 同时更新窗口状态和原生标题栏;
+    /// 内核的 gfx 层只做前者,后者由桌面/Android/serve 宿主用本方法消费。
+    pub fn take_window_caption(&mut self) -> Option<Vec<u8>> {
+        self.window_caption_update.take()
+    }
+
     fn query_windowinfo(&self, args: &[ArgValue]) -> Result<Value, Diag> {
         let resolved = self.params.resolve("WINDOWINFO", args);
         let mut flags: BTreeMap<&str, i64> = BTreeMap::new();
@@ -3497,8 +3527,10 @@ impl GfxState {
             // WINDOWINFO 槽 18/19);未设置时取创建样式的默认(按钮存在 = 1)。
             "MAXMODE" => Value::Int(window.max_mode),
             "MINMODE" => Value::Int(window.min_mode),
-            // `CAPTION`(REA 0x458b59 读 `[wnd+0x14]`;未设置 = -1)。
-            "CAPTION" => Value::Int(window.caption),
+            // `CAPTION`(REA 0x458b59 读 `[wnd+0x14]`;字符串,不是 int)。
+            // `es_First.yst:133` 的 `LET=$es.WindowCaption1` 依赖这里返回
+            // 标题字符串;旧实现返回 Int(-1),存档 DNO=9 因此写成 "-1"。
+            "CAPTION" => Value::Str(window.caption.clone()),
             // `ACTIVE` = 最近有输入的时间戳比现在新(REA 0x4587a5..
             // `[task+0x28]` vs 当前);headless 单窗口恒 1(窗口聚焦即本进程),
             // 桌面宿主按聚焦状态注入 —— 未注入字段缺省视为激活。
@@ -3927,6 +3959,10 @@ impl GfxState {
         let mut wsy: Option<i64> = None;
         let mut minimized: Option<i64> = None;
         let mut close_mode: Option<i64> = None;
+        // CAPTION 是字符串;先收集,循环结束后按最终 NO 应用。
+        // 不能像旧实现那样在循环里用 `no.unwrap_or(0)` 立即写:
+        // 参数按出现顺序遍历,`WINDOW[CAPTION=… NO=1]` 会写错窗口。
+        let mut caption: Option<Vec<u8>> = None;
         let mut unknown: Vec<String> = Vec::new();
         for r in resolved {
             let Some(name) = r.name.as_deref() else {
@@ -3961,14 +3997,12 @@ impl GfxState {
                 // 读回源见 `query_windowinfo`(REA 0x458b59/0x458970/0x458992/
                 // 0x458b0a);`MENUID/REGIONID/DRAGID/CLOSEMODE/RESIZE/MAXIMIZE`
                 // 语义未取证,维持原状。
-                "CAPTION" => {
-                    if let Some(v) = int_arg(&r.value) {
-                        // silent-ok: 缺 NO = 主窗口 0(同 `WINDOWINFO`)
-                        if let Some(w) = self.windows.get_mut(&(no.unwrap_or(0) as u8)) {
-                            w.caption = v;
-                        }
-                    }
-                }
+                "CAPTION" => match &r.value {
+                    // CAPTION 是字符串(官方 `es_System.yst:146`
+                    // `WINDOW[NO=0 CAPTION=$es.WindowCaption1+…]`)。
+                    Value::Str(bytes) => caption = Some(bytes.clone()),
+                    other => self.arg_type("WINDOW", name, "字符串", other),
+                },
                 "FULLSCREEN" => {
                     if let Some(v) = int_arg(&r.value) {
                         // silent-ok: 缺 NO = 主窗口 0(同 `WINDOWINFO`)
@@ -4138,8 +4172,18 @@ impl GfxState {
         if let Some(v) = close_mode {
             entry.close_mode = v;
         }
+        // CAPTION 必须在最终 NO 确定后应用(参数顺序无关),并且窗口
+        // 不存在时也要随 `or_insert_with` 一起创建;NO=0 的标题还要
+        // 交给宿主更新原生标题栏。
+        let host_caption = if no == 0 { caption.clone() } else { None };
+        if let Some(bytes) = caption {
+            entry.caption = bytes;
+        }
         // 窗口状态只有这里与 `WINDOWEND` 会改;投影缓存按代次重建。
         self.windows_rev = self.windows_rev.wrapping_add(1);
+        if let Some(bytes) = host_caption {
+            self.window_caption_update = Some(bytes);
+        }
         if let Some(d) = pending {
             self.push_diag("WINDOW", d);
         }

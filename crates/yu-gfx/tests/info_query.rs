@@ -458,7 +458,8 @@ fn windowinfo_answers_main_geometry() {
     assert_eq!(info(&gfx, "SY", 0), Value::Int(480));
     assert_eq!(info(&gfx, "EXIST", 1), Value::Int(0));
 
-    // `CAPTION` 已按 REA 0x458b59 实现(`[wnd+0x14]`,未设置 = -1)。
+    // `CAPTION` 是字符串(REA 0x458b59 读 `[wnd+0x14]`);测试状态没有
+    // 注入初始标题,缺省为空串,不是 `-1`。
     let caption = q(
         &gfx,
         "WINDOWINFO",
@@ -467,7 +468,87 @@ fn windowinfo_answers_main_geometry() {
             arg(&table, "WINDOWINFO", "CAPTION", i(1)),
         ],
     );
-    assert_eq!(caption, Value::Int(-1));
+    assert_eq!(caption, Value::Str(Vec::new()));
+}
+
+fn window_caption(gfx: &yu_gfx::GfxState, table: &yu_gfx::ParamTable) -> Value {
+    q(
+        gfx,
+        "WINDOWINFO",
+        vec![
+            arg(table, "WINDOWINFO", "NO", i(0)),
+            arg(table, "WINDOWINFO", "CAPTION", i(1)),
+        ],
+    )
+}
+
+/// `WINDOWINFO[CAPTION]` 的初值来自宿主注入的标题,`WINDOW[CAPTION=]`
+/// 写回字符串;官方 `es_First.yst:133` 启动期把标题读进
+/// `$es.WindowCaption1`,存档 DNO=9 依赖它。
+#[test]
+fn window_caption_is_string_and_initializes_from_host() {
+    let table = table();
+    let config = yu_gfx::GfxConfig::new(yu_gfx::Viewport::new(800, 600))
+        .with_window_caption(b"euphoria \x82\x68\x82\x63".to_vec());
+    let mut gfx = yu_gfx::GfxState::new(table.clone(), config);
+
+    assert_eq!(
+        window_caption(&gfx, &table),
+        Value::Str(b"euphoria \x82\x68\x82\x63".to_vec())
+    );
+
+    gfx.consume_events(&[
+        frame_start(1),
+        window_call(
+            1,
+            "WINDOW",
+            vec![
+                arg(&table, "WINDOW", "NO", i(0)),
+                arg(&table, "WINDOW", "CAPTION", s("标题")),
+            ],
+        ),
+        frame_end(1),
+    ]);
+    assert_eq!(
+        window_caption(&gfx, &table),
+        Value::Str("标题".as_bytes().to_vec())
+    );
+    assert_eq!(
+        gfx.take_window_caption(),
+        Some("标题".as_bytes().to_vec()),
+        "NO=0 的 CAPTION 必须交给宿主更新原生标题栏"
+    );
+}
+
+/// CAPTION 是命名参数,不能依赖参数出现顺序;`NO` 在 `CAPTION` 之后
+/// 也要写到目标窗口,且窗口不存在时随 WINDOW 一起创建。
+#[test]
+fn window_caption_applies_after_no_regardless_of_arg_order() {
+    let table = table();
+    let mut gfx = state();
+    gfx.consume_events(&[
+        frame_start(1),
+        window_call(
+            1,
+            "WINDOW",
+            vec![
+                arg(&table, "WINDOW", "CAPTION", s("sub")),
+                arg(&table, "WINDOW", "NO", i(1)),
+            ],
+        ),
+        frame_end(1),
+    ]);
+
+    let info = q(
+        &gfx,
+        "WINDOWINFO",
+        vec![
+            arg(&table, "WINDOWINFO", "NO", i(1)),
+            arg(&table, "WINDOWINFO", "CAPTION", i(1)),
+        ],
+    );
+    assert_eq!(info, Value::Str(b"sub".to_vec()));
+    assert_eq!(gfx.take_window_caption(), None, "子窗口不更新主标题栏");
 }
 
 /// `WINDOW[MINMODE]`/`WINDOW[MAXMODE]`:工程 ysc.ybn 里与 `WINDOWINFO`

@@ -255,9 +255,13 @@ pub struct WindowState {
     /// 与 `max_mode` 同源(基样式含 `WS_MINIMIZEBOX`)。`es_first.yst:169`
     /// 在主窗口上置 0。缺省值同为 Likely(见 `max_mode`)。
     pub min_mode: i64,
-    /// `CAPTION`(REA `0x458b59` 读 `[wnd+0x14]`;未设置 = -1,与引擎
-    /// 初始值一致;桌面宿主 `WINDOW[CAPTION=]` 时写入)。
-    pub caption: i64,
+    /// `CAPTION`(REA `0x458b59` 读 `[wnd+0x14]`;字符串)。
+    ///
+    /// `WINDOW[CAPTION=]` 写入,`WINDOWINFO[CAPTION=1 LET=$str]` 读回。
+    /// 初始值由宿主经 [`crate::GfxConfig::window_caption`] 注入(游戏
+    /// 的 yscfg 标题),不是固定 `-1`;`es_First.yst:133` 在启动期
+    /// `WINDOWINFO CAPTION=1 LET=$es.WindowCaption1` 依赖这个初值。
+    pub caption: Vec<u8>,
 }
 
 impl WindowState {
@@ -279,7 +283,7 @@ impl WindowState {
             close_mode: 0,
             max_mode: 1,
             min_mode: 1,
-            caption: -1,
+            caption: Vec::new(),
         }
     }
 }

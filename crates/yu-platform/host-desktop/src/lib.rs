@@ -3146,6 +3146,14 @@ impl ApplicationHandler for App {
             Ok(Ok(rendered)) => {
                 self.last_surface = Some(rendered.surface);
                 self.frames += 1;
+                // `WINDOW[NO=0 CAPTION=]` 的宿主动作:官方同时设置原生
+                // 标题栏;gfx 只存窗口状态,WINDOWINFO 读回也在那里。
+                if let Some(title) = self.engine.take_window_caption_text() {
+                    log::info!(target: "yu-desktop", "window caption -> {title}");
+                    if let Some(window) = self.window.as_ref() {
+                        window.set_title(&title);
+                    }
+                }
                 if stepped {
                     self.stepper.after_tick();
                 }
