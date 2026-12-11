@@ -186,7 +186,13 @@ fn wh_offsets(a_len: usize) -> &'static [usize] {
         // 旧代(0.263–0.292):A=0x2B0;0.290 商业样本 A=0x7E0,w/h 同偏移。
         0x2B0 | 0x7E0 => &[LAYOUT_0292.wh_offset],
         1520 => &[LAYOUT_0466.wh_offset],
-        1536 => &[LAYOUT_0479.wh_offset],
+        // A=1536 有两个实测偏移:
+        // - 0.470–0.479 SDK 官方 `+0x70`(LAYOUT_0479);
+        // - euphoria HD/v474 商业构建(官方 exe 自写)仍是 A=1536,
+        //   但 w/h 在 `+0x78`(与 0.495 同偏移)。只按 A 长度选 +0x70
+        //   会把这批官方档判成“尺寸不可判”,读档界面缩略图全灰。
+        // 两个偏移都用 `w*h*4 == B` 自证,不会误收。
+        1536 => &[LAYOUT_0479.wh_offset, LAYOUT_0495.wh_offset],
         1600 => &[LAYOUT_0495.wh_offset],
         1680 => &[LAYOUT_V555.wh_offset],
         _ => &[
@@ -372,6 +378,30 @@ mod tests {
         let a = &raw[8..8 + 1536];
         assert_eq!(u32::from_le_bytes(a[0x70..0x74].try_into().unwrap()), 137);
         assert_eq!(u32::from_le_bytes(a[0x74..0x78].try_into().unwrap()), 102);
+        assert_eq!(decode(&raw).unwrap(), img);
+    }
+
+    /// euphoria HD/v474 官方档:A=1536,但 w/h 在 +0x78(不是 SDK 的
+    /// +0x70)。读侧必须接受这两个偏移,否则读档界面缩略图全灰。
+    #[test]
+    fn decode_accepts_1536_descriptor_with_0495_wh_offset() {
+        let img = sample(112, 84);
+        let mut raw = Vec::with_capacity(8 + 1536 + img.rgba.len());
+        raw.extend_from_slice(&1536u32.to_le_bytes());
+        raw.extend_from_slice(&(img.rgba.len() as u32).to_le_bytes());
+        let mut descriptor = vec![0u8; 1536];
+        descriptor[0x78..0x7C].copy_from_slice(&112u32.to_le_bytes());
+        descriptor[0x7C..0x80].copy_from_slice(&84u32.to_le_bytes());
+        raw.extend_from_slice(&descriptor);
+        raw.extend_from_slice(&swap_rb(&img.rgba));
+
+        assert_eq!(
+            detect_layout(&raw),
+            Some(Layout {
+                descriptor_len: 1536,
+                wh_offset: 0x78,
+            })
+        );
         assert_eq!(decode(&raw).unwrap(), img);
     }
 
