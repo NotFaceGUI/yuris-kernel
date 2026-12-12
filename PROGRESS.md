@@ -20238,3 +20238,35 @@ yu-cli case <project-eris> --all(修复前 HEAD 基线 vs 修复后)
   - `yu-backend-wgpu` `surfaces::copy_only_reader_keeps_tinted_prefix`
     整批跑偶发失败 1 次(GPU 读到 `[0,0,0,255]`),重跑 24 次全过;该用例
     不经过本次新增路径。是否既有抖动未在基线上复现确认,按主人指示未再跟。
+
+## 成果 LOOSE-WINDOW-0412 (2026-12-12) · 宽松模式启用 0x4d 窗口自定界补读,修复 0.412 汉化包首帧 Fatal
+
+- 现象: `<v412-hana>` (0.412,GBK 重打包 `ysbin.ypf`) 启动首帧即
+  `FATAL rt.expr.malformed @ data\script\userdefine\確認済.txt pc1:
+  操作数越界:op=0x4d 偏移 0 声明 18 字节,窗口共 18`;主任务终止 ⇒ 宿主退出
+  (Android 侧同包同轨迹,jsonl 在 Fatal 行前被截断)。
+- 根因: 补丁包重编译脚本的窗口 `length` 停留在旧值,`0x4d` 记录自声明
+  18 字节负载(整条 21),窗口记录只有 18 字节总长,结束引号在窗口外。
+  原版 `ysbin.ypf.org` 正常,官方 `benibana_cn.exe` 对汉化包也能启动
+  ⇒ 官方求值器不把过期 `length` 当硬边界(与 DIV-RT-068 的 v555 同形态)。
+- 修复: `Vm::set_data_loose` 由引擎在 `compat-mode` 解析为 `loose`
+  (启动期已确认索引校验失配)时注入;`fill_cmd` 的 `0x4d` 自定界补读
+  在 `RecordDelimited` 或 `data_loose` 下启用。严格/原始数据不变。
+- 测试: `crates/yu-rt/src/expr.rs::
+  stale_window_length_from_0412_repack_is_completed`(原始字节回归)。
+- 验证命令与结果:
+
+```bash
+cargo test -p yu-rt --lib self_delimited          # 7 passed
+cargo test -p yu-rt --lib                         # 184 passed
+# 汉化包(headless,auto→loose)
+yu-cli run <v412-hana> --mode headless --frames 30 --patch gbk
+#   → exit 0;无 FATAL
+# 原版包(ysbin.ypf.org,strict)
+yu-cli run <tmp-org-root> --mode headless --frames 30
+#   → exit 0;无 FATAL,compat-mode resolved=strict
+# 桌面实机:窗口正常打开,无 Fatal
+```
+
+- 边界: 该容忍依赖 `compat-mode=loose` 信号;若未来补丁包重算了索引
+  校验(严格也能启动)且仍带过期窗口,需另立数据级探测。

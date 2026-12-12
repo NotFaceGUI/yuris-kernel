@@ -89,8 +89,10 @@ RecordDelimited`)**:
 
 ## 4. 边界与残留
 
-- 只影响精确 `ysc_version == 555`;0.495/0.479 的 `window_payload` 与
-  `Auto` 行为不变(已实测 `kind=original source=default`)。
+- 精确 `ysc_version == 555` 走 `RecordDelimited`;其它版本严格模式仍是
+  `Exact`。**2026-12-12 增补**:`compat-mode` 判为 `loose`(补丁包索引
+  校验失配)时,VM 注入 `data_loose`,同一套 `0x4d` 自定界补读对任意
+  版本生效(原始/严格数据不变,见 §6)。
 - 补读绝不越过共享池内下一个窗口的 offset;找不到界定符时保留原严格
   错误,不猜文本内容。
 - 官方 555 求值器是否**正式**忽略 `0x4d` 记录长度、以界定符为边界,
@@ -125,3 +127,47 @@ yu-cli run <project-eris> --frames 1 --backend soft --log-level info
 - `cargo test -p yu-engine --lib` 70 passed;
   `cargo test -p yu-rt --test fixture --no-default-features` 144 passed;
   `cargo test -p yu-gfx` 通过。
+
+## 6. 2026-12-12 增补:0.412 汉化包同形态(`<v412-hana>`)
+
+0.412 商业样本 `<v412-hana>` 的 GBK 重打包 `ysbin.ypf`(保留
+`ysbin.ypf.org` 原包,索引校验未随重编译更新)在启动首帧触发同一误报:
+
+```text
+FATAL rt.expr.malformed @ data\script\userdefine\確認済.txt pc1:
+      操作数越界:op=0x4d 偏移 0 声明 18 字节,窗口共 18
+```
+
+窗口 18 字节(`4d 12 00` + 15 字节 GBK 载荷):
+
+```text
+4d 12 00 | 22 c8b7 b6a8 bde1 caf8 d3ce cfb7 c2f0      // "确定结束游戏吗
+                                                 ^ 结束引号 22 在窗口外
+```
+
+记录头自声明 18 字节负载(整条 21),窗口记录只覆盖 18 字节总长 ——
+与 §3 的 v555 形态一致。原版 `ysbin.ypf.org` 在同一内核下正常进
+名字输入对话框,官方 `benibana_cn.exe` 也能正常启动汉化包 ⇒ 官方求值器
+同样不以过期窗口 `length` 为硬边界。
+
+**修复口径**:不把该形态升级为所有版本的默认语义;`data_loose` 只在
+`compat-mode` 解析为 `loose`(即启动期已确认包内存在索引校验失配的
+补丁负载)时由引擎注入 `Vm`。原始数据与 `--compat-mode strict` 完全不变。
+
+验收(2026-12-12):
+
+```bash
+# 汉化包:auto → loose,30 帧无 FATAL
+yu-cli run <v412-hana> --mode headless --frames 30 --patch gbk
+# 结果:exit 0;无 rt.expr.malformed
+
+# 原版包(`ysbin.ypf.org` 替换后 strict):30 帧无 FATAL
+# 结果:exit 0;compat-mode resolved=strict
+
+# 单测
+cargo test -p yu-rt --lib self_delimited
+# stale_window_length_from_0412_repack_is_completed 等 7 条通过
+```
+
+测试:`crates/yu-rt/src/expr.rs::self_delimited_tests::
+stale_window_length_from_0412_repack_is_completed`(本样本原始字节)。
