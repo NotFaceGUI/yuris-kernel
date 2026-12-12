@@ -22,6 +22,7 @@ struct ParsedArgs {
     include_literals: bool,
     runtime_characters: bool,
     runtime_ticks: u32,
+    text_profile: Option<export::TextProfile>,
 }
 
 /// 先解析全部旗标,再取位置参数。
@@ -54,6 +55,18 @@ fn parse_args(tokens: Vec<String>) -> CliResult<ParsedArgs> {
             .map_err(|_| Failure::usage(format!("--runtime-ticks 需要整数,收到 `{value}`")))?,
         None => 600,
     };
+    let text_profile = match args.flag("text-profile") {
+        Some(path) => {
+            let bytes = std::fs::read(&path)
+                .map_err(|e| Failure::runtime(format!("读 text profile {path} 失败: {e}")))?;
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|e| Failure::runtime(format!("text profile {path} 不是 UTF-8: {e}")))?;
+            let value = yu_engine::json::parse(text)
+                .map_err(|e| Failure::runtime(format!("text profile {path} JSON 解析失败: {e}")))?;
+            Some(export::TextProfile::from_json(&value)?)
+        }
+        None => None,
+    };
     let root = args
         .positional(0)
         .ok_or_else(|| Failure::usage("用法: yu-cli export <project-root> [out-dir] [...]"))?;
@@ -72,6 +85,7 @@ fn parse_args(tokens: Vec<String>) -> CliResult<ParsedArgs> {
         include_literals,
         runtime_characters,
         runtime_ticks,
+        text_profile,
     })
 }
 
@@ -86,6 +100,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         include_literals,
         runtime_characters,
         runtime_ticks,
+        text_profile,
     } = parse_args(tokens)?;
     let project = Project::discover(
         std::path::Path::new(&root),
@@ -98,6 +113,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         format,
         runtime_characters,
         runtime_ticks,
+        text_profile,
     };
     let report = export::export_project(&project, &out_dir, &options)?;
     if format == ExportFormat::TranslateJson {

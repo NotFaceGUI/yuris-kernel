@@ -39,6 +39,7 @@ yu-backend-soft = { path = "../yu-render/soft" }
 yu-render-core = { path = "../yu-render/core" }
 yu-backend-wgpu = { path = "../yu-render/wgpu" }
 yu-engine = { path = "../yu-engine" }
+yu-format = { path = "../yu-format" }
 yu-gfx = { path = "../yu-gfx" }
 yu-host-desktop = { path = "../yu-platform/host-desktop", optional = true }
 yu-movie-ffmpeg = { path = "../yu-platform/movie-ffmpeg", optional = true }
@@ -53,4 +54,4 @@ yu-vfs = { path = "../yu-vfs" }
 # 仅 examples 使用:yu-trace 仍是旁挂(不进入 yu-cli 运行期依赖)。
 yu-trace = { path = "../yu-trace" }
 # 设置读写闭环测试(`tests/settings_persist.rs`)要拆/拼 gsd.sd 块。
-yu-format = { path = "../yu-format" }
+# (yu-format 已是运行期依赖,见 [dependencies])

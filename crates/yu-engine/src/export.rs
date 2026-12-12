@@ -74,12 +74,8 @@ impl TextCodecChoice {
             "cp932" | "sjis" | "shift_jis" | "" => Ok(Self::Fixed(yu_format::Codec::Cp932)),
             "gbk" | "cp936" => Ok(Self::Fixed(yu_format::Codec::Gbk)),
             "big5" | "cp950" => Ok(Self::Fixed(yu_format::Codec::Big5)),
-            "cp949" | "uhc" | "euc-kr" | "euckr" | "kr" => {
-                Ok(Self::Fixed(yu_format::Codec::Cp949))
-            }
-            "cp1252" | "windows-1252" | "win1252" => {
-                Ok(Self::Fixed(yu_format::Codec::Cp1252))
-            }
+            "cp949" | "uhc" | "euc-kr" | "euckr" | "kr" => Ok(Self::Fixed(yu_format::Codec::Cp949)),
+            "cp1252" | "windows-1252" | "win1252" => Ok(Self::Fixed(yu_format::Codec::Cp1252)),
             "utf8" | "utf-8" => Ok(Self::Fixed(yu_format::Codec::Utf8)),
             other => Err(format!(
                 "text-codec 只接受 auto|cp932|gbk|big5|cp949|cp1252|utf8,收到 `{other}`"
@@ -109,6 +105,123 @@ impl ExportFormat {
     }
 }
 
+/// `--text-profile` 的解析结果。所有字段都可缺省;缺省 = 不做该语义。
+#[derive(Clone, Debug, Default)]
+pub struct TextProfile {
+    pub adapter: Option<String>,
+    pub codec: Option<yu_format::Codec>,
+    pub char_def: Option<String>,
+    pub text_define: Option<String>,
+    pub name_api: Option<String>,
+    pub mark_api: Option<String>,
+    pub match_arg: Option<usize>,
+    pub name_arg: Option<usize>,
+    pub marks: Vec<String>,
+    pub ruby: Option<RubyMarkers>,
+    pub two_part_separator: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RubyMarkers {
+    pub open: String,
+    pub mid: String,
+    pub close: String,
+}
+
+fn parse_profile_codec(value: &str) -> Option<yu_format::Codec> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "cp932" => Some(yu_format::Codec::Cp932),
+        "gbk" => Some(yu_format::Codec::Gbk),
+        "big5" => Some(yu_format::Codec::Big5),
+        "cp949" => Some(yu_format::Codec::Cp949),
+        "cp1252" => Some(yu_format::Codec::Cp1252),
+        "utf8" | "utf-8" => Some(yu_format::Codec::Utf8),
+        _ => None,
+    }
+}
+
+impl TextProfile {
+    /// 从 profile JSON 读取;只接受显式字段,不提供默认标签。
+    pub fn from_json(value: &Value) -> Result<Self, Failure> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| Failure::runtime("text profile 顶层必须是 object".to_string()))?;
+        let text = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let marks = object
+            .get("marks")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|mark| !mark.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ruby = object
+            .get("ruby")
+            .and_then(Value::as_object)
+            .and_then(|ruby| {
+                let open = ruby.get("open").and_then(Value::as_str)?.to_string();
+                let mid = ruby.get("mid").and_then(Value::as_str)?.to_string();
+                let close = ruby.get("close").and_then(Value::as_str)?.to_string();
+                if open.is_empty() || mid.is_empty() || close.is_empty() {
+                    None
+                } else {
+                    Some(RubyMarkers { open, mid, close })
+                }
+            });
+        let two_part_separator = object
+            .get("two_part")
+            .and_then(|two| {
+                two.as_str().map(str::to_string).or_else(|| {
+                    two.as_object()
+                        .and_then(|two| two.get("separator"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+            })
+            .filter(|separator| !separator.is_empty());
+        let arg_mapping = object.get("arg_mapping").and_then(Value::as_object);
+        let arg_index = |key: &str| {
+            arg_mapping
+                .and_then(|mapping| mapping.get(key))
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+        };
+        let codec = match object.get("codec").and_then(Value::as_str) {
+            Some(value) if !value.trim().is_empty() => {
+                Some(parse_profile_codec(value).ok_or_else(|| {
+                    Failure::runtime(format!("text profile codec 不支持: `{value}`"))
+                })?)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            adapter: text("adapter"),
+            codec,
+            char_def: text("char_def"),
+            text_define: text("text_define"),
+            name_api: text("name_api"),
+            mark_api: text("mark_api"),
+            match_arg: arg_index("match"),
+            name_arg: arg_index("name"),
+            marks,
+            ruby,
+            two_part_separator,
+        })
+    }
+}
+
 /// 导出选项。
 #[derive(Clone, Debug)]
 pub struct ExportOptions {
@@ -123,6 +236,8 @@ pub struct ExportOptions {
     pub runtime_characters: bool,
     /// 运行时验证的 tick 上限(默认 600;角色定义通常在启动链早期完成)。
     pub runtime_ticks: u32,
+    /// 可选的 text_pipeline profile;没有 profile 就不做名字/标记语义导出。
+    pub text_profile: Option<TextProfile>,
 }
 
 impl Default for ExportOptions {
@@ -134,6 +249,7 @@ impl Default for ExportOptions {
             format: ExportFormat::Csv,
             runtime_characters: false,
             runtime_ticks: 600,
+            text_profile: None,
         }
     }
 }
@@ -348,14 +464,7 @@ pub fn export_project(
 
         if options.format == ExportFormat::TranslateJson {
             for (pc, group) in script.groups.iter().enumerate() {
-                let rows = extract_choice_rows(
-                    group,
-                    pc,
-                    &segs.args_data,
-                    codec,
-                    tunnel,
-                    *sid,
-                );
+                let rows = extract_choice_rows(group, pc, &segs.args_data, codec, tunnel, *sid);
                 report.choices += rows.len() as u64;
                 choice_rows.extend(rows);
             }
@@ -454,6 +563,7 @@ pub fn export_project(
         options.format,
         out,
         &mut report,
+        options.text_profile.as_ref(),
     )?;
     if options.runtime_characters && options.format == ExportFormat::Csv {
         if let Err(e) = export_runtime_characters(
@@ -485,6 +595,7 @@ pub fn export_project(
             &character_marks,
             &choice_rows,
             &literal_rows,
+            options.text_profile.as_ref(),
         )?;
         return Ok(report);
     }
@@ -650,10 +761,7 @@ fn resolve_text_codec(
     // 险胜也只可能是标点/半角误读,不采用。UTF-8 是严格合法性裁决,不受此
     // 规则约束(UTF-8 日文被 CP932 误读也会冒出大量假名)。
     let kana_ratio = detection.cp932.kana as f64 / detection.cp932.total_bytes.max(1) as f64;
-    if codec != yu_format::Codec::Cp932
-        && codec != yu_format::Codec::Utf8
-        && kana_ratio >= 0.10
-    {
+    if codec != yu_format::Codec::Cp932 && codec != yu_format::Codec::Utf8 && kana_ratio >= 0.10 {
         codec = yu_format::Codec::Cp932;
     }
     Ok((
@@ -796,6 +904,28 @@ fn quoted_segments<'a>(codec: yu_format::Codec, payload: &'a [u8]) -> Vec<&'a [u
         .into_iter()
         .map(|(_, bytes)| bytes)
         .collect()
+}
+
+/// 从纯文本脚本行里取引号字符串(`"` / `` ` `` / `'` 三种定界符)。
+///
+/// `quoted_segments` 解析的是 YSTB 的 `M` 记录;`char_def` 文本是脚本源码,
+/// 不能混用。多字节码页的尾字节都不含 0x22/0x27/0x60,逐字节扫引号安全。
+fn text_quoted_segments(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let quote = bytes[i];
+        if matches!(quote, b'"' | b'\'' | b'`') {
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            out.push(&bytes[start..i]);
+        }
+        i += 1;
+    }
+    out
 }
 
 /// 脚本里的 `M` 形字符串常量(`'M' + u16 长度 + "…"`)。
@@ -1419,65 +1549,106 @@ fn export_characters(
     format: ExportFormat,
     out: &Path,
     report: &mut ExportReport,
+    profile: Option<&TextProfile>,
 ) -> Result<(Vec<[String; 8]>, Vec<[String; 5]>), Failure> {
     let origin = b"yu-cli export characters";
+    let Some(profile) = profile else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let (Some(name_api), Some(match_arg), Some(name_arg)) = (
+        profile.name_api.as_deref(),
+        profile.match_arg,
+        profile.name_arg,
+    ) else {
+        report
+            .warnings
+            .push("text profile 缺 name_api 或 arg_mapping;角色表未导出".to_string());
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let mark_api = profile.mark_api.as_deref().unwrap_or("");
     let mut all_rows: Vec<[String; 8]> = Vec::new();
     let mut marks: Vec<[String; 5]> = Vec::new();
     let mut variants: Vec<String> = Vec::new();
 
-    // 1) 散盘/包内的纯文本定义(部分工程把 キャラ名定義 当文本资源)。
-    for (path, variant, codec) in [
-        (
-            "data/script/userdefine/キャラ名定義.txt",
-            "base",
-            fallback_codec,
-        ),
-        (
-            "data/script/userdefine/キャラ名定義_cn.txt",
-            "cn",
-            yu_format::Codec::Gbk,
-        ),
-        (
-            "data/script/userdefine/キャラ名定義_tw.txt",
-            "tw",
-            yu_format::Codec::Big5,
-        ),
-    ] {
-        let Ok(key_bytes) = LookupKey::new(path.as_bytes(), CODEC) else {
-            continue;
-        };
-        if !source.exists(&key_bytes) {
-            continue;
-        }
-        let bytes = source
-            .open(&key_bytes)
-            .map_err(|e| Failure::runtime(format!("读 {path} 失败: {e}")))?;
-        let mut rows = Vec::new();
-        for (index, raw) in bytes.split(|b| *b == b'\n').enumerate() {
-            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-            if raw.is_empty() {
-                continue;
+    // 1) profile 显式给出的纯文本定义文件(不再猜测固定文件名)。
+    if let Some(path) = profile.char_def.as_deref() {
+        let codec = profile.codec.unwrap_or(fallback_codec);
+        let encoded = codec.encode_lossy(path, path.as_bytes());
+        if let Ok(key_bytes) = LookupKey::new(&encoded, CODEC) {
+            if source.exists(&key_bytes) {
+                let bytes = source
+                    .open(&key_bytes)
+                    .map_err(|e| Failure::runtime(format!("读 {path} 失败: {e}")))?;
+                let mut rows = Vec::new();
+                let call_suffix = {
+                    let mut parts = name_api.rsplit('.');
+                    let last = parts.next().unwrap_or(name_api);
+                    parts
+                        .next()
+                        .map_or_else(|| last.to_string(), |prev| format!("{prev}.{last}"))
+                };
+                let call_needle = format!("{}(", call_suffix.to_ascii_uppercase());
+                let mut row_index = 0usize;
+                for raw in bytes.split(|b| *b == b'\n') {
+                    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let plain_tunnel = if codec == yu_format::Codec::Cp932 {
+                        tunnel
+                    } else {
+                        None
+                    };
+                    let (text, _) = decode_text(codec, plain_tunnel, raw);
+                    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+                    if trimmed.is_empty()
+                        || trimmed.starts_with("//")
+                        || trimmed.starts_with("/*")
+                        || trimmed.starts_with('*')
+                        || trimmed.starts_with('#')
+                    {
+                        continue;
+                    }
+                    let is_call = text.to_ascii_uppercase().contains(&call_needle);
+                    if !is_call
+                        && (trimmed.starts_with('\\')
+                            || trimmed.starts_with('@')
+                            || trimmed.contains('[')
+                            || trimmed.contains(']'))
+                    {
+                        continue;
+                    }
+                    let (display, name) = if is_call {
+                        let args = text_quoted_segments(raw);
+                        let decode = |index: usize| {
+                            args.get(index)
+                                .map(|part| decode_text(codec, plain_tunnel, part).0)
+                                .unwrap_or_default()
+                        };
+                        (decode(match_arg), decode(name_arg))
+                    } else {
+                        (text.clone(), text)
+                    };
+                    if display.is_empty() {
+                        continue;
+                    }
+                    rows.push([
+                        "base".to_string(),
+                        path.to_string(),
+                        row_index.to_string(),
+                        display,
+                        name,
+                        "-1".into(),
+                        "-".into(),
+                        codec.as_str().to_string(),
+                    ]);
+                    row_index += 1;
+                }
+                if !rows.is_empty() {
+                    variants.push("base".to_string());
+                    all_rows.extend(rows);
+                }
             }
-            let plain_tunnel = if codec == yu_format::Codec::Cp932 {
-                tunnel
-            } else {
-                None
-            };
-            let (text, _) = decode_text(codec, plain_tunnel, raw);
-            rows.push([
-                variant.to_string(),
-                path.to_string(),
-                index.to_string(),
-                text.clone(),
-                text,
-                "-1".into(),
-                "-".into(),
-                codec.as_str().to_string(),
-            ]);
-        }
-        if !rows.is_empty() {
-            variants.push(variant.to_string());
-            all_rows.extend(rows);
         }
     }
 
@@ -1498,13 +1669,6 @@ fn export_characters(
             .0
             .into_iter()
             .collect();
-        let lower = path.to_ascii_lowercase();
-        // `es_charname.yst` 是框架函数(名字表由调用方传入),结构上也没有
-        // display/name 两段;显式排除避免误报。其余脚本全量过结构检查:
-        // 定义表可能放在任意路径(不同作品命名差异很大)。
-        if lower.contains("es_charname") {
-            continue;
-        }
         if !scripts.contains(&entry.index) {
             continue;
         }
@@ -1548,6 +1712,10 @@ fn export_characters(
             codec,
             file_tunnel,
             entry.index,
+            name_api,
+            mark_api,
+            match_arg,
+            name_arg,
         );
         if rows.is_empty() {
             continue;
@@ -1559,10 +1727,28 @@ fn export_characters(
         marks.extend(variant_marks);
     }
 
+    if !profile.marks.is_empty() {
+        let mark_codec = profile.codec.unwrap_or(fallback_codec);
+        marks = profile
+            .marks
+            .iter()
+            .enumerate()
+            .map(|(index, mark)| {
+                [
+                    "base".to_string(),
+                    profile.char_def.clone().unwrap_or_default(),
+                    index.to_string(),
+                    mark_codec.as_str().to_string(),
+                    mark.clone(),
+                ]
+            })
+            .collect();
+    }
+
     if all_rows.is_empty() {
-        report.warnings.push(
-            "未找到角色表(结构化 es.CHAR.NAME / キャラ名定義);若本作没有角色名表属正常".into(),
-        );
+        report.warnings.push(format!(
+            "未找到角色表(profile name_api `{name_api}`);若本作没有角色名表属正常"
+        ));
     }
     write_character_outputs(out, &all_rows, &marks, report, format == ExportFormat::Csv)?;
     report.character_variants = variants.len() as u32;
@@ -1722,8 +1908,8 @@ fn character_variant(path: &str, fallback: yu_format::Codec) -> (String, yu_form
 ///
 /// 官方参数(游戏 `キャラ名定義.txt` 注释 + SDK 0.495 `es_CharName.yst`):
 /// `\CHAR.NAME( スクリプト上の文字, 名前ウィンドウに表示される文字, 名前画像,
-/// GVAR, LVAR, 色…)`。第 1 参数是**正文行首匹配串**(可含二段真名
-/// `表示名／真名`),第 2 参数才是名签显示串;第 3 参数是名签 CG,不能当名字。
+/// GVAR, LVAR, 色…)`。第 1 参数是**正文行首匹配串**(可含二段名,
+/// 如 `？？？／叶`),第 2 参数才是名签显示串;第 3 参数是名签 CG,不能当名字。
 ///
 /// 因此这里必须按**窗口位置**取参数:空字符串 `""` 占位保留,非字面量
 /// 表达式(变量/CG 之外的动态名)保留 `None`,不能让后面的字面量前移。
@@ -1735,6 +1921,10 @@ fn extract_character_rows(
     codec: yu_format::Codec,
     tunnel: Option<&yu_format::text::TunnelTable>,
     sid: u32,
+    name_api: &str,
+    mark_api: &str,
+    match_arg: usize,
+    name_arg: usize,
 ) -> (Vec<[String; 8]>, Vec<[String; 5]>) {
     let mut rows = Vec::new();
     let mut marks = Vec::new();
@@ -1742,12 +1932,19 @@ fn extract_character_rows(
     let mut mark_order = 0u32;
     for (pc, group) in script.groups.iter().enumerate() {
         let literals = group_literals(group, args, codec, tunnel);
-        let has_name = literals.iter().any(|text| text == "es.CHAR.NAME");
-        let has_mark = literals.iter().any(|text| text == "es.CHAR.NAME.MARK.SET");
+        let is_gosub = group.command.eq_ignore_ascii_case("GOSUB");
+        let has_name = is_gosub
+            && literals
+                .iter()
+                .any(|text| text.eq_ignore_ascii_case(name_api));
+        let has_mark = is_gosub
+            && literals
+                .iter()
+                .any(|text| text.eq_ignore_ascii_case(mark_api));
         if has_name {
             let params = group_arg_literals(group, args, codec, tunnel);
-            let display = params.first().cloned().flatten().unwrap_or_default();
-            let name = params.get(1).cloned().flatten().unwrap_or_default();
+            let display = params.get(match_arg).cloned().flatten().unwrap_or_default();
+            let name = params.get(name_arg).cloned().flatten().unwrap_or_default();
             // 空匹配串无法命中任何台词(SEARCH 的 lenA=0),不产出条目;
             // 第 2 参数为空是合法的(名签用 CG/GVAR/LVAR)。
             if display.is_empty() {
@@ -1767,7 +1964,7 @@ fn extract_character_rows(
         } else if has_mark {
             let mark: Vec<String> = literals
                 .into_iter()
-                .filter(|text| !text.is_empty() && !text.starts_with("es."))
+                .filter(|text| !text.is_empty() && !text.eq_ignore_ascii_case(mark_api))
                 .collect();
             for text in mark {
                 marks.push([
@@ -1931,6 +2128,7 @@ fn write_translate_json(
     character_marks: &[[String; 5]],
     choice_rows: &[[String; 5]],
     literal_rows: &[[String; 9]],
+    profile: Option<&TextProfile>,
 ) -> Result<(), Failure> {
     let number = |value: &str| -> Value { Value::Number(value.parse::<f64>().unwrap_or(0.0)) };
 
@@ -1976,8 +2174,9 @@ fn write_translate_json(
     counts.insert("choices".into(), Value::Number(choice_rows.len() as f64));
     counts.insert("literals".into(), Value::Number(literal_rows.len() as f64));
     meta.insert("counts".into(), Value::Object(counts));
-    // 游戏通过 es.CHAR.NAME.MARK.SET 注册的识别符号;validator 用这份数据
-    // 检查正文前缀,不再硬编码 `「`/`『`/`（`。
+    // 游戏通过 profile.mark_api(ERIS 的 `es.CHAR.NAME.MARK.SET`)注册的
+    // 识别符号;validator 用这份数据检查正文前缀,不再硬编码
+    // `「`/`『`/`（`。
     let mut mark_seen = std::collections::BTreeSet::new();
     let mut mark_items = Vec::new();
     for row in character_marks {
@@ -1989,6 +2188,59 @@ fn write_translate_json(
         }
     }
     meta.insert("character_marks".into(), Value::Array(mark_items));
+    if let Some(profile) = profile {
+        let mut pipeline = BTreeMap::new();
+        if let Some(value) = &profile.adapter {
+            pipeline.insert("adapter".into(), Value::String(value.clone()));
+        }
+        if let Some(codec) = profile.codec {
+            pipeline.insert("codec".into(), Value::String(codec.as_str().to_string()));
+        }
+        if let Some(value) = &profile.char_def {
+            pipeline.insert("char_def".into(), Value::String(value.clone()));
+        }
+        if let Some(value) = &profile.text_define {
+            pipeline.insert("text_define".into(), Value::String(value.clone()));
+        }
+        if let Some(value) = &profile.name_api {
+            pipeline.insert("name_api".into(), Value::String(value.clone()));
+        }
+        if let Some(value) = &profile.mark_api {
+            pipeline.insert("mark_api".into(), Value::String(value.clone()));
+        }
+        if let (Some(match_arg), Some(name_arg)) = (profile.match_arg, profile.name_arg) {
+            let mut mapping = BTreeMap::new();
+            mapping.insert("match".into(), Value::Number(match_arg as f64));
+            mapping.insert("name".into(), Value::Number(name_arg as f64));
+            pipeline.insert("arg_mapping".into(), Value::Object(mapping));
+        }
+        if !profile.marks.is_empty() {
+            pipeline.insert(
+                "marks".into(),
+                Value::Array(
+                    profile
+                        .marks
+                        .iter()
+                        .map(|mark| Value::String(mark.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(ruby) = &profile.ruby {
+            let mut markers = BTreeMap::new();
+            markers.insert("open".into(), Value::String(ruby.open.clone()));
+            markers.insert("mid".into(), Value::String(ruby.mid.clone()));
+            markers.insert("close".into(), Value::String(ruby.close.clone()));
+            pipeline.insert("ruby".into(), Value::Object(markers));
+        }
+        if let Some(separator) = &profile.two_part_separator {
+            pipeline.insert(
+                "two_part_separator".into(),
+                Value::String(separator.clone()),
+            );
+        }
+        meta.insert("text_pipeline".into(), Value::Object(pipeline));
+    }
     root.insert("meta".into(), Value::Object(meta));
 
     let mut characters = Vec::with_capacity(character_rows.len());
@@ -2006,10 +2258,7 @@ fn write_translate_json(
         item.insert("script_id".into(), number(&row[5]));
         item.insert("pc".into(), number(&row[6]));
         item.insert("codec".into(), Value::String(row[7].clone()));
-        item.insert(
-            "match_translation".into(),
-            Value::String(String::new()),
-        );
+        item.insert("match_translation".into(), Value::String(String::new()));
         item.insert("name_translation".into(), Value::String(String::new()));
         characters.push(Value::Object(item));
     }
@@ -2374,12 +2623,7 @@ mod tests {
                 window(4, dynamic_off),
             ],
         };
-        let params = group_arg_literals(
-            &group,
-            &args,
-            yu_format::Codec::Cp932,
-            None,
-        );
+        let params = group_arg_literals(&group, &args, yu_format::Codec::Cp932, None);
         assert_eq!(
             params,
             vec![
@@ -2388,6 +2632,15 @@ mod tests {
                 Some("c01".to_string()),
                 None
             ]
+        );
+    }
+
+    #[test]
+    fn text_quoted_segments_reads_script_quote_styles() {
+        let line = br#"\CHAR.NAME("A", 'B', `C`) // D"#;
+        assert_eq!(
+            text_quoted_segments(line),
+            vec![&b"A"[..], &b"B"[..], &b"C"[..]]
         );
     }
 

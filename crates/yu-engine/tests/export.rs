@@ -29,9 +29,31 @@ fn sample(name: &str) -> Option<PathBuf> {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("yuris-export-test-{}-{name}", std::process::id()));
+    // `std::env::temp_dir()` 在 Windows 走 GetTempPath2,不认调用方设的
+    // TEMP/TMP(本机返回不可写的 E:\Temp)。测试产物必须落在 AGENTS.md
+    // 指定的工作区 tmp 下。
+    let base = std::env::var_os("TEMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("yuris-export-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+fn eris_profile() -> export::TextProfile {
+    export::TextProfile {
+        adapter: Some("eris".into()),
+        codec: None,
+        char_def: Some("script/UserDefine/キャラ名定義.txt".into()),
+        text_define: None,
+        name_api: Some("es.CHAR.NAME".into()),
+        mark_api: Some("es.CHAR.NAME.MARK.SET".into()),
+        match_arg: Some(0),
+        name_arg: Some(1),
+        marks: Vec::new(),
+        ruby: None,
+        two_part_separator: None,
+    }
 }
 
 fn export(root: &Path, name: &str) -> (PathBuf, export::ExportReport) {
@@ -44,6 +66,7 @@ fn export(root: &Path, name: &str) -> (PathBuf, export::ExportReport) {
         format: ExportFormat::Csv,
         runtime_characters: false,
         runtime_ticks: 600,
+        text_profile: Some(eris_profile()),
     };
     let report = export::export_project(&project, &out, &options).expect("export_project");
     (out, report)
@@ -115,6 +138,7 @@ fn translate_json_contains_only_translation_arrays() {
         format: ExportFormat::TranslateJson,
         runtime_characters: false,
         runtime_ticks: 600,
+        text_profile: Some(eris_profile()),
     };
     let report = export::export_project(&project, &out, &options).expect("export_project");
     assert!(

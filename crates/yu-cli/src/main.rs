@@ -142,6 +142,7 @@ fn dispatch(tokens: Vec<String>) -> CliResult<()> {
         "case" => yu_cli::case::from_args(rest),
         "bench" => yu_cli::bench::from_args(rest),
         "export" => yu_cli::export::from_args(rest),
+        "unpack" => yu_cli::unpack::from_args(rest),
         "version" | "-V" | "--version" => {
             output::line(format!(
                 "yu-cli {} (marker {})",
@@ -153,7 +154,7 @@ fn dispatch(tokens: Vec<String>) -> CliResult<()> {
         other => Err(Failure::new(
             EXIT_FAIL,
             format!(
-                "未知子命令 `{other}`;可用: run | serve | dev | case | bench | export | help \
+                "未知子命令 `{other}`;可用: run | serve | dev | case | bench | export | unpack | help \
                  (逐命令细节: yu-cli help run)"
             ),
         )),
@@ -163,7 +164,7 @@ fn dispatch(tokens: Vec<String>) -> CliResult<()> {
 fn is_known_command(command: &str) -> bool {
     matches!(
         command,
-        "run" | "serve" | "dev" | "case" | "bench" | "export"
+        "run" | "serve" | "dev" | "case" | "bench" | "export" | "unpack"
     )
 }
 
@@ -175,11 +176,12 @@ fn print_command_help(command: &str) -> CliResult<()> {
         "case" => CASE_HELP,
         "bench" => BENCH_HELP,
         "export" => EXPORT_HELP,
+        "unpack" => UNPACK_HELP,
         other => {
             return Err(Failure::new(
                 EXIT_FAIL,
                 format!(
-                    "`{other}` 没有单独的 help;可用: run | serve | dev | case | bench | export"
+                    "`{other}` 没有单独的 help;可用: run | serve | dev | case | bench | export | unpack"
                 ),
             ))
         }
@@ -187,7 +189,7 @@ fn print_command_help(command: &str) -> CliResult<()> {
     output::raw(text);
     // 运行参数段与 `HostTuning::from_args` 共用同一批旗标(所有跑引擎的
     // 子命令都接受;dev 只透传给 yu-serve)。
-    if is_known_command(command) && command != "export" {
+    if is_known_command(command) && command != "export" && command != "unpack" {
         output::raw(yu_cli::args::HOST_TUNING_HELP);
     }
     Ok(())
@@ -205,6 +207,7 @@ yu-cli · 桌面唯一入口(headless + --mode desktop)+ 本地服务 + 用例�
   yu-cli case <project-root> --all | --case NAME [--update]
   yu-cli bench <project-root> [--frames N]
   yu-cli export <project-root> [out-dir]  # 导出文本/角色表(翻译用的稳定坐标表)
+  yu-cli unpack <project-root> [out-dir]  # 拆包/列目录(只读;给人和 AI 看真实数据)
 
 命令:
   run     跑工程。缺省 headless(soft 后端,跑完即退,出报告/PNG/JSON);
@@ -214,6 +217,7 @@ yu-cli · 桌面唯一入口(headless + --mode desktop)+ 本地服务 + 用例�
   case    golden 用例执行器
   bench   帧耗时基准
   export  导出文本 / 角色表(CSV,UTF-8 BOM;不跑引擎)
+  unpack  拆包/列目录(只读,不执行脚本;支持 --path 子树与 --list)
   help    本总览,或逐命令 help
 
 全局参数:
@@ -291,7 +295,7 @@ headless 专有(缺省模式):
 desktop 专有(--mode desktop;需默认 feature 构建):
   --width N  --height N  --fps N   窗口尺寸与帧率(缺省 60fps)
   --fullscreen  --pixel            全屏 / 像素整数缩放
-  --title TEXT                     窗口标题(缺省 = 游戏真名 · YU-RIS <版本> · 内核 <版本>)
+  --title TEXT                     窗口标题(缺省 = 游戏标题 · YU-RIS <版本> · 内核 <版本>)
   --debug-ui                       启动即开 egui 调试面板(F1 切换)
   --no-sound                       不出声(@_OS_SOUND 注入口径不变)
   --script case.json               定时输入剧本(自动点击等)
@@ -397,6 +401,7 @@ yu-cli export · 导出文本 / 角色表(翻译与运行时文本 hook 的输�
   yu-cli export <project-root> [out-dir] [--text-codec auto|cp932|gbk|big5|cp949|cp1252|utf8]
                 [--format csv|translate-json] [--script-key HEX] [--data PATH]
                 [--no-literals] [--runtime-characters] [--runtime-ticks N]
+                [--text-profile PATH]
 
 输出(--format csv 缺省;UTF-8 BOM,路径相对 out-dir):
   --format translate-json  只写 translate.json:角色表 + 正文,每条带空译文槽;
@@ -428,4 +433,41 @@ yu-cli export · 导出文本 / 角色表(翻译与运行时文本 hook 的输�
   --runtime-characters  boot 后跑启动链(--runtime-ticks,缺省 600 帧),按静态
   角色名匹配运行时 STR 数组并写 characters_runtime.csv;boot 失败只 warning,
   不影响静态导出。
+  --text-profile PATH  显式 text_pipeline profile(JSON);提供 name_api/
+  mark_api/arg_mapping/marks/ruby/two_part 等语义。缺省 = 不做名字/标记语义
+  导出,只导出正文/literals/choices。
+";
+
+const UNPACK_HELP: &str = "\
+yu-cli unpack · 把工程数据入口按原目录树拆到本地(只读,不执行脚本)
+
+用法:
+  yu-cli unpack <project-root> [out-dir] [--path VIRTUAL] [--data PATH]
+                [--name-codec cp932|gbk|big5|cp949|cp1252|utf8]
+                [--list] [--force]
+
+说明:
+  <project-root> 与 export 相同:开发工程 data/ 优先,发行版根目录其次;
+  也可以直接给 .ypf 文件。拆出来的是引擎实际读到的**合并后字节**:
+  散盘叠层、updateN.ypf、pac/ 下的基础包都按官方挂载顺序叠好。
+
+  out-dir 省略时只列目录(等价 --list);目录非空时拒绝,确认覆盖加 --force。
+  --path 只拆一个子树或单个文件(虚拟路径,如 ysbin / data/script/UserDefine)。
+  --name-codec 决定包内文件名按哪张码表解码(缺省 cp932);GBK/UTF-8 汉化
+               包用 --name-codec gbk / utf8。
+  --list 只列文件虚拟路径与大小,不落盘;即使给了 out-dir 也忽略。
+  --data 显式指定数据根(跳过工程根自动发现)。
+  虚拟路径按引擎查找键归一:ASCII 转小写、`\\` 与 `/` 等价、`.`/`..` 折叠;
+  因此 manifest 里是引擎实际读到的键,不是包内原始字节名。
+
+输出:
+  <out>/<目录树>                  按包内路径还原的文件
+  <out>/unpack-manifest.jsonl     每项一行: path/kind/size/target/status
+  <out>/unpack-summary.json       统计与错误;失败项非零退出
+
+用途:
+  给翻译/逆向分析提供可 grep 的真实语料,例如:
+  yu-cli unpack <game> .tmp/unpacked --path ysbin --name-codec cp932
+  然后直接看 data/script/UserDefine/キャラ名定義.txt、メイン定義.txt 与
+  es_CharName.yst / es_Text.yst 的官方写法,再据此写 text-profile。
 ";

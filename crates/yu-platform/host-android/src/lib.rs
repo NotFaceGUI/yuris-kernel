@@ -2555,6 +2555,7 @@ pub fn export_text_to_paths(
         format,
         runtime_characters: false,
         runtime_ticks: 600,
+        text_profile: None,
     };
     let report =
         export::export_project(&project, Path::new(out_dir), &options).map_err(|e| e.message)?;

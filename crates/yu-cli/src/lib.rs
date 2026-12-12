@@ -20,6 +20,7 @@ pub mod export;
 pub mod logging;
 pub mod run;
 pub mod server;
+pub mod unpack;
 pub mod ws;
 pub mod ws_client;
 
