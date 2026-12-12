@@ -3,6 +3,8 @@
 //! 样本由环境变量提供:
 //! - `YURIS_SAMPLE_LEGACY_YPF`: 任一 v<479 的商业包(本机样本为 v473,
 //!   432 条,u32 offset + CRC32 名字 + Adler32 负载)。
+//! - `YURIS_SAMPLE_LEGACY_TAIL_YPF`: 汉化重打包的 v<479 包(索引条目后
+//!   有 `4 × entryCount` 遗留块;官方 v466/v476 装载器只按 count 走条目)。
 //!
 //! 样本缺失时显式打印 skip;`YURIS_REQUIRE_SAMPLES=1` 时硬失败。
 //! 断言只读取索引与少量按偏移定位的负载,不整包载入。
@@ -60,6 +62,45 @@ fn embedded_ypf_sample() {
     assert!(source.base_offset() > 0);
     assert!(!source.entries().is_empty());
     assert!(source.stats().closed);
+}
+
+/// 汉化重打包包:索引条目之后有 `4 × entryCount` 遗留块,官方 v466/v476
+/// 装载器只按 `entryCount` 走条目,尾部不解析。当前内核必须同样接受。
+#[test]
+fn legacy_repack_tail_pack_closes() {
+    let Some(path) = std::env::var_os("YURIS_SAMPLE_LEGACY_TAIL_YPF").map(PathBuf::from) else {
+        skip("YURIS_SAMPLE_LEGACY_TAIL_YPF is not set (legacy pack with 4×count tail)");
+        return;
+    };
+    if !path.is_file() {
+        skip(&format!(
+            "YURIS_SAMPLE_LEGACY_TAIL_YPF={} does not exist",
+            path.display()
+        ));
+        return;
+    }
+    let source = YpfSource::open(&path, Codec::Cp932).unwrap();
+    let stats = source.stats();
+    eprintln!(
+        "LEGACY TAIL SAMPLE: {} entries={} index={} consumed={}",
+        path.display(),
+        stats.declared_entries,
+        stats.index_bytes,
+        stats.consumed_bytes
+    );
+
+    assert_eq!(source.profile().entry_width, EntryWidth::Meta18);
+    assert_eq!(stats.parsed_entries, stats.declared_entries as usize);
+    assert_eq!(stats.name_hash_matches, stats.parsed_entries);
+    assert!(stats.closed, "4×entryCount tail must count as closed");
+    assert_eq!(
+        stats.index_bytes - stats.consumed_bytes,
+        stats.declared_entries as usize * 4,
+        "legacy repack tail must be exactly 4 bytes per entry"
+    );
+    for entry in source.entries() {
+        assert!(entry.name_hash_ok);
+    }
 }
 
 #[test]

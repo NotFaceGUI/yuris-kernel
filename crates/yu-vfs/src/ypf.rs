@@ -11,8 +11,9 @@
 //!
 //! 名字长度表同时枚举 V000 / V004(<0x100)/ V010(0x12C..0x196)/ V500;
 //! 名字 XOR key 先试提示值,再试 0xFF/0xC9/0xBF,索引闭合后允许全量 256
-//! key 兜底。只有"索引恰好闭合 + 全量名字哈希命中 + 偏移/长度在数据区"
-//! 的候选才会被接受。
+//! key 兜底。候选只要求"按 entryCount 走满 + 全量名字哈希命中 +
+//! 偏移/长度在数据区";官方 v466/v476 装载器只按 entryCount 走条目,
+//! 不校验索引块尾部(见 [`LEGACY_REPACK_TAIL_PER_ENTRY`])。
 //!
 //! ```text
 //! +0x00  "YPF\0"
@@ -41,6 +42,11 @@
 //! `Meta18` 条目(步长 = `nameLen + 23`)把 offset 缩成 u32,去掉高 32 位;
 //! 名字/负载哈希换成 CRC32/Adler32。两代的 `fileType` 与 `isCompressed`
 //! 都是两个独立字节。
+//!
+//! 旧代重打包包可能在索引条目之后、数据区之前留下 `4 × entryCount` 字节的
+//! 遗留块(汉化重打包工具产物)。官方 0.466/0.476 装载器只按 `entryCount`
+//! 走条目,从不解析/校验尾部;这里同步该语义,但只放行这一已知长度,
+//! 内容不参与判定。
 //!
 //! # 未决
 //!
@@ -95,6 +101,17 @@ pub const ENTRY_STEP_EXTRA: usize = 27;
 pub const LEGACY_ENTRY_META_LEN: usize = 18;
 /// v<479 步长 = 5 + 18 = nameLen + 23。
 pub const LEGACY_ENTRY_STEP_EXTRA: usize = 23;
+/// 旧代重打包包在索引条目之后的遗留块:每条目 4 字节。
+///
+/// 证据(2026-12-12):
+/// - 游戏自带 v476 引擎 `FUN_00455934`(sha256 `1bd725ff…`):`fseek(0x20)`、
+///   读取头部 `+0x0C` 字节后,只按 `entryCount` 走 `nameLen + 0x17`,
+///   从不比较走完位置与索引长度;SDK 0.466 `FUN_0044f258` 同构。
+/// - `<v476-prince>` / `<v476-houka>` / `<v474-haitoku>` 的
+///   重打包包:条目流 100% 通过 CRC32/Adler32/边界校验,且
+///   `dataStart - walkEnd == 4 × entryCount`;原始未重打包包该差值为 0。
+/// - 尾块内容与条目无关(两套不同游戏的 cgsys 尾块 99.7% 相同),官方不读。
+pub const LEGACY_REPACK_TAIL_PER_ENTRY: usize = 4;
 /// 条目数上限(引擎实测 99,999 为上限;同时用 `index_bytes / 27` 交叉约束)。
 pub const MAX_ENTRY_COUNT: usize = 99_999;
 /// 索引区上限(防御损坏包导致巨量分配)。
@@ -1581,6 +1598,7 @@ fn parse_index(
     let mut bad_compression = None;
     let mut reject: Option<(usize, String)> = None;
     let mut zero_padded = false;
+    let mut legacy_tail_ignored = false;
 
     for i in 0..entry_count as usize {
         let Some(head) = pos.checked_add(5) else {
@@ -1704,12 +1722,23 @@ fn parse_index(
         // 就是 PNG 负载(`89 50 4e 47`)。条目数已经走满,零填充不
         // 构成伪条目;只允许 <=7 字节的全零尾巴,其它 delta 仍拒绝。
         let tail = &block[pos..];
-        let zero_padding = entries.len() == entry_count as usize
+        let complete = entries.len() == entry_count as usize;
+        let zero_padding = complete
             && !tail.is_empty()
             && tail.len() <= 7
             && tail.iter().all(|&b| b == 0);
+        // 旧代重打包包的 4×entryCount 遗留块:官方 v466/v476 装载器
+        // 只按 entryCount 走条目,`+0x0C` 仅用于决定读入字节数,尾部
+        // 从不解析(游戏自带 v476 `FUN_00455934`、SDK 0.466
+        // `FUN_0044f258`)。这里同步官方语义,但只放行这一已知长度,
+        // 避免掩盖真正的条目错位;内容(全 0 或哈希样字节)不参与判定。
+        let legacy_repack_tail = complete
+            && profile.meta_len() == LEGACY_ENTRY_META_LEN
+            && tail.len() == entry_count as usize * LEGACY_REPACK_TAIL_PER_ENTRY;
         if zero_padding {
             zero_padded = true;
+        } else if legacy_repack_tail {
+            legacy_tail_ignored = true;
         } else {
             reject = Some((
                 pos,
@@ -1752,7 +1781,8 @@ fn parse_index(
         index_len: block.len(),
         entries,
         consumed: pos.saturating_sub(skip),
-        closed: (pos == block.len() || zero_padded) && reject.is_none(),
+        closed: (pos == block.len() || zero_padded || legacy_tail_ignored)
+            && reject.is_none(),
         name_hash_matches,
         name_key,
         type_counts: type_counts.into_iter().collect(),
@@ -2215,6 +2245,108 @@ mod tests {
         assert_eq!(source.header().data_start, data_start);
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 旧代重打包包:Meta18 条目之后跟 `4 × entryCount` 遗留块。
+    ///
+    /// 官方 v476 `FUN_00455934` / SDK 0.466 `FUN_0044f258` 只按
+    /// `entryCount` 走 `nameLen + 0x17`,尾部不解析;这里必须同样接受,
+    /// 且尾块内容(非零)不参与任何校验。
+    #[test]
+    fn legacy_repack_tail_is_ignored_end_to_end() {
+        use std::fs;
+
+        let base = std::env::var_os("YURIS_TEST_TMP")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp")
+            });
+        let dir = base.join(format!("yu-vfs-legacy-tail-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy-tail.ypf");
+
+        let entries = [
+            (br"bg\dot_sq_4.png".as_slice(), b"\x89PNG\r\n\x1a\nlegacy".as_slice()),
+            (br"bg\dot_sq_5.png".as_slice(), b"second".as_slice()),
+        ];
+        let mut index = Vec::new();
+        for (name, payload) in entries {
+            index.extend_from_slice(&crc32(name).to_le_bytes());
+            index.push(name_len_code(name.len() as u8, 473));
+            index.extend(name.iter().map(|b| !*b));
+            index.push(2); // png
+            index.push(0); // stored
+            index.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            index.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            index.extend_from_slice(&0u32.to_le_bytes()); // offset 占位
+            index.extend_from_slice(&adler32(payload).to_le_bytes());
+        }
+        // 2 条 → 尾块必须恰好 8 字节;内容故意非零。
+        let tail: Vec<u8> = (0..8u8).map(|i| 0xA0 | i).collect();
+        let data_start = (HEADER_LEN + index.len() + tail.len()) as u32;
+        let mut off = data_start;
+        let mut cursor = 0usize;
+        for (name, payload) in entries {
+            let meta = 4 + 1 + name.len();
+            index[cursor + meta + 10..cursor + meta + 14]
+                .copy_from_slice(&off.to_le_bytes());
+            cursor += meta + LEGACY_ENTRY_META_LEN;
+            off += payload.len() as u32;
+        }
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"YPF\0");
+        bytes.extend_from_slice(&473u32.to_le_bytes());
+        bytes.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&data_start.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+        bytes.extend_from_slice(&index);
+        bytes.extend_from_slice(&tail);
+        for (_, payload) in entries {
+            bytes.extend_from_slice(payload);
+        }
+        fs::write(&path, &bytes).unwrap();
+
+        let source = YpfSource::open(&path, Codec::Cp932).unwrap();
+        assert_eq!(source.profile().entry_width, EntryWidth::Meta18);
+        assert_eq!(source.stats().parsed_entries, 2);
+        assert_eq!(source.entries().len(), 2);
+        assert!(
+            source.stats().closed,
+            "4×entryCount legacy tail must count as closed"
+        );
+        assert_eq!(source.stats().consumed_bytes, index.len());
+        assert_eq!(source.stats().index_bytes, index.len() + tail.len());
+        for (name, payload) in entries {
+            let key = LookupKey::new(name, Codec::Cp932).unwrap();
+            assert_eq!(source.open(&key).unwrap(), payload);
+        }
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 尾块只在恰好 `4 × entryCount` 时放行;其它长度仍拒绝,
+    /// 避免把真正的条目错位当成"官方忽略尾部"。
+    #[test]
+    fn legacy_tail_with_wrong_length_still_rejected() {
+        let name = b"a.bin";
+        let mut block = Vec::new();
+        block.extend_from_slice(&crc32(name).to_le_bytes());
+        block.push(name_len_code(name.len() as u8, 473));
+        block.extend(name.iter().map(|b| !*b));
+        block.push(2); // png
+        block.push(0); // stored
+        block.extend_from_slice(&0u32.to_le_bytes()); // usize
+        block.extend_from_slice(&0u32.to_le_bytes()); // csize
+        block.extend_from_slice(&0u32.to_le_bytes()); // offset
+        block.extend_from_slice(&adler32(b"").to_le_bytes());
+        block.extend_from_slice(&[1, 2, 3, 4, 5]); // 非 4×count
+
+        let candidate = parse_index(&block, 1, 0x20, 0x1000, LEGACY_CRC);
+        assert_eq!(candidate.entries.len(), 1);
+        assert!(!candidate.closed);
+        assert!(candidate.reject.is_some());
+        assert!(!candidate.full());
     }
 
     /// 零条目包:官方商业样本 `pac/config.ypf` 的 32 字节头必须按空挂载
