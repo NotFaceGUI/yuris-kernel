@@ -59,3 +59,6 @@ ios/**/xcuserdata/
 
 # 影片格式矩阵导出的临时样本(体积大,不入库)
 /exports/
+
+# 本地探针/翻译测试产物(导出的 translate.json、截图等)
+/.tmp/
