@@ -20226,7 +20226,7 @@ yu-cli case <project-eris> --all(修复前 HEAD 基线 vs 修复后)
   裁剪不应产出可见像素。
 - 回归期间顺带所见(均非本次改动,未处理):
   - 各游戏 `sv.file.write … 拒绝访问 (os error 5)`:与 `AGENTS.md` 记录的
-    `D:\HGame\games` 权限/完整性标签问题现象一致,未单独核实。
+    `<games>` 权限/完整性标签问题现象一致,未单独核实。
   - 没有 YPF 文件头的 `*.ypf` 按既有挂载规则跳过(`<v481-x>` 11 个、
     `<v500-relirium>` 1 个、`<game-aorio>` 5 个)。
   - `<v500-relirium>` 退出诊断总数 82 万:headless 200 帧统计为 Verbose 级
