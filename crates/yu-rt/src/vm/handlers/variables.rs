@@ -738,11 +738,12 @@ impl Vm {
                         let first = bytes[0];
                         let codec = self.script_text_codec(st.script_id);
                         if codec.is_lead(first) {
-                            // 汉化补丁兼容(启动期自检,见
-                            // `Vm::detect_legacy_cp932_lexer`):补丁 exe
-                            // 把 SJISCODE 改成 CP932 范围内伪码,让仍按
-                            // CP932 前导范围编译的剧本词法器把 GBK/Big5
-                            // 汉字当成词。
+                            // 汉化补丁伪码:仅当官方 exe 的 SJISCODE 处理体
+                            // 确实被改成固定值(`yu_engine::sjis_remap` 的
+                            // exe 指纹命中)时注入。不能按词法器脚本的
+                            // CP932 范围常量自动猜——官方 v555 原版同样用
+                            // CP932 范围词法器,但字形页计算
+                            // (`全角文字表示処理.txt`)依赖真实字符码。
                             if let Some(fake) = self.sjis_lead_remap {
                                 Value::Int(i64::from(fake))
                             } else {

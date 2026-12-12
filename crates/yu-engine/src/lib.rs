@@ -31,6 +31,7 @@ pub mod translation;
 pub mod uif;
 pub mod project;
 pub mod sha;
+pub mod sjis_remap;
 
 /// 退出码:0 正常;2 运行/对账失败;3 缺样本或数据入口不存在。
 pub const EXIT_OK: i32 = 0;

@@ -20027,3 +20027,54 @@ python validate_translate.py .tmp/euphoria-example/translate.json
 - 本轮开场在 s138 末尾回到标题,s139 的 ruby 行未进入实机画面;ruby 行已在
   `translate.json` 中并通过 validator(ruby 段数/分隔符检查),待用后续存档
   或路线补拍实机 ruby 截图。
+
+## 成果 SJIS-REMAP-FP (2026-12-12) · SJISCODE 伪码改为官方 exe 构建指纹(修复 Big5 正文全变点)
+
+### 问题
+
+`<v555-spin2>`(0.555,`LE`/`LT` 双语剧本:英文 + Big5 繁中)用
+`--patch big5` 启动后,正文中文**每字一个占位点**、英文正常。此前
+`Vm::detect_legacy_cp932_lexer` 按“剧本词法器脚本里出现 CP932 前导范围
+常量(129/159/224/252)”自动开启 `VARINFO[SJISCODE]` 伪码 `0x824F`;
+该伪码是 `<v555-pieces>` 汉化 exe 的构建差异,不是通用规则。
+
+### 取证
+
+- 官方 exe(0.555)中 `mov eax,0x824F`(`B8 4F 82 00 00`)**出现 0 次**;
+  官方原版返回真实 `(lead << 8) | trail`。
+- 脚本 49 `data\script\eris\font\全角文字表示処理.txt` pc69:
+  `VARINFO[SJISCODE=1 SET=$2824 LET=@2828]`,随后按 `@2828` 区间分支并
+  计算 `64064 + @2828 - 32` 等字形偏移——正文每个字的字形页/格子直接
+  依赖真实字符码;伪码 `0x824F` 让所有 Big5 汉字落到同一格,实机即一排点。
+- 字形不是系统字体(`--font msjh --font-lock` 无效),是包内预烘焙字页
+  `cgsys_c/font/font_c40/fnt_s40_nN.png`(16×16 格);英文 ASCII 不受
+  SJISCODE 影响,所以始终正常。
+
+### 改动
+
+- `yu-engine::sjis_remap`(新增):扫描工程根 `*.exe`(排除安装器/设置器,
+  ≤64 MiB),命中 `B8 4F 82 00 00` 才返回 `(0x824F, exe)`;与
+  `math3d_scale` 同为构建指纹。
+- `BootConfig::sjis_lead_remap`(新字段,默认 `None`):由 engine 启动时
+  注入;`yu-trace` 回放固定 `None`(trace 头无该字段)。
+- 删除 `Vm::detect_legacy_cp932_lexer` 及其 CP932/GBK 范围启发式
+  (`script_lead_range_style`/`LeadRangeStyle`/`int_immediate`)。
+  `VARINFO[SJISCODE]` 只在 `sjis_lead_remap = Some` 时返回伪码,否则按
+  官方语义返回真实字符码。
+
+### 验证
+
+```text
+cargo build --workspace --all-targets        → Finished
+cargo test -p yu-rt --lib                    → 184 passed
+cargo test -p yu-engine --lib                → 107 passed
+cargo test -p yu-trace --lib                 → 46 passed
+yu-cli run <v555-spin2> --patch big5 --frames 3
+  → 日志无 rt.sysvar.compat/SJISCODE 伪码(检测不再误报)
+```
+
+### 边界
+
+- 官方 exe 不含该指令模式的构建一律 `None`;伪码仍保持补丁 exe 的全局
+  语义(只对确实带补丁的 exe 生效),不做脚本级特化。
+- `<v555-pieces>` 的补丁 exe 指纹仍命中,原行为不变(待该样本复跑确认)。

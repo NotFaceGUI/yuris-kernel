@@ -4002,6 +4002,17 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     // ChangeFont)依赖运行时换字体。内核不执行 DLL,对“文本编码变了”的
     // 路线统一用逐字形缺字回退兜底;CP932/UIF 保持官方缺字行为。
     let font_fallback = patch_profile.execution != yu_format::Codec::Cp932;
+    // `VARINFO[SJISCODE]` 的伪码是**构建指纹**,不是通用规则:官方原版
+    // exe 返回真实字符码,字形页计算(`全角文字表示処理.txt`)依赖它;
+    // 只有 exe 里确实出现补丁指令(`mov eax,0x824F`)才注入。
+    let sjis_lead_remap = crate::sjis_remap::detect(project.root());
+    if let Some((value, path)) = &sjis_lead_remap {
+        log::info!(
+            target: "yu-kernel",
+            "[boot] SJISCODE 汉化补丁指纹: {value:#06x} ({})",
+            path.display()
+        );
+    }
     let boot = BootConfig {
         entry_label: opts.entry.clone(),
         fps: opts.fps,
@@ -4037,6 +4048,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         display: display.clone(),
         translation,
         math3d_position_scale: resolve_math3d_scale(opts, project),
+        sjis_lead_remap: sjis_lead_remap.map(|(value, _)| value),
         ..BootConfig::default()
     };
     crate::host_ui::report_boot_progress("tables", "装载脚本与表…");

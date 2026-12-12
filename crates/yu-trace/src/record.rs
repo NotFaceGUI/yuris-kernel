@@ -691,6 +691,9 @@ impl BootSummary {
             // `math3d_position_scale` 尚未进入 trace 头(现有样本恒为 1.0,
             // 0.474 HD 构建的 1.28 回放闭环待补;见 DIV-GFX-103)。
             math3d_position_scale: 1.0,
+            // 汉化补丁伪码是 exe 构建指纹,不进 trace 头;回放按官方
+            // 语义(`(lead << 8) | trail`)执行。
+            sjis_lead_remap: None,
             // trace 回放按录制时的原始字节比较,不叠加运行时翻译。
             translation: None,
         })
