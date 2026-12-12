@@ -1,0 +1,26 @@
+{
+  "schema": "yuris-text-pipeline-1",
+  "source": "template",
+  "adapter": "eris",
+  "codec": "cp932",
+  "char_def": null,
+  "text_define": null,
+  "name_api": "es.CHAR.NAME",
+  "mark_api": "es.CHAR.NAME.MARK.SET",
+  "arg_mapping": {
+    "match": 0,
+    "name": 1,
+    "cg": 2
+  },
+  "marks": [],
+  "two_part": null,
+  "ruby": null,
+  "confidence": {},
+  "unresolved": [
+    "char_def: file containing \\CHAR.NAME / \\CHAR.NAME.MARK.SET",
+    "marks: actual \\CHAR.NAME.MARK.SET values",
+    "text_define: file containing $T(36,25..27) assignments",
+    "ruby: actual T(36,25..27) values; leave null when not found",
+    "two_part: enable only when the game uses a two-part match convention"
+  ]
+}

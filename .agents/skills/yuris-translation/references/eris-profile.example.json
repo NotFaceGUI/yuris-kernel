@@ -1,0 +1,39 @@
+{
+  "schema": "yuris-text-pipeline-1",
+  "source": "example",
+  "adapter": "eris",
+  "codec": "cp932",
+  "char_def": "script/UserDefine/キャラ名定義.txt",
+  "text_define": "script/UserDefine/メイン定義.txt",
+  "name_api": "es.CHAR.NAME",
+  "mark_api": "es.CHAR.NAME.MARK.SET",
+  "arg_mapping": {
+    "match": 0,
+    "name": 1,
+    "cg": 2
+  },
+  "marks": [
+    "「",
+    "『",
+    "（"
+  ],
+  "two_part": {
+    "separator": "／",
+    "enabled": true
+  },
+  "ruby": {
+    "open": "≪",
+    "mid": "／",
+    "close": "≫"
+  },
+  "confidence": {
+    "char_def": "high",
+    "text_define": "medium",
+    "marks": "high",
+    "ruby": "medium"
+  },
+  "unresolved": [
+    "text_define path must be verified inside the game pack",
+    "if text_define is absent, leave ruby null (checks are skipped)"
+  ]
+}

@@ -31,15 +31,13 @@ from pathlib import Path
 SCHEMAS = {"yuris-translate-1", "yuris-translate-2"}
 CONTROL_RE = re.compile(r"(?:\\[A-Za-z0-9]|%[-+ 0#]*[0-9]*(?:\.[0-9]+)?[sdifxX]|\$[A-Za-z_][A-Za-z0-9_]*)")
 SPEAKER_RE = re.compile(r"^【([^】]*)】")
-# es.CHAR.NAME.MARK.SET 的常见默认值;translate.json v2 的 meta.character_marks
-# 会提供游戏实际注册的符号,缺失时(v1/旧导出)才回退到这三个。
-DEFAULT_RECOGNITION_MARKS = ("「", "『", "（")
-# Defaults match the common ERIS setup; override from the CLI for games that
-# call es.TX.RUBY.STR.SET with different marker characters.
-RUBY_OPEN = "≪"
-RUBY_MID = "／"
-RUBY_CLOSE = "≫"
-TWO_PART_SEPARATOR = "／"
+# No hard-coded semantic defaults: marks/ruby/two-part come from
+# meta.text_pipeline (written from a profile) or CLI overrides.
+RUBY_OPEN = ""
+RUBY_MID = ""
+RUBY_CLOSE = ""
+TWO_PART_SEPARATOR = ""
+CLI_MARKS: list[str] = []
 BRACKET_PAIRS = [
     ("【", "】"),
     ("「", "」"),
@@ -98,8 +96,8 @@ def bracket_pair(text: str):
 
 
 def split_two_part(display: str):
-    """Return (left, right) for the game convention `表示名／真名`, else None."""
-    if TWO_PART_SEPARATOR not in display:
+    """Return (left, right) for a two-part name (e.g. `？？？／叶`), else None."""
+    if not TWO_PART_SEPARATOR or TWO_PART_SEPARATOR not in display:
         return None
     left, right = display.rsplit(TWO_PART_SEPARATOR, 1)
     if left and right:
@@ -326,7 +324,7 @@ def match_speaker_prefix(source: str, variant: str, glossary: dict):
     """Longest character `match` + registered recognition mark at line start."""
     pairs = list(glossary["match_variants"].get(variant, []))
     pairs.extend(glossary["match_any"])
-    marks = glossary.get("recognition_marks", DEFAULT_RECOGNITION_MARKS)
+    marks = glossary.get("recognition_marks", set())
     seen = set()
     for source_prefix, target_prefix in pairs:
         if source_prefix in seen:
@@ -344,7 +342,7 @@ def match_speaker_prefix(source: str, variant: str, glossary: dict):
 def unmatched_name_prefix(source: str, variant: str, glossary: dict):
     """A registered name-window string + mark, without its match string."""
     names = set(glossary["name_variants"].get(variant, {})) | set(glossary["name_any"])
-    marks = glossary.get("recognition_marks", DEFAULT_RECOGNITION_MARKS)
+    marks = glossary.get("recognition_marks", set())
     for name in sorted(names, key=len, reverse=True):
         if not name or not source.startswith(name):
             continue
@@ -523,31 +521,35 @@ def main() -> int:
         help="length-ratio warning threshold (default 2.0)",
     )
     parser.add_argument(
+        "--mark",
+        action="append",
+        default=[],
+        help="recognition mark appended to a character match string "
+        "(e.g. 「); repeatable. Overrides profile/meta marks",
+    )
+    parser.add_argument(
         "--ruby-open",
-        default=RUBY_OPEN,
-        help="ruby opening marker (default ≪; use the game's es.TX.RUBY.STR.SET value)",
+        default=None,
+        help="ruby opening marker (default: meta.text_pipeline.ruby.open)",
     )
     parser.add_argument(
         "--ruby-mid",
-        default=RUBY_MID,
-        help="ruby middle separator (default ／)",
+        default=None,
+        help="ruby middle separator (default: meta.text_pipeline.ruby.mid)",
     )
     parser.add_argument(
         "--ruby-close",
-        default=RUBY_CLOSE,
-        help="ruby closing marker (default ≫)",
+        default=None,
+        help="ruby closing marker (default: meta.text_pipeline.ruby.close)",
     )
     parser.add_argument(
         "--two-part-separator",
-        default=TWO_PART_SEPARATOR,
-        help="separator in two-part match strings (default ／)",
+        default=None,
+        help="separator in two-part match strings "
+        "(default: meta.text_pipeline.two_part_separator)",
     )
     parser.add_argument("--max-report", type=int, default=100)
     args = parser.parse_args()
-    RUBY_OPEN = args.ruby_open
-    RUBY_MID = args.ruby_mid
-    RUBY_CLOSE = args.ruby_close
-    TWO_PART_SEPARATOR = args.two_part_separator
 
     report = Report(args.max_report)
     try:
@@ -585,18 +587,53 @@ def main() -> int:
         report.error("meta must be an object")
         meta = {}
 
-    registered_marks = set(DEFAULT_RECOGNITION_MARKS)
-    raw_marks = meta.get("character_marks")
-    if isinstance(raw_marks, list):
-        found_marks = {
-            item.get("mark")
-            for item in raw_marks
-            if isinstance(item, dict)
-            and isinstance(item.get("mark"), str)
-            and item.get("mark")
-        }
-        if found_marks:
-            registered_marks = found_marks
+    # Every name/ruby/two-part convention is game-specific. Read it from the
+    # exported profile (`meta.text_pipeline`); CLI flags are explicit overrides.
+    # With no profile and no overrides, semantic checks are skipped instead of
+    # guessing ERIS defaults.
+    pipeline = meta.get("text_pipeline")
+    if not isinstance(pipeline, dict):
+        pipeline = {}
+    ruby = pipeline.get("ruby")
+    if not isinstance(ruby, dict):
+        ruby = {}
+    ruby_open = args.ruby_open if args.ruby_open is not None else ruby.get("open") or ""
+    ruby_mid = args.ruby_mid if args.ruby_mid is not None else ruby.get("mid") or ""
+    ruby_close = args.ruby_close if args.ruby_close is not None else ruby.get("close") or ""
+    two_part = (
+        args.two_part_separator
+        if args.two_part_separator is not None
+        else pipeline.get("two_part_separator") or ""
+    )
+    RUBY_OPEN = ruby_open
+    RUBY_MID = ruby_mid
+    RUBY_CLOSE = ruby_close
+    TWO_PART_SEPARATOR = two_part
+    CLI_MARKS[:] = [mark for mark in args.mark if mark]
+
+    registered_marks: set[str] = set()
+    if CLI_MARKS:
+        registered_marks.update(CLI_MARKS)
+    else:
+        raw_profile_marks = pipeline.get("marks")
+        if isinstance(raw_profile_marks, list):
+            registered_marks.update(
+                mark for mark in raw_profile_marks if isinstance(mark, str) and mark
+            )
+        raw_marks = meta.get("character_marks")
+        if not registered_marks and isinstance(raw_marks, list):
+            registered_marks.update(
+                item.get("mark")
+                for item in raw_marks
+                if isinstance(item, dict)
+                and isinstance(item.get("mark"), str)
+                and item.get("mark")
+            )
+    if not registered_marks:
+        report.warning(
+            "no text_pipeline.marks / character_marks / --mark: "
+            "speaker-prefix checks are skipped"
+        )
 
     counts = meta.get("counts") if isinstance(meta.get("counts"), dict) else {}
     if counts:

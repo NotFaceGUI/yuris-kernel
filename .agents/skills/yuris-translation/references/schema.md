@@ -3,8 +3,13 @@
 Produced by:
 
 ```bash
-yu-cli export <project-root> <out-dir> --format translate-json
+yu-cli export <project-root> <out-dir> --format translate-json \
+  --text-profile <profile.json>
 ```
+
+Without `--text-profile` the exporter is in raw mode: `characters` is empty and
+no name/ruby semantics are emitted. The profile only affects export/validation,
+never runtime execution.
 
 UTF-8, no BOM, one JSON object. `characters`, `choices`, `literals`, and `text`
 are present in the JSON; CSV tables and human-readable copies are not produced in
@@ -32,7 +37,8 @@ this mode.
 | `text_codec_source` | `auto` / `cli` / `default` |
 | `text_tunnel` | `true` = `sjis_ext.bin` was loaded and used to decode extended characters |
 | `script_key`, `script_key_source` | YSTB XOR key and how it was resolved |
-| `character_marks` | `es.CHAR.NAME.MARK.SET` registered recognition marks, per variant (read-only; the validator uses them for prefix checks) |
+| `character_marks` | recognition marks observed from the profile's `mark_api`, per variant (empty in raw mode) |
+| `text_pipeline` | the profile used for this export: adapter, char/text definition paths, API labels, argument mapping, marks, ruby markers, two-part separator (absent in raw mode) |
 | `counts` | `characters`, `choices`, `literals`, `word_units`, `scenario_units`, `text` (= word + scenario) |
 
 `counts` must match array lengths; the validator checks it.
@@ -67,7 +73,7 @@ One entry per character definition, in game-definition order.
 | `variant` | `base` / `cn` / `tw` (language build) | no |
 | `table` | source script path of the definition table | no |
 | `index` | 0-based definition order within `table` | no |
-| `match` | **match string** (official `es.CHAR.NAME` arg 1): the dialogue-line prefix before the recognition mark, usually with brackets/honorific; may be two-part `表示名／真名` | no |
+| `match` | **match string** (official `es.CHAR.NAME` arg 1): the dialogue-line prefix before the recognition mark, usually with brackets/honorific; may be a two-part name (e.g. `？？？／叶`) | no |
 | `name` | **name-window display string** (arg 2): what the name plate shows; may be empty when the plate uses a CG or a variable | no |
 | `script_id`, `pc` | runtime call site of `es.CHAR.NAME` (used to replace the two string args) | no |
 | `codec` | codec of this definition script | no |
@@ -77,7 +83,7 @@ One entry per character definition, in game-definition order.
 If `match` starts/ends with a mark pair (`【】`, `「」`, `『』`, `（ ）`, `()`,
 `“”`), `match_translation` must keep the same pair.
 
-Two-part names: when `match` is `表示名／真名` (e.g. `？？？／叶`) and
+Two-part names: when `match` has a separator (e.g. `？？？／叶`) and
 `name` is the left segment (`？？？`), keep the `／` and both segments in
 `match_translation` (`？？？／叶`), and translate `name_translation` as the
 left segment shown on the name plate. Dropping the right segment from

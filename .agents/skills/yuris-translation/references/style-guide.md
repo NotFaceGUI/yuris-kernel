@@ -39,7 +39,7 @@ Rules with examples:
 - `name` is the **name-window display string**; it does not participate in
   matching. Translate it independently.
 - If `match == name`, translate both fields to the same string.
-- If `match` is two-part `表示名／真名` (e.g. `？？？／叶`), keep `／` and both
+- If `match` is a two-part name (e.g. `？？？／叶`), keep `／` and both
   segments in `match_translation`; translate `name_translation` as the left
   segment shown on the name plate (`？？？`).
 - If `name` is empty (name plate uses a CG/variable), leave `name_translation`
@@ -210,7 +210,7 @@ Translate them consistently:
 - [ ] Every `characters` entry has non-empty `name_translation` (and
       `match_translation` if `match` is non-empty).
 - [ ] `match_translation` keeps the original bracket pair.
-- [ ] Two-part `表示名／真名` keeps `／` and both segments in `match_translation`.
+- [ ] Two-part names keep `／` and both segments in `match_translation`.
 - [ ] Every speaker prefix uses the glossary's `match_translation`, not
       `name_translation`.
 - [ ] Ruby `≪表記／読み≫` spans keep their markers, separator, and order.
