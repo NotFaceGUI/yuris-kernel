@@ -4690,6 +4690,9 @@ impl GfxState {
             .map(|n| n.layer.alpha)
             .unwrap_or(256); // 缺省
         let target_base = self.image_target_base(&target);
+        // 官方 `0x42a801..0x42a8a4` 读的是遮罩层**表面**(`[mask+0x90]`):
+        // 遮罩层上已画的 `CGACT[TEXT]` 同属该表面,与普通加工同口径冻结。
+        let snapshot_texts = self.source_text_snapshot(&mask_path);
         self.push_image_log(ImageOp {
             seq,
             source: mask_path.clone(),
@@ -4698,6 +4701,12 @@ impl GfxState {
             source_texture: mask_texture,
             target_base,
             target: Some(target.clone()),
+            texts: if mask_path == *target {
+                Vec::new()
+            } else {
+                snapshot_texts.0
+            },
+            texts_signature: if mask_path == *target { 0 } else { snapshot_texts.1 },
             action: ImageAction::Other("mask_alpha"),
             set: None,
             set2: None,
@@ -5859,6 +5868,12 @@ impl GfxState {
         }
         let seq = self.next_texture_seq();
         let target_base = self.image_target_base(&dst);
+        // `ID`(旧图)是跨层读取的像素源:与普通加工同一口径冻结已画文本。
+        let (texts, texts_signature) = if from != &dst {
+            self.source_text_snapshot(from)
+        } else {
+            (Vec::new(), 0)
+        };
         self.push_image_log(ImageOp {
             seq,
             source: from.clone(),
@@ -5867,6 +5882,8 @@ impl GfxState {
             source_texture: None,
             target_base,
             target: Some(dst.clone()),
+            texts,
+            texts_signature,
             action,
             set: Some(EngineValue::Int(blend.clamp(0, 256))),
             set2: blend2.map(|v| EngineValue::Int(v.clamp(0, 256))),
@@ -6714,6 +6731,28 @@ impl GfxState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// 跨层加工在**命令时刻**的源层文字快照([`ImageOp::texts`] /
+    /// [`ImageOp::texts_signature`],DIV-GFX-076 §8)。
+    ///
+    /// 官方 `CGACT[TEXT]` 即时把字写进层像素表面(`FUN_0042f809` /
+    /// `FUN_004056b8`),所以随后把该层当像素源读的加工读到的是含字表面。
+    /// 只冻结命令时刻已登记的绘制项:命令之后再画的文字不属于这次读取
+    /// (与 [`CopyOp::texts`] / [`ImageOp::source_texture`] 同一语义)。
+    fn source_text_snapshot(&self, source: &LayerId) -> (Vec<TextDraw>, u64) {
+        let Some(texts) = self.text_draws.get(source) else {
+            return (Vec::new(), 0);
+        };
+        if texts.draws.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let mut signature = 0xcbf2_9ce4_8422_2325_u64;
+        for draw in &texts.draws {
+            signature ^= draw.fingerprint();
+            signature = signature.wrapping_mul(0x100_0000_01b3);
+        }
+        (texts.draws.iter().cloned().collect(), signature)
+    }
+
     fn cgact_image(
         &mut self,
         name: &str,
@@ -7111,6 +7150,22 @@ impl GfxState {
                 }
             }
         }
+        // 命令时刻的源层已画文本(DIV-GFX-076 §8,跨层读取):官方 `CGACT[TEXT]`
+        // 即时写层表面,随后读该层像素的加工读到的是**含字表面**。ERIS 文字
+        // 精灵(`es.SP.LOADCGT` → `es.CGACT_SIZE`)把字画进隐藏缓冲层
+        // `SPLBUF<n>`(`E=0`),再 `SIZE` 到显示层;缓冲层不可见,后端不会在
+        // 「层绘制」时为它合成文字,必须在命令时刻随 op 冻结(与 `CopyOp.texts`
+        // 同一语义)。原地加工不冻结:目标层文字照旧走下面的保守清空
+        // (命令序重放未落地,DIV-GFX-076 §4)。
+        let (texts, texts_signature) = if executable
+            && explicit_target
+            && target.as_ref() != Some(source)
+            && image_action.reads_source_pixels()
+        {
+            self.source_text_snapshot(source)
+        } else {
+            (Vec::new(), 0)
+        };
         self.push_image_log(ImageOp {
             seq,
             source: source.clone(),
@@ -7119,6 +7174,8 @@ impl GfxState {
             source_texture,
             target_base,
             target: target.clone(),
+            texts,
+            texts_signature,
             action,
             set,
             set2,
@@ -7588,10 +7645,23 @@ impl GfxState {
         // 存档槽复用,前一槽的 AKARUSA 链仍是后一槽 MERGE2 的源,必须保留
         // (`thumbnail_merge_chain_survives_cg_end_and_reused_tmp_layers`)。
         let frame_start = self.frame_start_seq;
+        let mut dropped: Vec<ImageOp> = Vec::new();
         self.image_log.retain(|i| {
             let touches = i.target.as_ref().is_none_or(|t| t != path) && i.source != *path;
-            touches || i.seq >= frame_start
+            let keep = touches || i.seq >= frame_start;
+            if !keep {
+                dropped.push(i.clone());
+            }
+            keep
         });
+        // 日志删项必须同步索引:否则 `snapshot_reads` 仍记着旧实例的快照
+        // 读者,`snapshot_readers()` 的 debug 全扫描 oracle 会抓到
+        // "索引有、日志无"(2026-12-12 v476 三部在存档界面 `_TMP_OF`
+        // 重建后冻结)。单条删除走 `index_forget_image`,不做全量
+        // `rebuild_log_indices`(CG 重建是菜单热路径)。
+        for op in &dropped {
+            self.index_forget_image(op);
+        }
         self.ensure_parents(path);
         let layer = Layer {
             id: path.clone(),

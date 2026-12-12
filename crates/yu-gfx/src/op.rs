@@ -387,6 +387,19 @@ impl ImageAction {
         self.is_resize() || self.is_trim()
     }
 
+    /// 该动作是否读取 `ID` 源层的**像素**。
+    ///
+    /// 只有 `RECTPAINT/2/3` 例外:它们往目标层填色,不读源。跨层读取时
+    /// 源层已画的 `CGACT[TEXT]` 属于被读的表面(官方命令时刻写表面,
+    /// DIV-GFX-076 §1),gfx 据此决定是否冻结 [`ImageOp::texts`]。
+    #[must_use]
+    pub fn reads_source_pixels(&self) -> bool {
+        !matches!(
+            self,
+            Self::RectPaint | Self::RectPaint2 | Self::RectPaint3
+        )
+    }
+
     /// 走双线性(或更高画质)重采样。
     pub fn is_bilinear_scale(&self) -> bool {
         matches!(
@@ -464,6 +477,24 @@ pub struct ImageOp {
     /// 官方在命令体内已经完成像素运算,删除不撤销;延迟回放必须用这份快照
     /// 重建目标基面(见 [`ImageTargetBase`])。
     pub target_base: Option<ImageTargetBase>,
+    /// **命令执行时**源图层(`ID`)已登记的 `CGACT[TEXT]` 绘制项;只有跨层
+    /// 读取(`ID2` 存在且 ≠ `ID`)时冻结,原地加工为空。
+    ///
+    /// 官方 `CGACT` 的动作分派在命令处理体内读写**层像素表面**
+    /// (`FUN_0042f809`,`[层+0x90]`;DIV-GFX-076 §1),`CGACT[TEXT]` 走同一
+    /// 张表面(`FUN_004056b8`)⇒ 随后读该层像素的 `SIZE/MERGE/…` 天然读到
+    /// **含字表面**。ERIS 文字精灵正是这条数据流:`es.SP.LOADCGT` 用
+    /// `\FONT.DRAW` 把字一次性画进隐藏缓冲层 `SPLBUF<n>`(`E=0`),
+    /// `es.CGACT_SIZE` 再 `CGACT[ID=$LB1 ID2=$L1 SIZE=1 …]` 把缓冲层像素
+    /// 拷到显示层。缓冲层不可见,后端「层绘制时合成文字」永远不会为它
+    /// 触发,不冻结就会把空白面拷给显示层(文字精灵整块不出字)。
+    ///
+    /// 与 [`CopyOp::texts`] 同一命令时刻语义(DIV-GFX-058):命令之后再画的
+    /// 文本不进本快照。内部字段,不进 JSON(同 `source_texture` 先例)。
+    pub texts: Vec<TextDraw>,
+    /// [`Self::texts`] 的内容身份(全部绘制项指纹的折叠;0 = 无文字)。
+    /// 后端「源面 + 文字」的缓存键:文字不变则逐帧命中,不逐帧重烤。
+    pub texts_signature: u64,
     pub action: ImageAction,
     /// `SET` 原值。
     pub set: Option<EngineValue>,

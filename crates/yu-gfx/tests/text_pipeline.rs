@@ -1246,3 +1246,182 @@ fn asset_layer_glyph_chain_lowers_per_char_tint() {
     assert_eq!((draws[0].x, draws[0].y), (9, 4));
     assert_eq!((image.width, image.height), (0, 0), "0 = 资产自然尺寸");
 }
+
+// ---------------------------------------------------------------- DIV-GFX-076 §8
+// 跨层图像加工冻结**命令时刻**的源层文字。
+//
+// 官方 `CGACT` 在命令处理体内读写层像素表面(`FUN_0042f809`),
+// `CGACT[TEXT]` 写的是同一张表面 ⇒ 随后读该层的 `SIZE` 读到含字像素。
+// ERIS 文字精灵(`es.SP.LOADCGT` → `es.CGACT_SIZE`)把字一次性画进隐藏
+// 缓冲层 `SPLBUF<n>`(`E=0`),再逐帧 `CGACT[ID=$LB1 ID2=$L1 SIZE=1 …]`
+// 拷到显示层;缓冲层不可见,后端的层绘制期合成轮不到它。
+
+fn sprite_size(frame: u64, t: &yu_gfx::ParamTable, src: &str, dst: &str) -> yu_rt::event::VmEvent {
+    call(
+        frame,
+        "CGACT",
+        vec![
+            arg(t, "CGACT", "ID", s(src)),
+            arg(t, "CGACT", "ID2", s(dst)),
+            arg(t, "CGACT", "SIZE", i(1)),
+            arg(t, "CGACT", "X", i(0)),
+            arg(t, "CGACT", "Y", i(0)),
+            arg(t, "CGACT", "X2", i(63)),
+            arg(t, "CGACT", "Y2", i(23)),
+            arg(t, "CGACT", "SX", i(64)),
+            arg(t, "CGACT", "SY", i(24)),
+        ],
+    )
+}
+
+fn sprite_text(frame: u64, t: &yu_gfx::ParamTable, id: &str, bytes: &str, x: i64) -> yu_rt::event::VmEvent {
+    call(
+        frame,
+        "CGACT",
+        vec![
+            arg(t, "CGACT", "ID", s(id)),
+            arg(t, "CGACT", "TEXT", i(1)),
+            arg(t, "CGACT", "SET", i(0)),
+            arg(t, "CGACT", "SETSTR", s(bytes)),
+            arg(t, "CGACT", "X", i(x)),
+            arg(t, "CGACT", "Y", i(4)),
+        ],
+    )
+}
+
+fn image_ops(frame: &yu_gfx::CompositorFrame) -> Vec<&yu_gfx::ImageOp> {
+    frame
+        .passes
+        .iter()
+        .flat_map(|pass| pass.ops.iter())
+        .filter_map(|op| match op {
+            Op::Image(image) => Some(image),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn cross_layer_image_op_freezes_command_time_source_texts() {
+    let mut gfx = state();
+    let t = table();
+    gfx.on_event(&frame_start(0));
+    // 隐藏缓冲层(ERIS `CG[ID=$LIDBUF+… E=0 A=0 X=0 Y=0 Z=1]`)与显示层。
+    gfx.on_event(&call(
+        0,
+        "CG",
+        vec![
+            arg(&t, "CG", "ID", s("SPLBUF")),
+            arg(&t, "CG", "FILE", s("")),
+            arg(&t, "CG", "E", i(0)),
+            arg(&t, "CG", "SX", i(64)),
+            arg(&t, "CG", "SY", i(24)),
+        ],
+    ));
+    gfx.on_event(&call(
+        0,
+        "FONT",
+        vec![
+            arg(&t, "FONT", "SX", i(16)),
+            arg(&t, "FONT", "SY", i(16)),
+            arg(&t, "FONT", "COLOR", i(0x00_FF00)),
+        ],
+    ));
+    gfx.on_event(&sprite_text(0, &t, "SPLBUF", "A", 4));
+    gfx.on_event(&call(
+        0,
+        "CG",
+        vec![
+            arg(&t, "CG", "ID", s("SPL")),
+            arg(&t, "CG", "FILE", s("")),
+            arg(&t, "CG", "E", i(1)),
+            arg(&t, "CG", "Z", i(1)),
+        ],
+    ));
+    gfx.on_event(&call(
+        0,
+        "CGACT",
+        vec![
+            arg(&t, "CGACT", "ID", s("SPL")),
+            arg(&t, "CGACT", "RECTPAINT3", i(1)),
+            arg(&t, "CGACT", "SET", i(0)),
+        ],
+    ));
+    gfx.on_event(&sprite_size(0, &t, "SPLBUF", "SPL"));
+    // 命令之后再画的字:不属于上面那条 SIZE 读到的表面。
+    gfx.on_event(&sprite_text(0, &t, "SPLBUF", "B", 40));
+
+    let frame = gfx.frame();
+    assert_eq!(frame.text_draws.len(), 2);
+    // 缓冲层隐藏:它的绘制项只经 SIZE 的快照进入后端,不会被直接绘制。
+    assert!(
+        frame
+            .passes
+            .iter()
+            .flat_map(|pass| pass.ops.iter())
+            .all(|op| match op {
+                Op::Layer(layer) => layer.id.display() != ":/W0/SPLBUF",
+                _ => true,
+            })
+    );
+    let sizes: Vec<&yu_gfx::ImageOp> = image_ops(&frame)
+        .into_iter()
+        .filter(|image| image.action.is_scale())
+        .collect();
+    assert_eq!(sizes.len(), 1);
+    assert_eq!(sizes[0].texts.len(), 1, "跨层 SIZE 冻结命令时刻的源层文字");
+    assert_eq!(sizes[0].texts[0].bytes, b"A");
+    assert_eq!((sizes[0].texts[0].x, sizes[0].texts[0].y), (4, 4));
+    let first_signature = sizes[0].texts_signature;
+    assert_ne!(first_signature, 0);
+    // 不读源像素的填色类动作即使跨层也不带文字。
+    assert!(image_ops(&frame)
+        .iter()
+        .filter(|image| image.action == yu_gfx::ImageAction::RectPaint3)
+        .all(|image| image.texts.is_empty() && image.texts_signature == 0));
+
+    // 之后重发同一条 SIZE:读到此刻的两行字;内容签名随快照变化。
+    // (同动作同目标的重复项按日志折叠规则只留最后一条。)
+    gfx.on_event(&sprite_size(0, &t, "SPLBUF", "SPL"));
+    let frame = gfx.frame();
+    let sizes: Vec<&yu_gfx::ImageOp> = image_ops(&frame)
+        .into_iter()
+        .filter(|image| image.action.is_scale())
+        .collect();
+    let last = sizes.last().expect("SIZE op");
+    assert_eq!(last.texts.len(), 2, "后发的 SIZE 读到此刻的源层文字");
+    assert_ne!(last.texts_signature, first_signature);
+
+    // 原地加工(源 = 目标)不冻结:目标层文字走既有保守清空口径
+    // (命令序重放未落地,DIV-GFX-076 §4,不在本项范围内)。
+    gfx.on_event(&call(
+        0,
+        "CGACT",
+        vec![
+            arg(&t, "CGACT", "ID", s("SPLBUF")),
+            arg(&t, "CGACT", "RECTPAINT3", i(1)),
+            arg(&t, "CGACT", "SET", i(0)),
+        ],
+    ));
+    let frame = gfx.frame();
+    let in_place: Vec<&yu_gfx::ImageOp> = image_ops(&frame)
+        .into_iter()
+        .filter(|image| {
+            image.source.display() == ":/W0/SPLBUF" && image.target.as_ref() == Some(&image.source)
+        })
+        .collect();
+    assert!(!in_place.is_empty());
+    assert!(
+        in_place
+            .iter()
+            .all(|image| image.texts.is_empty() && image.texts_signature == 0),
+        "原地加工不带源文字快照"
+    );
+    assert!(
+        frame
+            .text_draws
+            .iter()
+            .all(|draw| draw.target.display() != ":/W0/SPLBUF"),
+        "官方清面 ⇒ 缓冲层旧字作废"
+    );
+}
