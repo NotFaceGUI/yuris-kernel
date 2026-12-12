@@ -44,6 +44,7 @@ fn eris_profile() -> export::TextProfile {
     export::TextProfile {
         adapter: Some("eris".into()),
         codec: None,
+        script_codec: None,
         char_def: Some("script/UserDefine/キャラ名定義.txt".into()),
         text_define: None,
         name_api: Some("es.CHAR.NAME".into()),

@@ -110,6 +110,7 @@ impl ExportFormat {
 pub struct TextProfile {
     pub adapter: Option<String>,
     pub codec: Option<yu_format::Codec>,
+    pub script_codec: Option<yu_format::Codec>,
     pub char_def: Option<String>,
     pub text_define: Option<String>,
     pub name_api: Option<String>,
@@ -198,17 +199,22 @@ impl TextProfile {
                 .and_then(Value::as_u64)
                 .and_then(|value| usize::try_from(value).ok())
         };
-        let codec = match object.get("codec").and_then(Value::as_str) {
-            Some(value) if !value.trim().is_empty() => {
-                Some(parse_profile_codec(value).ok_or_else(|| {
-                    Failure::runtime(format!("text profile codec 不支持: `{value}`"))
-                })?)
+        let parse_codec = |key: &str| -> Result<Option<yu_format::Codec>, Failure> {
+            match object.get(key).and_then(Value::as_str) {
+                Some(value) if !value.trim().is_empty() => {
+                    Ok(Some(parse_profile_codec(value).ok_or_else(|| {
+                        Failure::runtime(format!("text profile {key} 不支持: `{value}`"))
+                    })?))
+                }
+                _ => Ok(None),
             }
-            _ => None,
         };
+        let codec = parse_codec("codec")?;
+        let script_codec = parse_codec("script_codec")?;
         Ok(Self {
             adapter: text("adapter"),
             codec,
+            script_codec,
             char_def: text("char_def"),
             text_define: text("text_define"),
             name_api: text("name_api"),
@@ -667,6 +673,13 @@ fn resolve_text_codec(
 ) -> Result<TextCodecDecision, Failure> {
     if let TextCodecChoice::Fixed(codec) = options.text_codec {
         return Ok((codec, "cli".into(), None));
+    }
+    if let Some(codec) = options
+        .text_profile
+        .as_ref()
+        .and_then(|profile| profile.codec)
+    {
+        return Ok((codec, "profile".into(), None));
     }
     let origin = b"yu-cli export codec";
     let mut samples: Vec<Vec<u8>> = Vec::new();
@@ -1672,7 +1685,12 @@ fn export_characters(
         if !scripts.contains(&entry.index) {
             continue;
         }
-        let (variant, codec) = character_variant(&path, fallback_codec);
+        let (variant, variant_codec) = character_variant(&path, fallback_codec);
+        let row_codec = if variant == "base" {
+            profile.script_codec.unwrap_or(variant_codec)
+        } else {
+            variant_codec
+        };
         let name = format!("ysbin/yst{:05}.ybn", entry.index);
         let Some(data) = read_optional(source, &name)? else {
             report
@@ -1699,7 +1717,7 @@ fn export_characters(
                 continue;
             }
         };
-        let file_tunnel = if codec == yu_format::Codec::Cp932 {
+        let file_tunnel = if row_codec == yu_format::Codec::Cp932 {
             tunnel
         } else {
             None
@@ -1709,7 +1727,7 @@ fn export_characters(
             &segs.args_data,
             &variant,
             &path,
-            codec,
+            row_codec,
             file_tunnel,
             entry.index,
             name_api,
@@ -1728,7 +1746,10 @@ fn export_characters(
     }
 
     if !profile.marks.is_empty() {
-        let mark_codec = profile.codec.unwrap_or(fallback_codec);
+        let mark_codec = profile
+            .script_codec
+            .or(profile.codec)
+            .unwrap_or(fallback_codec);
         marks = profile
             .marks
             .iter()
@@ -1931,14 +1952,14 @@ fn extract_character_rows(
     let mut index = 0u32;
     let mut mark_order = 0u32;
     for (pc, group) in script.groups.iter().enumerate() {
-        let literals = group_literals(group, args, codec, tunnel);
+        let labels = group_literals(group, args, codec, tunnel);
         let is_gosub = group.command.eq_ignore_ascii_case("GOSUB");
         let has_name = is_gosub
-            && literals
+            && labels
                 .iter()
                 .any(|text| text.eq_ignore_ascii_case(name_api));
         let has_mark = is_gosub
-            && literals
+            && labels
                 .iter()
                 .any(|text| text.eq_ignore_ascii_case(mark_api));
         if has_name {
@@ -1962,7 +1983,7 @@ fn extract_character_rows(
             ]);
             index += 1;
         } else if has_mark {
-            let mark: Vec<String> = literals
+            let mark: Vec<String> = group_literals(group, args, codec, tunnel)
                 .into_iter()
                 .filter(|text| !text.is_empty() && !text.eq_ignore_ascii_case(mark_api))
                 .collect();
@@ -2195,6 +2216,12 @@ fn write_translate_json(
         }
         if let Some(codec) = profile.codec {
             pipeline.insert("codec".into(), Value::String(codec.as_str().to_string()));
+        }
+        if let Some(codec) = profile.script_codec {
+            pipeline.insert(
+                "script_codec".into(),
+                Value::String(codec.as_str().to_string()),
+            );
         }
         if let Some(value) = &profile.char_def {
             pipeline.insert("char_def".into(), Value::String(value.clone()));
