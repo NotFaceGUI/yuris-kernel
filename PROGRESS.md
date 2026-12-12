@@ -20028,6 +20028,68 @@ python validate_translate.py .tmp/euphoria-example/translate.json
   `translate.json` 中并通过 validator(ruby 段数/分隔符检查),待用后续存档
   或路线补拍实机 ruby 截图。
 
+## 成果 LEGACY-YPF-TAIL (2026-12-12) · 旧代重打包 YPF 索引尾部与 yscfg old/v500 并列裁决
+
+### 取证(官方二进制)
+
+- `<v476-prince>` 自带 v476 引擎 exe
+  (sha256 `1bd725ff668c70111c92bb256804bb376e3eefdc434075ac4ff0547ddb300a29`):
+  - 头部校验 `FUN_004560e0`:magic `0x465059`,版本 `== 0x1DC` 或 `>= 0xEA`;
+  - 索引装载 `FUN_00455934`:`fseek(0x20)` 后读入头部 `+0x0C` 字节,
+    只按 `entryCount` 走条目,步长 `nameLen + 0x17`(Meta18);
+    全程不比较走完位置与索引长度,尾部不解析。
+- SDK 0.466 `yu-ris.exe`(sha256 `56cd95f8…`)`FUN_0044f258` 同构;
+  官方 YSPac 0.479(sha256 `412a22ac…`)`FUN_00403bc4` 写 Meta22
+  (`nameLen + 0x1B`),不写尾部。
+- 三个“无法启动”样本的全部 `*.ypf` 按官方 Meta18 逐条校验:
+  nameHash=CRC32、payload=Adler32(存储字节)、offset/csize 边界全部通过
+  (bad=0);被拒包的 `dataStart - walkEnd` 恒为 `4 × entryCount`。
+- 该 4×count 尾块只在 2024 补丁重打包包出现(原始 2022/2023 包 delta=0);
+  内容与条目无关(两套不同游戏 cgsys 尾块 4416/4428 字节相同),
+  官方引擎不读它。
+
+### 改动
+
+- `yu-vfs::ypf`:Meta18 在 `entryCount` 条走满后,允许
+  `4 × entryCount` 字节遗留块(长度必须精确匹配,内容不参与判定);
+  现有 <=7 字节全零填充规则保留。`stats.closed=true`,`consumed_bytes`
+  仍只计条目流。
+- `yu-format::yscf`:容器版本 `< 0x1F4(500)` 时不再把 V500 布局列为候选。
+  修复 `<v474-haitoku>`(v474)标题在 0x42、尾部零填充让 0x58
+  空标题也闭合,导致 `old/v500` 并列无法裁决的启动失败。
+- 新增回归:
+  `legacy_repack_tail_is_ignored_end_to_end`、
+  `legacy_tail_with_wrong_length_still_rejected`、
+  `old_title_zero_padding_does_not_make_v500_close`。
+
+### 验证
+
+```text
+cargo test -p yu-vfs --lib
+  → 60 passed
+cargo test -p yu-format --lib yscf
+  → 8 passed
+YURIS_SAMPLE_LEGACY_TAIL_YPF=<v476-prince>/pac/cg.ypf cargo test -p yu-vfs --test legacy_sample
+  → 3 passed(entries=503 index=25708 consumed=23696,差 2012=4×503)
+cargo build --workspace --all-targets
+  → Finished(仅既有警告:yu-format/yss yssd.rs unused_mut、yu-movie-plmpeg example)
+yu-cli unpack <v476-prince> --list
+  → 3228 行(全部包挂载)
+yu-cli unpack <v476-houka> --list
+  → 1664 行
+yu-cli unpack <v474-haitoku> --list
+  → 3121 行
+yu-cli run <上述三部> --until-visible --save-root <tmp>
+  → 均 identity/engine 正常启动,packs=5/2+1update/6+1update,
+    missing assets=0,首帧完成
+```
+
+### 边界
+
+- 尾块只放行精确 `4 × entryCount`;其它 delta 仍按 bad_entry 拒绝。
+- `<v474-haitoku>` CHS 包标题是 GBK(`b1 b3 b5 c2` + `Sensation`),内核按 CP932
+  显示为 `ｱｳｵﾂSensation`;这是补丁标题编码问题,不是启动阻塞,归文本编码路线。
+
 ## 成果 SJIS-REMAP-FP (2026-12-12) · SJISCODE 伪码改为官方 exe 构建指纹(修复 Big5 正文全变点)
 
 ### 问题
@@ -20078,3 +20140,101 @@ yu-cli run <v555-spin2> --patch big5 --frames 3
 - 官方 exe 不含该指令模式的构建一律 `None`;伪码仍保持补丁 exe 的全局
   语义(只对确实带补丁的 exe 生效),不做脚本级特化。
 - `<v555-pieces>` 的补丁 exe 指纹仍命中,原行为不变(待该样本复跑确认)。
+
+## 成果 SPRITE-TEXT-SOURCE (2026-12-12) · 隐藏缓冲层的 `CGACT[TEXT]` 经跨层加工进入显示层
+
+### 症状与根因
+
+- `<v476-prince>`(0.476,`--patch gbk`)点「开始游戏」后的开场字幕:官方画面
+  中间有两行字,内核中间空白。
+- 该字幕是 ERIS 文字精灵:`es.SP.LOADCGT` 建隐藏缓冲层 `SPLBUF601/701`
+  (`E=0`,600×40),`\FONT.DRAW` 用 `CGACT[TEXT]` 把字画进缓冲层,
+  `es.CGACT_SIZE` 每帧 `CGACT[ID=$LB1 ID2=$L1 SIZE=1 …]` 拷到 `SPL601/701`。
+- 根因:内核把 `CGACT[TEXT]` 记为显示期叠加的绘制项,只在**层上屏**时合成;
+  隐藏缓冲层从不上屏,其文字从不进入层表面,跨层 `SIZE` 读到空白面。
+  两行字都没上屏,不是时序问题。
+- 勘误: 此前按「TX2 时序 / 帧数」反复截帧定位,属误判。
+
+### 官方语义(证据)
+
+- `FUN_0042f809`(`0x42f809`):`CGACT` 动作在 `[层+0x34]+0x90` 的层像素表面
+  上执行;`CGACT[TEXT]` = `FUN_004056b8`(`0x4056b8`)写同一张表面 ⇒
+  读源层像素的加工读到的是**含字表面**(DIV-GFX-076 §1)。
+- 手册:SDK 0.479 `ERIS/es_Sprite.yst`(`es.SP.LOADCGT` / `es.CGACT_SIZE` /
+  `es.SP.DRAW`,`DRAW.FLAG` 换字重画)。
+
+### 改动
+
+- `yu-gfx`:`ImageOp` 新增 `texts` / `texts_signature`(命令执行时源层
+  `text_draws` 的冻结快照;内部字段,不进 display JSON)。冻结条件 = 加工
+  可执行 + 显式 `ID2` + 目标 ≠ 源 + 动作读源像素
+  (`ImageAction::reads_source_pixels`,`RECTPAINT/2/3` 除外);覆盖
+  `cgact_image`、`cgact_transition`、`CG[MID]` 遮罩。与 `CopyOp.texts`
+  (DIV-GFX-058)同一命令时刻语义;原地加工不变(仍走保守清文字)。
+- `yu-backend-soft`:`image_source_surface` / `compose_source_texts`
+  (`texts` 非空时先把快照合进源面;带文字的源不走图像缓存)。
+- `yu-backend-wgpu`:`apply_image → source_with_texts`,`source_text_uploads`
+  派生纹理缓存(随源层存活回收)。
+- 同一提交附带:图像日志删项(`supersede_image_op`)同步调用
+  `index_forget_image`,消除 `snapshot_reads` 索引「索引有、日志无」
+  (v476 样本在存档界面 `_TMP_OF` 重建后命中)。
+- 台账: `docs/divergences/DIV-GFX-076-text-command-order.md` §8、
+  `docs/gfx-unimplemented-todo.md` 对应行。
+
+### 验证
+
+```text
+(每个提交导出到隔离目录)
+cargo build --workspace --all-targets
+  →   → 5ae2444 Finished 2m51s / df3a35c Finished 7m08s /
+    1194a2f Finished 2m56s / 2794720 Finished 3m49s
+    (导出后刷新该提交改动文件的时间戳强制重编;首次验证因 git archive
+     保留提交时间戳、早于上一轮产物,被 cargo 判为未变化而跳过,已作废重跑)
+cargo test --no-fail-fast -p yu-gfx -p yu-render-core -p yu-backend-soft \
+  -p yu-backend-wgpu -p yu-vfs -p yu-format   (末个提交,隔离目录)
+  →   → 全部通过,仅 yu-gfx tests/eris_first_screen.rs 两条既有失败:
+    eris_first_screen_display_list / eris_first_screen_with_synchronous_info_queries
+    (passes 74,期望 83;改动前基线相同)
+    soft 70+35+2+2 / wgpu 17+4+44+42+1 / render-core 36 / format 92+… /
+    vfs 60+16+3+2+11 / gfx 其余套件全过(text_pipeline 23)
+    eris_first_screen_debug_mode_draws_and_reaches_title:改动前失败
+      (快照读者索引 {CopyId(269): 291, CopyId(271): 294} vs 日志全扫描 {}),
+      改动后通过(连跑 5 次)—— 即「图像日志删项同步索引」那条修复
+反向验证: 临时关闭 soft 源面文字合成
+  → hidden_text_buffer_glyphs_reach_display_layer_via_size、
+    size_text_snapshot_is_command_time_and_per_source 如预期失败(左侧全白)
+yu-cli case <project-eris> --all(修复前 HEAD 基线 vs 修复后)
+  → 两边均 0 passed; 9 failed,且 9 条的 actual(display_json / png /
+    save_state 哈希与 ops_total)逐字节相同 —— 期望值早已过期,属既有问题
+实机(主人判定): <v476-prince> release + wgpu + --patch gbk
+  → 开场两行字幕正常
+实机回归(主人逐个操作,release / wgpu,文本编码自动识别)
+  → 7 个版本全部「主任务已 END」、fatal=None、text_diags 为空
+    <v555-1>  2978 帧 52.0fps / <v500-relirium> 1634 帧 50.1fps
+    <v488-x>  1777 帧 58.8fps / <v481-x>     1246 帧 51.7fps
+    <v479-x>   906 帧 58.0fps / <game-aorio>  559 帧 56.2fps
+    <v466-riho> 598 帧 56.5fps
+```
+
+### 边界 / 残留
+
+- 原地命令序(DIV-GFX-076 §4 的 A/B)未动,仍 open,等主人裁决。
+- 只冻结主源(`ID`)的文字;多源加工的 `source2/3` 不冻结。
+- wgpu 下源层文字每变化一次要 CPU 合成 + 上传一次;全屏层高频换字再跨层
+  拷贝的场景未实测。
+- 未单测:主文本层绘制项挂在隐藏哨兵坐标时若被跨层拷贝,按合成器越界
+  裁剪不应产出可见像素。
+- 回归期间顺带所见(均非本次改动,未处理):
+  - 各游戏 `sv.file.write … 拒绝访问 (os error 5)`:与 `AGENTS.md` 记录的
+    `D:\HGame\games` 权限/完整性标签问题现象一致,未单独核实。
+  - 没有 YPF 文件头的 `*.ypf` 按既有挂载规则跳过(`<v481-x>` 11 个、
+    `<v500-relirium>` 1 个、`<game-aorio>` 5 个)。
+  - `<v500-relirium>` 退出诊断总数 82 万:headless 200 帧统计为 Verbose 级
+    留痕(`rt.product.trace` 620624、`rt.param.slot` 207036),Recoverable
+    仅 1 条(`rt.var.shape`,`es_first.yst:SYSTEM@92` 负下标)。
+  - 未清屏的 `CG[FILE=""]` 可见层:soft 画成透明、wgpu 画成不透明黑
+    (两端既有差异;真实脚本都先 `RECTPAINT3` 清屏)。官方口径未取证,
+    未建 DIV 档案。
+  - `yu-backend-wgpu` `surfaces::copy_only_reader_keeps_tinted_prefix`
+    整批跑偶发失败 1 次(GPU 读到 `[0,0,0,255]`),重跑 24 次全过;该用例
+    不经过本次新增路径。是否既有抖动未在基线上复现确认,按主人指示未再跟。

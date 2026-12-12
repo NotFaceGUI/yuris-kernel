@@ -1,8 +1,10 @@
 # DIV-GFX-076 · `CGACT[TEXT]` 与图像加工的命令序(外字链根因)
 
-- 状态: **open(通用命令序);外字链已由方案 E 修复(2026-11-04)**
+- 状态: **open(通用原地命令序);外字链已由方案 E 修复(2026-11-04);
+  跨层读取的源层文字已修复(2026-12-12,§8)**
 - 影响面: `crates/yu-gfx/src/state.rs`、`crates/yu-render/{core,soft,wgpu}`、
-  ERIS 外字链(`es_font.yst` s11)、`BT.CGCLEAR` 标签清屏
+  ERIS 外字链(`es_font.yst` s11)、`BT.CGCLEAR` 标签清屏、
+  ERIS 精灵字幕(`es.SP.LOADCGT` → `es.CGACT_SIZE`,§8)
 - 关联: `DIV-GFX-072` §9、`DIV-GFX-055`、`DIV-GFX-058`
 - 证据基线: 官方 0.495 `yu-ris.exe` sha256 `4f5eefa3…`(Ghidra 12.1.4)、
   手册 `cg/cgact.html`、`<project-eris>` s11/s135
@@ -179,3 +181,79 @@ CGEND[TX.GAIJI.BUF/GAIJI1/GAIJI2/GAIJI3]
 旧文字画在后来的上层图像之上。既有保留用例只验证绘制项和位置，不能作为
 官方 `0x42f809` / `0x4056b8` 像素顺序的证据。本项保持 open；整图字形
 的 `COPY2 → MEIDO → MERGE` 回放修复不依赖这一近似，见 DIV-GFX-098。
+
+## 8. 跨层读取的源层文字(2026-12-12 落地)
+
+### 8.1 症状与根因
+
+- `<v476-prince>`(0.476)点「开始游戏」后的开场字幕:ERIS 精灵宏
+  `es.SP.LOADCGT` 建隐藏缓冲层(`SPLBUF<n>`,`E=0`),`\FONT.DRAW` 用
+  `CGACT[TEXT]` 把字画进缓冲层,`es.CGACT_SIZE` 每帧
+  `CGACT[ID=$src ID2=$dst SIZE=1 …]` 把缓冲层拷到可见精灵层
+  `SPL601/701`。官方画面中间有两行字幕,内核中间空白。
+- 根因是 §2 近似模型的另一个缺口:`CGACT[TEXT]` 只登记绘制项,后端只在
+  **层上屏时**合成;隐藏缓冲层从不上屏,其文字从不进入层表面,跨层 `SIZE`
+  读到的是空白面。两行字幕(TX/TX2)都没上屏。
+- 勘误: 此前把该现象记为「TX2 时序 / 帧数」问题并反复截帧,属误判。
+
+### 8.2 修复(跨层读取,命令时刻冻结)
+
+- 语义: 官方 `FUN_0042f809` 在 `[层+0x34]+0x90` 的层表面上执行动作,
+  `CGACT[TEXT]`(`FUN_004056b8`)在命令时刻把字形写进同一表面(§1)。
+  因此任何**读取源层像素**的 `CGACT`,读到的源面 = 基图 + 该层截至此刻的
+  全部文字像素。
+- `yu_gfx::ImageOp` 新增 `texts` / `texts_signature`(命令执行时源层
+  `text_draws` 的冻结快照与指纹;内部字段,不进 display JSON)。冻结条件:
+  加工可执行 + 显式目标(`ID2`)+ 目标 ≠ 源 + 动作读源像素
+  (`ImageAction::reads_source_pixels`;`RECTPAINT/2/3` 只写不读,除外)。
+  覆盖 `cgact_image`、`cgact_transition`(`from ≠ dst`)、`CG[MID]` 遮罩
+  (`mask ≠ target`)。与 `CopyOp.texts`(DIV-GFX-058)是同一命令时刻语义。
+- 后端: 仅当 `image.texts` 非空时,取到源面后先用 `TextComposer` 把快照
+  文字合成进源面(缓存键含文字签名与基图身份),再执行原加工;`texts`
+  为空时路径与修复前完全相同。
+  - soft: `image_source_surface` / `compose_source_texts`;
+  - wgpu: `apply_image → source_with_texts`,派生纹理存
+    `source_text_uploads`(随源层存活回收)。
+- 原地加工(目标 = 源)不变:仍走 §2 的保守清文字,`texts` 为空。
+
+### 8.3 证据锚点
+
+- REA: `FUN_0042f809`(层表面读写)、`FUN_004056b8`(TEXT 写同一表面),
+  同 §1 / §7.3。
+- 手册: SDK 0.479 `ERIS/es_Sprite.yst`(`es.SP.LOADCGT` / `es.CGACT_SIZE`
+  / `es.SP.DRAW`,`DRAW.FLAG` 换字重画);`cg/cgact.html`。
+- 脚本自证: `<v476-prince>` 开场场景(场景 61;`SPLBUF601/701` 文字 →
+  `SIZE` → `SPL601/701`,600×40)。
+- 回归测试:
+  - `yu-gfx` `text_pipeline::cross_layer_image_op_freezes_command_time_source_texts`
+    (快照内容、命令时刻、原地 `RECTPAINT3` 不带文字);
+  - `yu-backend-soft` `render::{hidden_text_buffer_glyphs_reach_display_layer_via_size,
+    size_text_snapshot_is_command_time_and_per_source}`
+    (精灵路径与直接画字像素一致;快照按源层、按命令时刻);
+  - `yu-backend-wgpu` `wgpu::hidden_text_buffer_glyphs_reach_display_layer_via_size`
+    (与 soft 像素一致;同一帧重复渲染命中缓存)。
+  - 两端 `visible_text_source_size_does_not_compose_text_twice`: 源层**可见**
+    且自带文字时,跨层 `SIZE` 读到的仍是「基面 + 一遍文字」——soft 的
+    `layer_surface` 本就不取显示期文字覆盖;wgpu 的 `resolve_source` 对已被
+    文本阶段烤过的层返回文字合成前的基面(`LayerSurfaces::raw`)。用例含
+    下一帧重发 `SIZE` 的稳态路径。
+  - 反向验证: 临时关闭源面文字合成后,两条 soft 像素用例如预期失败。
+- 实机: `<v476-prince>` 开场两行字幕恢复(主人 2026-12-12 实机判定)。
+
+### 8.4 与官方仍存的差异 / 边界
+
+- 原地命令序(§4 的 A/B)未动,仍 open,等主人裁决。
+- 只冻结主源(`ID`)的文字;多源加工的 `source2/source3` 不冻结。
+- 快照是命令时刻: 之后的 `CGACT[TEXT]` 不影响已登记的加工结果(与官方
+  像素序一致)。
+- 可见层作为滤镜源的路径(soft `filter_from_source`)用的是帧末文字,
+  不是命令时刻。
+- 性能: wgpu 下源层文字每变化一次要 CPU 合成 + 上传一次;源为未物化
+  资产时基图需读回。`<v476-prince>` 的缓冲层只有 600×40;全屏层高频
+  换字再跨层拷贝的场景未实测。
+- 未单测的情况: 主文本层绘制项挂在隐藏哨兵坐标(§6),若脚本从这种层
+  跨层拷贝会走新路径;按合成器的越界裁剪不应产出可见像素。
+
+### 8.5 状态
+
+- 跨层读取部分 `fixed(no-manual)`;通用原地命令序仍 `open`。
