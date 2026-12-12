@@ -3,6 +3,7 @@
   "source": "example",
   "adapter": "eris",
   "codec": "cp932",
+  "script_codec": null,
   "char_def": "script/UserDefine/キャラ名定義.txt",
   "text_define": "script/UserDefine/メイン定義.txt",
   "name_api": "es.CHAR.NAME",

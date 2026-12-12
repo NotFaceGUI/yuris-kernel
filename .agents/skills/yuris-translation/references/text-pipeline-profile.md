@@ -15,7 +15,8 @@ the game has a recognisable name/ruby pipeline, and how to check translations.
 | `schema` | `yuris-text-pipeline-1` |
 | `source` | `template` / `ai` / `manual` / `example` |
 | `adapter` | parser family; `eris` understands `\CHAR.NAME` / `MARK.SET` / `T(...)` |
-| `codec` | source codec for `char_def` / scripts, usually `cp932` |
+| `codec` | source codec for script text / `char_def`; used unless `--text-codec` is explicit |
+| `script_codec` | codec for the base character table / framework marks when it differs from `codec` (e.g. GBK text + CP932 names); `null` = same as `codec`. `cn`/`tw` variants still use their own variant codec |
 | `char_def` | file containing `\CHAR.NAME` and `\CHAR.NAME.MARK.SET`; `null` if unknown |
 | `text_define` | file containing `$T(36,25..27)`; `null` if unknown |
 | `name_api` | command/GOSUB label that defines a character (`es.CHAR.NAME`) |
@@ -109,7 +110,8 @@ Minimum candidate for a compiled ERIS game:
   "schema": "yuris-text-pipeline-1",
   "source": "ai",
   "adapter": "eris",
-  "codec": "cp932",
+  "codec": null,
+  "script_codec": null,
   "name_api": "es.CHAR.NAME",
   "mark_api": "es.CHAR.NAME.MARK.SET",
   "arg_mapping": { "match": 0, "name": 1, "cg": 2 },
@@ -119,8 +121,9 @@ Minimum candidate for a compiled ERIS game:
 }
 ```
 
-These are **candidate labels**, not verified values. Keep `char_def`,
-`text_define`, `two_part`, and `ruby` as `null` until the game data proves them.
+These are **candidate labels**, not verified values. Keep `codec`,
+`char_def`, `text_define`, `two_part`, and `ruby` as `null` until the game
+data proves them; `codec: null` lets the exporter auto-detect the script codec.
 `marks: []` means "let the exporter observe `MARK.SET` calls"; fill it only with
 marks you actually saw.
 
@@ -187,6 +190,7 @@ Decide from the result:
 | `character_marks` empty | `mark_api` wrong, or game registers none | inspect source lines for a suffix mark; do not invent `「『（` |
 | sample `match` contains `／` | game uses two-part names | set `two_part.separator` to that exact character |
 | no `／` in any `match` | no two-part convention observed | keep `two_part: null` |
+| text sample contains `U+FFFD` or looks like mojibake | wrong `codec` for the script text | set `codec` (`gbk` / `utf8` / ...) and re-probe |
 | ruby still `null` | not verified yet | leave it; validator will skip ruby checks |
 
 `meta.character_marks` is observed output. `meta.text_pipeline.marks` is what

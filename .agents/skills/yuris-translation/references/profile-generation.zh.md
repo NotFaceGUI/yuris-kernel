@@ -24,7 +24,8 @@ cp references/eris-profile.template.json <out>/game-profile.json
   "schema": "yuris-text-pipeline-1",
   "source": "ai",
   "adapter": "eris",
-  "codec": "cp932",
+  "codec": null,
+  "script_codec": null,
   "name_api": "es.CHAR.NAME",
   "mark_api": "es.CHAR.NAME.MARK.SET",
   "arg_mapping": { "match": 0, "name": 1, "cg": 2 },
@@ -98,6 +99,7 @@ PY
 | `character_marks` 为空 | `mark_api` 不对，或本作没注册 | 看正文行尾符号；**不要**直接填 `「『（` |
 | 某些 `match` 含 `／` | 有二段名 | 把该字符填进 `two_part.separator` |
 | 所有 `match` 都不含 `／` | 没观测到二段名 | `two_part: null` |
+| 正文样本出现 `U+FFFD` 或乱码 | script 的 `codec` 不对 | 改 `codec`（`gbk`/`utf8`/…）再探针 |
 | `ruby` 仍是 `null` | 还没找到定义 | 保持 null；validator 会跳过 ruby 检查 |
 
 `meta.character_marks` 是导出器从编译脚本实际观测到的；`marks` 是 profile
@@ -154,7 +156,8 @@ grep -a -n 'T(36,25\|T(36,26)\|T(36,27)' <extracted-file>
 |---|---|
 | 标准 ERIS 编译包 | `name_api`/`mark_api` 不动，`arg_mapping` 0/1，`marks: []` 先探针 |
 | `characters=0` | 换 `mark_api` 写法，或交换 `match`/`name`，或检查 `codec` |
-| GBK/UTF-8 汉化构建 | `codec` 改 `gbk` / `utf8` |
+| GBK/UTF-8 汉化构建 | `codec` 改 `gbk` / `utf8`；profile 的 `codec` 优先于 auto |
+| 正文 GBK、基础角色表/框架标记仍是 CP932 | 设 `script_codec: "cp932"`，正文 `codec: "gbk"`；`cn`/`tw` 变体仍用各自 variant codec |
 | 有纯文本名字表 | 填 `char_def` 虚拟路径（用 `/`） |
 | 有 ruby 定义文件 | 填 `text_define` 和 `ruby` |
 | 没有 ruby 定义 | `ruby: null` + `unresolved` |
@@ -174,13 +177,15 @@ grep -a -n 'T(36,25\|T(36,26)\|T(36,27)' <extracted-file>
 2. 复制 references/eris-profile.template.json 到 <out>/game-profile.json。
    先只填候选字段: name_api=es.CHAR.NAME,
    mark_api=es.CHAR.NAME.MARK.SET, arg_mapping={match:0,name:1,cg:2},
-   codec=cp932。char_def/text_define/two_part/ruby 先留 null。
+   codec=null。char_def/text_define/two_part/ruby 先留 null。
 3. 运行:
    yu-cli export <game> .tmp/profile-probe --format translate-json \
      --text-profile <out>/game-profile.json
 4. 读取 .tmp/profile-probe/translate.json，检查:
    - characters 数量和前几个 match/name
    - meta.character_marks
+   - meta.text_codec 和正文样本是否有 U+FFFD/乱码；若正文是
+     GBK/UTF-8 而 auto 选错，把 codec 改成正确值再探针
    - 是否有 match 含二段分隔符
 5. 只把观测到的值填进 marks / two_part / char_def / text_define / ruby。
    观测不到就留 null，并写进 unresolved。
