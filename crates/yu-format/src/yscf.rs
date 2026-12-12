@@ -1,6 +1,6 @@
 //! `yscfg.ybn`(魔数 `YSCF`)· 引擎配置(分辨率、扩展名优先序、开关、标题)。
 //!
-//! 四个头部布局,由**宽高范围 + 标题长度 + 文件尾精确闭合**裁决
+//! 六个头部布局,由**宽高范围 + 标题长度 + 文件尾精确闭合**裁决
 //! (多个候选同时闭合 = 不唯一 = 失败,不按"第一个能解析的"取):
 //!
 //! - `New`(0.495 ERIS 90 字节):宽 `+0x10`/高 `+0x14`,`+0x4C u16 titleLen`,
@@ -24,10 +24,14 @@
 //! - `V255`(官方 0.255 示例 62 字节):宽 `+0x14`/高 `+0x18`,
 //!   `+0x30 u16 titleLen`,`+0x32` 标题。固定区更短,扩展名序一类字段
 //!   在本布局下不存在(按 0/默认值,`has_image_ext_order() == false`)。
+//! - `V500`(0.500+ 商业包):宽 `+0x10`/高 `+0x14`,`+0x58 u16 titleLen`,
+//!   `+0x5A` 标题。容器版本 `< 0x1F4` 时该候选不参与:v474 标题的尾部
+//!   零填充会让 `+0x58` 的空标题假闭合,造成 `old/v500` 并列。
 //!
 //! ```text
 //! +0x00 char[4] "YSCF"
-//! +0x04 u32     版本(诊断字段;不参与布局选择)
+//! +0x04 u32     版本(诊断字段;仅用于把 V500 从 <0.500 容器的候选里排除,
+//!               其余布局仍只按结构裁决)
 //! +0x08 u32/u32 头部填充(观测为 0,原样保留)
 //! [Old/New]  +0x10 u32 画面宽;+0x14 u32 画面高
 //! [V292/V255]+0x14 u32 画面宽;+0x18 u32 画面高
@@ -176,13 +180,22 @@ pub struct Yscf {
 impl Yscf {
     /// 解码 `yscfg.ybn` 字节,执行引擎侧的字段校验。
     ///
-    /// 四个布局都作为候选;**恰好一个**闭合才接受;多个同时闭合时按
-    /// "不唯一"失败(不猜布局)。
+    /// 布局都作为候选(V500 仅对 0.500+ 容器);**恰好一个**闭合才接受;
+    /// 多个同时闭合时按"不唯一"失败(不猜布局)。
     pub fn parse(buf: &[u8], origin: &[u8]) -> Result<Self, Diag> {
         let header = read_header(buf, origin, b"YSCF")?;
         let mut accepted: Vec<Yscf> = Vec::new();
         let mut first_error: Option<Diag> = None;
         for layout in YscfLayout::ALL {
+            // V500 布局只存在于 0.500+ 的容器(证据:`<v500-relirium>` 的
+            // `yscfg.ybn`,标题 @0x58)。v474 商业样本
+            // `<v474-haitoku>` 的标题在 0x42(24 字节,GBK;尾随
+            // ASCII 副题),其尾部零填充恰好让 0x58 处的空标题也
+            // 闭合;官方 v474 引擎用的是 Old 布局,这里按容器版本把
+            // V500 从旧容器的候选里排除,避免 old/v500 并列。
+            if layout == YscfLayout::V500 && header.version < 0x1F4 {
+                continue;
+            }
             match parse_with_layout(buf, origin, header.version, layout) {
                 Ok(y) => accepted.push(y),
                 Err(error) => {
@@ -385,6 +398,21 @@ mod tests {
         assert_eq!(cfg.file_priority_raw, [0u32; 7]);
     }
 
+    /// v474 商业样本(`<v474-haitoku>`):标题在 0x42,24 字节,尾部
+    /// 零填充恰好让 0x58 的空标题也闭合。容器版本 <0x1F4 时 V500 不是
+    /// 候选,Old 必须唯一胜出。
+    #[test]
+    fn old_title_zero_padding_does_not_make_v500_close() {
+        let mut buf = base(0x5A);
+        buf[0x40..0x42].copy_from_slice(&24u16.to_le_bytes());
+        buf[0x42..0x4F].copy_from_slice(b"\xb1\xb3\xb5\xc2Sensation");
+
+        let cfg = Yscf::parse(&buf, b"v474/yscfg.ybn").unwrap();
+        assert_eq!(cfg.layout, YscfLayout::Old);
+        assert_eq!(cfg.title.len(), 24);
+        assert_eq!(&cfg.title[..13], b"\xb1\xb3\xb5\xc2Sensation");
+    }
+
     #[test]
     fn new_layout_uses_0x4c_caption() {
         let title = b"new-title";
@@ -402,6 +430,7 @@ mod tests {
     fn v500_layout_uses_0x58_caption() {
         let title = b"SampleTitle";
         let mut buf = base(0x5A + title.len());
+        buf[4..8].copy_from_slice(&500u32.to_le_bytes());
         buf[0x58..0x5A].copy_from_slice(&(title.len() as u16).to_le_bytes());
         buf[0x5A..].copy_from_slice(title);
 
