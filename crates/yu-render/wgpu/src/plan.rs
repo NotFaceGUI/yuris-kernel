@@ -312,6 +312,7 @@ pub(crate) fn plan(
     targets: &mut TargetSet,
     surfaces: &mut LayerSurfaces,
     text_uploads: &mut TextUploads,
+    source_text_uploads: &mut TextUploads,
     backbuffer: Option<&Surface>,
     backbuffer_gpu: &mut Option<(u64, u64)>,
     screen_surface: Option<&TexRef>,
@@ -353,6 +354,9 @@ pub(crate) fn plan(
         targets.prune_offscreen(&live_offscreen, pipelines);
     }
     for id in text_uploads.retain(&live_ids) {
+        gpu.remove(id, pipelines);
+    }
+    for id in source_text_uploads.retain_derived(&live_ids, SOURCE_TEXT_SUFFIX) {
         gpu.remove(id, pipelines);
     }
     let timing = tuning.render_timing;
@@ -615,6 +619,9 @@ pub(crate) fn plan(
                         surfaces,
                         &mut contents,
                         &mut bases,
+                        text,
+                        source_text_uploads,
+                        &mut acc,
                         &mut writes,
                         &mut merge_patches,
                         &mut chain_index,
@@ -981,6 +988,9 @@ fn apply_image(
     surfaces: &mut LayerSurfaces,
     contents: &mut Contents,
     bases: &mut BTreeMap<(LayerId, u64), Rc<TexRef>>,
+    text: &mut TextComposer,
+    source_text_uploads: &mut TextUploads,
+    acc: &mut Accum,
     writes: &mut SurfaceWrites<'_>,
     merge_patches: &mut MergePatches,
     chain_index: &mut BTreeMap<LayerId, usize>,
@@ -1059,6 +1069,32 @@ fn apply_image(
             "gfx.copy.source.gone"
         },
     )?;
+    // 跨层读取:源层命令时刻已画的 `CGACT[TEXT]` 属于被读的表面
+    // (官方命令处理器即时写表面,DIV-GFX-076 §1/§8)。隐藏缓冲层
+    // (`E=0`,如 ERIS 文字精灵的 `SPLBUF<n>`)不进文本阶段,必须在这里补上。
+    let source = if image.texts.is_empty() {
+        source
+    } else {
+        source_with_texts(
+            ctx,
+            frame,
+            layers,
+            textures,
+            gpu,
+            pipelines,
+            targets,
+            surfaces,
+            contents,
+            text,
+            source_text_uploads,
+            acc,
+            &image.source,
+            image.source_texture.as_ref(),
+            source,
+            &image.texts,
+            image.texts_signature,
+        )?
+    };
     let source2 = match &image.source2 {
         Some(id) => Some(resolve_source(
             ctx,
@@ -3332,6 +3368,27 @@ impl TextUploads {
         removed
     }
 
+    /// [`Self::retain`] 的**派生键**版本:键是 `<源层 ID> + suffix`(图像加工
+    /// 源面文字合成,见 [`SOURCE_TEXT_SUFFIX`]),按去掉后缀后的源层存活判断。
+    pub fn retain_derived(
+        &mut self,
+        live: &rustc_hash::FxHashSet<&LayerId>,
+        suffix: &[u8],
+    ) -> Vec<u64> {
+        let mut removed = Vec::new();
+        self.layers.retain(|id, (_, tex)| {
+            match id.as_bytes().strip_suffix(suffix) {
+                Some(source) if live.contains(&LayerId::new(source)) => true,
+                Some(_) => {
+                    removed.push(tex.id);
+                    false
+                }
+                None => true,
+            }
+        });
+        removed
+    }
+
     /// 当前文本上传纹理 id(供帧末 bind group 存活集合使用)。
     pub fn live_texture_ids(&self, out: &mut BTreeSet<u64>) {
         out.extend(self.layers.values().map(|(_, tex)| tex.id));
@@ -3587,6 +3644,171 @@ fn text_images_for_draws(
         }
     }
     images
+}
+
+/// 图像加工源面文字合成在 [`TextUploads`] 里的派生键后缀(`<源层 ID> + 本后缀`)。
+const SOURCE_TEXT_SUFFIX: &[u8] = b"\0#t";
+
+/// 跨层图像加工的**源内容**带命令时刻文字([`ImageOp::texts`],DIV-GFX-076 §8)。
+///
+/// 官方 `CGACT` 在命令处理体内读写层像素表面,`CGACT[TEXT]` 写的是同一张
+/// 表面(REA `FUN_0042f809`/`FUN_004056b8`)。ERIS 文字精灵
+/// (`es.SP.LOADCGT` → `es.CGACT_SIZE`)把字一次性画进隐藏缓冲层
+/// `SPLBUF<n>`(`E=0`),再逐帧 `CGACT[ID=$LB1 ID2=$L1 SIZE=1 …]` 拷到
+/// 显示层;缓冲层不进文本阶段([`apply_text`] 只处理可见层),所以读侧必须
+/// 先把随命令冻结的文字合进源内容,否则拷给显示层的是空白面。
+///
+/// 合成与上传都带缓存:文字精灵淡入/淡出期间逐帧重发同一条 `SIZE`,
+/// 「内容签名 + 基面身份」不变 ⇒ 不重烤、不重传、不读回。
+#[allow(clippy::too_many_arguments)]
+fn source_with_texts(
+    ctx: &GpuContext,
+    frame: &CompositorFrame,
+    layers: &HashMap<&LayerId, &Layer>,
+    textures: &mut TextureStore,
+    gpu: &mut TextureCache,
+    pipelines: &mut PipelineCache,
+    targets: &TargetSet,
+    surfaces: &LayerSurfaces,
+    contents: &Contents,
+    text: &mut TextComposer,
+    uploads: &mut TextUploads,
+    acc: &mut Accum,
+    id: &LayerId,
+    fallback: Option<&TextureRef>,
+    source: Content,
+    texts: &[yu_gfx::TextDraw],
+    signature: u64,
+) -> Result<Content, String> {
+    let dims = (source.width, source.height);
+    if dims.0 == 0 || dims.1 == 0 {
+        note_text_diag(
+            acc,
+            "text.layer_base: text.layer_size_unknown".to_string(),
+        );
+        return Ok(source);
+    }
+    let key = LayerId::new([id.as_bytes(), SOURCE_TEXT_SUFFIX].concat());
+    // 基面身份:层基面 token + 常驻内容的像素来源身份(同一基面换纹理池后
+    // 仍应命中);文字内容签名作修订号。
+    let mut base_key = base_token(frame, targets, layers, id, fallback);
+    fnv_mix(&mut base_key, surfaces.raw_identity(id).unwrap_or(source.hash));
+    let refs: Vec<&yu_gfx::TextDraw> = texts.iter().collect();
+    let images = text_images_for_draws(textures, &refs);
+    let composed = text.compose_layer_cached_assets(
+        &key,
+        signature,
+        base_key,
+        dims,
+        &refs,
+        None,
+        &images,
+        || {
+            source_text_cpu_base(ctx, layers, textures, contents, id, fallback, &source)
+                .map(|(texture, _)| Rc::new(texture))
+        },
+    );
+    let (composed, stats) = match composed {
+        Ok(value) => value,
+        Err(reason) => {
+            // 合成失败不丢这条加工:退回不含字的源面(与补本段之前同口径)并留痕。
+            note_text_diag(acc, format!("text.layer_base: {reason}"));
+            return Ok(source);
+        }
+    };
+    merge_text_stats(acc, stats);
+    let Some(composed) = composed else {
+        // 没有任何像素落进源面(绘制项全在表面外):源面不变。
+        return Ok(source);
+    };
+    let cached = uploads
+        .layers
+        .get(&key)
+        .map(|(hash, tex)| (*hash, Rc::clone(tex)));
+    let reused = cached.as_ref().is_some_and(|(hash, tex)| {
+        *hash == composed.hash
+            && tex.width == composed.texture.width
+            && tex.height == composed.texture.height
+    });
+    let tex = if reused {
+        cached.expect("reused checked above").1
+    } else {
+        if let Some((_, old_tex)) = cached {
+            // 换了内容就换一张上传纹理;旧的必须从 GPU 缓存与 bind group 里
+            // 移除,否则一局游戏会累积数千张小纹理(同文本上传缓存)。
+            gpu.remove(old_tex.id, pipelines);
+        }
+        let id_upload = gpu
+            .upload(
+                ctx,
+                composed.texture.width,
+                composed.texture.height,
+                &composed.texture.rgba,
+                "cgact source text",
+            )
+            .map_err(|diag| diag.code.to_string())?;
+        let uploaded = gpu
+            .get(id_upload)
+            .ok_or_else(|| "gpu.upload_missing".to_string())?;
+        Rc::new(TexRef {
+            id: id_upload,
+            width: uploaded.width,
+            height: uploaded.height,
+            texture: uploaded.texture.clone(),
+            view: uploaded.view.clone(),
+        })
+    };
+    uploads.layers.insert(key, (composed.hash, Rc::clone(&tex)));
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    fnv_mix(&mut hash, source.hash);
+    fnv_mix(&mut hash, signature);
+    fnv_mix(&mut hash, composed.hash);
+    Ok(Content {
+        tex,
+        uv: [0.0, 0.0, 1.0, 1.0],
+        width: dims.0,
+        height: dims.1,
+        bilinear: source.bilinear,
+        display: source.display,
+        hash,
+    })
+}
+
+/// 图像加工源面文字合成的 CPU 基面([`source_with_texts`])。
+///
+/// 与 [`content_cpu`] 同源(资产零读回、已物化内容读回),只多一条:尚未物化
+/// 的 1×1 符号表面按官方空串分支读成**四字节全 0**、整层 `RECTPAINT*` 后读成
+/// `Layer.fill`(`resolve_ref(blank = SOLID_EMPTY)`,DIV-GFX-085/060)——
+/// 像素运算的源不是直接绘制口径的不透明黑。
+#[allow(clippy::too_many_arguments)]
+fn source_text_cpu_base(
+    ctx: &GpuContext,
+    layers: &HashMap<&LayerId, &Layer>,
+    textures: &mut TextureStore,
+    contents: &Contents,
+    id: &LayerId,
+    fallback: Option<&TextureRef>,
+    source: &Content,
+) -> Result<(Texture, CpuBaseInfo), String> {
+    let layer = layers.get(id).copied();
+    let replaced =
+        matches!((layer, fallback), (Some(layer), Some(fallback)) if layer.texture != *fallback);
+    if !replaced && !contents.contains_key(id) && source.uv == [0.0, 0.0, 1.0, 1.0] {
+        if let Some(layer) = layer {
+            if matches!(layer.texture, TextureRef::SolidBlack1x1) {
+                let px = layer.fill.unwrap_or(SOLID_EMPTY);
+                return Ok((
+                    Texture {
+                        width: source.width,
+                        height: source.height,
+                        rgba: px.repeat(source.width as usize * source.height as usize),
+                    },
+                    CpuBaseInfo::default(),
+                ));
+            }
+        }
+    }
+    content_cpu(ctx, layers, textures, contents, id, source)
 }
 
 /// 文本阶段:把 `CGACT[TEXT]`/`TextRun` 合成进图层常驻表面(W4)。

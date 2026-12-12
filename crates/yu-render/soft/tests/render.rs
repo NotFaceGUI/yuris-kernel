@@ -2209,3 +2209,301 @@ fn resize_empty_layer_uses_command_base_for_followup_copy() {
         "RESIZE 回放不得重复叠加增量"
     );
 }
+
+// ---------------------------------------------------------------- DIV-GFX-076 §8
+// ERIS 文字精灵:字画进隐藏缓冲层,再跨层 `SIZE` 到显示层。
+//
+// 官方 `CGACT` 在命令处理体内读写层像素表面(`FUN_0042f809`),
+// `CGACT[TEXT]` 写的是同一张表面 ⇒ 随后读该层的 `SIZE` 读到含字像素。
+// `es.SP.LOADCGT` 用 `\FONT.DRAW` 把字一次性画进 `SPLBUF<n>`(`E=0`),
+// `es.CGACT_SIZE` 再 `CGACT[ID=$LB1 ID2=$L1 SIZE=1 …]` 拷到显示层。
+
+/// `CG[FILE=""]` 的空表面层(`SX/SY` 显式尺寸;`E` = 显示开关)。
+fn blank_layer(table: &ParamTable, id: &[u8], visible: i64, x: i64, y: i64, w: i64, h: i64) -> VmEvent {
+    call(
+        1,
+        "CG",
+        vec![
+            arg(table, "CG", "ID", Value::Str(id.to_vec())),
+            arg(table, "CG", "FILE", Value::Str(Vec::new())),
+            arg(table, "CG", "E", Value::Int(visible)),
+            arg(table, "CG", "X", Value::Int(x)),
+            arg(table, "CG", "Y", Value::Int(y)),
+            arg(table, "CG", "Z", Value::Int(1)),
+            arg(table, "CG", "SX", Value::Int(w)),
+            arg(table, "CG", "SY", Value::Int(h)),
+        ],
+    )
+}
+
+/// `CGACT[ID RECTPAINT3=1 SET=0]`:整层清透明(`es.SP.LOADCGT` 画字前、
+/// `es.SP.DRAW` 每帧写显示层前都发这一条)。
+fn rectpaint_clear(table: &ParamTable, id: &[u8]) -> VmEvent {
+    call(
+        1,
+        "CGACT",
+        vec![
+            arg(table, "CGACT", "ID", Value::Str(id.to_vec())),
+            arg(table, "CGACT", "RECTPAINT3", Value::Int(1)),
+            arg(table, "CGACT", "SET", Value::Int(0)),
+        ],
+    )
+}
+
+fn green_font(table: &ParamTable) -> VmEvent {
+    call(
+        1,
+        "FONT",
+        vec![
+            arg(table, "FONT", "SX", Value::Int(16)),
+            arg(table, "FONT", "SY", Value::Int(16)),
+            arg(table, "FONT", "COLOR", Value::Int(0x00_FF00)),
+        ],
+    )
+}
+
+/// `CGACT[TEXT=1]`(`\FONT.DRAW` 的一次绘制)。
+fn cgact_text_at(table: &ParamTable, id: &[u8], bytes: &[u8], x: i64, y: i64) -> VmEvent {
+    call(
+        1,
+        "CGACT",
+        vec![
+            arg(table, "CGACT", "ID", Value::Str(id.to_vec())),
+            arg(table, "CGACT", "TEXT", Value::Int(1)),
+            arg(table, "CGACT", "SET", Value::Int(0)),
+            arg(table, "CGACT", "SETSTR", Value::Str(bytes.to_vec())),
+            arg(table, "CGACT", "X", Value::Int(x)),
+            arg(table, "CGACT", "Y", Value::Int(y)),
+        ],
+    )
+}
+
+/// `es.CGACT_SIZE` 的 100% 分支:
+/// `CGACT[ID=$src ID2=$dst SIZE=1 X=0 Y=0 X2=W-1 Y2=H-1 SX=W SY=H]`。
+fn cgact_size_100(table: &ParamTable, src: &[u8], dst: &[u8], w: i64, h: i64) -> VmEvent {
+    call(
+        1,
+        "CGACT",
+        vec![
+            arg(table, "CGACT", "ID", Value::Str(src.to_vec())),
+            arg(table, "CGACT", "ID2", Value::Str(dst.to_vec())),
+            arg(table, "CGACT", "SIZE", Value::Int(1)),
+            arg(table, "CGACT", "X", Value::Int(0)),
+            arg(table, "CGACT", "Y", Value::Int(0)),
+            arg(table, "CGACT", "X2", Value::Int(w - 1)),
+            arg(table, "CGACT", "Y2", Value::Int(h - 1)),
+            arg(table, "CGACT", "SX", Value::Int(w)),
+            arg(table, "CGACT", "SY", Value::Int(h)),
+        ],
+    )
+}
+
+fn image_ops(frame: &yu_gfx::CompositorFrame) -> Vec<&yu_gfx::ImageOp> {
+    frame
+        .passes
+        .iter()
+        .flat_map(|pass| pass.ops.iter())
+        .filter_map(|op| match op {
+            yu_gfx::Op::Image(image) => Some(image),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 屏幕上一块 `(x0,y0)` 起 `64×24` 区域的像素。
+fn region_pixels(surface: &yu_backend_soft::Surface, x0: usize, y0: usize) -> Vec<u8> {
+    let width = surface.width as usize;
+    (y0..y0 + 24)
+        .flat_map(|y| {
+            let row = y * width;
+            surface.rgba[(row + x0) * 4..(row + x0 + 64) * 4].to_vec()
+        })
+        .collect()
+}
+
+fn non_white(region: &[u8]) -> usize {
+    region.chunks_exact(4).filter(|px| *px != [255, 255, 255, 255]).count()
+}
+
+/// 文字只登记在隐藏缓冲层上;显示层的像素只能经跨层 `SIZE` 得到。
+/// 精灵路径与「同一行字直接画在可见层」逐像素一致。
+#[test]
+fn hidden_text_buffer_glyphs_reach_display_layer_via_size() {
+    let table = table();
+    let mut gfx = state(Viewport::new(96, 96), [255, 255, 255, 255]);
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 1 },
+        blank_layer(&table, b"SPLBUF", 0, 0, 0, 64, 24),
+        rectpaint_clear(&table, b"SPLBUF"),
+        green_font(&table),
+        cgact_text_at(&table, b"SPLBUF", b"A", 4, 4),
+        blank_layer(&table, b"SPL", 1, 8, 8, 64, 24),
+        rectpaint_clear(&table, b"SPL"),
+        cgact_size_100(&table, b"SPLBUF", b"SPL", 64, 24),
+        // 参照:同一行字直接画在可见层(命令在 SIZE 之后,不进上面的快照)。
+        blank_layer(&table, b"SPLREF", 1, 8, 56, 64, 24),
+        rectpaint_clear(&table, b"SPLREF"),
+        cgact_text_at(&table, b"SPLREF", b"A", 4, 4),
+        VmEvent::FrameEnd { frame: 1 },
+    ]);
+    let frame = gfx.frame();
+    // 文字绘制项的宿主:隐藏缓冲层 + 参照层;显示层 `SPL` 自己没有绘制项。
+    let targets: Vec<String> = frame.text_draws.iter().map(|d| d.target.display()).collect();
+    assert_eq!(targets, vec![":/W0/SPLBUF", ":/W0/SPLREF"]);
+    let size_op = image_ops(&frame)
+        .into_iter()
+        .find(|image| image.action.is_scale())
+        .expect("SIZE op");
+    assert_eq!(size_op.texts.len(), 1, "跨层 SIZE 冻结命令时刻的源层文字");
+    assert_eq!(size_op.texts[0].bytes, b"A");
+    assert_ne!(size_op.texts_signature, 0);
+
+    let mut backend = SoftRenderer::new(texture_store(&[]));
+    if !backend.text_composer().available() {
+        println!("SKIP hidden_text_buffer_glyphs_reach_display_layer_via_size: no system font");
+        return;
+    }
+    let out = backend.render_frame(&frame);
+    assert_eq!(out.report.skipped_ops_total, 0);
+    let direct = region_pixels(&out.surface, 8, 56);
+    assert!(non_white(&direct) > 0, "参照层必须真的画出字");
+    assert_eq!(
+        region_pixels(&out.surface, 8, 8),
+        direct,
+        "隐藏缓冲层的字必须经 SIZE 原样进入显示层"
+    );
+}
+
+/// 快照是**命令时刻**且**逐源层**的:同形缓冲层(同基面、同加工参数)换一行
+/// 字、或同一缓冲层清空后改画,后发的那条 `SIZE` 读到的是当时的新字;
+/// 不能命中上一条的图像缓存(缓存键只含基图身份)。
+#[test]
+fn size_text_snapshot_is_command_time_and_per_source() {
+    let table = table();
+    let mut gfx = state(Viewport::new(96, 80), [255, 255, 255, 255]);
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 1 },
+        blank_layer(&table, b"BUF1", 0, 0, 0, 64, 24),
+        rectpaint_clear(&table, b"BUF1"),
+        blank_layer(&table, b"BUF2", 0, 0, 0, 64, 24),
+        rectpaint_clear(&table, b"BUF2"),
+        green_font(&table),
+        cgact_text_at(&table, b"BUF1", b"A", 4, 4),
+        cgact_text_at(&table, b"BUF2", b"A", 40, 4),
+        blank_layer(&table, b"SPL1", 1, 0, 0, 64, 24),
+        rectpaint_clear(&table, b"SPL1"),
+        cgact_size_100(&table, b"BUF1", b"SPL1", 64, 24),
+        blank_layer(&table, b"SPL2", 1, 0, 28, 64, 24),
+        rectpaint_clear(&table, b"SPL2"),
+        cgact_size_100(&table, b"BUF2", b"SPL2", 64, 24),
+        // 缓冲层清空后换位置重画(官方:清面 ⇒ 旧字没了),再拷到第三层。
+        rectpaint_clear(&table, b"BUF1"),
+        cgact_text_at(&table, b"BUF1", b"A", 40, 4),
+        blank_layer(&table, b"SPL3", 1, 0, 56, 64, 24),
+        rectpaint_clear(&table, b"SPL3"),
+        cgact_size_100(&table, b"BUF1", b"SPL3", 64, 24),
+        VmEvent::FrameEnd { frame: 1 },
+    ]);
+    let frame = gfx.frame();
+    let sizes: Vec<&yu_gfx::ImageOp> = image_ops(&frame)
+        .into_iter()
+        .filter(|image| image.action.is_scale())
+        .collect();
+    assert_eq!(sizes.len(), 3);
+    let xs: Vec<i64> = sizes.iter().map(|op| op.texts[0].x).collect();
+    assert_eq!(xs, vec![4, 40, 40], "每条 SIZE 带各自命令时刻的快照");
+    // 同一个字、同样的字体:三份快照内容签名只在绘制项位置上不同。
+    assert_ne!(sizes[0].texts_signature, sizes[1].texts_signature);
+
+    let mut backend = SoftRenderer::new(texture_store(&[]));
+    if !backend.text_composer().available() {
+        println!("SKIP size_text_snapshot_is_command_time_and_per_source: no system font");
+        return;
+    }
+    let out = backend.render_frame(&frame);
+    assert_eq!(out.report.skipped_ops_total, 0);
+    let green_x = |y0: usize| -> Vec<usize> {
+        (y0..y0 + 24)
+            .flat_map(|y| (0..96usize).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let px = out.surface.pixel(x as u32, y as u32).unwrap();
+                px[1] > 0 && px[1] >= px[0] && px[1] >= px[2] && px != [255, 255, 255, 255]
+            })
+            .map(|(x, _)| x)
+            .collect()
+    };
+    for (y0, from, to, why) in [
+        (0usize, 4usize, 20usize, "SPL1"),
+        (28, 40, 56, "SPL2"),
+        (56, 40, 56, "SPL3"),
+    ] {
+        let xs = green_x(y0);
+        assert!(!xs.is_empty(), "{why}: 必须画出字");
+        assert!(
+            xs.iter().all(|&x| (from..to).contains(&x)),
+            "{why}: 字出现在 {xs:?},应在 {from}..{to}"
+        );
+    }
+}
+
+/// 源层**可见**且自带文字时,跨层 `SIZE` 读到的仍是「基面 + 一遍文字」:
+/// 显示期已经合成进该层的字不能再叠一遍命令时刻快照(抗锯齿边缘会变深)。
+/// 第二次渲染同一帧走稳态路径(该层显示面已含字),结果必须不变。
+#[test]
+fn visible_text_source_size_does_not_compose_text_twice() {
+    let table = table();
+    let mut gfx = state(Viewport::new(96, 80), [255, 255, 255, 255]);
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 1 },
+        green_font(&table),
+        blank_layer(&table, b"BUF", 1, 0, 0, 64, 24),
+        rectpaint_clear(&table, b"BUF"),
+        cgact_text_at(&table, b"BUF", b"A", 4, 4),
+        blank_layer(&table, b"SPL", 1, 0, 28, 64, 24),
+        rectpaint_clear(&table, b"SPL"),
+        cgact_size_100(&table, b"BUF", b"SPL", 64, 24),
+        blank_layer(&table, b"SPLREF", 1, 0, 56, 64, 24),
+        rectpaint_clear(&table, b"SPLREF"),
+        cgact_text_at(&table, b"SPLREF", b"A", 4, 4),
+        VmEvent::FrameEnd { frame: 1 },
+    ]);
+    let frame = gfx.frame();
+    let mut backend = SoftRenderer::new(texture_store(&[]));
+    if !backend.text_composer().available() {
+        println!("SKIP visible_text_source_size_does_not_compose_text_twice: no system font");
+        return;
+    }
+    let out = backend.render_frame(&frame);
+    assert_eq!(out.report.skipped_ops_total, 0);
+    let direct = region_pixels(&out.surface, 0, 56);
+    // 字形必须有抗锯齿边缘,否则重复合成不改变像素,本用例没有检出力。
+    let edges = direct
+        .chunks_exact(4)
+        .filter(|px| *px != [255, 255, 255, 255] && *px != [0, 255, 0, 255])
+        .count();
+    assert!(edges > 0, "参照层应含抗锯齿边缘像素");
+    assert_eq!(
+        region_pixels(&out.surface, 0, 28),
+        direct,
+        "可见源层的 SIZE 结果必须等于直接画字"
+    );
+    let again = backend.render_frame(&frame);
+    assert_eq!(
+        region_pixels(&again.surface, 0, 28),
+        direct,
+        "稳态(第二次渲染)不得把字叠第二遍"
+    );
+    // 下一帧:脚本逐帧重发 `SIZE`(`es.SP.DRAW`),此时源层显示面已经含字。
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 2 },
+        rectpaint_clear(&table, b"SPL"),
+        cgact_size_100(&table, b"BUF", b"SPL", 64, 24),
+        VmEvent::FrameEnd { frame: 2 },
+    ]);
+    let next = backend.render_frame(&gfx.frame());
+    assert_eq!(
+        region_pixels(&next.surface, 0, 28),
+        region_pixels(&next.surface, 0, 56),
+        "下一帧重发的 SIZE 仍只能读到一遍文字"
+    );
+}

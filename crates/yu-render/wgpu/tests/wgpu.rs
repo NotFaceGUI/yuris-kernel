@@ -2908,3 +2908,312 @@ fn merge_chain_keeps_command_time_base_when_intermediate_is_deleted() {
     );
     assert_close(actual, soft_px, 2, "merge-chain");
 }
+
+// ---------------------------------------------------------------- DIV-GFX-076 §8
+// ERIS 文字精灵:字画进隐藏缓冲层,再跨层 `SIZE` 到显示层。
+//
+// 官方 `CGACT` 在命令处理体内读写层像素表面(`FUN_0042f809`),
+// `CGACT[TEXT]` 写的是同一张表面 ⇒ 随后读该层的 `SIZE` 读到含字像素。
+// `es.SP.LOADCGT` 用 `\FONT.DRAW` 把字一次性画进 `SPLBUF<n>`(`E=0`),
+// `es.CGACT_SIZE` 再 `CGACT[ID=$LB1 ID2=$L1 SIZE=1 …]` 拷到显示层。
+// 文本阶段只处理可见层,缓冲层的字必须由读侧按命令时刻快照补上。
+
+fn text_sprite_events(t: &ParamTable) -> Vec<VmEvent> {
+    let blank = |id: &[u8], visible: i64, x: i64, y: i64| {
+        call(
+            1,
+            "CG",
+            vec![
+                arg(t, "CG", "ID", Value::Str(id.to_vec())),
+                arg(t, "CG", "FILE", Value::Str(Vec::new())),
+                arg(t, "CG", "E", Value::Int(visible)),
+                arg(t, "CG", "X", Value::Int(x)),
+                arg(t, "CG", "Y", Value::Int(y)),
+                arg(t, "CG", "Z", Value::Int(1)),
+                arg(t, "CG", "SX", Value::Int(64)),
+                arg(t, "CG", "SY", Value::Int(24)),
+            ],
+        )
+    };
+    let clear = |id: &[u8]| {
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(t, "CGACT", "ID", Value::Str(id.to_vec())),
+                arg(t, "CGACT", "RECTPAINT3", Value::Int(1)),
+                arg(t, "CGACT", "SET", Value::Int(0)),
+            ],
+        )
+    };
+    let text = |id: &[u8], x: i64| {
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(t, "CGACT", "ID", Value::Str(id.to_vec())),
+                arg(t, "CGACT", "TEXT", Value::Int(1)),
+                arg(t, "CGACT", "SET", Value::Int(0)),
+                arg(t, "CGACT", "SETSTR", Value::Str(b"A".to_vec())),
+                arg(t, "CGACT", "X", Value::Int(x)),
+                arg(t, "CGACT", "Y", Value::Int(4)),
+            ],
+        )
+    };
+    let size = |src: &[u8], dst: &[u8]| {
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(t, "CGACT", "ID", Value::Str(src.to_vec())),
+                arg(t, "CGACT", "ID2", Value::Str(dst.to_vec())),
+                arg(t, "CGACT", "SIZE", Value::Int(1)),
+                arg(t, "CGACT", "X", Value::Int(0)),
+                arg(t, "CGACT", "Y", Value::Int(0)),
+                arg(t, "CGACT", "X2", Value::Int(63)),
+                arg(t, "CGACT", "Y2", Value::Int(23)),
+                arg(t, "CGACT", "SX", Value::Int(64)),
+                arg(t, "CGACT", "SY", Value::Int(24)),
+            ],
+        )
+    };
+    vec![
+        // 两个隐藏缓冲层,各画一行字(位置不同)。
+        blank(b"BUF1", 0, 0, 0),
+        clear(b"BUF1"),
+        blank(b"BUF2", 0, 0, 0),
+        clear(b"BUF2"),
+        call(
+            1,
+            "FONT",
+            vec![
+                arg(t, "FONT", "SX", Value::Int(16)),
+                arg(t, "FONT", "SY", Value::Int(16)),
+                arg(t, "FONT", "COLOR", Value::Int(0x00_FF00)),
+            ],
+        ),
+        text(b"BUF1", 4),
+        text(b"BUF2", 40),
+        blank(b"SPL1", 1, 0, 0),
+        clear(b"SPL1"),
+        size(b"BUF1", b"SPL1"),
+        blank(b"SPL2", 1, 0, 28),
+        clear(b"SPL2"),
+        size(b"BUF2", b"SPL2"),
+        // 缓冲层清空后换位置重画,再拷到第三个显示层。
+        clear(b"BUF1"),
+        text(b"BUF1", 40),
+        blank(b"SPL3", 1, 0, 56),
+        clear(b"SPL3"),
+        size(b"BUF1", b"SPL3"),
+    ]
+}
+
+fn green_columns(surface: &yu_backend_soft::Surface, y0: usize) -> Vec<usize> {
+    (y0..y0 + 24)
+        .flat_map(|y| (0..96usize).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let i = (y * surface.width as usize + x) * 4;
+            let px = &surface.rgba[i..i + 4];
+            px[1] > 0 && px[1] >= px[0] && px[1] >= px[2] && px != [255, 255, 255, 255]
+        })
+        .map(|(x, _)| x)
+        .collect()
+}
+
+#[test]
+fn hidden_text_buffer_glyphs_reach_display_layer_via_size() {
+    let table = table();
+    let Some(mut gpu) = renderer_or_skip(store(&[])) else {
+        return;
+    };
+    let mut soft = SoftRenderer::new(store(&[]));
+    if !soft.text_composer().available() {
+        SKIPPED.fetch_add(1, Ordering::Relaxed);
+        println!("SKIP hidden_text_buffer_glyphs_reach_display_layer_via_size: no system font");
+        return;
+    }
+    let mut gfx = state(Viewport::new(96, 80), [255, 255, 255, 255]);
+    let mut events = vec![VmEvent::FrameStart { frame: 1 }];
+    events.extend(text_sprite_events(&table));
+    events.push(VmEvent::FrameEnd { frame: 1 });
+    gfx.consume_events(&events);
+    let frame = gfx.frame();
+    let sizes: Vec<&yu_gfx::ImageOp> = frame
+        .passes
+        .iter()
+        .flat_map(|pass| pass.ops.iter())
+        .filter_map(|op| match op {
+            yu_gfx::Op::Image(image) if image.action.is_scale() => Some(image),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sizes.len(), 3);
+    let xs: Vec<i64> = sizes.iter().map(|op| op.texts[0].x).collect();
+    assert_eq!(xs, vec![4, 40, 40], "每条 SIZE 带各自命令时刻的快照");
+
+    let soft_out = soft.render_frame(&frame);
+    let gpu_out = gpu.render_frame(&frame).expect("render");
+    assert_eq!(soft_out.report.skipped_ops_total, 0);
+    assert_eq!(gpu_out.report.skipped_ops_total, 0, "{:?}", gpu_out.report.skipped);
+    assert_eq!(
+        soft_out.surface.rgba, gpu_out.surface.rgba,
+        "文字精灵帧两端必须逐像素一致"
+    );
+    for (y0, from, to, why) in [
+        (0usize, 4usize, 20usize, "SPL1"),
+        (28, 40, 56, "SPL2"),
+        (56, 40, 56, "SPL3"),
+    ] {
+        let xs = green_columns(&gpu_out.surface, y0);
+        assert!(!xs.is_empty(), "{why}: 必须画出字");
+        assert!(
+            xs.iter().all(|&x| (from..to).contains(&x)),
+            "{why}: 字出现在 {xs:?},应在 {from}..{to}"
+        );
+    }
+    // 精灵淡入/淡出期间脚本逐帧重发同一条 `SIZE`:合成/上传缓存命中,
+    // 像素不变。
+    let again = gpu.render_frame(&frame).expect("render");
+    assert_eq!(again.surface.rgba, gpu_out.surface.rgba);
+}
+
+/// 源层**可见**且自带文字:该层显示面在文本阶段已含字,跨层 `SIZE` 不得把
+/// 命令时刻快照再叠一遍(抗锯齿边缘会变深)。第二次渲染同一帧走稳态路径。
+#[test]
+fn visible_text_source_size_does_not_compose_text_twice() {
+    let table = table();
+    let Some(mut gpu) = renderer_or_skip(store(&[])) else {
+        return;
+    };
+    let mut soft = SoftRenderer::new(store(&[]));
+    if !soft.text_composer().available() {
+        SKIPPED.fetch_add(1, Ordering::Relaxed);
+        println!("SKIP visible_text_source_size_does_not_compose_text_twice: no system font");
+        return;
+    }
+    let t = &table;
+    let blank = |id: &[u8], x: i64, y: i64| {
+        call(
+            1,
+            "CG",
+            vec![
+                arg(t, "CG", "ID", Value::Str(id.to_vec())),
+                arg(t, "CG", "FILE", Value::Str(Vec::new())),
+                arg(t, "CG", "E", Value::Int(1)),
+                arg(t, "CG", "X", Value::Int(x)),
+                arg(t, "CG", "Y", Value::Int(y)),
+                arg(t, "CG", "Z", Value::Int(1)),
+                arg(t, "CG", "SX", Value::Int(64)),
+                arg(t, "CG", "SY", Value::Int(24)),
+            ],
+        )
+    };
+    let clear = |id: &[u8]| {
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(t, "CGACT", "ID", Value::Str(id.to_vec())),
+                arg(t, "CGACT", "RECTPAINT3", Value::Int(1)),
+                arg(t, "CGACT", "SET", Value::Int(0)),
+            ],
+        )
+    };
+    let text = |id: &[u8]| {
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(t, "CGACT", "ID", Value::Str(id.to_vec())),
+                arg(t, "CGACT", "TEXT", Value::Int(1)),
+                arg(t, "CGACT", "SET", Value::Int(0)),
+                arg(t, "CGACT", "SETSTR", Value::Str(b"A".to_vec())),
+                arg(t, "CGACT", "X", Value::Int(4)),
+                arg(t, "CGACT", "Y", Value::Int(4)),
+            ],
+        )
+    };
+    let size = || {
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(t, "CGACT", "ID", Value::Str(b"BUF".to_vec())),
+                arg(t, "CGACT", "ID2", Value::Str(b"SPL".to_vec())),
+                arg(t, "CGACT", "SIZE", Value::Int(1)),
+                arg(t, "CGACT", "X", Value::Int(0)),
+                arg(t, "CGACT", "Y", Value::Int(0)),
+                arg(t, "CGACT", "X2", Value::Int(63)),
+                arg(t, "CGACT", "Y2", Value::Int(23)),
+                arg(t, "CGACT", "SX", Value::Int(64)),
+                arg(t, "CGACT", "SY", Value::Int(24)),
+            ],
+        )
+    };
+    let mut gfx = state(Viewport::new(96, 80), [255, 255, 255, 255]);
+    let mut events = vec![VmEvent::FrameStart { frame: 1 }];
+    events.extend([
+        call(
+            1,
+            "FONT",
+            vec![
+                arg(t, "FONT", "SX", Value::Int(16)),
+                arg(t, "FONT", "SY", Value::Int(16)),
+                arg(t, "FONT", "COLOR", Value::Int(0x00_FF00)),
+            ],
+        ),
+        blank(b"BUF", 0, 0),
+        clear(b"BUF"),
+        text(b"BUF"),
+        blank(b"SPL", 0, 28),
+        clear(b"SPL"),
+        size(),
+        blank(b"SPLREF", 0, 56),
+        clear(b"SPLREF"),
+        text(b"SPLREF"),
+        VmEvent::FrameEnd { frame: 1 },
+    ]);
+    gfx.consume_events(&events);
+    let frame = gfx.frame();
+
+    let region = |surface: &yu_backend_soft::Surface, y0: usize| -> Vec<u8> {
+        (y0..y0 + 24)
+            .flat_map(|y| {
+                let row = y * surface.width as usize;
+                surface.rgba[(row * 4)..(row + 64) * 4].to_vec()
+            })
+            .collect()
+    };
+    let soft_out = soft.render_frame(&frame);
+    let gpu_out = gpu.render_frame(&frame).expect("render");
+    assert_eq!(gpu_out.report.skipped_ops_total, 0, "{:?}", gpu_out.report.skipped);
+    assert_eq!(
+        soft_out.surface.rgba, gpu_out.surface.rgba,
+        "可见源层帧两端必须逐像素一致"
+    );
+    assert_eq!(
+        region(&gpu_out.surface, 28),
+        region(&gpu_out.surface, 56),
+        "可见源层的 SIZE 结果必须等于直接画字"
+    );
+    let again = gpu.render_frame(&frame).expect("render");
+    assert_eq!(
+        again.surface.rgba, gpu_out.surface.rgba,
+        "稳态(第二次渲染)不得把字叠第二遍"
+    );
+    // 下一帧:脚本逐帧重发 `SIZE`(`es.SP.DRAW`),此时源层显示面已经含字。
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 2 },
+        clear(b"SPL"),
+        size(),
+        VmEvent::FrameEnd { frame: 2 },
+    ]);
+    let next = gpu.render_frame(&gfx.frame()).expect("render");
+    assert_eq!(next.report.skipped_ops_total, 0, "{:?}", next.report.skipped);
+    assert_eq!(
+        region(&next.surface, 28),
+        region(&next.surface, 56),
+        "下一帧重发的 SIZE 仍只能读到一遍文字"
+    );
+}

@@ -247,6 +247,9 @@ pub struct WgpuRenderer {
     surfaces: LayerSurfaces,
     /// 文本合成的上传缓存(内容哈希命中时不重传)。
     text_uploads: plan::TextUploads,
+    /// 图像加工源面文字合成的上传缓存(派生键 `<源层 ID>\0#t`,
+    /// DIV-GFX-076 §8;内容哈希命中时不重传)。
+    source_text_uploads: plan::TextUploads,
     /// 上一帧呈现内容(`COPY ID=:/W0/` 读后缓冲;EVID-J3-06)。
     backbuffer: Option<Arc<Surface>>,
     /// 上次呈现帧的真实 GPU 屏幕面(`_DXMODE=0` 的 `:/W0/` 复制源)。
@@ -440,6 +443,7 @@ impl WgpuRenderer {
             total_draw_calls: 0,
             surfaces: LayerSurfaces::new(),
             text_uploads: plan::TextUploads::default(),
+            source_text_uploads: plan::TextUploads::default(),
             backbuffer: None,
             backbuffer_gpu: None,
             screen_surface: Rc::new(RefCell::new(None)),
@@ -548,6 +552,9 @@ impl WgpuRenderer {
         *self.screen_surface.borrow_mut() = None;
         self.surfaces.reset();
         for id in self.text_uploads.clear() {
+            self.gpu_textures.remove(id, &mut self.pipelines);
+        }
+        for id in self.source_text_uploads.clear() {
             self.gpu_textures.remove(id, &mut self.pipelines);
         }
         if let Some(text_gpu) = &mut self.text_gpu {
@@ -863,6 +870,7 @@ impl WgpuRenderer {
             &mut self.targets,
             &mut self.surfaces,
             &mut self.text_uploads,
+            &mut self.source_text_uploads,
             self.backbuffer.as_deref(),
             &mut self.backbuffer_gpu,
             self.screen_surface.borrow().as_ref(),
@@ -910,6 +918,7 @@ impl WgpuRenderer {
             self.targets.live_texture_ids(&mut live_tex);
             self.gpu_textures.live_texture_ids(&mut live_tex);
             self.text_uploads.live_texture_ids(&mut live_tex);
+            self.source_text_uploads.live_texture_ids(&mut live_tex);
             self.pipelines.retain_textures(&live_tex);
         }
 

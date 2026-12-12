@@ -475,13 +475,15 @@ fn apply_image_op(
         let dx = image.x.map_or(0, |v| v.round() as i64);
         let dy = image.y.map_or(0, |v| v.round() as i64);
         // 先解析上层；缺资产时不能取走下层已经合成的像素。
-        let upper = layer_surface(
+        let upper = image_source_surface(
             textures,
             snapshots,
             frame,
-            &image.source,
             st,
+            &image.source,
             image.source_texture.as_ref(),
+            &image.texts,
+            image.texts_signature,
         )?;
         let mut lower = match st.texture_overrides.remove(target) {
             Some(t) => Rc::try_unwrap(t).unwrap_or_else(|rc| (*rc).clone()),
@@ -575,7 +577,12 @@ fn apply_image_op(
             .iter()
             .find(|layer| layer.id == image.source)
             .ok_or_else(|| "gfx.copy.source.missing".to_string())?;
-        let source_key = if st.texture_overrides.contains_key(&image.source) {
+        let source_key = if st.texture_overrides.contains_key(&image.source)
+            // 带命令时刻文字的源面不走图像缓存:缓存键只含基图身份,文字
+            // 换了(同一缓冲层换一行字)会命中上一行的结果。文字合成本身
+            // 由合成器按「内容签名 + 基面身份」缓存,不逐帧重烤。
+            || !image.texts.is_empty()
+        {
             None
         } else {
             match &layer.texture {
@@ -605,13 +612,15 @@ fn apply_image_op(
             }
         }
         // 源层可能已被 `CGEND` 删除(`ImageOp::source_texture`)。
-        let source = layer_surface(
+        let source = image_source_surface(
             textures,
             snapshots,
             frame,
-            &image.source,
             st,
+            &image.source,
             image.source_texture.as_ref(),
+            &image.texts,
+            image.texts_signature,
         )?;
         if region.is_none() {
             // 无区域 = 整幅源缩放到目标尺寸。绘制目标层时纹理会按
@@ -723,13 +732,15 @@ fn apply_image_op(
             .source2
             .as_ref()
             .ok_or_else(|| "gfx.imageop.source.missing".to_string())?;
-        let from = layer_surface(
+        let from = image_source_surface(
             textures,
             snapshots,
             frame,
-            from_id,
             st,
+            from_id,
             image.source_texture.as_ref(),
+            &image.texts,
+            image.texts_signature,
         )?;
         let to = layer_surface(textures, snapshots, frame, to_id, st, None)?;
         let blend = image.set.as_ref().and_then(|v| v.as_int()).unwrap_or(0);
@@ -770,13 +781,15 @@ fn apply_image_op(
         } else {
             None
         };
-        let from = layer_surface(
+        let from = image_source_surface(
             textures,
             snapshots,
             frame,
-            from_id,
             st,
+            from_id,
             image.source_texture.as_ref(),
+            &image.texts,
+            image.texts_signature,
         )?;
         let to = layer_surface(textures, snapshots, frame, to_id, st, None)?;
         let from = crate::texture::Texture {
@@ -835,7 +848,7 @@ fn apply_image_op(
         .as_ref()
         .is_some_and(|t| t != &image.source)
         && image.action.is_in_place_filter();
-    let mut texture = if filter_from_source {
+    let texture = if filter_from_source {
         match st.texture_overrides.get(&image.source) {
             Some(texture) => (**texture).clone(),
             None => base_texture(
@@ -862,6 +875,26 @@ fn apply_image_op(
             )?,
         }
     };
+    let mut texture = texture;
+    // 源面的覆盖纹理若已是显示用文字合成结果(`text_override_ids`),
+    // 字已在像素里,不再叠一遍命令时刻快照。
+    if filter_from_source
+        && !image.texts.is_empty()
+        && !st.text_override_ids.contains(&image.source)
+    {
+        let base_key = source_text_base_key(frame, st, &image.source, image.source_texture.as_ref());
+        let composed = compose_source_texts(
+            textures,
+            st,
+            &image.source,
+            texture,
+            base_key,
+            &image.texts,
+            image.texts_signature,
+        )?;
+        // 合成器的缓存也持有这份结果,只能克隆出可继续加工的 owned 像素。
+        texture = (*composed).clone();
+    }
     match image.action {
         ImageAction::RectPaint | ImageAction::RectPaint2 | ImageAction::RectPaint3 => {
             let Some(set) = image.set.as_ref().and_then(|v| v.as_int()) else {
@@ -1390,6 +1423,119 @@ fn layer_surface(
         TextureRef::Offscreen(group) => compose_group(textures, snapshots, frame, group, st),
         TextureRef::None => Err("gfx.copy.source.texture_none".to_string()),
     }
+}
+
+/// 图像加工的**源面**:跨层读取时先合入命令时刻文字([`ImageOp::texts`])。
+///
+/// 官方 `CGACT` 在命令处理体内读写层像素表面,`CGACT[TEXT]` 写的是同一张
+/// 表面(REA `FUN_0042f809` / `FUN_004056b8`;DIV-GFX-076 §1)。ERIS 文字精灵
+/// (`es.SP.LOADCGT` → `es.CGACT_SIZE`)把字一次性画进隐藏缓冲层
+/// `SPLBUF<n>`(`E=0`),再逐帧 `CGACT[ID=$LB1 ID2=$L1 SIZE=1 …]` 拷到
+/// 显示层;缓冲层不可见,`apply_layer_text` 永远不会为它合成文字,所以
+/// 必须在**读侧**把随命令冻结的文字先合进源面(DIV-GFX-076 §8)。
+#[allow(clippy::too_many_arguments)]
+fn image_source_surface(
+    textures: &mut TextureStore,
+    snapshots: &Snapshots,
+    frame: &CompositorFrame,
+    st: &mut RenderState,
+    id: &LayerId,
+    fallback: Option<&TextureRef>,
+    texts: &[yu_gfx::TextDraw],
+    texts_signature: u64,
+) -> Result<Surface, String> {
+    let surface = layer_surface(textures, snapshots, frame, id, st, fallback)?;
+    if texts.is_empty() {
+        return Ok(surface);
+    }
+    let base_key = source_text_base_key(frame, st, id, fallback);
+    let base = Texture {
+        width: surface.width,
+        height: surface.height,
+        rgba: surface.rgba,
+    };
+    let composed = compose_source_texts(
+        textures,
+        st,
+        id,
+        base,
+        base_key,
+        texts,
+        texts_signature,
+    )?;
+    Ok(Surface::from_texture(composed.as_ref()))
+}
+
+/// 源面文字合成的基面身份(与 `apply_layer_text` 同口径):层纹理身份 +
+/// 本帧加工覆盖的像素哈希;没有覆盖时取整层实色填充。
+fn source_text_base_key(
+    frame: &CompositorFrame,
+    st: &RenderState,
+    id: &LayerId,
+    fallback: Option<&TextureRef>,
+) -> u64 {
+    let layer = frame.layers.iter().find(|layer| &layer.id == id);
+    // 与 `layer_surface` 同一取舍:活层纹理与命令时刻不一致 ⇒ 用命令时刻的。
+    let texture = match (layer, fallback) {
+        (Some(layer), Some(fallback)) if layer.texture != *fallback => Some(fallback),
+        (Some(layer), _) => Some(&layer.texture),
+        (None, fallback) => fallback,
+    };
+    let Some(texture) = texture else {
+        return 0;
+    };
+    let override_hash = st
+        .texture_overrides
+        .get(id)
+        .filter(|_| !st.text_override_ids.contains(id))
+        .map(|texture| yu_render_core::text::texture_content_hash(texture))
+        .or_else(|| {
+            // 整层 RECTPAINT* 后的实色也是基面身份;颜色变了必须重烤。
+            layer.and_then(|layer| layer.fill).map(|px| {
+                let mut h = 0xcbf2_9ce4_8422_2325u64;
+                for b in px {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x100_0000_01b3);
+                }
+                h
+            })
+        });
+    yu_render_core::text::text_base_key(texture, override_hash)
+}
+
+/// 把命令时刻的文字快照合进图像加工的源面(纯「基面 + 文字」合成)。
+///
+/// 合成结果由 [`TextComposer`] 按「层键 + 内容签名 + 基面身份」缓存:文字
+/// 精灵淡入/淡出期间逐帧重发同一条 `SIZE`,文字不变 ⇒ 逐帧命中。
+/// 层键是源层 ID 派生的独立命名空间,不与该层显示时的文字合成缓存互相挤占。
+fn compose_source_texts(
+    textures: &mut TextureStore,
+    st: &mut RenderState,
+    source: &LayerId,
+    base: Texture,
+    base_key: u64,
+    texts: &[yu_gfx::TextDraw],
+    texts_signature: u64,
+) -> Result<Rc<Texture>, String> {
+    let dims = (base.width, base.height);
+    if dims.0 == 0 || dims.1 == 0 {
+        return Err("text.layer_base: text.layer_size_unknown".to_string());
+    }
+    let draws: Vec<&yu_gfx::TextDraw> = texts.iter().collect();
+    let images = text_images_for_draws(textures, &draws);
+    let key = LayerId::new([source.as_bytes(), b"\0#t"].concat());
+    let base = Rc::new(base);
+    let (composed, _stats) = st.text.compose_layer_cached_assets(
+        &key,
+        texts_signature,
+        base_key,
+        dims,
+        &draws,
+        None,
+        &images,
+        || Ok(Rc::clone(&base)),
+    )?;
+    Ok(composed.map_or(base, |composed| composed.texture))
 }
 
 /// 取目标图层的基图副本(资产/1×1 黑/快照)。
