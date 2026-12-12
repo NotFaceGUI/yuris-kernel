@@ -1127,6 +1127,10 @@ impl Engine {
             uif,
             font_fallback,
         } = boot_bundle;
+        // 宽松模式的数据容忍必须落到 VM:补丁包(索引校验失配)里的
+        // 汉化/重编译脚本可能有过期窗口 `length`,`0x4d` 字面量需按自定界
+        // 补读(DIV-RT-068;0.412 汉化样本 `確認済.txt:SYSTEM@1` 实证)。
+        vm.set_data_loose(resolved_compat == CompatMode::Loose);
         // 非 CP932 补丁:首帧前打开缺字回退(SDK 日文字体通常缺简体字)。
         if font_fallback {
             opts.tuning.font_fallback = true;

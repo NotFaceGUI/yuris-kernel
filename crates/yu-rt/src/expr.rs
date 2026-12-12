@@ -1702,6 +1702,25 @@ mod self_delimited_tests {
         assert_eq!(records[0].payload, b"\x22\x99\xe1\x91\x97\x22");
     }
 
+    /// 0.412 汉化包 `確認済.txt:SYSTEM@1`:窗口 18 字节,首记录
+    /// `4d 12 00` 自声明 18 字节负载(整条 21),结束引号在窗口外 1 字节。
+    /// 官方 exe 正常启动;宽松数据模式(索引校验失配)按自定界补读。
+    #[test]
+    fn stale_window_length_from_0412_repack_is_completed() {
+        let window =
+            b"\x4d\x12\x00\x22\xc8\xb7\xb6\xa8\xbd\xe1\xca\xf8\xd3\xce\xcf\xb7\xc2\xf0";
+        let tail = b"\x22";
+        assert!(window_literal_unclosed(window, yu_format::Codec::Gbk));
+        let (records, consumed) =
+            decode_self_delimited(window, tail, yu_format::Codec::Gbk).expect("self-delimited");
+        assert_eq!(records.len(), 1);
+        assert_eq!(consumed, 19);
+        assert_eq!(
+            records[0].payload,
+            b"\x22\xc8\xb7\xb6\xa8\xbd\xe1\xca\xf8\xd3\xce\xcf\xb7\xc2\xf0\x22"
+        );
+    }
+
     /// 结构正常的窗口:自定界结果与严格切片逐字节一致(不改变旧路径)。
     #[test]
     fn well_formed_window_matches_strict_decode() {

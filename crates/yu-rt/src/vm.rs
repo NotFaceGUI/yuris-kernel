@@ -569,6 +569,16 @@ pub struct Vm {
     /// 处理器不得直接比较 `tables.boot.yscm.version`(见
     /// [`crate::semantics::SemanticProfile`])。
     semantics: crate::semantics::SemanticProfile,
+    /// 数据源是否以宽松模式装载(补丁包存在索引校验失配;见
+    /// `yu_engine::engine::CompatMode`)。
+    ///
+    /// 宽松模式下额外允许 `0x4d` 表达式窗口按**自定界**补读:汉化/重打包
+    /// 脚本的窗口 `length` 可能停留在旧值,官方引擎不把它当硬边界(与
+    /// v555 的 `RecordDelimited` 同一取证结论,见 DIV-RT-068)。
+    /// 证据(0.412 汉化样本,`<v555-…>` 同族形态):`確認済.txt:SYSTEM@1`
+    /// 窗口 18 字节、首记录 `4d 12 00` 自声明 18 字节负载,结束引号在窗口
+    /// 之外;官方 exe 正常启动,严格按窗口切片会误报 `rt.expr.malformed`。
+    data_loose: bool,
     /// `GOSUB`/`GO` 常量标签按调用点缓存(`(script_id, pc)` → 目标)。
     /// 标签表在启动装载后不变,窗口内无变量引用 ⇒ 每次结果相同。
     pub(crate) label_cache: rustc_hash::FxHashMap<(u32, u32), LabelTarget>,
@@ -939,6 +949,7 @@ impl Vm {
             aux,
             tables,
             semantics,
+            data_loose: false,
             label_cache: rustc_hash::FxHashMap::default(),
             scheduler: Scheduler::new(),
             store: {
@@ -1239,6 +1250,20 @@ impl Vm {
     /// `tables().boot.yscm.version`。
     pub fn semantics(&self) -> crate::semantics::SemanticProfile {
         self.semantics
+    }
+
+    /// 标记数据源以宽松模式装载(`CompatMode::Loose`)。
+    ///
+    /// 只在**已确认存在补丁负载**(索引校验失配)时由引擎在启动后注入;
+    /// 影响 `fill_cmd` 的 `0x4d` 窗口自定界补读(见 [`Vm::data_loose`])。
+    /// 严格/原始数据保持 `false`,遇坏窗口仍按 `rt.expr.malformed` 报错。
+    pub fn set_data_loose(&mut self, loose: bool) {
+        self.data_loose = loose;
+    }
+
+    /// 当前是否按宽松数据模式运行。
+    pub fn data_loose(&self) -> bool {
+        self.data_loose
     }
 
     /// 可变表集合(预装载脚本 / 诊断用)。
@@ -2624,7 +2649,8 @@ impl Vm {
         };
         cmd.windows.clear();
         let record_delimited = self.semantics.window_payload
-            == crate::semantics::WindowPayloadMode::RecordDelimited;
+            == crate::semantics::WindowPayloadMode::RecordDelimited
+            || self.data_loose;
         let window_codec = self.script_codec;
         // 555 自定界补读的窗口(只报一次;记录 (参数槽, 声明长度, 实际长度))。
         let mut stale_windows: Vec<(u8, u32, u32)> = Vec::new();
@@ -2751,7 +2777,7 @@ impl Vm {
                     Boundary::Format,
                     format!(
                         "s{} pc={}:窗口参数 {kind} 的 length={declared} 小于记录自定界 \
-                         {actual} 字节;已按界定符补读(v555;汉化/重打包遗留元数据,\
+                         {actual} 字节;已按界定符补读(汉化/重打包遗留元数据,\
                          见 DIV-RT-068)",
                         st.script_id, st.pc
                     ),
