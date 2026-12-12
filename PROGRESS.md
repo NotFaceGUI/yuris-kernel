@@ -19957,3 +19957,73 @@ python .agents/skills/yuris-translation/scripts/validate_translate.py \
 - wgpu 桌面实机(euphoria HD):`？？？／惠辅「呜……」` 匹配成功,名签 `？？？`,
   正文只显示 `「呜……」`;`≪瞠目／どうもく≫`、`≪叶／かなえ≫`、
   `≪帆刈／ほかり≫`、`≪恵輔／けいすけ≫` 均以小字读音显示在基准文字上方。
+
+## 成果 TRANSLATE-PROFILE (2026-12-12) · text_pipeline 去硬编码 + yu-cli unpack
+
+### 缘由
+
+角色表 API/参数位置/识别符号/ruby 标记/二段分隔符都是**按游戏**变化的;
+上一版在导出器与校验器里写死 ERIS 默认值,遇到非 ERIS 或定制构建会静默
+错配。改为每作一份 `text_profile`,导出/校验只读 profile;运行期 hook 不再
+承担任何语义。
+
+### 改动
+
+- `yu-engine::export`: 新增 `TextProfile`(adapter/codec/char_def/text_define/
+  name_api/mark_api/arg_mapping/marks/ruby/two_part_separator);无 profile
+  时 raw 模式:不导 `characters`、不猜标记;profile 存在时写
+  `meta.text_pipeline`,角色表只按 profile 的 `name_api`/参数位置/`char_def`
+  提取,不再硬编码 `es.CHAR.NAME`、`キャラ名定義.txt`、`「`/`『`/`（`。
+- `yu-cli export --text-profile PATH`:读取并校验 profile JSON。
+- `yu-cli unpack <project> [out-dir] [--path VIRTUAL] [--data PATH]
+  [--name-codec ...] [--list] [--force]`:按官方挂载规则合并封包/散盘,
+  只读拆出真实字节;写 `unpack-manifest.jsonl` + `unpack-summary.json`;
+  路径做 Windows 安全归一与越界防护;省略 out-dir 即只列目录。
+- validator:识别符号/ruby/二段分隔符只读 `meta.text_pipeline`(marks 可回退
+  `meta.character_marks`),CLI `--mark`/`--ruby-*`/`--two-part-separator`
+  仅作显式覆盖;三者都没有时跳过语义检查并 warning,不再内置默认值。
+- 文档:skill/schema/profile/unpack 说明同步;profile 模板补
+  `name_api`/`mark_api`(此前缺失导致示例导出 0 角色)。
+
+### 验证
+
+```text
+cargo build --workspace --all-targets
+  → Finished dev profile
+cargo test -p yu-engine --test export
+  → 3 passed(YURIS_SAMPLE_ERIS_ROOT)
+cargo test -p yu-cli --lib
+  → 13 passed(含 unpack safe_component 2 项)
+yu-cli unpack <project-eris> --list
+  → files=1410 dirs=55
+yu-cli unpack <project-eris> .tmp/unpack-eris --path ysbin
+  → files=146 dirs=1 bytes=2273403 skipped=0 failed=0
+yu-cli export <euphoria HD> ... --text-profile eris-profile.example.json
+  → characters=150 choices=53 literals=42637 text=37774
+  → meta.character_marks = 「/『/（;ruby = ≪/／/≫;two_part = ／
+python validate_translate.py .tmp/euphoria-example/translate.json
+  → errors=0
+故意破坏二段名/ruby 的副本
+  → ERROR two-part match string ... must keep '／'
+  → ERROR ruby span count differs(source=1, translation=0)
+```
+
+### 边界
+
+- 名字表/二段名/ruby 的语义只在导出与校验;运行期仍需 hook 或数据层回写
+  把译文送进游戏。`unpack` 目前只读,不重建 YSTB/YPF。
+- 包内文件名按引擎查找键归一(ASCII 小写、0x5C→`/`);尾字节恰为 0x5C 的
+  多字节名会被拆成多级路径。manifest 保留引擎键,内容字节不受影响。
+
+### 实机翻译闭环(2026-12-12)
+
+- 用 `eris-profile.example.json` 导出 euphoria HD:`characters=150 choices=53
+  literals=42637 text=37774`。
+- 填入 27 条正文 + `？？？／恵輔` 角色译文;validator `errors=0`。
+- wgpu 桌面实机点击「最初から始める」:
+  - 旁白显示中文 `怎么回事……怎么了……`;
+  - 二段名行 `？？？／惠辅「呜……」` 名签显示 `？？？`,正文只显示
+    `「呜……」`,没有把匹配串前缀漏进正文。
+- 本轮开场在 s138 末尾回到标题,s139 的 ruby 行未进入实机画面;ruby 行已在
+  `translate.json` 中并通过 validator(ruby 段数/分隔符检查),待用后续存档
+  或路线补拍实机 ruby 截图。
