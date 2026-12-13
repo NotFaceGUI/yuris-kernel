@@ -694,6 +694,9 @@ impl BootSummary {
             // 汉化补丁伪码是 exe 构建指纹,不进 trace 头;回放按官方
             // 语义(`(lead << 8) | trail`)执行。
             sjis_lead_remap: None,
+            // 兼容模式(宽松 yscf)是宿主策略,不进 trace 头;回放按严格
+            // 布局裁决(宽松包的录制需要显式携带该策略,与补丁路线同型)。
+            yscf_lenient: false,
             // trace 回放按录制时的原始字节比较,不叠加运行时翻译。
             translation: None,
         })
