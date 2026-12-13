@@ -1129,6 +1129,13 @@ pub struct Layer {
     pub blend: BlendMode,
     /// `E`(0 = 不显示;组 = 整组不合成到父层,但子层仍可被 COPY 使用)。
     pub visible: bool,
+    /// 该层资产是 `.psb`(E-mote 角色层)。
+    ///
+    /// 由 [`crate::PsbProbe`] 在 `CG[FILE]` 命令时刻判定;`CGINFO[TEX]`
+    /// 对 E-mote 层返回 2(脚本据此进入 `EMOTE` 分支),普通图像层仍是 1。
+    /// 纹理引用保持 [`TextureRef::Asset`];实时画面由宿主按图层注册给
+    /// 渲染器,不新增 `Op`/帧契约字段。
+    pub emote: bool,
     pub kind: LayerKind,
     pub texture: TextureRef,
     /// 显示/命中矩形的来源:`Some(id)` = 最近一次 `COPY/COPY2` 写入该层的

@@ -135,6 +135,12 @@ pub struct ArgValue {
     ///   补偿会把位置清成补偿值本身;`A-=8` 会把 alpha 从 256 加到 512,
     ///   全屏读档幕布永远淡不掉(2026-10-27 实测)。
     pub offset: bool,
+    /// 批量槽的额外元素(`EMOTE[VAR/VAR2 VARNUM=n]`)。
+    ///
+    /// `VAR`/`VAR2` 是数组引用时按 `VARNUM` 消费多个元素;通用 `Value`
+    /// 只有标量,批量元素单独携带。`None` = 标量槽/旧事件。首个元素仍是
+    /// `value`,消费方按 `array.as_deref().unwrap_or(&[value])` 统一读取。
+    pub array: Option<Vec<Value>>,
 }
 
 impl ArgValue {
@@ -144,6 +150,7 @@ impl ArgValue {
             value,
             reference: None,
             offset: false,
+            array: None,
         }
     }
 
@@ -154,7 +161,14 @@ impl ArgValue {
             value,
             reference: Some(var),
             offset: false,
+            array: None,
         }
+    }
+
+    /// 批量槽:附上完整元素表(`EMOTE` 的 `VAR`/`VAR2`)。
+    pub fn with_array(mut self, values: Vec<Value>) -> Self {
+        self.array = Some(values);
+        self
     }
 }
 
@@ -683,6 +697,44 @@ pub trait SoundHost {
 
     /// 回答一条 SOUNDINFO 查询；返回写入 `LET` 的值。
     fn query(&mut self, command: &str, args: &[ArgValue]) -> Result<Value, Diag>;
+}
+
+/// 一个具名域参数(槽号已按工程 `ysc.ybn` 的 `cmd.param_names` 翻译)。
+///
+/// E-mote 的协议全部按名消费(`BUST`/`HAIR`/`LABEL`/`PLAY`/...),槽号
+/// 不跨版本稳定;宿主不应该再持有命令表。
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedArg {
+    /// 参数名(工程命令表里的名字;未知槽退化为 `@<slot>`)。
+    pub name: String,
+    /// 首个求值结果(批量槽 = 首元素)。
+    pub value: Value,
+    /// 批量槽的完整元素(`EMOTE[VAR/VAR2]`);`None` = 标量。
+    pub values: Option<Vec<Value>>,
+}
+
+/// E-mote 域同步宿主(`EMOTE` 消费 + `EMOTEINFO` 查询)。
+///
+/// 与 [`SoundHost`] 同契约:命令在**执行时刻**同步进入宿主;
+/// `EMOTEINFO` 的单值查询由 VM 写回 `LET`。参数已经按名翻译,宿主只按
+/// 名字消费,不得按槽号硬编码。
+pub trait EmoteHost {
+    /// 同步应用一条 `EMOTE` 命令(参数已具名)。
+    fn apply(&mut self, command: &str, args: &[NamedArg]) -> Result<(), Diag>;
+
+    /// 注入帧时钟(毫秒)。重复同一时刻无副作用。
+    fn advance(&mut self, _now_ms: u32) {}
+
+    /// 回答一条 `EMOTEINFO` 查询;返回写入 `LET` 的值。
+    fn query(&mut self, command: &str, args: &[NamedArg]) -> Result<Value, Diag>;
+
+    /// E-mote 完整呈现链路是否可用(`SYSTEMINFO[EMOTE]`)。
+    ///
+    /// 未安装宿主 = false;设备/模型失败 = false;首个带外部画面的帧
+    /// 成功合成后才由宿主置 true。
+    fn capability(&self) -> bool {
+        false
+    }
 }
 
 /// 一个变量的整组快照(SAVE 预约 / LOAD 写回的传输形态;B1)。

@@ -60,7 +60,7 @@ pub use frame::{
     FilterMode, FilterSource, MipFilter, ScreenSnapshot, TextureFilter, Viewport, WindowState,
 };
 pub use group::GroupDraw;
-pub use host::{GfxHost, LayerCapture};
+pub use host::{GfxHost, LayerCapture, PsbProbe};
 pub use layer::{
     fixed_pipeline_alpha, shader_alpha, Affine, BlendConfidence, BlendFactor, BlendMode, BlendOp,
     CopyId, EngineValue, FixedPipelineState, ImageFormat, Layer, LayerId, LayerKind, LayerStatus,

@@ -17,6 +17,7 @@ use crate::texture::Texture;
 pub fn layer_base(
     textures: &mut crate::texture::TextureStore,
     snapshots: &crate::render::Snapshots,
+    externals: &crate::ExternalImages,
     layer: &yu_gfx::Layer,
 ) -> Result<Texture, String> {
     match &layer.texture {
@@ -24,10 +25,19 @@ pub fn layer_base(
             .resolve_movie(asset, *frame)
             .cloned()
             .map_err(|d| d.code.to_string()),
-        yu_gfx::TextureRef::Asset(key) => textures
-            .resolve(key)
-            .cloned()
-            .map_err(|d| d.code.to_string()),
+        yu_gfx::TextureRef::Asset(key) => {
+            if let Some(image) = externals.resolve(Some(&layer.id), &layer.texture) {
+                return Ok(Texture {
+                    width: image.width,
+                    height: image.height,
+                    rgba: image.rgba.clone(),
+                });
+            }
+            textures
+                .resolve(key)
+                .cloned()
+                .map_err(|d| d.code.to_string())
+        }
         // `CG[FILE=""]` 的 1×1 符号表面可能是整层 `RECTPAINT*` 后的实色
         // (`Layer.fill`,EVID-J-02..04);没有填充时用官方空串分支写入的
         // **四字节全 0**(REA `0x40c5f8`)。文本合成的输入是层表面像素,
@@ -78,6 +88,7 @@ pub fn layer_base(
 pub fn layer_base_dims(
     textures: &mut crate::texture::TextureStore,
     snapshots: &crate::render::Snapshots,
+    externals: &crate::ExternalImages,
     layer: &yu_gfx::Layer,
 ) -> Result<(u32, u32), String> {
     match &layer.texture {
@@ -85,10 +96,15 @@ pub fn layer_base_dims(
             .resolve_movie(asset, *frame)
             .map(|t| (t.width, t.height))
             .map_err(|d| d.code.to_string()),
-        yu_gfx::TextureRef::Asset(key) => textures
-            .resolve(key)
-            .map(|t| (t.width, t.height))
-            .map_err(|d| d.code.to_string()),
+        yu_gfx::TextureRef::Asset(key) => {
+            if let Some(image) = externals.resolve(Some(&layer.id), &layer.texture) {
+                return Ok((image.width, image.height));
+            }
+            textures
+                .resolve(key)
+                .map(|t| (t.width, t.height))
+                .map_err(|d| d.code.to_string())
+        }
         yu_gfx::TextureRef::SolidBlack1x1 => Ok(layer
             .image_size()
             .map(|size| (size.width, size.height))

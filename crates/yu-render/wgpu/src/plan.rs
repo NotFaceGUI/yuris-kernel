@@ -320,6 +320,7 @@ pub(crate) fn plan(
     text_gpu: &mut Option<crate::text_gpu::TextGpuRenderer>,
     force_bilinear_scale: bool,
     tuning: yu_render_core::RenderTuning,
+    externals: Option<&crate::ExternalTextures>,
 ) -> Result<(FramePlan, RenderReport, RenderPhases), Diag> {
     let started = std::time::Instant::now();
     surfaces.begin_frame(frame.frame);
@@ -367,6 +368,22 @@ pub(crate) fn plan(
     let mut passes: Vec<PlannedPass> = Vec::new();
     let mut aux: Vec<wgpu::BindGroup> = Vec::new();
     let mut views: BTreeMap<u64, wgpu::TextureView> = BTreeMap::new();
+    // 外部画面(E-mote 等)的 view 先放进本帧视图表:过渡源、COPY 源和
+    // `view_of` 都按合成 id 查同一张表,与普通资产/快照同一条路径。
+    if let Some(externals) = externals {
+        for texture in externals.layers.values() {
+            views.insert(
+                crate::EXTERNAL_TEXTURE_BASE | texture.id,
+                texture.view.clone(),
+            );
+        }
+        for texture in externals.assets.values() {
+            views.insert(
+                crate::EXTERNAL_TEXTURE_BASE | texture.id,
+                texture.view.clone(),
+            );
+        }
+    }
     let mut textures_map: BTreeMap<u64, wgpu::Texture> = BTreeMap::new();
     let mut keepalive: BTreeMap<u64, Rc<TexRef>> = BTreeMap::new();
     let mut bases: BTreeMap<(LayerId, u64), Rc<TexRef>> = BTreeMap::new();
@@ -537,6 +554,7 @@ pub(crate) fn plan(
                 views: &mut views,
                 textures: &mut textures_map,
                 keepalive: &mut keepalive,
+                externals,
             };
             let tex = materialize_snapshot_copy(ctx, pipelines, surfaces, &mut writes, &snapshot)
                 .map_err(|detail| {
@@ -607,6 +625,7 @@ pub(crate) fn plan(
                         views: &mut views,
                         textures: &mut textures_map,
                         keepalive: &mut keepalive,
+                        externals,
                     };
                     let result = apply_image(
                         ctx,
@@ -648,6 +667,7 @@ pub(crate) fn plan(
                         views: &mut views,
                         textures: &mut textures_map,
                         keepalive: &mut keepalive,
+                        externals,
                     };
                     let result = apply_copy(
                         ctx,
@@ -714,6 +734,7 @@ pub(crate) fn plan(
         text_gpu,
         &mut text_jobs,
         tuning,
+        externals,
     );
     let text_stats = text.take_frame_stats();
     // 文本阶段到此为止。**必须在这里取边界**:旧实现在第 5 步(屏幕级
@@ -763,6 +784,7 @@ pub(crate) fn plan(
                 dst_height: height,
                 counted: true,
                 trace_geometry,
+                externals,
             };
             for op in &pass.ops {
                 planner.plan_op(op, &mut planned)?;
@@ -810,6 +832,7 @@ pub(crate) fn plan(
                 dst_height: height,
                 counted: true,
                 trace_geometry,
+                externals,
             };
             for op in &pass.ops {
                 planner.plan_op(op, &mut planned)?;
@@ -1068,6 +1091,7 @@ fn apply_image(
         } else {
             "gfx.copy.source.gone"
         },
+        writes.externals,
     )?;
     // 跨层读取:源层命令时刻已画的 `CGACT[TEXT]` 属于被读的表面
     // (官方命令处理器即时写表面,DIV-GFX-076 §1/§8)。隐藏缓冲层
@@ -1110,6 +1134,7 @@ fn apply_image(
             None,
             image.seq,
             "gfx.copy.source.gone",
+            writes.externals,
         )?),
         None => None,
     };
@@ -1128,6 +1153,7 @@ fn apply_image(
             None,
             image.seq,
             "gfx.copy.source.gone",
+            writes.externals,
         )?),
         None => None,
     };
@@ -1245,6 +1271,7 @@ fn resolve_target_base(
     fallback: Option<&TextureRef>,
     recorded: Option<&ImageTargetBase>,
     solid_size: Option<(u32, u32)>,
+    externals: Option<&crate::ExternalTextures>,
 ) -> Result<Content, String> {
     let layer = layers
         .get(id)
@@ -1319,7 +1346,7 @@ fn resolve_target_base(
         }
         texture => {
             let tex = resolve_ref(
-                ctx, textures, gpu, targets, id, texture, fill, SOLID_EMPTY, bases,
+                ctx, textures, gpu, targets, id, texture, fill, SOLID_EMPTY, bases, externals,
             )?;
             // `CG[FILE=""]` 的 1×1 符号表面按命令时刻的显式尺寸铺开;
             // 目标层已删除时只能依赖 `recorded.size`,否则会退化成 1×1。
@@ -1360,6 +1387,7 @@ fn resolve_source(
     fallback: Option<&TextureRef>,
     consumer_seq: u64,
     missing: &'static str,
+    externals: Option<&crate::ExternalTextures>,
 ) -> Result<Content, String> {
     let layer = layers.get(id).copied();
     // 命令时刻的纹理与活层不一致(被 `CGEND` 删除,或被同名 `CG[X]`
@@ -1399,6 +1427,30 @@ fn resolve_source(
             return Ok(content.clone());
         }
     }
+    // 宿主外部画面(E-mote):活层纹理引用仍是 `.psb` 资产键,像素就是
+    // 宿主本帧画布;COPY/图像加工读到的是当前帧,不是冻结资产。
+    if let Some(external) = externals.and_then(|externals| externals.resolve(Some(id), texture)) {
+        let tex_id = crate::EXTERNAL_TEXTURE_BASE | external.id;
+        let tex = Rc::new(TexRef {
+            id: tex_id,
+            width: external.width,
+            height: external.height,
+            texture: ctx.external_stub(),
+            view: external.view.clone(),
+        });
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        fnv_bytes(&mut hash, id.as_bytes());
+        fnv_mix(&mut hash, tex_id);
+        return Ok(Content {
+            tex,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            width: external.width,
+            height: external.height,
+            bilinear: false,
+            display: None,
+            hash,
+        });
+    }
     let tex = resolve_ref(
         ctx,
         textures,
@@ -1409,6 +1461,7 @@ fn resolve_source(
         layer.and_then(|layer| layer.fill),
         SOLID_EMPTY,
         bases,
+        externals,
     )?;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     fnv_bytes(&mut hash, id.as_bytes());
@@ -1452,6 +1505,7 @@ pub(crate) fn resolve_ref(
     // 不透明黑(单帧闪黑,2026-11-15 实测),统一给透明会让黑幕/转场消失。
     blank: [u8; 4],
     bases: &mut BTreeMap<(LayerId, u64), Rc<TexRef>>,
+    externals: Option<&crate::ExternalTextures>,
 ) -> Result<Rc<TexRef>, String> {
     // 空白像素也是基面身份的一部分:同一个 `fill=None` 的 1×1 在像素运算
     // (透明)与直接绘制/过渡(黑)下是两张不同的纹理,缓存键必须分开。
@@ -1461,6 +1515,19 @@ pub(crate) fn resolve_ref(
     );
     if let Some(hit) = bases.get(&key) {
         return Ok(hit.clone());
+    }
+    // 宿主外部画面(E-mote):资产键仍是 `.psb`,采样走宿主 view;
+    // `TexRef.texture` 用进程级 1×1 占位句柄(所有权在播放器)。
+    if let Some(external) = externals.and_then(|externals| externals.resolve(Some(id), texture)) {
+        let tex = Rc::new(TexRef {
+            id: crate::EXTERNAL_TEXTURE_BASE | external.id,
+            width: external.width,
+            height: external.height,
+            texture: ctx.external_stub(),
+            view: external.view.clone(),
+        });
+        bases.insert(key, tex.clone());
+        return Ok(tex);
     }
     let tex: Rc<TexRef> = match texture {
         TextureRef::Movie { asset, frame } => {
@@ -1777,6 +1844,7 @@ fn apply_image_pixels(
                 target_fallback,
                 image.target_base.as_ref(),
                 None,
+                writes.externals,
             )?,
         };
         let base = materialize(
@@ -1974,6 +2042,7 @@ fn apply_image_pixels(
                 target_fallback,
                 image.target_base.as_ref(),
                 None,
+                writes.externals,
             )?,
         };
         let upper_content = materialize(ctx, pipelines, surfaces, writes, &source, "merge upper")?;
@@ -2122,6 +2191,7 @@ fn apply_image_pixels(
                 target_fallback,
                 image.target_base.as_ref(),
                 None,
+                writes.externals,
             )?,
         };
         let alpha_only = matches!(image.action, ImageAction::RectPaint2);
@@ -2272,6 +2342,7 @@ fn apply_image_pixels(
                 image.source_texture.as_ref(),
                 None,
                 image.resize_base,
+                writes.externals,
             )?,
         }
     } else {
@@ -2291,6 +2362,7 @@ fn apply_image_pixels(
                 // 只有 `RESIZE` 会填 `resize_base`;其余动作传 `None`,与
                 // soft 的 `base_texture(..., solid_size)` 同一口径。
                 image.resize_base,
+                writes.externals,
             )?,
         }
     };
@@ -2734,7 +2806,8 @@ fn apply_copy(
     let source = match &copy.source {
         CopySource::Layer(id) if copy.has_frozen_empty_source() => {
             let tex = resolve_ref(
-                ctx, textures, gpu, targets, id, &TextureRef::SolidBlack1x1, None, SOLID_EMPTY, bases,
+                ctx, textures, gpu, targets, id, &TextureRef::SolidBlack1x1, None, SOLID_EMPTY,
+                bases, writes.externals,
             )?;
             Content::identity(tex, 0)
         }
@@ -2753,6 +2826,7 @@ fn apply_copy(
                 copy.source_texture.as_ref(),
                 copy.seq,
                 "gfx.copy.source.gone",
+                writes.externals,
             ) {
                 Err(reason) if copy.blank_if_source_missing
                     && copy.texts.is_empty()
@@ -2760,7 +2834,8 @@ fn apply_copy(
                     && reason == yu_render_core::texture::code::MISSING =>
                 {
                     let tex = resolve_ref(ctx, textures, gpu, targets, id,
-                        &TextureRef::SolidBlack1x1, None, SOLID_EMPTY, bases)?;
+                        &TextureRef::SolidBlack1x1, None, SOLID_EMPTY, bases,
+                        writes.externals)?;
                     Content::identity(tex, 0)
                 }
                 result => result?,
@@ -3238,6 +3313,7 @@ fn screen_snapshot_content(
             &mut no_gpu,
             &mut jobs,
             tuning,
+            None,
         );
         // 快照文本的纹理只服务本次合成;`TextUploads` 是临时表,
         // 不清理会把它上传的整层/整屏纹理永久留在 GPU 缓存。
@@ -3323,6 +3399,7 @@ fn compose_group_content(
             dst_height: height,
             counted: false,
             trace_geometry: false,
+            externals: writes.externals,
         };
         for op in &pass.ops {
             planner
@@ -3489,11 +3566,18 @@ fn asset_identity_base(
     bases: &mut BTreeMap<(LayerId, u64), Rc<TexRef>>,
     id: &LayerId,
     raw: &Content,
+    externals: Option<&crate::ExternalTextures>,
 ) -> Option<Rc<Texture>> {
     let layer = layers.get(id).copied()?;
     let TextureRef::Asset(key) = &layer.texture else {
         return None;
     };
+    // 外部画面没有 CPU 资产纹理,不能走资产恒等快路径;像素在宿主手里。
+    if externals
+        .is_some_and(|externals| externals.resolve(Some(id), &layer.texture).is_some())
+    {
+        return None;
+    }
     let tex = resolve_ref(
         ctx,
         textures,
@@ -3504,6 +3588,7 @@ fn asset_identity_base(
         None,
         SOLID_BLACK_PX,
         bases,
+        externals,
     )
     .ok()?;
     if raw.tex.id != tex.id {
@@ -3609,6 +3694,11 @@ fn content_cpu(
 }
 
 fn read_back(ctx: &GpuContext, content: &Content) -> Result<Texture, String> {
+    // 外部画面只有宿主 view,`TexRef.texture` 是 1×1 占位句柄;绝不能把
+    // 占位像素当成 E-mote 画布读回。
+    if content.tex.id >= crate::EXTERNAL_TEXTURE_BASE {
+        return Err("external.readback.unsupported".to_string());
+    }
     let surface = crate::readback::read_texture(
         ctx,
         &content.tex.texture,
@@ -3830,6 +3920,7 @@ fn apply_text(
     text_gpu: &mut Option<crate::text_gpu::TextGpuRenderer>,
     text_jobs: &mut Vec<crate::text_gpu::TextGpuJob>,
     tuning: yu_render_core::RenderTuning,
+    externals: Option<&crate::ExternalTextures>,
 ) -> (u64, CpuBaseInfo, TextGpuStats) {
     let mut cpu_base_us = 0u64;
     let mut cpu_info = CpuBaseInfo::default();
@@ -3886,6 +3977,7 @@ fn apply_text(
                 None,
                 u64::MAX,
                 "gfx.copy.source.gone",
+                externals,
             ) {
                 Ok(content) => content,
                 Err(reason) => {
@@ -4091,7 +4183,7 @@ fn apply_text(
         {
             Ok(hit)
         } else if let Some(asset) =
-            asset_identity_base(ctx, layers, textures, gpu, targets, bases, &id, &raw)
+            asset_identity_base(ctx, layers, textures, gpu, targets, bases, &id, &raw, externals)
         {
             text.store_base(&id, base_key, Rc::clone(&asset));
             Ok(asset)

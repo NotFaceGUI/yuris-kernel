@@ -50,6 +50,24 @@ pub trait LayerCapture {
     ) -> Result<bool, Diag>;
 }
 
+/// `CG[FILE]` 的 `.psb` 探测(宿主能力)。
+///
+/// gfx 不做文件 I/O;E-mote 层必须在**命令时刻**被识别,否则同一 tick
+/// 紧随的 `CGINFO[TEX]`(脚本用 `==2` 判 E-mote 层)会返回普通图像层的 1,
+/// 脚本就不会发 `EMOTE` 驱动命令。宿主实现负责探测资产格式,并在需要时
+/// 建立/复用 E-mote 玩家。
+pub trait PsbProbe {
+    /// 返回 `Some(canvas)` = 该资产是 `.psb`(尺寸 = 模型画布);
+    /// `None` = 非 E-mote。`size` 是图层当前 `SX/SY`(可能为 `None`)。
+    fn probe_layer(
+        &mut self,
+        layer: &crate::LayerId,
+        seq: u64,
+        asset: &[u8],
+        size: Option<crate::SizeU32>,
+    ) -> Option<crate::SizeU32>;
+}
+
 /// `GfxState` 的共享句柄(宿主与调用方共用同一状态)。
 pub struct GfxHost {
     state: Rc<RefCell<GfxState>>,

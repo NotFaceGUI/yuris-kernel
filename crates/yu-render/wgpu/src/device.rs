@@ -230,6 +230,12 @@ pub struct GpuContext {
     /// `Rgba8Unorm` 是否支持 storage `read_write`(GPU 文本 pass 的前提;
     /// 不支持时文本走 CPU 合成回退)。
     pub text_storage: bool,
+    /// 宿主外部画面(`Content`)的占位 `wgpu::Texture` 句柄。
+    ///
+    /// 外部画面只提供 `TextureView`(所有权在 E-mote 播放器),但 `TexRef`
+    /// 需要一个可持有/克隆的 `wgpu::Texture`。采样永远走 `TexRef.view`
+    /// (宿主 view),这张 1×1 纹理只做句柄占位;外部源的读回显式拒绝。
+    external_stub: std::sync::Arc<std::sync::OnceLock<wgpu::Texture>>,
 }
 
 impl std::fmt::Debug for GpuContext {
@@ -322,7 +328,32 @@ impl GpuContext {
             queue,
             backend: info.backend,
             text_storage,
+            external_stub: std::sync::Arc::new(std::sync::OnceLock::new()),
         })
+    }
+
+    /// 外部画面内容的占位句柄(全进程单例;见字段注释)。
+    pub fn external_stub(&self) -> wgpu::Texture {
+        self.external_stub
+            .get_or_init(|| {
+                self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("yu-external-stub"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+            })
+            .clone()
     }
 
     /// `max_texture_dimension_2d`;所有离屏/屏幕目标都要先过这个门。

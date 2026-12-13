@@ -90,6 +90,8 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     let movie_backend = crate::args::movie_backend_flag(args.flag("movie-backend"))?;
     // 数据兼容模式:auto(先严格、失败再宽松)/ strict / loose。
     let compat = crate::args::compat_mode_flag(args.flag("compat-mode"))?;
+    // E-mote PSB body key(缺省读 YURIS_EMOTE_KEY;不硬编码)。
+    let emote_key = crate::args::emote_key_flag(args.flag("emote-key"))?;
     // MATH3D 位置缩放(引擎构建级常量;0.474 HD 构建 = 1.28)。
     let math3d_scale = crate::args::math3d_scale_flag(args.flag("math3d-scale"))?;
     // 补丁编码:缺省按工具产出自动识别;显式 `original` 关闭识别,
@@ -146,6 +148,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         translate,
         movie_backend,
         compat,
+        emote_key,
         math3d_position_scale: math3d_scale,
         tuning: host.render,
         gpu_backend: host.gpu_backend,

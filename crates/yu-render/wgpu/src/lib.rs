@@ -158,6 +158,80 @@ pub struct StreamingFrameOutput {
     pub screen_height: u32,
 }
 
+/// 宿主外部画面(E-mote 等实时子系统)的 wgpu 句柄。
+///
+/// `view` 由宿主在本帧内保持有效;本后端不拥有、不复制、不上传它,只在
+/// 普通图层绘制路径里采样。合成 ID 的命名空间由
+/// [`EXTERNAL_TEXTURE_BASE`] 隔离,不会与资产/快照/离屏 id 冲突。
+#[derive(Clone)]
+pub struct ExternalTexture {
+    /// 宿主分配的稳定画面 id(同一玩家生命周期内不变)。
+    pub id: u64,
+    pub view: wgpu::TextureView,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 一帧的外部画面集合。
+///
+/// 不放进 `CompositorFrame`(帧保持可序列化);作为渲染输入显式传入。
+/// `layers` 按 gfx 图层 ID 注册(同一 `.psb` 被多角色复用时各自独立),
+/// `assets` 是只有 `TextureRef` 的路径(转场/COPY 回退)的资产键回退。
+#[derive(Clone, Default)]
+pub struct ExternalTextures {
+    pub layers: BTreeMap<Vec<u8>, ExternalTexture>,
+    pub assets: BTreeMap<Vec<u8>, ExternalTexture>,
+}
+
+impl ExternalTextures {
+    pub fn insert_layer(
+        &mut self,
+        layer: &[u8],
+        texture: ExternalTexture,
+    ) -> Option<ExternalTexture> {
+        self.layers.insert(layer.to_vec(), texture)
+    }
+
+    pub fn insert_asset(
+        &mut self,
+        asset: &[u8],
+        texture: ExternalTexture,
+    ) -> Option<ExternalTexture> {
+        self.assets.insert(asset.to_vec(), texture)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty() && self.assets.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// 解析一个图层/纹理引用的外部画面。
+    pub fn resolve(
+        &self,
+        layer: Option<&yu_gfx::LayerId>,
+        texture: &yu_gfx::TextureRef,
+    ) -> Option<&ExternalTexture> {
+        if let Some(layer) = layer {
+            if let Some(texture) = self.layers.get(layer.as_bytes()) {
+                return Some(texture);
+            }
+        }
+        if let yu_gfx::TextureRef::Asset(key) = texture {
+            return self.assets.get(key);
+        }
+        None
+    }
+}
+
+/// 外部画面在 `(texture_id, filter)` 绑定缓存里的 ID 命名空间(取最高位)。
+///
+/// 资产/快照/离屏/屏幕 id 都是小计数器;帧末只保留本帧集合里的外部 id,
+/// 旧绑定组随 `retain_textures` 释放。
+pub const EXTERNAL_TEXTURE_BASE: u64 = 1 << 63;
+
 /// 引擎显示缩放滤镜(effect Pass2/Pass3)。
 ///
 /// 证据:`FUN_004195ec`(`0x4195ec`)按 `DAT_00801334` 选 pass:
@@ -592,7 +666,20 @@ impl WgpuRenderer {
 
     /// 执行一帧并读回 `frame.viewport` 尺寸的 RGBA8。
     pub fn render_frame(&mut self, frame: &CompositorFrame) -> Result<WgpuRenderOutput, Diag> {
-        self.render_inner(frame, None, false).map(|(out, _)| out)
+        self.render_inner(frame, None, false, None)
+            .map(|(out, _)| out)
+    }
+
+    /// 执行一帧,并把宿主外部画面(`TextureRef::Asset` 对应 `.psb`)接入
+    /// 普通图层绘制路径。`externals` 的 `view` 必须在本帧内有效;本方法
+    /// 不读回、不上传外部画面。
+    pub fn render_frame_with_externals(
+        &mut self,
+        frame: &CompositorFrame,
+        externals: &ExternalTextures,
+    ) -> Result<WgpuRenderOutput, Diag> {
+        self.render_inner(frame, None, false, Some(externals))
+            .map(|(out, _)| out)
     }
 
     /// 执行一帧,并在读回前跑引擎的显示缩放 pass(effect Pass2/Pass3)。
@@ -609,7 +696,7 @@ impl WgpuRenderer {
         output: Viewport,
         filter: ScaleFilter,
     ) -> Result<WgpuRenderOutput, Diag> {
-        self.render_inner(frame, Some((output, filter)), false)
+        self.render_inner(frame, Some((output, filter)), false, None)
             .map(|(out, _)| out)
     }
 
@@ -625,7 +712,17 @@ impl WgpuRenderer {
         &mut self,
         frame: &CompositorFrame,
     ) -> Result<StreamingFrameOutput, Diag> {
-        let (out, screen) = self.render_inner(frame, None, true)?;
+        self.render_frame_streaming_with_externals(frame, None)
+    }
+
+    /// 流式帧 + 宿主外部画面(E-mote);`None` 等价于
+    /// [`Self::render_frame_streaming`]。
+    pub fn render_frame_streaming_with_externals(
+        &mut self,
+        frame: &CompositorFrame,
+        externals: Option<&ExternalTextures>,
+    ) -> Result<StreamingFrameOutput, Diag> {
+        let (out, screen) = self.render_inner(frame, None, true, externals)?;
         let Some(screen) = screen else {
             return Err(
                 Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
@@ -640,6 +737,16 @@ impl WgpuRenderer {
             screen_width: screen.1,
             screen_height: screen.2,
         })
+    }
+
+    /// 内核共享的 wgpu 设备(E-mote 宿主在同一设备上建玩家)。
+    pub fn device(&self) -> &wgpu::Device {
+        &self.ctx.device
+    }
+
+    /// 内核共享的 wgpu 队列。
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.ctx.queue
     }
 
     /// 当前屏幕目标(流式呈现用):`(代际 id, 宽, 高, 纹理)`。
@@ -833,6 +940,7 @@ impl WgpuRenderer {
         frame: &CompositorFrame,
         scale: Option<(Viewport, ScaleFilter)>,
         streaming: bool,
+        externals: Option<&ExternalTextures>,
     ) -> Result<(WgpuRenderOutput, Option<(u64, u32, u32)>), Diag> {
         let timing = self.tuning.render_timing;
         let started = std::time::Instant::now();
@@ -878,6 +986,7 @@ impl WgpuRenderer {
             &mut self.text_gpu,
             self.force_bilinear_scale,
             self.tuning,
+            externals,
         )?;
         let t_plan = started.elapsed();
 
@@ -919,6 +1028,14 @@ impl WgpuRenderer {
             self.gpu_textures.live_texture_ids(&mut live_tex);
             self.text_uploads.live_texture_ids(&mut live_tex);
             self.source_text_uploads.live_texture_ids(&mut live_tex);
+            if let Some(externals) = externals {
+                for texture in externals.layers.values() {
+                    live_tex.insert(EXTERNAL_TEXTURE_BASE | texture.id);
+                }
+                for texture in externals.assets.values() {
+                    live_tex.insert(EXTERNAL_TEXTURE_BASE | texture.id);
+                }
+            }
             self.pipelines.retain_textures(&live_tex);
         }
 

@@ -1094,6 +1094,7 @@ mod tests {
             alpha: 256,
             blend: BlendMode::Normal,
             visible: true,
+            emote: false,
             kind: LayerKind::Image { size: None },
             texture: TextureRef::Asset(b"cg/bg".to_vec()),
             display_rect: None,

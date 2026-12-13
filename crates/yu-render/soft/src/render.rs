@@ -220,11 +220,28 @@ impl SoftRenderer {
 
     /// 执行一帧。输出表面尺寸恒为 `frame.viewport`。
     pub fn render_frame(&mut self, frame: &CompositorFrame) -> RenderOutput {
+        let empty = crate::ExternalImages::default();
+        self.render_frame_with_externals(frame, &empty)
+    }
+
+    /// 执行一帧,并把宿主外部画面(`TextureRef::Asset` 对应 `.psb`)接入
+    /// 普通图层绘制路径。`externals` 是 CPU 图像(soft 模式/测试/golden);
+    /// 图层的 z/alpha/transform/clip/混合仍走原图层契约。
+    pub fn render_frame_with_externals(
+        &mut self,
+        frame: &CompositorFrame,
+        externals: &crate::ExternalImages,
+    ) -> RenderOutput {
         // 本帧仍被图层/文本引用的资产:预算回收硬保护(图层只存 key,
         // 帧间 `strong_count == 1`,不保护会被误回收后重解码)。
         self.textures.begin_frame_for(frame);
         prune_snapshots(&mut self.snapshots, frame);
-        let mut st = RenderState::new(frame, &mut self.text, &mut self.diffusion_seed);
+        let mut st = RenderState::new(
+            frame,
+            &mut self.text,
+            &mut self.diffusion_seed,
+            externals,
+        );
         let mut screen: Option<Surface> = None;
 
         for pass in &frame.passes {
@@ -487,7 +504,7 @@ fn apply_image_op(
         )?;
         let mut lower = match st.texture_overrides.remove(target) {
             Some(t) => Rc::try_unwrap(t).unwrap_or_else(|rc| (*rc).clone()),
-            None => base_texture(textures, snapshots, frame, target, target_fallback, image.target_base.as_ref(), None)?,
+            None => base_texture(textures, snapshots, st.externals, frame, target, target_fallback, image.target_base.as_ref(), None)?,
         };
         let upper = crate::texture::Texture {
             width: upper.width,
@@ -703,7 +720,7 @@ fn apply_image_op(
                 }
             }
             let mut texture =
-                base_texture(textures, snapshots, frame, target, target_fallback, image.target_base.as_ref(), None)?;
+                base_texture(textures, snapshots, st.externals, frame, target, target_fallback, image.target_base.as_ref(), None)?;
             match image.action {
                 ImageAction::Reverse => apply_reverse(&mut texture),
                 ImageAction::Vertical => apply_vertical(&mut texture),
@@ -809,14 +826,14 @@ fn apply_image_op(
         let base = if target_is_source {
             match st.texture_overrides.get(target) {
                 Some(texture) => (**texture).clone(),
-                None => base_texture(textures, snapshots, frame, target, target_fallback, image.target_base.as_ref(), None)?,
+                None => base_texture(textures, snapshots, st.externals, frame, target, target_fallback, image.target_base.as_ref(), None)?,
             }
         } else {
             match st.texture_overrides.remove(target) {
                 Some(texture) => {
                     Rc::try_unwrap(texture).unwrap_or_else(|rc| (*rc).clone())
                 }
-                None => base_texture(textures, snapshots, frame, target, target_fallback, image.target_base.as_ref(), None)?,
+                None => base_texture(textures, snapshots, st.externals, frame, target, target_fallback, image.target_base.as_ref(), None)?,
             }
         };
         let dx = image.x.map_or(0, |v| v.round() as i64);
@@ -854,6 +871,7 @@ fn apply_image_op(
             None => base_texture(
                 textures,
                 snapshots,
+                st.externals,
                 frame,
                 &image.source,
                 image.source_texture.as_ref(),
@@ -867,6 +885,7 @@ fn apply_image_op(
             None => base_texture(
                 textures,
                 snapshots,
+                st.externals,
                 frame,
                 target,
                 target_fallback,
@@ -1405,10 +1424,17 @@ fn layer_surface(
         (None, None) => return Err("gfx.copy.source.gone".to_string()),
     };
     match texture {
-        TextureRef::Asset(key) => textures
-            .resolve(key)
-            .map(Surface::from_texture)
-            .map_err(|diag| diag.code.to_string()),
+        // 宿主外部画面(E-mote):资产键仍是 `.psb`,像素由宿主实时提供。
+        // 活层就是当前画面,优先于任何帧内加工缓存。
+        TextureRef::Asset(key) => {
+            if let Some(image) = st.externals.resolve(Some(id), texture) {
+                return Ok((**image).clone());
+            }
+            textures
+                .resolve(key)
+                .map(Surface::from_texture)
+                .map_err(|diag| diag.code.to_string())
+        }
         TextureRef::Movie { asset, frame } => textures
             .resolve_movie(asset, *frame)
             .map(Surface::from_texture)
@@ -1549,6 +1575,7 @@ fn compose_source_texts(
 fn base_texture(
     textures: &mut TextureStore,
     snapshots: &Snapshots,
+    externals: &crate::ExternalImages,
     frame: &CompositorFrame,
     target: &LayerId,
     fallback: Option<&TextureRef>,
@@ -1601,14 +1628,23 @@ fn base_texture(
         }
     });
     match texture {
-        TextureRef::Asset(key) => textures
-            .resolve(key)
-            .map(|texture| Texture {
-                width: texture.width,
-                height: texture.height,
-                rgba: texture.rgba.clone(),
-            })
-            .map_err(|diag| diag.code.to_string()),
+        TextureRef::Asset(key) => {
+            if let Some(image) = externals.resolve(Some(target), texture) {
+                return Ok(Texture {
+                    width: image.width,
+                    height: image.height,
+                    rgba: image.rgba.clone(),
+                });
+            }
+            textures
+                .resolve(key)
+                .map(|texture| Texture {
+                    width: texture.width,
+                    height: texture.height,
+                    rgba: texture.rgba.clone(),
+                })
+                .map_err(|diag| diag.code.to_string())
+        }
         TextureRef::Movie { asset, frame } => textures
             .resolve_movie(asset, *frame)
             .map(|texture| Texture {
@@ -1749,7 +1785,7 @@ fn apply_layer_text(
     let base_key = text_base_key(&layer.texture, override_hash);
     let dims = match st.texture_overrides.get(&layer.id) {
         Some(t) => Ok((t.width, t.height)),
-        None => layer_base_dims(textures, snapshots, layer),
+        None => layer_base_dims(textures, snapshots, st.externals, layer),
     };
     let images = text_images_for_draws(textures, &draws);
     let composed = match dims {
@@ -1765,7 +1801,7 @@ fn apply_layer_text(
                 &images,
                 || match overrides.get(&layer.id) {
                     Some(t) => Ok(t.clone()),
-                    None => layer_base(textures, snapshots, layer).map(Rc::new),
+                    None => layer_base(textures, snapshots, st.externals, layer).map(Rc::new),
                 },
             )
         }
@@ -1965,6 +2001,13 @@ fn resolve_source_with_override(
     fill: Option<[u8; 4]>,
     texture: &TextureRef,
 ) -> Result<OwnedImage, String> {
+    if let Some(image) = st.externals.resolve(layer, texture) {
+        return Ok(OwnedImage {
+            width: image.width,
+            height: image.height,
+            rgba: image.rgba.clone(),
+        });
+    }
     if let Some(id) = layer {
         if let Some(owned) = st.texture_overrides.get(id) {
             return Ok(OwnedImage {
@@ -1985,14 +2028,23 @@ fn resolve_source(
     texture: &TextureRef,
 ) -> Result<OwnedImage, String> {
     match texture {
-        TextureRef::Asset(key) => textures
-            .resolve(key)
-            .map(|texture| OwnedImage {
-                width: texture.width,
-                height: texture.height,
-                rgba: texture.rgba.clone(),
-            })
-            .map_err(|diag| diag.code.to_string()),
+        TextureRef::Asset(key) => {
+            if let Some(image) = st.externals.resolve(None, texture) {
+                return Ok(OwnedImage {
+                    width: image.width,
+                    height: image.height,
+                    rgba: image.rgba.clone(),
+                });
+            }
+            textures
+                .resolve(key)
+                .map(|texture| OwnedImage {
+                    width: texture.width,
+                    height: texture.height,
+                    rgba: texture.rgba.clone(),
+                })
+                .map_err(|diag| diag.code.to_string())
+        }
         TextureRef::Movie { asset, frame } => textures
             .resolve_movie(asset, *frame)
             .map(|texture| OwnedImage {
@@ -2087,6 +2139,37 @@ fn draw_layer(
             );
         }
         st.report.ops_drawn += 1;
+        return;
+    }
+    // 宿主外部画面(E-mote):资产键仍是 `.psb`,像素以图层为键注册在
+    // `externals`;图层自己的 z/alpha/transform/混合全部照旧。
+    if let Some(image) = st.externals.resolve(Some(&layer.id), &layer.texture) {
+        let (width, height) = match layer.image_size() {
+            Some(size) => (size.width, size.height),
+            None => (image.width, image.height),
+        };
+        let filter = pick_filter(frame, image.width, image.height, width, height);
+        let (x, y) = (layer.transform.x, layer.transform.y);
+        let (draw_w, draw_h) = scaled_dims(layer, width, height);
+        draw_image(
+            dst,
+            ImageRef::from_surface(image),
+            x,
+            y,
+            draw_w,
+            draw_h,
+            layer_alpha(layer.alpha),
+            mode,
+            filter,
+            None,
+        );
+        st.report.ops_drawn += 1;
+        return;
+    }
+    if layer.emote {
+        // `.psb` 层没有宿主画面 = E-mote 装载/渲染失败;不要回退到图片
+        // 解码器(它解不了 PSB),按外部画面缺失显式跳过。
+        st.skip_op(op, "external.missing");
         return;
     }
     let (explicit_width, explicit_height) = match layer.image_size() {
@@ -2267,6 +2350,8 @@ struct RenderState<'a> {
     report: RenderReport,
     /// 文本栅格化/合成(两条文本路径共用)。
     text: &'a mut TextComposer,
+    /// 本帧宿主外部画面(E-mote 等);空 = 纯 CG 帧。
+    externals: &'a crate::ExternalImages,
 }
 
 impl<'a> RenderState<'a> {
@@ -2274,6 +2359,7 @@ impl<'a> RenderState<'a> {
         frame: &CompositorFrame,
         text: &'a mut TextComposer,
         diffusion_seed: &'a mut u32,
+        externals: &'a crate::ExternalImages,
     ) -> Self {
         let visible_layers = frame.layers.iter().filter(|l| l.visible).count();
         Self {
@@ -2286,6 +2372,7 @@ impl<'a> RenderState<'a> {
             skipped: BTreeMap::new(),
             failed_targets: BTreeSet::new(),
             text,
+            externals,
             report: RenderReport {
                 frame: frame.frame,
                 viewport_width: frame.viewport.width,

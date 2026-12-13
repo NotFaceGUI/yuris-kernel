@@ -79,7 +79,13 @@ impl Vm {
             answers.push(Value::Str(name));
         }
         if want[3] {
-            answers.push(Value::Int(0));
+            // `SYSTEMINFO[EMOTE]`:宿主能力位。渲染可用前保持 0;首个带
+            // E-mote 外部画面的帧成功合成后由宿主置 1。
+            let available = self
+                .emote_host
+                .as_ref()
+                .is_some_and(|host| host.capability());
+            answers.push(Value::Int(if available { 1 } else { 0 }));
         }
         if let Some(t) = target {
             for v in &answers {

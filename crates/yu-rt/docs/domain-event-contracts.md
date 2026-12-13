@@ -224,11 +224,16 @@ EMOTEINFO:静态 3 处,本窗口 0 次
 | `time` | 整数/浮点 | 数值变量的淡入时间,×0.06 秒 |
 
 - 其余参数名、类型、值域**未取证**;宿主应按名字消费并忽略未知参数,
-  不得把槽号写死(`domain_args` 已把槽号映射成名字)。
-- `EMOTEINFO` 的查询字段与 `LET` 写回未取证;当前不写 `LET`
-  (与 §6.1 的引用身份缺口同源)。
+  不得把槽号写死。`Vm` 在命令时刻把 `cmd.param_names` 翻译成
+  [`crate::event::NamedArg`],宿主不再持有命令表。
+- `EMOTEINFO` 走与 `SOUNDINFO` 相同的同步查询 / `LET` 写回路径。
+  `ANIMATION`、`LABEL+PLAY` 已由宿主实现;`LOOP`、`DATA` 在适配层实现但
+  字段集合/变量可写性仍未完整取证,未知字段显式诊断后写 0。
+- `SYSTEMINFO[EMOTE]` 由宿主能力位回答:渲染可用前保持 0,首个成功
+  外部画面合成后为 1。
 - `.psb` 在 `CompositorFrame` 中的表达已裁决:宿主/`yu-emote` 产出
-  **RGBA 纹理 + 图层变换**,不新增 `Op::Emote`。
+  **RGBA 纹理 + 图层变换**,不新增 `Op::Emote`。图层引用保持
+  `TextureRef::Asset(.psb)`,渲染器按图层/资产键解析宿主实时画面。
 - 视觉语义(PSB 模型/网格/时间线)不在 VM 事件契约内;见
   `docs/emote-parity.md` 与 `docs/tasks/task-emote-runtime.md`。
 

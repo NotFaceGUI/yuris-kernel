@@ -476,3 +476,44 @@ deformer mesh 继承、wgpu 管线、官方像素对拍。
   2.4–5.0,和 eluna 2 秒参考按分辨率归一后接近。
 - demo 增加 1.5 秒一次性 `挨拶` 片段,便于直接观察过渡;待机仍为
   7 秒 30fps alpha WebM。
+
+## 9. 2026-12-13 内核接线(Serica 运行时)
+
+`yu-emote` 子模块已切到 Serica 迁移后的 main(`935d1cf`;移除 eluna)。
+内核侧按新 API 重新接入,**没有**沿用旧半成品分支的 `TextureRef::External`
+契约,也没有恢复 eluna。
+
+### 9.1 分层
+
+| 层 | 实现 |
+|---|---|
+| gfx | `PsbProbe` 在 `CG[FILE]` 命令时刻识别 `.psb`;`Layer.emote`;`CGINFO[TEX]=2`;模型画布尺寸写回 `asset_sizes` |
+| rt | `EmoteHost` 具名参数同步宿主;`EMOTE` 命令时刻投递;`EMOTEINFO` 查询写 `LET`;`SYSTEMINFO[EMOTE]` 读能力位 |
+| emote-host | `EmoteStage` 按图层 ID 装载/驱动/渲染;GPU 共享 device/queue,soft 惰性 headless |
+| render | `TextureRef::Asset(.psb)` 由图层/资产外部画面表解析为宿主实时纹理;wgpu 直接采样 view,soft 用 CPU RGBA |
+| engine | boot 安装宿主;tick 后 render 前推进并注册画面;`--emote-key`/`YURIS_EMOTE_KEY` |
+
+### 9.2 与 M0 裁决的关系
+
+`.psb` 仍表达为 **RGBA 纹理 + 图层变换**,`CompositorFrame`/`Op` 不变。
+图层纹理引用保持 `TextureRef::Asset(key)`;宿主每帧按图层注册外部画面。
+这避免了旧分支的整幅 COPY 重定向与 `ExternalTextureId` 契约扩散。
+
+### 9.3 验证
+
+- 官方 `emote_test.psb` + `YURIS_EMOTE_KEY`:加载、PLAY、VAR/DATA、render、
+  EMOTEINFO 全链路(`crates/yu-emote-host/tests/official_psb.rs`)。
+- 纹理页解码自证(`psb_textures_probe.rs`)。
+- soft/wgpu 外部画面 z/alpha/transform/COPY 源(`external_texture.rs`)。
+- engine 图层/资产注册(`emote_frame_tests`)。
+- `emote_eris` 端到端用例在样本脚本推进时验证;若命中既有 `DIV-L-002`
+  (sprite 辅助脚本等待环)则显式 SKIP,不冒充 E-mote 失败。
+
+### 9.4 未闭合
+
+- `PLAY=2`/`RATIO` 暂定映射在 `yu-emote::EmoteStage` 适配层,待官方对拍。
+- wgpu 原生计划不支持时回退 CPU 合成,回退帧保留作者清屏色(透明背景待对拍)。
+- `EMOTEINFO[DATA]` 覆盖全部变量;物理/眼部图控制变量不可直接写,往返只保证
+  可直接写变量;字段集合仍待取证。
+- 同一 `.psb` 被多个图层复用时,渲染器的资产回退表只保留一份;按图层路径正确,
+  只有无图层上下文的转场路径存在歧义。

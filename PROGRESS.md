@@ -20270,3 +20270,60 @@ yu-cli run <tmp-org-root> --mode headless --frames 30
 
 - 边界: 该容忍依赖 `compat-mode=loose` 信号;若未来补丁包重算了索引
   校验(严格也能启动)且仍带过期窗口,需另立数据级探测。
+
+## 成果 EMOTE-RUNTIME-SERICA (2026-12-13) · 内核接入 Serica 版 yu-emote:PSB 图层装载、`EMOTE`/`EMOTEINFO` 驱动与外部画面合成
+
+- 子模块 `yu-emote` 切到 `935d1cf`(Serica 迁移后的 main;`eluna` 已移除,API 为
+  `EmoteStage`/`EmoteRequest`/`EmoteInfoRequest`)。只改子模块指针,单独一个提交。
+- `yu-gfx`:
+  - 新增 `PsbProbe`(`CG[FILE]` 命令时刻回调)与 `Layer.emote`;
+  - `CGINFO[TEX]` 对 E-mote 层返回 2(普通图像层仍 1、组仍 2);
+  - 探测成功把模型屏幕尺寸写回 `asset_sizes`(`CGINFO[SX/SY]`),并阻止
+    `.psb` 进入图片预热队列;
+  - 屏幕契约混入外部画面代次,`COPY2 ID=:/W0/` 不会复用上一帧快照;
+  - `SWAP` 同步交换 `emote` 标记。
+- `yu-rt`:
+  - 新增 `EmoteHost` 同步宿主,参数按 `cmd.param_names` 转换为 `NamedArg`;
+  - `EMOTE` 在命令时刻投递;`EMOTEINFO` 同步查询并写 `LET`;
+    `SYSTEMINFO[EMOTE]` 读宿主能力位(首个成功外部画面后 = 1);
+  - `ArgValue.array` 保留 `VAR`/`VAR2` 的 `VARNUM` 批量元素。
+- 新增 `crates/yu-emote-host`:
+  - `EmoteStage` 适配:`load_with_key`/`apply`/`advance`/`query_info`/
+    `render`/`render_cpu`;图层 ID 作为 stage 键;
+  - 图层换图/删除同步 `stage.remove`;模型画布 = 渲染目标尺寸;
+  - GPU 模式复用内核 `wgpu::Device/Queue`,soft 模式首次探测到 `.psb` 才惰性
+    创建无窗口设备(非 E-mote 工程不付启动成本);
+  - 缺失 key、PSB 读取/装载失败、渲染失败、CPU 清屏回退均有显式诊断;
+  - `EMOTE` 的 `DATA`/`MESH`/`QUE`/`WIND*` 与 `VAR` 批量继续在适配层处理;
+    `PLAY=2`/`RATIO` 只走 `yu-emote` 的暂定映射,不在内核扩散。
+- 渲染:
+  - `TextureRef::Asset(.psb)` 保持原契约;渲染器按图层/资产键解析宿主实时画面;
+  - wgpu 直接采样 `wgpu::TextureView`(不读回、不上传);soft 用 `render_cpu`
+    的 RGBA 图;
+  - 未修改 `CompositorFrame`/`Op` 契约。
+- `yu-engine`:
+  - wgpu 后端在 boot 时用共享 device/queue 安装宿主;soft 惰性 headless;
+  - tick 后、render 前推进玩家并注册本帧画面;E-mote 图层仍走普通
+    z/alpha/transform/混合路径;
+  - `--emote-key` / `YURIS_EMOTE_KEY`;不硬编码 key;
+  - 非 E-mote 工程跳过 `.psb` 预热与缺资产扫描,soft/wgpu 各跑 5 帧正常。
+- 验证(样本可用时):
+  - `cargo check -p yu-rt -p yu-engine -p yu-emote-host` ✅
+  - `cargo test -p yu-emote-host --test official_psb` ✅(key 由环境变量提供)
+  - `cargo test -p yu-emote-host --test psb_textures_probe` ✅
+  - `cargo test -p yu-engine --lib emote_frame_tests` ✅
+  - `cargo test -p yu-engine --test emote_eris` ✅(已知 DIV-L-002 时显式 SKIP)
+  - `cargo test -p yu-gfx --test psb_probe` ✅
+  - `cargo test -p yu-backend-soft --test external_texture` ✅ 8/8
+  - `cargo test -p yu-backend-wgpu --test external_texture` ✅ 6/6
+  - 非 E-mote `project-eris`:`--backend soft/wgpu --frames 5` 正常出帧。
+- 未闭合风险:
+  - `PLAY=2`/`RATIO` 的混合语义仍是 `yu-emote` 暂定映射,待官方对拍;
+  - wgpu 原生计划不支持时会回退 CPU 合成,回退帧保留作者清屏色,透明图层
+    背景可能不正确(已逐层告警,待对拍);
+  - `EMOTEINFO[DATA]` 覆盖全部变量,其中物理/眼部图控制变量不可直接写,
+    `DATA` 往返只保证可直接写变量;字段集合仍待取证;
+  - 同一 `.psb` 资产被多个图层复用时,资产回退表只保留一份;图层表仍按图层
+    独立,只有无图层上下文的转场路径可能歧义;
+  - 引擎级 E-mote 样例句被既有 `DIV-L-002`(sprite 辅助脚本等待环)挡住,
+    用例显式 SKIP;host/渲染器层已用官方 PSB 全链路验证。

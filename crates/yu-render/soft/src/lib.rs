@@ -80,6 +80,64 @@ pub mod text;
 
 // 共享契约/设施的**兼容再导出**:`crate::texture::…`、`crate::png::…` 等
 // 既有路径保持可用,但定义在 `yu-render-core`(两个后端共享)。
+/// 一帧宿主外部画面(E-mote 等实时子系统)的 CPU 图像。
+///
+/// 只由 soft 后端/测试/golden 使用;wgpu 路径直接采样宿主
+/// `TextureView`,不做 CPU readback。键 = 图层 ID 字节(同一帧内
+/// `TextureRef::Asset` 仍是 `.psb` 资产键,画面由这里替换)。
+#[derive(Clone, Default)]
+pub struct ExternalImages {
+    /// 按 gfx 图层 ID。
+    pub layers: std::collections::BTreeMap<Vec<u8>, std::sync::Arc<Surface>>,
+    /// 按资产键(转场等只有 `TextureRef` 的路径的回退表)。
+    pub assets: std::collections::BTreeMap<Vec<u8>, std::sync::Arc<Surface>>,
+}
+
+impl ExternalImages {
+    /// 注册一个图层的实时画面。
+    pub fn insert_layer(
+        &mut self,
+        layer: &[u8],
+        image: std::sync::Arc<Surface>,
+    ) -> Option<std::sync::Arc<Surface>> {
+        self.layers.insert(layer.to_vec(), image)
+    }
+
+    /// 按资产键登记(同一资产被多个图层复用时只保留第一个)。
+    pub fn insert_asset(
+        &mut self,
+        asset: &[u8],
+        image: std::sync::Arc<Surface>,
+    ) -> Option<std::sync::Arc<Surface>> {
+        self.assets.insert(asset.to_vec(), image)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty() && self.assets.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// 解析一个图层/纹理引用的实时画面。
+    pub fn resolve(
+        &self,
+        layer: Option<&yu_gfx::LayerId>,
+        texture: &yu_gfx::TextureRef,
+    ) -> Option<&std::sync::Arc<Surface>> {
+        if let Some(layer) = layer {
+            if let Some(image) = self.layers.get(layer.as_bytes()) {
+                return Some(image);
+            }
+        }
+        if let yu_gfx::TextureRef::Asset(key) = texture {
+            return self.assets.get(key);
+        }
+        None
+    }
+}
+
 pub mod png {
     pub use yu_render_core::png::*;
 }

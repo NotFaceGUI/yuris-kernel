@@ -437,6 +437,7 @@ pub fn build_handler_table(
 const IMAGE_HEADER_PROBE: usize = 4096;
 
 mod control;
+mod emote;
 mod file_io;
 pub(crate) mod helpers;
 mod media_info;
@@ -547,6 +548,12 @@ impl Vm {
         match domain {
             Domain::System if matches!(cmd.name.as_str(), "INPUT" | "MOUSE") => false,
             Domain::Sound if cmd.name == "SOUNDINFO" && self.sound_host.is_some() => false,
+            Domain::Emote
+                if self.emote_host.is_some()
+                    && matches!(cmd.name.as_str(), "EMOTE" | "EMOTEINFO") =>
+            {
+                false
+            }
             Domain::Save
                 if self.save_host.is_some()
                     && matches!(cmd.name.as_str(), "SAVE" | "LOAD" | "SAVEEND") =>
@@ -702,6 +709,15 @@ impl Vm {
                 if domain == Domain::Sound && cmd.name == "SOUNDINFO" && self.sound_host.is_some() {
                     return self.op_soundinfo(st, cmd);
                 }
+                // E-mote 域:安装宿主后 `EMOTE` 在命令时刻投递、`EMOTEINFO`
+                // 同步查询并写回 LET。未安装宿主时保持既有 deferred 行为。
+                if domain == Domain::Emote && self.emote_host.is_some() {
+                    match cmd.name.as_str() {
+                        "EMOTE" => return self.op_emote(st, cmd),
+                        "EMOTEINFO" => return self.op_emoteinfo(st, cmd),
+                        _ => {}
+                    }
+                }
                 // 存档域同步宿主(B1):SAVE/LOAD/SAVEEND 在命令时刻走
                 // 预约/刷盘/拉取契约(REA:预约即快照 0x44d73d,LOAD 写回
                 // 0x447b3d);SAVEINFO 无同步路径,落通用域事件。
@@ -750,6 +766,11 @@ impl Vm {
                     || (self.sound_host.is_some()
                         && domain == Domain::Sound
                         && matches!(cmd.name.as_str(), "SOUND" | "SOUNDEND"))
+                    // E-mote 域由 `EmoteHost` 消费:两条命令在
+                    // `op_emote`/`op_emoteinfo` 里同步投递/查询,按名收窄。
+                    || (self.emote_host.is_some()
+                        && domain == Domain::Emote
+                        && matches!(cmd.name.as_str(), "EMOTE" | "EMOTEINFO"))
                     // 文件域由 `SaveHost` 消费:实现在 `yu_save::SaveState::
                     // apply_event` 的 match 里,逐命令是
                     // `FILEACT`(落盘/复制/删除)与 `FILEINFO`(事实统计)。
