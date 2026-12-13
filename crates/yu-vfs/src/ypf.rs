@@ -920,6 +920,7 @@ impl YpfSource {
                 .with_detail(format!("cannot read index block: {e}"))
         })?;
 
+        let loose = checksum_policy == ChecksumPolicy::Loose;
         let (dialect, profile, data_start, mut entries, stats, warnings) = select_layout(
             &block,
             &profiles,
@@ -928,6 +929,7 @@ impl YpfSource {
             file_len,
             codec,
             &path,
+            loose,
         )?;
 
         let mut lookup = HashMap::new();
@@ -1328,6 +1330,7 @@ fn select_layout(
     file_len: u64,
     codec: Codec,
     path: &Path,
+    loose: bool,
 ) -> Result<LayoutOutcome, Diag> {
     let mut best: Option<Candidate> = None;
     let mut failures: Vec<String> = Vec::new();
@@ -1360,6 +1363,7 @@ fn select_layout(
             data_start,
             file_len,
             profile,
+            loose,
         );
         if candidate.full() {
             best = Some(candidate);
@@ -1584,6 +1588,7 @@ fn parse_index(
     data_start: u32,
     file_len: u64,
     profile: YpfProfile,
+    loose: bool,
 ) -> Candidate {
     let table = profile.len_map.table();
     let meta = profile.meta_len();
@@ -1599,6 +1604,7 @@ fn parse_index(
     let mut reject: Option<(usize, String)> = None;
     let mut zero_padded = false;
     let mut legacy_tail_ignored = false;
+    let mut loose_tail_ignored = false;
 
     for i in 0..entry_count as usize {
         let Some(head) = pos.checked_add(5) else {
@@ -1739,6 +1745,11 @@ fn parse_index(
             zero_padded = true;
         } else if legacy_repack_tail {
             legacy_tail_ignored = true;
+        } else if loose && complete {
+            // 宽松模式:条目已按 entryCount 走满,尾部字节官方从不解析
+            // (只按条目数走);不同重打包工具会追加任意长度/内容。布局
+            // 仍由“全量名字哈希命中”(`Candidate::full`)裁决,尾部不参与。
+            loose_tail_ignored = true;
         } else {
             reject = Some((
                 pos,
@@ -1781,7 +1792,10 @@ fn parse_index(
         index_len: block.len(),
         entries,
         consumed: pos.saturating_sub(skip),
-        closed: (pos == block.len() || zero_padded || legacy_tail_ignored)
+        closed: (pos == block.len()
+            || zero_padded
+            || legacy_tail_ignored
+            || loose_tail_ignored)
             && reject.is_none(),
         name_hash_matches,
         name_key,
@@ -2153,7 +2167,7 @@ mod tests {
         block.extend_from_slice(&1u32.to_le_bytes()); // offset high
         block.extend_from_slice(&murmur2(b"abc", 0).to_le_bytes());
 
-        let candidate = parse_index(&block, 1, 0x20, u32::MAX as u64, MODERN);
+        let candidate = parse_index(&block, 1, 0x20, u32::MAX as u64, MODERN, false);
         assert_eq!(candidate.entries[0].data_offset, 1u64 << 32);
         assert_eq!(candidate.entries[0].unknown0, 1);
         assert!(candidate.reject.is_some(), "1<<32 偏移在小文件里必须越界");
@@ -2175,7 +2189,7 @@ mod tests {
         block.extend_from_slice(&0x20u32.to_le_bytes()); // offset u32
         block.extend_from_slice(&adler32(payload).to_le_bytes()); // data checksum
 
-        let candidate = parse_index(&block, 1, 0x20, 0x100, LEGACY_CRC);
+        let candidate = parse_index(&block, 1, 0x20, 0x100, LEGACY_CRC, false);
         assert_eq!(candidate.entries.len(), 1);
         assert_eq!(candidate.entries[0].name, name);
         assert_eq!(candidate.entries[0].data_offset, 0x20);
@@ -2342,11 +2356,18 @@ mod tests {
         block.extend_from_slice(&adler32(b"").to_le_bytes());
         block.extend_from_slice(&[1, 2, 3, 4, 5]); // 非 4×count
 
-        let candidate = parse_index(&block, 1, 0x20, 0x1000, LEGACY_CRC);
+        let candidate = parse_index(&block, 1, 0x20, 0x1000, LEGACY_CRC, false);
         assert_eq!(candidate.entries.len(), 1);
         assert!(!candidate.closed);
         assert!(candidate.reject.is_some());
         assert!(!candidate.full());
+
+        // 宽松模式:条目走满后尾部内容不参与裁决;名字哈希仍全中 ⇒ full。
+        let candidate = parse_index(&block, 1, 0x20, 0x1000, LEGACY_CRC, true);
+        assert_eq!(candidate.entries.len(), 1);
+        assert!(candidate.reject.is_none());
+        assert!(candidate.closed);
+        assert!(candidate.full(), "尾部任意字节不应影响布局裁决");
     }
 
     /// 零条目包:官方商业样本 `pac/config.ypf` 的 32 字节头必须按空挂载
@@ -2410,10 +2431,10 @@ mod tests {
 
         let mut v004 = MODERN;
         v004.len_map = LenMap::V004;
-        let candidate = parse_index(&block, 1, 0x20, 0x100, v004);
+        let candidate = parse_index(&block, 1, 0x20, 0x100, v004, false);
         assert_eq!(candidate.entries[0].name, name3);
         assert_eq!(candidate.name_hash_matches, 1);
-        let candidate = parse_index(&block, 1, 0x20, 0x100, MODERN);
+        let candidate = parse_index(&block, 1, 0x20, 0x100, MODERN, false);
         assert_ne!(
             candidate.entries.first().map(|e| e.name.as_slice()),
             Some(name3.as_slice()),
@@ -2437,10 +2458,10 @@ mod tests {
 
         let mut v010 = MODERN;
         v010.len_map = LenMap::V010;
-        let candidate = parse_index(&block, 1, 0x20, 0x100, v010);
+        let candidate = parse_index(&block, 1, 0x20, 0x100, v010, false);
         assert_eq!(candidate.entries[0].name, name12);
         assert_eq!(candidate.name_hash_matches, 1);
-        let candidate = parse_index(&block, 1, 0x20, 0x100, MODERN);
+        let candidate = parse_index(&block, 1, 0x20, 0x100, MODERN, false);
         assert_ne!(
             candidate.entries.first().map(|e| e.name.as_slice()),
             Some(name12.as_slice()),
@@ -2578,7 +2599,7 @@ mod tests {
     #[test]
     fn hostile_entry_count_does_not_allocate() {
         let block = vec![0u8; 16];
-        let candidate = parse_index(&block, 99_999, 0x30, 0x30, MODERN);
+        let candidate = parse_index(&block, 99_999, 0x30, 0x30, MODERN, false);
         assert!(candidate.reject.is_some());
         assert!(candidate.entries.len() <= 1, "不得按 entryCount 预分配");
     }

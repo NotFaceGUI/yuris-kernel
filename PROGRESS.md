@@ -20321,3 +20321,40 @@ yu-cli run <v494-exstia-cf> --mode desktop --patch gbk
 - 宽松仍只放宽**非运行期**字段:宽高、`+0x28` thread 等官方校验保持;
   其它表(ysc/ysl/ysv/yst_list)仍严格解析。
 - 标题长度截断不改变标题显示的字节内容(取文件内实有部分)。
+
+## 成果 YPF-LOOSE-TAIL (2026-12-13) · 宽松模式放行索引任意遗留尾块
+
+### 问题
+
+`compat-mode=loose` 下 YPF 仍只允许三种索引尾部:恰好走满、≤7 字节全零
+对齐、旧代 `4 × entryCount` 遗留块。第三方重打包工具追加其它长度/内容
+的尾部时仍报 `index walk ended ... (delta N)` 拒启。
+
+### 取证
+
+官方 v466/v476 装载器只按 `entryCount` 走条目、尾部从不解析
+(LEGACY-YPF-TAIL 已记);条目本身仍逐项校验 offset/csize/名字哈希。
+尾部字节不参与任何运行期数据。
+
+### 改动
+
+- `parse_index` 新增 `loose` 参数:条目已按 `entryCount` 走满且无条目级
+  reject 时,任意尾部长度/内容置 `loose_tail_ignored`,参与 `closed`。
+- 布局裁决仍由 `Candidate::full()` = 全量名字哈希命中兜底:尾部放宽
+  不会让错误 profile 通过。
+- 严格模式不变;`4×entryCount` 已知规则保留。
+
+### 验证
+
+```text
+cargo test -p yu-vfs --lib            → 60 passed
+yu-cli run <v494-exstia-cf> --frames 3 → 启动成功,exit 0
+yu-cli run <v555-spin2> --patch big5 --frames 3 → 启动成功,exit 0
+```
+
+### 边界
+
+- 只放宽“条目走满后的尾部”;条目不足、条目字段越界、名字哈希全不中
+  仍拒绝。
+- `ysl`/`ysv`/`yst_list` 的尾部仍严格:它们的尾部参与 Old/New 布局
+  裁决,放宽会产生错误表,不属于“确定无危害”。
