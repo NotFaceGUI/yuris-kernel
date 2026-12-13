@@ -4017,6 +4017,15 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
             path.display()
         );
     }
+    // 宽松兼容模式同样放行第三方重打包的 `yscfg.ybn` 标题长度损伤
+    // (长度字段=缓冲容量;官方 exe 实测能启动并显示标题)。
+    let yscf_lenient = project.checksum_policy() == ChecksumPolicy::Loose;
+    if yscf_lenient {
+        log::info!(
+            target: "yu-kernel",
+            "[boot] yscfg 宽松解析:标题长度按文件剩余字节截断(compat=loose)"
+        );
+    }
     let boot = BootConfig {
         entry_label: opts.entry.clone(),
         fps: opts.fps,
@@ -4053,6 +4062,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         translation,
         math3d_position_scale: resolve_math3d_scale(opts, project),
         sjis_lead_remap: sjis_lead_remap.map(|(value, _)| value),
+        yscf_lenient,
         ..BootConfig::default()
     };
     crate::host_ui::report_boot_progress("tables", "装载脚本与表…");

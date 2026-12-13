@@ -811,6 +811,27 @@ impl TableSet {
         aux: Option<&dyn yu_vfs::DataSource>,
         key: [u8; 4],
     ) -> Result<Self, yu_log::Diag> {
+        Self::load_from_with_leniency(src, aux, key, false)
+    }
+
+    /// 宽松兼容模式(`--compat-mode loose`)的双根装载。
+    ///
+    /// 只影响 `yscfg.ybn` 的标题长度裁决(第三方重打包把长度字段写成
+    /// 缓冲容量时按文件剩余字节截断);其余表仍严格解析。
+    pub fn load_from_lenient(
+        src: &dyn yu_vfs::DataSource,
+        aux: Option<&dyn yu_vfs::DataSource>,
+        key: [u8; 4],
+    ) -> Result<Self, yu_log::Diag> {
+        Self::load_from_with_leniency(src, aux, key, true)
+    }
+
+    fn load_from_with_leniency(
+        src: &dyn yu_vfs::DataSource,
+        aux: Option<&dyn yu_vfs::DataSource>,
+        key: [u8; 4],
+        yscf_lenient: bool,
+    ) -> Result<Self, yu_log::Diag> {
         let yscm = YscmTable::from_format(
             yu_format::yscm::CommandTable::parse(
                 &read(src, b"ysbin/ysc.ybn", "ysc")?,
@@ -845,10 +866,12 @@ impl TableSet {
             )
             .map_err(|d| wrap_table("yst_list.ybn", d))?,
         )?;
-        let config = yu_format::yscf::Yscf::parse(
-            &read(src, b"ysbin/yscfg.ybn", "yscfg")?,
-            b"ysbin/yscfg.ybn",
-        )
+        let yscfg_bytes = read(src, b"ysbin/yscfg.ybn", "yscfg")?;
+        let config = if yscf_lenient {
+            yu_format::yscf::Yscf::parse_lenient(&yscfg_bytes, b"ysbin/yscfg.ybn")
+        } else {
+            yu_format::yscf::Yscf::parse(&yscfg_bytes, b"ysbin/yscfg.ybn")
+        }
         .map_err(|d| wrap_table("yscfg.ybn", d))?;
         // 编译器定义(可选):商业包不带它。
         let ycd_bytes = match read(src, b"system/YSCom/YSCom.ycd", "YSCom.ycd") {

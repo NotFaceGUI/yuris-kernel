@@ -20270,3 +20270,54 @@ yu-cli run <tmp-org-root> --mode headless --frames 30
 
 - 边界: 该容忍依赖 `compat-mode=loose` 信号;若未来补丁包重算了索引
   校验(严格也能启动)且仍带过期窗口,需另立数据级探测。
+
+## 成果 YSCFG-LOOSE-REPACK (2026-12-13) · 宽松模式放行汉化重打包的 yscfg 标题损伤
+
+### 问题
+
+`<v494-exstia-cf>`(0.494,UIF 汉化重打包)用内核启动失败:
+
+```text
+Fatal[fmt.yscf.field] yscfg.ybn@0x4c: 标题长度 255 超过 0x80
+```
+
+同一份数据官方 v494 exe 实测**能正常启动**,窗口标题逐字等于
+`ysbin/yscfg.ybn` 的 GBK 标题(100 字节,文件尾)。
+
+### 取证
+
+- `ysbin/yscfg.ybn` 178B:宽 `+0x10`=1280、高 `+0x14`=720,
+  `+0x4C u16 = 0x00FF`(重打包写成了缓冲容量),标题 @`+0x4E` 到文件尾
+  共 100B,无尾部填充。
+- 官方 exe 对该字段是短读/容忍语义,不要求「长度 ≤0x80 且精确闭合」。
+- 我们的严格裁决同时要求 `titleLen ≤ 0x80`、`titleOff+titleLen == 文件长`
+  且尾部全零,于是拒启。
+
+### 改动
+
+- `yu-format::yscf::parse_lenient`(仅 loose):
+  - 标题长度超 `0x80` 或超出剩余字节 ⇒ 按文件剩余字节截断;
+  - 标题后的非零尾部填充忽略,不参与布局裁决;
+  - 多个布局闭合时,若唯一一个带非空标题则取它(尾部填充会让空标题
+    布局假闭合);其余仍按不唯一失败。
+- `TableSet::load_from_lenient` + `BootConfig::yscf_lenient`;engine 按
+  `project.checksum_policy() == Loose` 注入(compat-mode auto 第二次尝试/
+  显式 loose)。严格模式完全不变。
+
+### 验证
+
+```text
+cargo test -p yu-format --lib yscf   → 10 passed
+cargo test -p yu-rt --lib            → 185 passed
+cargo test -p yu-engine --lib        → 107 passed
+yu-cli run <v494-exstia-cf> --frames 3
+  → auto: strict 失败 → loose 启动成功(identity yuris=0.494),exit 0
+yu-cli run <v494-exstia-cf> --mode desktop --patch gbk
+  → 窗口打开;UIF font_manager(galgame_font.ttf)自动接管
+```
+
+### 边界
+
+- 宽松仍只放宽**非运行期**字段:宽高、`+0x28` thread 等官方校验保持;
+  其它表(ysc/ysl/ysv/yst_list)仍严格解析。
+- 标题长度截断不改变标题显示的字节内容(取文件内实有部分)。

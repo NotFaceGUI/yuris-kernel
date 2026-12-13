@@ -183,6 +183,28 @@ impl Yscf {
     /// 布局都作为候选(V500 仅对 0.500+ 容器);**恰好一个**闭合才接受;
     /// 多个同时闭合时按"不唯一"失败(不猜布局)。
     pub fn parse(buf: &[u8], origin: &[u8]) -> Result<Self, Diag> {
+        Self::parse_impl(buf, origin, false)
+    }
+
+    /// 宽松兼容模式(`--compat-mode loose` / `auto` 的第二次尝试)下的解析。
+    ///
+    /// 放行第三方重打包常见的**非运行期**结构损伤:
+    /// - 标题长度超过 `0x80` 或超出文件剩余字节 ⇒ 按剩余字节截断
+    ///   (官方 `fread` 短读后剩余缓冲为零,标题照样显示);
+    /// - 标题之后仍有非零尾部填充 ⇒ 忽略(不参与布局裁决);
+    /// - 多个布局闭合时,若**只有一个**布局带非空标题 ⇒ 取它
+    ///   (尾部填充会让空标题布局假闭合;真标题所在布局才是官方读取的)。
+    ///
+    /// 宽高、`+0x28` 等运行期字段仍按官方校验;严格模式完全不变。
+    ///
+    /// 证据:`<v494-exstia-cf>`(0.494,UIF 汉化重打包)`ysbin/yscfg.ybn`
+    /// 为 178B,`+0x4C u16 = 0xFF`,标题实文 100B 到文件尾;官方 v494
+    /// exe 实测正常启动并显示该标题(窗口标题逐字一致)。
+    pub fn parse_lenient(buf: &[u8], origin: &[u8]) -> Result<Self, Diag> {
+        Self::parse_impl(buf, origin, true)
+    }
+
+    fn parse_impl(buf: &[u8], origin: &[u8], lenient: bool) -> Result<Self, Diag> {
         let header = read_header(buf, origin, b"YSCF")?;
         let mut accepted: Vec<Yscf> = Vec::new();
         let mut first_error: Option<Diag> = None;
@@ -196,13 +218,25 @@ impl Yscf {
             if layout == YscfLayout::V500 && header.version < 0x1F4 {
                 continue;
             }
-            match parse_with_layout(buf, origin, header.version, layout) {
+            match parse_with_layout(buf, origin, header.version, layout, lenient) {
                 Ok(y) => accepted.push(y),
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some(error);
                     }
                 }
+            }
+        }
+        // 宽松模式:尾部填充会让空标题布局假闭合。若闭合的多个布局里
+        // 只有一个带非空标题,取它;否则仍按不唯一失败(不猜)。
+        if lenient && accepted.len() > 1 {
+            let non_empty: Vec<Yscf> = accepted
+                .iter()
+                .filter(|y| !y.title.is_empty())
+                .cloned()
+                .collect();
+            if non_empty.len() == 1 {
+                return Ok(non_empty.into_iter().next().expect("长度 1"));
             }
         }
         match accepted.len() {
@@ -230,6 +264,7 @@ fn parse_with_layout(
     origin: &[u8],
     version: u32,
     layout: YscfLayout,
+    lenient: bool,
 ) -> Result<Yscf, Diag> {
     let title_len_off = layout.title_len_off();
     let title_off = layout.title_off();
@@ -243,7 +278,7 @@ fn parse_with_layout(
         YscfLayout::V255 => 0,
         _ => u32_at(buf, 0x28),
     };
-    let title_len = usize::from(u16_at(buf, title_len_off));
+    let declared_title_len = usize::from(u16_at(buf, title_len_off));
     let check = |bad: bool, at: u64, detail: String| -> Result<(), Diag> {
         if bad {
             Err(Diag::fatal(code::YSCF_FIELD, Boundary::Format)
@@ -274,18 +309,28 @@ fn parse_with_layout(
         0x28,
         format!("开关 +0x28 = {flag_28},只允许 0/1"),
     )?;
-    check(
-        title_len > 0x80,
-        title_len_off as u64,
-        format!("标题长度 {title_len} 超过 0x80"),
-    )?;
+    if !lenient {
+        check(
+            declared_title_len > 0x80,
+            title_len_off as u64,
+            format!("标题长度 {declared_title_len} 超过 0x80"),
+        )?;
+    }
+    // 宽松模式:标题长度字段是第三方重打包写成的缓冲容量时,按文件
+    // 剩余字节截断(官方 fread 短读后剩余缓冲为零,标题照样显示)。
+    let title_len = if lenient {
+        declared_title_len.min(buf.len().saturating_sub(title_off))
+    } else {
+        declared_title_len
+    };
     let end = title_off
         .checked_add(title_len)
         .ok_or_else(|| limit(origin, title_off as u64, "YSCF 标题长度"))?;
     if end > buf.len() {
         return Err(truncated(origin, end, buf.len(), "YSCF 标题"));
     }
-    if buf[end..].iter().any(|&b| b != 0) {
+    // 严格模式仍要求尾部全零;宽松模式忽略尾部填充(不参与裁决)。
+    if !lenient && buf[end..].iter().any(|&b| b != 0) {
         return Err(Diag::fatal(code::YSCF_FIELD, Boundary::Format)
             .at_data(origin, end as u64)
             .with_detail(format!(
@@ -421,6 +466,48 @@ mod tests {
         buf[0x4E..].copy_from_slice(title);
 
         let cfg = Yscf::parse(&buf, b"v495/yscfg.ybn").unwrap();
+        assert_eq!(cfg.layout, YscfLayout::New);
+        assert_eq!(cfg.title, title);
+    }
+
+    /// 第三方重打包:标题长度字段写成缓冲容量 `0xFF`,实文到文件尾。
+    /// 严格模式拒绝(官方布局裁决);宽松模式按剩余字节截断后放行,
+    /// 标题逐字节等于文件尾内容。
+    #[test]
+    fn lenient_clamps_oversized_title_to_file_tail() {
+        let title = b"\xb9\xe2\xd2\xed\xd5\xbd\xbc\xa7 ExS-TiA finale";
+        let mut buf = base(0x4E + title.len());
+        buf[0x4C..0x4E].copy_from_slice(&0x00FFu16.to_le_bytes());
+        buf[0x4E..].copy_from_slice(title);
+
+        let err = Yscf::parse(&buf, b"repack/yscfg.ybn").unwrap_err();
+        assert!(
+            err.to_string().contains("标题长度 255 超过 0x80"),
+            "严格模式仍应拒绝: {err}"
+        );
+
+        let cfg = Yscf::parse_lenient(&buf, b"repack/yscfg.ybn").unwrap();
+        assert_eq!(cfg.layout, YscfLayout::New);
+        assert_eq!(cfg.title, title);
+        assert_eq!((cfg.width, cfg.height), (1280, 720));
+    }
+
+    /// 宽松模式忽略标题后的非零尾部填充;空标题布局(old,标题长 0)
+    /// 也会因忽略尾部而假闭合,必须由“唯一非空标题”裁决到 New。
+    #[test]
+    fn lenient_ignores_tail_junk_and_picks_titled_layout() {
+        let title = b"REPACKED";
+        let junk = b"JUNK\x01";
+        let mut buf = base(0x4E + title.len() + junk.len());
+        buf[0x4C..0x4E].copy_from_slice(&(title.len() as u16).to_le_bytes());
+        buf[0x4E..0x4E + title.len()].copy_from_slice(title);
+        buf[0x4E + title.len()..].copy_from_slice(junk);
+
+        assert!(
+            Yscf::parse(&buf, b"repack-tail/yscfg.ybn").is_err(),
+            "严格模式仍要求尾部全零"
+        );
+        let cfg = Yscf::parse_lenient(&buf, b"repack-tail/yscfg.ybn").unwrap();
         assert_eq!(cfg.layout, YscfLayout::New);
         assert_eq!(cfg.title, title);
     }

@@ -219,6 +219,10 @@ pub struct BootConfig {
     /// `全角文字表示処理.txt`(字形页计算)依赖**真实字符码**;
     /// 把伪码全局注入会让所有汉字落到同一字形格(实机表现为一排点)。
     pub sjis_lead_remap: Option<u16>,
+    /// 宽松兼容模式:`yscfg.ybn` 的标题长度按文件剩余字节截断,放行
+    /// 第三方重打包写出的“长度=缓冲容量”损伤(仅 loose;strict 保持
+    /// 官方布局裁决)。由宿主按 `--compat-mode` 注入。
+    pub yscf_lenient: bool,
     /// 事件流记录开关(默认开;golden/测试/对拍依赖完整事件流)。嵌入宿主
     /// 跑真实游戏时可关:`Command` 事件的窗口预求值是分派热路径的最大开销
     /// (每个窗口求值两遍)。关闭时 `Diag` 事件与挂号计数照常产出。
@@ -269,6 +273,7 @@ impl Default for BootConfig {
             rng_seed: 5489,
             math3d_position_scale: 1.0,
             sjis_lead_remap: None,
+            yscf_lenient: false,
             // 事件流记录开关(默认开;结构体字段文档有完整说明)。
             record_events: true,
             codecs: CodecConfig::default(),
@@ -877,7 +882,11 @@ impl Vm {
         aux: Option<Box<dyn yu_vfs::DataSource>>,
         cfg: BootConfig,
     ) -> Result<Self, Diag> {
-        let mut tables = TableSet::load_from(src.as_ref(), aux.as_deref(), cfg.script_key)?;
+        let mut tables = if cfg.yscf_lenient {
+            TableSet::load_from_lenient(src.as_ref(), aux.as_deref(), cfg.script_key)?
+        } else {
+            TableSet::load_from(src.as_ref(), aux.as_deref(), cfg.script_key)?
+        };
         let semantics = crate::semantics::SemanticProfile::from_boot(&tables.boot);
         let handler_of =
             crate::vm::handlers::build_handler_table(&tables.boot.yscm, &semantics);
