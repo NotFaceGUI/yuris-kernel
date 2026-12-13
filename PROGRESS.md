@@ -20358,3 +20358,75 @@ yu-cli run <v555-spin2> --patch big5 --frames 3 → 启动成功,exit 0
   仍拒绝。
 - `ysl`/`ysv`/`yst_list` 的尾部仍严格:它们的尾部参与 Old/New 布局
   裁决,放宽会产生错误表,不属于“确定无危害”。
+
+## 成果 ANDROID-GPU-FALLBACK (2026-12-13) · 移动 GPU 后端回退与 GLES 文本空白收口
+
+### 现象与证据
+
+- 华为 Pura 70(ADY-AL10,Maleoon 910,HarmonyOS 4.2)实机:选 Vulkan 闪退;
+  选 GLES 能进游戏,但**正文全部空白**(菜单/立绘正常)。
+- 对方 `yu-kernel.jsonl`(Tyranor 外置日志)实证:
+  - `gpu: requested=gl actual=Gl adapter=Maleoon 910 text_storage=true`;
+  - `Shader compilation failed: 0:18: S0001: Image has to be qualified as
+    'readonly', 'writeonly' or both.`;
+  - 该错误被 wgpu 报成 `Internal`(uncaptured),但
+    `Device::create_compute_pipeline` 仍返回管线对象;
+  - 之后每帧 `ComputePipeline ... is invalid`(SetPipelineCompute/
+    Queue::submit 校验失败),`atlas` 有字形、`text_cpu[rb=0us x0 ...]`
+    说明 CPU 文本从未接管 → 字形一个像素都没写进图层。
+  - 字体链正常(`SimSun` 导入、238 faces、`locked by host`),
+    **不是鸿蒙没读到字体**。
+- 本机 Adreno 750(Redmi K80,Android 15)logcat:`gpu: gl 不可用:
+  platform.gpu.device request_device 失败 ... Limit
+  'max_storage_buffers_per_shader_stage' value 8 is better than allowed 4`
+  → GLES 兜底整条路失效,两后端都不可用时宿主报 Fatal,表现为闪退。
+
+### 根因
+
+1. `GpuContext::new` 固定请求 `wgpu::Limits::default()`(桌面档,
+   `max_storage_buffers_per_shader_stage=8`),移动 GLES / Vulkan 1.0
+   只保证 4 → `request_device` 直接拒绝,回退到 GLES 也建不出设备。
+2. `TextGpuRenderer::new` 的 error scope 只抓 Validation/OOM,GLES 驱动把
+   着色器编译失败报成 `Internal`,抓不到 → invalid 管线被当成可用;
+   文本目标又已记 `note_text_baked`,缓存命中后永不复查 → 整层空白。
+3. Android `auto` 原为 Vulkan 优先(为绕开 GLES 文本缺陷);移动 Vulkan
+   驱动崩溃率高(Maleoon / 模拟器 gfxstream),而 GLES 文本缺陷已有
+   CPU 合成兜底。
+
+### 改动
+
+- `yu-backend-wgpu::GpuContext::new`:
+  - 请求的 limits 用 `or_worse_values_from(&adapter.limits())` **收紧到
+    适配器支持值**(只降不升),收紧时 WARN 打印摘要;
+  - 启动 INFO 打印选卡快照:`adapter/backend/device_type/vendor/
+    text_storage/rgba8unorm flags/limits`。
+- `text_gpu::probe`:建完管线后**真跑一次 compute**并读回两个像素
+  (`blend=0` replace + `blend=1` over,覆盖 store 与 read-modify-write);
+  任一像素不符(或 invalid 管线在 `set_pipeline` 触发的 Validation)即
+  返回错误,`from_context` 关闭 GPU 文本、改走 CPU 合成。
+  - 成功/失败/未启用三种结果都有 INFO/WARN 日志(含 backend/adapter/原因)。
+- `GpuBackend::android_auto_ladder` 改回 **GLES → Vulkan**;显式
+  `gles`/`vulkan` 仍是单步链、不静默换后端(单测锁定)。
+- host-android:启动时查 `android.hardware.vulkan.version` 平台特性,
+  false 时 auto 跳过 Vulkan、显式 Vulkan 直接报错——避免不完整 loader
+  在 `vkCreateInstance` 内 SIGSEGV。
+  - 该查询必须用 JNI **全局引用**:`ndk-context` 保存的是局部引用,跨
+    JNI 调用使用会崩(实测 ART `GetObjectClass` 空指针)。
+- 帮助文案/i18n 同步为「自动优先 GLES,失败回退 Vulkan」。
+
+### 验证
+
+```text
+cargo check -p yu-host-android                        → ok
+cargo test -p yu-backend-wgpu --lib                   → 17 passed
+cargo test -p yu-backend-wgpu --test wgpu             → 42 passed(桌面 Vulkan,探针通过)
+tools/android/build.sh arm64-v8a(YURIS_SO_ONLY=1)     → ok(so 25M)
+```
+
+### 现场日志速查(给对方排查用)
+
+- `[gpu] platform: android.hardware.vulkan.version=...` 平台能力;
+- `[wgpu] adapter=... backend=... text_storage=... rgba8unorm=... limits[...]`
+  选卡与能力;
+- `[wgpu] 适配器 ... limits 低于请求值,已收紧: ... → ...` 是否被裁;
+- `[text-gpu] 启用 / 禁用,回退 CPU 合成 / 未启用: ...` 文本路径及原因。

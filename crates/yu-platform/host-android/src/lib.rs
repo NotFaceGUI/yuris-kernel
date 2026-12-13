@@ -1136,14 +1136,43 @@ fn store_session(started: StartedEngine) -> Result<String, String> {
 /// 按 [`GpuBackend`] 建 GPU 上下文,带**显式回退链**。
 ///
 /// 回退链本身在 [`GpuBackend::ladder`](Android 目标下 `auto` = GLES →
-/// Vulkan):之所以先 GLES,是因为模拟器的 gfxstream Vulkan 在
-/// `vkQueueSubmit` 内空指针崩溃(进程级 SIGSEGV,无法 catch),而 GLES
-/// 路径在同一模拟器上稳定。真机两者都能跑时 GLES 也够用(本引擎是纯 2D
-/// 图元 + 纹理合成,不吃 Vulkan 的现代特性)。
+/// Vulkan):移动 Vulkan 驱动崩溃率高(华为 Maleoon 选 Vulkan 直接闪退,
+/// 模拟器 gfxstream 在 `vkQueueSubmit` 崩溃),而本引擎是纯 2D 图元 +
+/// 纹理合成,GLES 足够;GLES 的 `read_write` storage image 不完整只会让
+/// GPU 文本 pass 在建管线后的像素探针处被停用,文本回退 CPU 合成
+/// (像素与 soft 一致,只是慢),不再需要靠 Vulkan 保证文本。
+///
+/// GLES 的设备请求曾因 `Limits::default()` 超出移动端上限
+/// (`max_storage_buffers_per_shader_stage` 8 > 4)而失败,回退链等于没有
+/// —— 现在在 `GpuContext::new` 里收紧到适配器支持范围。
 fn create_gpu_context(gpu_backend: GpuBackend) -> Result<yu_backend_wgpu::GpuContext, String> {
     use yu_backend_wgpu::DeviceOptions;
     let mut failures = Vec::new();
+    // 平台特性位是**碰驱动之前**唯一能拿到的权威信号。某些设备(HarmonyOS
+    // 的 Maleoon 等)根本没有可用的 Vulkan loader,或带一个不完整的桩:
+    // wgpu 遇到加载失败会安静跳过,但桩驱动在 `vkCreateInstance` 内直接
+    // SIGSEGV —— 进程级崩溃,`Result`/panic hook 都接不住,"Vulkan 不支持
+    // 就闪退"即此。为 false 时 auto 跳过 Vulkan、显式选 Vulkan 也给出
+    // 明确错误,不再拿进程去试驱动。JNI 失败(`None`)= 不知道,交给 wgpu。
+    let platform_vulkan = jni_entry::vulkan_platform_supported();
+    log_line(
+        "gpu",
+        &format!(
+            "platform: android.hardware.vulkan.version={}",
+            match platform_vulkan {
+                Some(true) => "true(支持,auto 仍优先 GLES)",
+                Some(false) => "false(无 Vulkan,auto 跳过 Vulkan)",
+                None => "unknown(JNI 不可用,交给 wgpu 尝试)",
+            }
+        ),
+    );
     for (name, backends) in gpu_backend.ladder() {
+        if backends == wgpu::Backends::VULKAN && platform_vulkan == Some(false) {
+            let message = "vulkan: 平台未声明 Vulkan 支持,跳过(避免不完整驱动崩溃)";
+            log_line("yu-host-android", message);
+            failures.push(message.to_string());
+            continue;
+        }
         log_line("gpu", &format!("尝试后端 {name}"));
         let options = DeviceOptions {
             backends: Some(backends),
@@ -1178,6 +1207,22 @@ fn create_gpu_context(gpu_backend: GpuBackend) -> Result<yu_backend_wgpu::GpuCon
         failures.join("; ")
     ))
 }
+
+/// `nativeInitAndroidContext` 是否已完成(壳可能不调用;供可选探测门控)。
+#[cfg(target_os = "android")]
+static ANDROID_CONTEXT_INIT: std::sync::Once = std::sync::Once::new();
+
+/// `nativeInitAndroidContext` 收到的 Context 的 **JNI 全局引用**。
+///
+/// `ndk-context` 存的是传入时的 jobject 原始指针(= JNI **局部**引用),
+/// 只在当次 JNI 调用内有效;跨调用/跨线程拿它调方法会 SIGSEGV(实测
+/// 在 ART `GetObjectClass` 里空指针崩,`nativeInitJson` → `create_gpu_context`
+/// 首次触发)。可选的 Vulkan 特性查询在渲染线程、晚于初始化调用,必须
+/// 用全局引用来保证对象存活。这里另存 application context,顺带避免
+/// 全局引用把 Activity 钉死。
+#[cfg(target_os = "android")]
+static ANDROID_APP_CONTEXT: std::sync::OnceLock<jni::objects::GlobalRef> =
+    std::sync::OnceLock::new();
 
 /// 把交错 f32 样本写成 16-bit PCM WAV(诊断:拉回电脑做波形分析)。
 fn write_wav_f32(
@@ -2578,6 +2623,55 @@ mod jni_entry {
     use jni::sys::{jboolean, jint, jlong};
     use jni::JNIEnv;
 
+    /// 平台是否声明 Vulkan 支持(`android.hardware.vulkan.version`)。
+    ///
+    /// 返回 `None` = JNI 失败/上下文未初始化,调用方按"不知道"处理(交给
+    /// wgpu 尝试)。之所以查平台特性位而不是 `libvulkan.so` 能否加载:桩
+    /// loader 能加载、但一调 `vkCreateInstance` 就崩,`dlopen` 探测不出这种
+    /// 情况;系统特性位来自厂商 permission 声明,是碰驱动前最稳的信号。
+    pub(super) fn vulkan_platform_supported() -> Option<bool> {
+        #[cfg(target_os = "android")]
+        {
+            // 探测只是可选优化:上下文没交进来/全局引用没建成时返回
+            // "不知道",让 wgpu 自己试,绝不因此打断启动。
+            if !ANDROID_CONTEXT_INIT.is_completed() {
+                return None;
+            }
+            let context = ANDROID_APP_CONTEXT.get()?;
+            // JavaVM 指针在进程生命周期内有效(ndk-context 只存指针,
+            // 不接管所有权);**对象**(context)必须用全局引用。
+            let vm = unsafe { jni::JavaVM::from_raw(ndk_context::android_context().vm().cast()) }
+                .ok()?;
+            let mut env = vm.attach_current_thread().ok()?;
+            let manager = env
+                .call_method(
+                    context.as_obj(),
+                    "getPackageManager",
+                    "()Landroid/content/pm/PackageManager;",
+                    &[],
+                )
+                .ok()?
+                .l()
+                .ok()?;
+            let feature = env.new_string("android.hardware.vulkan.version").ok()?;
+            return Some(
+                env.call_method(
+                    &manager,
+                    "hasSystemFeature",
+                    "(Ljava/lang/String;)Z",
+                    &[jni::objects::JValue::Object(&feature)],
+                )
+                .ok()?
+                .z()
+                .ok()?,
+            );
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            None
+        }
+    }
+
     /// 把 Rust 字符串交给 Java(分配失败时给空串,调用方按返回值判错)。
     fn to_jstring<'local>(env: &mut JNIEnv<'local>, text: impl AsRef<str>) -> JString<'local> {
         match env.new_string(text.as_ref()) {
@@ -2856,7 +2950,7 @@ mod jni_entry {
     #[cfg(target_os = "android")]
     #[no_mangle]
     pub extern "system" fn Java_org_yuris_kernel_NativeHost_nativeInitAndroidContext<'local>(
-        env: JNIEnv<'local>,
+        mut env: JNIEnv<'local>,
         _class: JClass<'local>,
         activity: jni::objects::JObject<'local>,
     ) -> jint {
@@ -2869,14 +2963,36 @@ mod jni_entry {
         let raw_context = activity.as_raw() as *mut std::ffi::c_void;
         // `initialize_android_context` 内部 `assert!(previous.is_none())` ——
         // 调两次会 panic。配置界面与游戏界面都会调用,所以这里自己去重。
-        static INIT: std::sync::Once = std::sync::Once::new();
-        INIT.call_once(|| {
+        ANDROID_CONTEXT_INIT.call_once(|| {
             // SAFETY: 句柄来自当前 JNIEnv/Activity 参数,进程内只在首次调用时
             // 交给 ndk-context;它只保存指针供 oboe 使用,不接管所有权。
             unsafe {
                 ndk_context::initialize_android_context(raw_vm, raw_context);
             }
         });
+        // 另存一份 **JNI 全局引用**给跨线程/跨调用使用(本地引用出了
+        // 本次 JNI 调用即失效,拿原始指针调方法会崩)。优先 Application
+        // Context:全局引用会把对象钉住,避免泄漏 Activity。
+        if ANDROID_APP_CONTEXT.get().is_none() {
+            let app = env
+                .call_method(
+                    &activity,
+                    "getApplicationContext",
+                    "()Landroid/content/Context;",
+                    &[],
+                )
+                .ok()
+                .and_then(|value| value.l().ok());
+            let global = match app {
+                Some(app) => env.new_global_ref(&app).ok(),
+                None => env.new_global_ref(&activity).ok(),
+            };
+            if let Some(global) = global {
+                let _ = ANDROID_APP_CONTEXT.set(global);
+            } else {
+                log::warn!(target: "yu-android", "[jni] Application Context 全局引用创建失败,跳过 Vulkan 平台探测");
+            }
+        }
         0
     }
 

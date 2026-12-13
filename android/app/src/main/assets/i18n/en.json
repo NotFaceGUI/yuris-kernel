@@ -20,7 +20,6 @@
   "VM 归因": "VM profiling",
   "tick 分段": "Tick split",
   "translate.json(角色/选项/正文)": "translate.json (characters/choices/narration)",
-  "「GPU 接口」:自动优先 Vulkan,失败回退 GLES;出现**花屏、黑屏、驱动崩溃**时,手动切 GLES 或 Vulkan 对比。": "**GPU API**: Auto prefers Vulkan and falls back to GLES. If you see **artifacts, a black screen, or driver crashes**, switch manually between GLES and Vulkan to compare.",
   "「SIZE 双线性」:手机放大时更平滑;关闭更接近官方最近邻的像素观感。": "**Bilinear SIZE**: smoother upscaling on phones; off is closer to the official nearest-neighbour look.",
   "「存档压缩」:自动判定(推荐)。zlib / snappy 只在需要与特定工具链对齐时手动指定;**读档始终按实际数据流识别**,选错不会导致旧档读不出来。": "**Save compression**: Auto-detect (recommended). Only set zlib/snappy manually when matching a specific toolchain; **loading always follows the actual stream**, so a wrong choice will not break existing saves.",
   "「存档目录」默认是**游戏目录/save**;自定义目录只对当前游戏生效,换游戏会回到该游戏自己的 save。": "**Save folder** defaults to **game folder/save**. A custom folder applies only to the current game; switching games returns to that game's own save folder.",
@@ -194,5 +193,6 @@
   "韩文(CP949)": "Korean (CP949)",
   "高级设置": "Advanced",
   "默认全关": "All off by default",
-  "默认字体": "Default font"
+  "默认字体": "Default font",
+  "「GPU 接口」:自动优先 GLES,失败回退 Vulkan;出现**花屏、黑屏、驱动崩溃**时,手动切 GLES 或 Vulkan 对比。": "**GPU API**: Auto prefers GLES and falls back to Vulkan. If you see **artifacts, a black screen, or driver crashes**, switch manually between GLES and Vulkan to compare."
 }
