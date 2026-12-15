@@ -20607,3 +20607,42 @@ adb install -r target/android-apks/app-release-arm64-v8a.apk → Success(Redmi K
   LowLatency 快路径生效。高延迟蓝牙路由仍叠加系统自身延迟。
 - 未在其它 Android 机型/模拟器上回归;非 Android 构建仍走 cpal 分支以保证
   宿主单测可链接。
+
+## 成果 ANDROID-EMOTE-SERICA (2026-12-15) · 修复 Android 构建 Serica 共享库链路
+
+### 问题
+
+发布工作流 Android 构建失败两处:
+- `release.yml` checkout 未拉取子模块,报 `no matching package named yu-emote`;
+- 补上递归拉取后,`serica-sys` CMake 报 Android 必须 `ANDROID_STL=c++_shared`,
+  且 Serica 在 Android 上是 `SHARED` 库,原 `build.rs` 仍按静态库配置。
+
+### 改动
+
+- `yu-emote` 子模块 `crates/serica-sys/build.rs`:Android 目标显式传 NDK
+  toolchain、`ANDROID_ABI`/`ANDROID_PLATFORM`/`ANDROID_STL=c++_shared`,
+  并改为链接 `dylib=serica` + `dylib=c++_shared`;桌面端仍静态链接。
+- `tools/android/build.sh`:导出 `ANDROID_NDK_HOME/ROOT` 与 `ANDROID_PLATFORM`;
+  Windows 将 SDK 自带 cmake/ninja 加入 PATH 并默认 Ninja;构建后把
+  `libserica.so` 一并拷入 `jniLibs/<abi>/` 并 strip。
+- `release.yml` checkout 增加 `submodules: recursive`;发布说明同步
+  so 包含 `libserica.so`。
+
+### 验证
+
+```text
+cargo check --workspace --all-targets → ok
+ANDROID_NDK_HOME=<NDK r27> YURIS_SO_ONLY=1 BUILD_TYPE=release \
+  bash tools/android/build.sh arm64-v8a x86_64
+  → 两 ABI 产出 libyu_host_android.so + libserica.so + libc++_shared.so
+BUILD_TYPE=release YURIS_APK_VARIANTS=universal,arm64-v8a,x86_64 \
+  bash tools/android/build.sh arm64-v8a x86_64 → BUILD SUCCESSFUL
+llvm-readelf -d: libyu_host_android.so NEEDED libserica.so/libc++_shared.so;
+  libserica.so SONAME=libserica.so, NEEDED libc++_shared.so
+APK 校验: 三个 APK 均含对应 ABI 的 libserica.so/libc++_shared.so
+```
+
+### 边界
+
+- 尚无连接真机做 E-mote 实机运行回归;已通过 ELF 依赖与 APK 打包校验。
+- 仅覆盖 arm64-v8a / x86_64(与 app minSdk 24 一致)。
