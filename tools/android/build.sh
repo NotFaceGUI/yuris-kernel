@@ -199,12 +199,10 @@ for abi in "${ABIS[@]}"; do
   fi
   cp "$CPP_SHARED" "$dst/"
   # Serica 在 Android 上是共享库(公共 C++ API 跨库共享所有权与异常)，
-  # 必须随宿主 so 一起进 jniLibs；从 serica-sys 的 CMake 安装目录取最新产物。
-  SERICA_SO="$(find "$REPO_ROOT/target/$target/release/build" \
-    -path '*/serica-sys-*/out/lib*/libserica.so' -printf '%T@ %p\n' 2>/dev/null \
-    | sort -nr | head -1 | cut -d' ' -f2- || true)"
-  if [[ -z "$SERICA_SO" || ! -f "$SERICA_SO" ]]; then
-    echo "错误: 找不到 $abi 的 libserica.so(serica-sys 构建产物)" >&2
+  # 必须随宿主 so 一起进 jniLibs；serica-sys 构建脚本会先拷到该固定路径。
+  SERICA_SO="$REPO_ROOT/target/$target/release/libserica.so"
+  if [[ ! -f "$SERICA_SO" ]]; then
+    echo "错误: 找不到 $abi 的 libserica.so(期望 $SERICA_SO)" >&2
     exit 2
   fi
   cp "$SERICA_SO" "$dst/libserica.so"
