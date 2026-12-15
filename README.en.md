@@ -38,8 +38,6 @@ The official engine's observable behavior is the single source of truth</p>
 > [!WARNING]
 > **Compatibility notice**: YU-RIS has many versions (BETA 2/3/4, the 5xx commercial branch, and more), and version numbers alone do not fully determine ABI or save-file layout. Saves are largely interoperable with the official engine; if something won't run or a save misbehaves, please [open an issue](https://github.com/NotFaceGUI/yuris-kernel/issues) with a `yu-trace` recording to help us locate it. Back up important saves first.
 >
-> The E-mote family is paused on the mainline because no non-official corpus was found — only the official DLL is available as an oracle — so characters that rely on E-mote may not appear.
-
 > **Supported patch forms**: loose-file `ysbin/` data patches (`--patch original|gbk|big5|cp949|cp1252|utf8|tunnel`), runtime `translate.json`, `hook.ini` + ttf patch fonts, and v555 native multilingual (`config.sd`); exe/DLL injection and automatic repacking (writing back into YPF) are unsupported; see [Text encoding](#text-encoding).
 
 ## Overview
@@ -51,8 +49,9 @@ The official engine's observable behavior is the single source of truth</p>
 | Capability | Details |
 | --- | --- |
 | **Run games** | Covers official BETA 2 / BETA 3 / BETA 4 (0.255–0.495) and the official commercial 5xx branch (0.500–0.555); v500 packs and v555 seven tables plus the scenario chain are readable and executable, and 0.554 `ysc`/`yse` are byte-identical to v555 except the version field; commercial samples including 0.263 / 0.289 / 0.290 / 0.454 / 0.466 / 0.474 / 0.481 / 0.494 / 0.500 / 0.555 have reached dialogue, title screens and video playback on real data (see [Demo](#demo)) |
-| **Format parsing** | **Packs**: `.ypf` (0.255–0.495 LenEncNot index / byte-inverted names / zlib, 0.495 name key 0xFF + MurmurHash2; 0.500 Meta22 / plain zlib / xxh32 checksum), `pac/*.ypf` mounted by name + `update1..9.ypf` layered, loose `data/`. **Tables and scripts**: `ysc` (YSCM), `ysl` (YSLB), `ysv` (YSVR), `yst_list` (YSTL), `yse` (YSER), `yst` (YSTD), `yscfg` (YSCF, four header layouts), `yst%05d` (YSTB V5 execution), 5xx `scenario/*.txt` scenario DSL (`#labels`, `\commands`, macros). **Images**: PNG / BMP / JPG / GIF / WebP / JXL / QOI / AVIF, YCG (method 0/1), YDG (QOI/WebP tiles), PSB (recognized). **Audio**: WAV PCM / ACM WAVE, OGG Vorbis, OGG Opus. **Saves**: `.sd` (YSSD) read/write, `yssfs.dat` read |
+| **Format parsing** | **Packs**: `.ypf` (0.255–0.495 LenEncNot index / byte-inverted names / zlib, 0.495 name key 0xFF + MurmurHash2; 0.500 Meta22 / plain zlib / xxh32 checksum), `pac/*.ypf` mounted by name + `update1..9.ypf` layered, loose `data/`. **Tables and scripts**: `ysc` (YSCM), `ysl` (YSLB), `ysv` (YSVR), `yst_list` (YSTL), `yse` (YSER), `yst` (YSTD), `yscfg` (YSCF, four header layouts), `yst%05d` (YSTB V5 execution), 5xx `scenario/*.txt` scenario DSL (`#labels`, `\commands`, macros). **Images**: PNG / BMP / JPG / GIF / WebP / JXL / QOI / AVIF, YCG (method 0/1), YDG (QOI/WebP tiles), PSB (0.495 image code 5; E-mote models parsed/rendered via `yu-emote`). **Audio**: WAV PCM / ACM WAVE, OGG Vorbis, OGG Opus. **Saves**: `.sd` (YSSD) read/write, `yssfs.dat` read |
 | **Video playback** | **Built-in** pure-Rust backend: MPEG-1 program stream (`.mpg` / MPEG-PS disguised as `.ypf`, with MP2 audio) and **YMV** (YSMV two-plane per-frame JPEG with a separate alpha plane, played as a layer frame animation). **Desktop** `auto` additionally invokes system `ffmpeg`/`ffprobe` to play WMV/ASF (VC-1), AVI, FLV, MP4, MKV, WebM and any other container/audio track FFmpeg supports (`--movie-backend` takes `auto` / `builtin` / `external`). **Android** `auto` prefers the built-in full FFmpeg software decoder (~474 decoders / 353 demuxers, covering ASF/WMV, AVI, FLV, RM/RMVB, MPEG-PS/TS, MP4/MKV/WebM plus WMA/MP2/3/AAC/AC-3/DTS/FLAC/Vorbis/Opus audio), falls back to system MediaCodec hardware decoding, then to built-in MPEG-1 |
+| **E-mote** | Built-in Serica-based `yu-emote` submodule: `.psb` model loading, `EMOTE` / `EMOTEINFO` driving and layer compositing (soft / wgpu); supports live layer binding and FMD tinting, official screen projection / mirrored canvas and per-frame clock alignment; the model body key is supplied by `--emote-key` or `YURIS_EMOTE_KEY` (never hard-coded) |
 | **Save interoperability** | `.sd` read/write covers 0.263 legacy record container (0x107), 0.466 (0xC0), 0.47x (0x138), 0.48x–0.495 and v555 (0x1E0), 0.481 commercial builds (0x1E1) and other layouts; supports zlib / Snappy writing (`--save-codec`), DNO=1024, 500-slot memory packs and official thumbnails; official saves parse → rebuild byte-identically; saves largely interoperate with the official engine (back up important saves first), and desktop / Android `.sd` output is byte-identical |
 | **Localization patches** | **Seven text routes**: `gbk` (Simplified Chinese), `big5` (Traditional Chinese), `cp949` (Korean), `cp1252` (Western European), `utf8` (UTF-8 localized builds), `tunnel` (SJIS tunnel, needs `sjis_ext.bin`), `original` (CP932), with `auto` detection; supports loose `ysbin/` data patches (loose overrides packs), `translate.json` runtime translation (characters / choices / UI literals / body text, CP932 tunnel auto-extension, no data write-back), `hook.ini` + TTF patch fonts, the UIF data layer (`uif_config.json` / `uif_config.dat`), and v555 `config.sd` native multilingual (`scenario/` / `sc_cn_scenario/` / `sc_tw_scenario/`); **does not support** exe/DLL injection patches or automatic write-back into YPF packs |
 
@@ -103,7 +102,7 @@ Gaps for Linux / macOS desktop and true wasm (in-memory data source + browser sa
 | Images | PNG / BMP / JPG / GIF / WebP / JXL / QOI / AVIF | Decode |
 | | YCG container (`.ycg`, or `YCG\0` behind a `.png` name in 4.7x/4.8x packs): method 0 raw BGRA / method 1 two zlib segments, BGRA→RGBA | Decode |
 | | `.ydg` (0.500 container; QOI/WebP row tiles reassembled into a full image) | Decode |
-| | `.psb` (0.495 image code 5) | Recognized, no decoder (explicit `asset.unsupported`) |
+| | `.psb` (0.495 image code 5) | E-mote models are loaded/rendered via `yu-emote` (`EMOTE` layers); the ordinary image path has no standalone decoder |
 | Audio | WAV PCM / ACM WAVE (non-PCM tags go through system ACM) | Decode |
 | | OGG Vorbis / OGG Opus (0.500) | Decode |
 | Video | Built-in: MPEG-1 program stream (`.mpg` / MPEG-PS disguised as `.ypf`, with MP2 audio), YMV (YSMV two-plane frame sequence) | Play |
@@ -203,6 +202,9 @@ target/release/yu-cli run "<project>" --mode desktop --patch tunnel
 # Rekeyed titles: specify the script key explicitly (8 hex digits; auto-detected by default); compress saves on write
 target/release/yu-cli run "<project>" --mode desktop --backend wgpu \
   --script-key 0x1A2B3C4D --save-codec snappy
+
+# E-mote model body key (decimal or 0x hex; defaults to YURIS_EMOTE_KEY)
+target/release/yu-cli run "<project>" --mode desktop --emote-key 0x175058C9
 ```
 
 ## Text encoding
@@ -335,7 +337,7 @@ The repository ships no game data. Tests that need missing samples explicitly `S
 - Saves: `FILEACT` layer export not closed out; `FILEACT[EXEC]` refuses to execute (host security policy).
 - Hosts: `REGINFO` is wired on desktop (Windows registry); Linux / macOS desktop and true wasm (in-memory data source + browser saves) are unverified.
 - Movies: the built-in backend plays MPEG-1 program streams (video + MP2 audio) and YMV; desktop via system `ffmpeg` and Android via built-in full FFmpeg + MediaCodec cover more containers such as WMV/ASF, AVI, FLV, MP4/MKV/WebM (available under `auto`); FLASH and similar still need a new Flash host; `MOVIE[PLAY=0]` and A/V clock drift are not aligned.
-- E-mote: submodule `yu-emote/`, mainline deferred.
+- E-mote: the Serica-based `yu-emote` submodule is integrated; `.psb` model loading, `EMOTE` / `EMOTEINFO` driving, and soft / wgpu compositing are in place (see `docs/emote-parity.md` and `PROGRESS.md`). Remaining: `PLAY=2` / `RATIO` provisional mapping awaits official comparison, `EMOTEINFO[DATA]` round-trips only directly writable variables, and the official `_DXMODE=1` DXBUF copy layer is not modeled yet.
 
 ## Documentation
 
@@ -367,7 +369,7 @@ The repository ships no game data. Tests that need missing samples explicitly `S
 ## Related repositories
 
 - [yu-emote](https://github.com/NotFaceGUI/yu-emote) — E-mote (PSB/EMT) data layer and
-  runtime; mounted as a submodule at `yu-emote/`, development deferred.
+  runtime (Serica); mounted as a submodule at `yu-emote/` and integrated into the kernel.
 
 ## Disclaimer
 
