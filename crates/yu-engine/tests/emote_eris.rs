@@ -14,11 +14,8 @@ use yu_rt::input::{InputFrame, InputTimeline};
 static SKIPPED: AtomicUsize = AtomicUsize::new(0);
 
 fn corpus_root() -> Option<PathBuf> {
-    if let Ok(root) = std::env::var("YURIS_ERIS_CORPUS") {
-        let root = PathBuf::from(root);
-        return root.join("data.ypf").exists().then_some(root);
-    }
-    let root = PathBuf::from("D:/Art/ai/projects/YurisDroid/workbench/test");
+    let raw = std::env::var("YURIS_ERIS_CORPUS").ok()?;
+    let root = PathBuf::from(raw);
     root.join("data.ypf").exists().then_some(root)
 }
 

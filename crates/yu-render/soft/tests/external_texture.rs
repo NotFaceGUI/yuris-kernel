@@ -191,6 +191,25 @@ fn external_texture_uses_layer_transform_and_z_order() {
 }
 
 #[test]
+fn screen_sized_emote_external_is_drawn_identity_full_viewport() {
+    let mut backend = backend();
+    let mut externals = ExternalImages::default();
+    insert(&mut externals, "E1", solid(8, 8, [255, 0, 0, 255]));
+    let frame = make_frame(&[Item {
+        id: "E1",
+        x: 2,
+        y: 2,
+        alpha: 256,
+        visible: true,
+    }]);
+    let out = backend.render_frame_with_externals(&frame, &externals);
+    // Official FUN_00414ba4 ignores kind-2 FX/FY and blits the screen-sized
+    // target over the whole viewport.
+    assert_eq!(out.surface.pixel(0, 0), Some([255, 0, 0, 255]));
+    assert_eq!(out.surface.pixel(7, 7), Some([255, 0, 0, 255]));
+}
+
+#[test]
 fn external_texture_honours_layer_alpha() {
     let mut backend = backend();
     let mut externals = ExternalImages::default();

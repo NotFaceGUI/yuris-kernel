@@ -112,6 +112,7 @@ fn official_psb_drives_the_emote_host() {
         key: Some(key),
         probe_order: vec![ImageFormat::Psb, ImageFormat::Png],
         codec: Codec::Cp932,
+        dx_mode: 0,
     };
     let mut host = match EmoteHost::new_cpu(config) {
         Ok(host) => host,

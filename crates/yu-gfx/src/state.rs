@@ -2073,10 +2073,17 @@ impl GfxState {
                     }
                 }
                 if let Some(node) = self.nodes.get(target) {
-                    self.pending_baked.borrow_mut().insert(
-                        target.clone(),
-                        (node.layer.texture.clone(), node.layer.alpha, op.seq),
-                    );
+                    // External E-mote pixels change every frame; the layer's
+                    // `TextureRef::Asset` key is not an immutable base pixel
+                    // identity, so an image op on it must not be baked away.
+                    if !(node.layer.emote
+                        && matches!(node.layer.texture, TextureRef::Asset(_)))
+                    {
+                        self.pending_baked.borrow_mut().insert(
+                            target.clone(),
+                            (node.layer.texture.clone(), node.layer.alpha, op.seq),
+                        );
+                    }
                 }
                 texture_ops.push((op.seq, Op::Image(op)));
             }
@@ -5467,6 +5474,23 @@ impl GfxState {
             );
             return;
         }
+        // Live E-mote layer (`kind==2`): the player owns the surface and
+        // redraws it every frame with its per-frame pose/FMD state. Official
+        // `CGACT[COPY/COPY2]` writes the surface pixels but keeps the layer
+        // kind (`+0xa4==2`) and player binding; e.g. `es.SP.INFO.CHANGE`
+        // copies the transition buffer into `$LIDBUF` after every sprite
+        // switch. Replacing its texture with a static Snapshot would demote
+        // the active E-mote buffer: `CGINFO[TEX]` stops returning 2, the
+        // script stops sending FMD/FEX/FEY/FSD, and the host stops rendering
+        // it (`emote_external_maps` only registers live Asset layers).
+        if matches!(kind, CopyKind::Copy | CopyKind::Copy2)
+            && source != dest
+            && self.nodes.get(dest).is_some_and(|node| {
+                node.layer.emote && matches!(node.layer.texture, TextureRef::Asset(_))
+            })
+        {
+            return;
+        }
         // 像素复制覆写目标表面:目标不再由 E-mote 玩家实时提供。源层是
         // E-mote 缓冲时,它的外部画面仍由源层自己注册;只清目标标记。
         if matches!(kind, CopyKind::Copy | CopyKind::Copy2) && source != dest {
@@ -6927,6 +6951,21 @@ impl GfxState {
                         "图像加工目标为图层组:写入组合成纹理的语义未取证",
                     ),
                 );
+                return;
+            }
+        }
+        // E-mote layers are realtime external surfaces: per-frame FMD drives
+        // the player colour via `SetColor` (`FUN_00413dc8`), while load-time
+        // `CGACT[MEIDO/SAIDO/...]` targets the surface the player redraws
+        // every frame. Executing it as a generic in-place image op would
+        // double-apply colour over the host frame and let persistent wgpu
+        // surfaces cache a stale copy of the external texture. Keep the
+        // layer live and let FMD own the tint.
+        if action.is_in_place_filter() {
+            let t = target.as_ref().unwrap_or(source);
+            if self.nodes.get(t).is_some_and(|node| {
+                node.layer.emote && matches!(node.layer.texture, TextureRef::Asset(_))
+            }) {
                 return;
             }
         }

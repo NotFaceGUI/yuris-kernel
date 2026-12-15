@@ -387,3 +387,101 @@ fn texture_ref_remains_asset_for_emote_layers() {
     assert!(layer.emote);
     assert_eq!(layer.texture, TextureRef::Asset(b"fake".to_vec()));
 }
+
+/// 外部 E-mote 画面跨帧变化时，经图像/复制链路消费到显示层的结果必须跟着更新，
+/// 不能停在首帧的常驻表面内容上。
+#[test]
+fn external_frame_changes_reach_copied_display_layer_across_frames() {
+    let Some(mut renderer) = renderer_or_skip() else {
+        return;
+    };
+    let (_red_tex, red) = external(&renderer, [255, 0, 0, 255], 1);
+    let (_green_tex, green) = external(&renderer, [0, 255, 0, 255], 1);
+    let mut red_maps = ExternalTextures::default();
+    insert(&mut red_maps, "SRC", red);
+    let mut green_maps = ExternalTextures::default();
+    insert(&mut green_maps, "SRC", green);
+
+    let table = table();
+    let mut gfx = GfxState::new(table.clone(), GfxConfig::new(Viewport::new(8, 8)));
+    let src_cg = call(
+        1,
+        vec![
+            arg(&table, "ID", Value::Str(b"SRC".to_vec())),
+            arg(&table, "FILE", Value::Str(b"fake".to_vec())),
+            arg(&table, "E", Value::Int(0)),
+            arg(&table, "SX", Value::Int(2)),
+            arg(&table, "SY", Value::Int(2)),
+        ],
+    );
+    let dst_cg = call(
+        1,
+        vec![
+            arg(&table, "ID", Value::Str(b"DST".to_vec())),
+            arg(&table, "FILE", Value::Str(Vec::new())),
+            arg(&table, "E", Value::Int(1)),
+            arg(&table, "A", Value::Int(256)),
+            arg(&table, "X", Value::Int(2)),
+            arg(&table, "Y", Value::Int(2)),
+            arg(&table, "SX", Value::Int(2)),
+            arg(&table, "SY", Value::Int(2)),
+        ],
+    );
+    let copy2 = |frame: u64| {
+        call_named(
+            frame,
+            "CGACT",
+            vec![
+                arg_for(&table, "CGACT", "ID", Value::Str(b"SRC".to_vec())),
+                arg_for(&table, "CGACT", "ID2", Value::Str(b"DST".to_vec())),
+                arg_for(&table, "CGACT", "COPY2", Value::Int(1)),
+            ],
+        )
+    };
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 1 },
+        src_cg,
+        dst_cg,
+        copy2(1),
+        VmEvent::FrameEnd { frame: 1 },
+    ]);
+    let mut frame1 = gfx.frame();
+    frame1.clear = Clear::explicit([255, 255, 255, 255]);
+    let src_id = LayerId::new(b":/W0/SRC".to_vec());
+    Arc::make_mut(
+        frame1
+            .layers
+            .iter_mut()
+            .find(|layer| layer.id == src_id)
+            .expect("SRC layer"),
+    )
+    .emote = true;
+    let out1 = renderer
+        .render_frame_with_externals(&frame1, &red_maps)
+        .expect("render frame 1");
+    assert_eq!(pixel(&out1, 2, 2), [255, 0, 0, 255]);
+
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 2 },
+        copy2(2),
+        VmEvent::FrameEnd { frame: 2 },
+    ]);
+    let mut frame2 = gfx.frame();
+    frame2.clear = Clear::explicit([255, 255, 255, 255]);
+    Arc::make_mut(
+        frame2
+            .layers
+            .iter_mut()
+            .find(|layer| layer.id == src_id)
+            .expect("SRC layer"),
+    )
+    .emote = true;
+    let out2 = renderer
+        .render_frame_with_externals(&frame2, &green_maps)
+        .expect("render frame 2");
+    assert_eq!(
+        pixel(&out2, 2, 2),
+        [0, 255, 0, 255],
+        "第二帧必须显示新的外部画面，不能复用上一帧缓存的红色内容"
+    );
+}

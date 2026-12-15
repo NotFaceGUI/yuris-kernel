@@ -223,6 +223,9 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         fps,
         debug_mode,
         screen_color: 32,
+        // 当前内核完整支持 `_DXMODE=0` 脚本分支(固定管线 + E-mote
+        // `CGACT_SIZE` 路径);官方 Windows 带 YSEmote.dll 时 `_DXMODE=1`
+        // 依赖 DXBUF 屏幕复制层,该分支尚未在宿主接入。
         dx_mode: 0,
         // 解耦决策(2026-10-25 v2):`@_OS_SOUND` 是 VM 可见变量,注入恒按
         // 对拍口径 `true`;`--no-sound` 只控制是否注入 cpal 出声端口。

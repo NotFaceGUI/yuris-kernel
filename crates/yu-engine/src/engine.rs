@@ -798,6 +798,7 @@ fn build_emote_host(
         key: opts.emote_key.or_else(emote_key_from_env),
         probe_order,
         codec: CODEC.to_format(),
+        dx_mode: opts.dx_mode,
     };
     let created = match renderer {
         Renderer::Wgpu { renderer, .. } => yu_emote_host::EmoteHost::new_gpu(
@@ -1738,28 +1739,33 @@ pub(crate) fn emote_external_maps(
 ) {
     let mut gpu = yu_backend_wgpu::ExternalTextures::default();
     let mut soft = yu_backend_soft::ExternalImages::default();
-    let live: BTreeSet<Vec<u8>> = frame
-        .layers
-        .iter()
-        .filter(|layer| layer.emote && matches!(layer.texture, TextureRef::Asset(_)))
-        .map(|layer| layer.id.as_bytes().to_vec())
-        .collect();
-    host.release_missing(&live);
-    let mut coords = BTreeMap::new();
+    // E-mote players are tied to the script layer object (official keeps
+    // the player alive while the layer is hidden/off-screen). Do not release
+    // them merely because a frame omits the layer: later `EMOTE` commands
+    // still target the same player. Asset changes/rebuilds are handled by
+    // `EmoteHost::probe_layer`.
+    let mut views = BTreeMap::new();
     for layer in frame
         .layers
         .iter()
         .filter(|layer| layer.emote && matches!(layer.texture, TextureRef::Asset(_)))
     {
-        // `es_Sprite.yst` 的 E-mote 分支把精灵屏幕位置写进
-        // `CG[FEX/FEY]`(像素 ×100);官方播放器用 `SetCoord` 消费它。
-        let ex = layer.transform.affine.ex / 100.0;
-        let ey = layer.transform.affine.ey / 100.0;
-        if ex != 0.0 || ey != 0.0 {
-            coords.insert(layer.id.as_bytes().to_vec(), (ex as f32, ey as f32));
-        }
+        // Official `FUN_00413dc8` consumes the layer's affine fields:
+        // `FX/FY` (pixel ×100), `FBX` (percent ×100), `FRZ` (degrees ×100)
+        // and `FMD` (0xRRGGBB; neutral 0x808080 skips SetColor).
+        let affine = &layer.transform.affine;
+        let md = affine.md;
+        let color = (md != 0x0080_8080).then_some(((md as u32) << 8) | 0xff);
+        let view = yu_emote_host::EmoteLayerView {
+            fx: layer.transform.x as f32,
+            fy: layer.transform.y as f32,
+            scale: (affine.bx / 10000.0) as f32,
+            rotation: -((affine.rz as f32) * std::f32::consts::PI / 18000.0),
+            color,
+        };
+        views.insert(layer.id.as_bytes().to_vec(), view);
     }
-    if let Err(diag) = host.prepare(now_ms, &coords) {
+    if let Err(diag) = host.prepare(now_ms, &views) {
         log::warn!(target: "yu-emote", "[emote] prepare 失败: {diag}");
     }
     for texture in host.frame_textures() {
@@ -4487,6 +4493,9 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         gfx_config = gfx_config.with_image_probe_order(probe_order.clone());
     }
     gfx_config.cg_timing = opts.tuning.cg_timing;
+    // VM 与帧报告必须看到同一个 `_DXMODE`(脚本分支和 display JSON 审计
+    // 口径);以前只在 BootConfig 注入,帧上恒为 0。
+    gfx_config = gfx_config.with_dx_mode(opts.dx_mode);
     crate::host_ui::report_boot_progress("render", "初始化渲染…");
     let mut gfx_state = GfxState::from_tables(vm.tables(), gfx_config)
         .map_err(|d| Failure::runtime(format!("GfxState 构造失败: {d}")))?;
@@ -5195,6 +5204,7 @@ mod emote_frame_tests {
             key: Some(key),
             probe_order: vec![ImageFormat::Psb],
             codec: yu_format::Codec::Cp932,
+            dx_mode: 0,
         })
         .expect("E-mote host");
         let layer = yu_gfx::LayerId::new(b":/W0/SPLBUF1".to_vec());

@@ -34,7 +34,8 @@ struct LayerEntry {
     asset: Vec<u8>,
     /// `EmoteStage` 的键(图层 ID 的稳定十六进制形态)。
     key: String,
-    /// 模型屏幕尺寸(= 渲染目标尺寸)。
+    /// 实际渲染目标尺寸(`dx_mode=0` 为脚本 CGACT 的源画布,
+    /// `dx_mode!=0` 为屏幕尺寸 RT)。
     canvas: [u32; 2],
     /// GPU 模式的宿主渲染目标。
     texture: Option<wgpu::Texture>,
@@ -64,6 +65,57 @@ pub struct EmoteFrameTexture {
     pub image: EmoteFrameImage,
 }
 
+/// Logical surface size the official engine stores on an E-mote layer.
+///
+/// `FUN_0040e02c` writes `layer+0x78 = layer+0x7c = 2` before creating the
+/// player; `CGINFO[SX/SY]` (`0x43d872`/`0x43d888`) reads those fields
+/// directly. The script's `MATH3D` layer centre `CX/CY` therefore resolves to
+/// `1,1`, which is part of the official screen placement formula.
+const EMOTE_LAYER_LOGICAL_SIZE: u32 = 2;
+
+/// Per-frame layer pose consumed by the official E-mote renderer.
+///
+/// Evidence anchors (0.495 `yu-ris.exe`):
+/// - `FUN_00413dc8` feeds layer `FX/FY` (`+0x1b0/+0x1b8`), `FBX`
+///   (`+0x1c0`), `FRZ` (`+0x200`), `FMD` (`+0x208`) and `FEX/FEY`
+///   (`+0x1e0/+0x1e8`) into `SetCoord` / `SetScale` / `SetRot` / `SetColor`
+///   and the projection helper `FUN_004148e4`.
+/// - `FUN_004148e4` builds a fixed D3D9 view/projection: a left-handed
+///   look-at from the supplied offsets plus a 90-degree perspective matrix
+///   (`_11 = H/W`, `_34 = 1`, `_44 = 0`), with `_11` negated. In D3D9 pixel
+///   coordinates this maps a player vertex `(u, v)` to
+///   `(-u + FX - FEX/200 + 0.5, +v + FY - FEY/200 - 0.5)`.
+/// - `FUN_00414ba4` forces a kind-2 layer's own `FX/FY/FBX/FBY/FRZ` to
+///   `0/0/100%/100%/0`, drawing the screen render target 1:1 across the
+///   viewport (the host output is therefore blitted full-screen by renderers).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EmoteLayerView {
+    /// `FX / 100` (layer pixel position, script `@lx`).
+    pub fx: f32,
+    /// `FY / 100` (layer pixel position, script `@ly`).
+    pub fy: f32,
+    /// `FBX / 10000` (uniform display scale).
+    pub scale: f32,
+    /// Rotation in radians: `-FRZ * PI / 18000` (FRZ is degrees × 100).
+    pub rotation: f32,
+    /// `SetColor` payload (`0xRRGGBBAA`) when `FMD != 0x808080`; `None`
+    /// applies the neutral multiplier `0x808080FF` so a retained player does
+    /// not keep an older tint after the script restores brightness.
+    pub color: Option<u32>,
+}
+
+impl Default for EmoteLayerView {
+    fn default() -> Self {
+        Self {
+            fx: 0.0,
+            fy: 0.0,
+            scale: 1.0,
+            rotation: 0.0,
+            color: None,
+        }
+    }
+}
+
 /// E-mote 宿主配置。
 #[derive(Clone)]
 pub struct EmoteConfig {
@@ -75,6 +127,13 @@ pub struct EmoteConfig {
     pub probe_order: Vec<ImageFormat>,
     /// 脚本文本 codec(图层 ID / 时间线名 / DATA 串)。
     pub codec: Codec,
+    /// 宿主注入的脚本 `@_DXMODE`。
+    ///
+    /// `0` = 脚本走 `CGACT[SIZE/SIZE2]` 缩放/摆放 E-mote 画布的分支
+    /// (`es_Sprite.yst:8001`),宿主按大画布渲染由脚本定位;非 0 = 脚本把
+    /// `FX/FY/FBX/FEX/FEY` 直接写给 E-mote 图层,宿主按屏幕尺寸 RT +
+    /// `FUN_004148e4` 投影姿态渲染(`es_Sprite.yst:8052`)。
+    pub dx_mode: u32,
 }
 
 /// 后端形态:wgpu 直接渲染到宿主纹理;soft 走 CPU 合成。
@@ -192,26 +251,20 @@ impl EmoteHost {
         layer: &LayerId,
         seq: u64,
         asset: &[u8],
-        size: Option<SizeU32>,
+        _size: Option<SizeU32>,
         mount: &Mount,
     ) -> Option<SizeU32> {
         let key_bytes = layer.as_bytes().to_vec();
         if let Some(entry) = self.layers.get(&key_bytes) {
             if entry.seq == seq && entry.asset == asset {
-                return Some(SizeU32 {
-                    width: entry.canvas[0],
-                    height: entry.canvas[1],
-                });
+                return Some(self.logical_size_for_canvas(entry.canvas));
             }
         }
         // 图层换图/重建:旧玩家必须先释放,不能继续按旧资产出画。
         self.remove_layer(&key_bytes);
 
         let path = self.psb_path(asset, mount)?;
-        let fallback = size.unwrap_or(SizeU32 {
-            width: self.config.screen[0].max(1),
-            height: self.config.screen[1].max(1),
-        });
+        let logical = self.logical_size_for_failed_load();
         let bytes = match mount.open_path(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -223,21 +276,41 @@ impl EmoteHost {
                         String::from_utf8_lossy(&path)
                     ),
                 );
-                return Some(fallback);
+                return Some(logical);
             }
         };
         let key = layer_key(layer);
         let body_key = self.config.key;
+        let mut canvas = [self.config.screen[0].max(1), self.config.screen[1].max(1)];
+        let dx_mode = self.config.dx_mode;
         let loaded = self
             .ensure_stage()
             .map_err(|error| error.detail.clone())
             .and_then(|stage| {
-                stage
+                let model_canvas = stage
                     .load_with_key(key.clone(), &bytes, body_key)
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.to_string())?;
+                if dx_mode == 0 {
+                    // CGACT_SIZE path: the script scales/positions the whole
+                    // source canvas using MATH3D's layer rectangle. Render the
+                    // full character at 1:1 in a canvas with enough headroom
+                    // (2x authored screenSize) so the script's source crop
+                    // never clips limbs/head before scaling.
+                    canvas = [
+                        (model_canvas[0].max(1).saturating_mul(2)).max(1),
+                        (model_canvas[1].max(1).saturating_mul(2)).max(1),
+                    ];
+                }
+                stage.set_canvas(&key, canvas);
+                if let Some(player) = stage.player_mut(&key) {
+                    // Render the mirrored official view orientation here; the
+                    // script's CGACT copy then places it in screen space.
+                    player.set_output_flip_x(true);
+                }
+                Ok::<(), String>(())
             });
-        let canvas = match loaded {
-            Ok(canvas) => canvas,
+        match loaded {
+            Ok(()) => {}
             Err(error) => {
                 self.push_diag(
                     "rt.emote.psb_load",
@@ -248,9 +321,10 @@ impl EmoteHost {
                         self.config.key
                     ),
                 );
-                return Some(fallback);
+                return Some(logical);
             }
-        };
+        }
+        let logical = self.logical_size_for_canvas(canvas);
         let texture = match self.mode {
             Mode::Gpu => match self.create_target(canvas) {
                 Some(texture) => Some(texture),
@@ -267,7 +341,7 @@ impl EmoteHost {
                     if let Some(stage) = self.stage.as_mut() {
                         let _ = stage.remove(&key);
                     }
-                    return Some(fallback);
+                    return Some(logical);
                 }
             },
             Mode::Cpu => None,
@@ -276,11 +350,13 @@ impl EmoteHost {
         self.next_external = self.next_external.wrapping_add(1).max(1);
         log::info!(
             target: "yu-emote",
-            "[emote] player ready layer={} asset={:?} canvas={}x{} external_id={}",
+            "[emote] player ready layer={} asset={:?} canvas={}x{} logical={}x{} external_id={}",
             layer.display(),
             String::from_utf8_lossy(asset),
             canvas[0],
             canvas[1],
+            logical.width,
+            logical.height,
             external_id
         );
         self.layers.insert(
@@ -294,10 +370,35 @@ impl EmoteHost {
                 external_id,
             },
         );
-        Some(SizeU32 {
-            width: canvas[0],
-            height: canvas[1],
-        })
+        Some(logical)
+    }
+
+    fn logical_size_for_canvas(&self, canvas: [u32; 2]) -> SizeU32 {
+        if self.config.dx_mode == 0 {
+            SizeU32 {
+                width: canvas[0],
+                height: canvas[1],
+            }
+        } else {
+            SizeU32 {
+                width: EMOTE_LAYER_LOGICAL_SIZE,
+                height: EMOTE_LAYER_LOGICAL_SIZE,
+            }
+        }
+    }
+
+    fn logical_size_for_failed_load(&self) -> SizeU32 {
+        if self.config.dx_mode == 0 {
+            SizeU32 {
+                width: self.config.screen[0].max(1).saturating_mul(2),
+                height: self.config.screen[1].max(1).saturating_mul(2),
+            }
+        } else {
+            SizeU32 {
+                width: EMOTE_LAYER_LOGICAL_SIZE,
+                height: EMOTE_LAYER_LOGICAL_SIZE,
+            }
+        }
     }
 
     /// 释放本帧已不存在的 E-mote 图层(玩家与宿主渲染目标一起回收)。
@@ -325,22 +426,59 @@ impl EmoteHost {
 
     /// 推进时钟并渲染所有已装载角色,产出本帧外部画面。
     ///
-    /// `coords` 是本帧脚本写给 E-mote 层的 `CG[FEX/FEY]`(像素,已除 100);
-    /// 官方播放器用 `SetCoord` 消费。只对出现非零坐标的层同步。
+    /// `views` carries each live layer's `FX/FY/FBX/FRZ/FMD` (see
+    /// [`EmoteLayerView`]). Official `FUN_00413dc8` turns those fields into
+    /// `SetCoord` / `SetScale` / `SetRot` / `SetColor`; `FUN_004148e4` then
+    /// projects the player's centered coordinates into a screen-sized D3D9
+    /// render target. The host reproduces that mapping on the Serica canvas:
+    ///
+    /// ```text
+    /// official continuous screen (pixel centres at x+0.5):
+    ///   X = -s*(cosθ ux - sinθ uy) + FX + 1.0
+    ///   Y = +s*(sinθ ux + cosθ uy) + FY
+    /// ```
+    ///
+    /// When `@_DXMODE != 0` the host renders this pose into the screen-sized
+    /// target; renderers blit it full-screen 1:1 (`FUN_00414ba4`). When
+    /// `@_DXMODE == 0` the script runs `CGACT_SIZE` instead: the host renders
+    /// a 1:1 canonical canvas and lets the script scale/place it. Both modes
+    /// flip the frame horizontally to match `FUN_004148e4`'s negated `_11`.
     pub fn prepare(
         &mut self,
         now_ms: u32,
-        coords: &BTreeMap<Vec<u8>, (f32, f32)>,
+        views: &BTreeMap<Vec<u8>, EmoteLayerView>,
     ) -> Result<(), Diag> {
         self.frames.clear();
         if let Some(stage) = self.stage.as_mut() {
-            for (layer, (x, y)) in coords {
+            for (layer, view) in views {
                 let Some(entry) = self.layers.get(layer) else {
                     continue;
                 };
-                if let Some(player) = stage.player_mut(&entry.key) {
-                    player.set_coord(*x, *y);
+                let Some(player) = stage.player_mut(&entry.key) else {
+                    continue;
+                };
+                if self.config.dx_mode == 0 {
+                    // CGACT_SIZE path: script computes @lx/@ly/@zx with
+                    // MATH3D using our returned source rectangle and copies the
+                    // canvas with CGACT. Keep Serica at identity pose so the
+                    // character sits un-scaled around the source canvas centre.
+                    let origin = player.emote().origin();
+                    player.set_scale(1.0);
+                    player.set_rot(0.0);
+                    player.set_coord(origin[0], origin[1]);
+                } else {
+                    let width = entry.canvas[0] as f32;
+                    let height = entry.canvas[1] as f32;
+                    player.set_scale(view.scale);
+                    player.set_rot(view.rotation);
+                    player.set_coord(width * 0.5 - view.fx - 1.0, view.fy - height * 0.5);
                 }
+                // Apply the current per-frame FMD colour. Neutral
+                // (0x808080) is the player's default multiplier; reset it
+                // explicitly so a retained player does not keep a previous
+                // tint after the script restores brightness.
+                let color = view.color.unwrap_or(0x8080_80ff);
+                let _ = player.set_color(color, 0.0, 0.0);
             }
         }
         let dt = now_ms.saturating_sub(self.last_now_ms);
@@ -355,6 +493,7 @@ impl EmoteHost {
         let entries: Vec<(Vec<u8>, String, Vec<u8>, u64, Option<wgpu::Texture>)> = self
             .layers
             .iter()
+            .filter(|(layer, _)| views.contains_key(*layer))
             .map(|(layer, entry)| {
                 (
                     layer.clone(),

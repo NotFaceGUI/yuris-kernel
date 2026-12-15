@@ -2142,8 +2142,32 @@ fn draw_layer(
         return;
     }
     // 宿主外部画面(E-mote):资产键仍是 `.psb`,像素以图层为键注册在
-    // `externals`;图层自己的 z/alpha/transform/混合全部照旧。
+    // `externals`。官方 E-mote 层(kind==2)在 `FUN_00414ba4` 把自身
+    // FX/FY/FBX/FBY/FRZ 全部忽略(0/0/100%/100%/0),屏幕尺寸 RT 1:1
+    // 全屏直铺(方向已由宿主按 `FUN_004148e4` 的 `_11` 负号翻转)。
     if let Some(image) = st.externals.resolve(Some(&layer.id), &layer.texture) {
+        // Official E-mote layers always carry a screen-sized player render
+        // target; only then is the kind-2 identity blit applicable. Synthetic
+        // host externals with a different natural size keep the generic layer
+        // transform contract.
+        if layer.emote && image.width == dst.width && image.height == dst.height {
+            let width = f64::from(dst.width);
+            let height = f64::from(dst.height);
+            draw_image(
+                dst,
+                ImageRef::from_surface(image),
+                0.0,
+                0.0,
+                width,
+                height,
+                layer_alpha(layer.alpha),
+                mode,
+                frame.filter.mag,
+                None,
+            );
+            st.report.ops_drawn += 1;
+            return;
+        }
         let (width, height) = match layer.image_size() {
             Some(size) => (size.width, size.height),
             None => (image.width, image.height),

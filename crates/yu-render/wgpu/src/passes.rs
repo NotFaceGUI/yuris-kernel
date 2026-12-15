@@ -604,8 +604,10 @@ impl Planner<'_> {
             );
         }
 
-        // 宿主外部画面(E-mote):资产键仍是 `.psb`,像素按图层注册;
-        // 图层自己的 z/alpha/transform/混合全部走普通路径。
+        // 宿主外部画面(E-mote):资产键仍是 `.psb`,像素按图层注册。
+        // 官方 E-mote 层(kind==2)在 `FUN_00414ba4` 忽略自身
+        // FX/FY/FBX/FBY/FRZ,按屏幕尺寸 RT 1:1 全屏绘制(宿主按
+        // `FUN_004148e4` 的 `_11` 负号已把方向翻好)。
         if let Some(texture) = self
             .externals
             .and_then(|externals| externals.resolve(Some(&layer.id), &layer.texture))
@@ -613,6 +615,35 @@ impl Planner<'_> {
             let texture_id = crate::EXTERNAL_TEXTURE_BASE | texture.id;
             let view = texture.view.clone();
             let (natural_width, natural_height) = (texture.width, texture.height);
+            // Official E-mote layers always carry a screen-sized player render
+            // target; only then is the kind-2 identity blit applicable.
+            if layer.emote
+                && natural_width == self.dst_width
+                && natural_height == self.dst_height
+            {
+                let dst_w = f64::from(self.dst_width);
+                let dst_h = f64::from(self.dst_height);
+                let filter = pick_filter(
+                    self.frame,
+                    natural_width,
+                    natural_height,
+                    self.dst_width,
+                    self.dst_height,
+                );
+                return self.draw(
+                    out,
+                    blend,
+                    texture_id,
+                    &view,
+                    filter,
+                    0.0,
+                    0.0,
+                    dst_w,
+                    dst_h,
+                    alpha,
+                    DrawKind::Quad,
+                );
+            }
             let width = explicit_size.map_or(natural_width, |size| size.width);
             let height = explicit_size.map_or(natural_height, |size| size.height);
             let filter = pick_filter(self.frame, natural_width, natural_height, width, height);

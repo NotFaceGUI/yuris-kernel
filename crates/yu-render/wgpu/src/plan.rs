@@ -399,6 +399,17 @@ pub(crate) fn plan(
     // 像素(ERIS 底部按钮栏每个按钮都渲染成同一段旧文字的根因;同一机制
     // 还会让区域拷贝越界:旧内容的逻辑网格与新纹理尺寸不符)。
     for layer in plan_layers {
+        // 外部画面(E-mote)每帧像素都在变:其 `TextureRef::Asset` 只是
+        // 资产键,不是稳定的基面身份。清掉上一帧常驻内容与加工前缀,避免
+        // `resolve_source` 先命中旧 `contents` 而遮住本帧外部画面。
+        if externals.is_some_and(|externals| {
+            externals
+                .resolve(Some(&layer.id), &layer.texture)
+                .is_some()
+        }) {
+            surfaces.invalidate_external(&layer.id);
+            continue;
+        }
         // 免查找:这里已经持有 `&Layer`,再让 `base_token` 去 `frame.layers`
         // 里线性搜同一个 id 就是 O(层数²)。
         let token = base_token_of(frame, targets, &layer.id, Some(layer), None);
