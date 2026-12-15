@@ -44,7 +44,7 @@ impl Codec {
     }
 
     /// 映射到 `yu-format` 的同名编解码器(encode/decode 调用面)。
-    pub(crate) fn to_format(self) -> yu_format::Codec {
+    pub fn to_format(self) -> yu_format::Codec {
         match self {
             Codec::Cp932 => yu_format::Codec::Cp932,
             Codec::Gbk => yu_format::Codec::Gbk,

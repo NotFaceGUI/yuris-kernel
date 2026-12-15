@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
-exclude = ["third_party/swash"]
+exclude = ["third_party/swash", "yu-emote"]
 members = [
     "crates/yu-cli",
+    "crates/yu-emote-host",
     "crates/yu-engine",
     "crates/yu-font",
     "crates/yu-format",

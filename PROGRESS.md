@@ -20271,6 +20271,131 @@ yu-cli run <tmp-org-root> --mode headless --frames 30
 - 边界: 该容忍依赖 `compat-mode=loose` 信号;若未来补丁包重算了索引
   校验(严格也能启动)且仍带过期窗口,需另立数据级探测。
 
+## 成果 EMOTE-RUNTIME-SERICA (2026-12-13) · 内核接入 Serica 版 yu-emote:PSB 图层装载、`EMOTE`/`EMOTEINFO` 驱动与外部画面合成
+
+- 子模块 `yu-emote` 切到 `935d1cf`(Serica 迁移后的 main;`eluna` 已移除,API 为
+  `EmoteStage`/`EmoteRequest`/`EmoteInfoRequest`)。只改子模块指针,单独一个提交。
+- `yu-gfx`:
+  - 新增 `PsbProbe`(`CG[FILE]` 命令时刻回调)与 `Layer.emote`;
+  - `CGINFO[TEX]` 对 E-mote 层返回 2(普通图像层仍 1、组仍 2);
+  - 探测成功把模型屏幕尺寸写回 `asset_sizes`(`CGINFO[SX/SY]`),并阻止
+    `.psb` 进入图片预热队列;
+  - 屏幕契约混入外部画面代次,`COPY2 ID=:/W0/` 不会复用上一帧快照;
+  - `SWAP` 同步交换 `emote` 标记。
+- `yu-rt`:
+  - 新增 `EmoteHost` 同步宿主,参数按 `cmd.param_names` 转换为 `NamedArg`;
+  - `EMOTE` 在命令时刻投递;`EMOTEINFO` 同步查询并写 `LET`;
+    `SYSTEMINFO[EMOTE]` 读宿主能力位(首个成功外部画面后 = 1);
+  - `ArgValue.array` 保留 `VAR`/`VAR2` 的 `VARNUM` 批量元素。
+- 新增 `crates/yu-emote-host`:
+  - `EmoteStage` 适配:`load_with_key`/`apply`/`advance`/`query_info`/
+    `render`/`render_cpu`;图层 ID 作为 stage 键;
+  - 图层换图/删除同步 `stage.remove`;模型画布 = 渲染目标尺寸;
+  - GPU 模式复用内核 `wgpu::Device/Queue`,soft 模式首次探测到 `.psb` 才惰性
+    创建无窗口设备(非 E-mote 工程不付启动成本);
+  - 缺失 key、PSB 读取/装载失败、渲染失败、CPU 清屏回退均有显式诊断;
+  - `EMOTE` 的 `DATA`/`MESH`/`QUE`/`WIND*` 与 `VAR` 批量继续在适配层处理;
+    `PLAY=2`/`RATIO` 只走 `yu-emote` 的暂定映射,不在内核扩散。
+- 渲染:
+  - `TextureRef::Asset(.psb)` 保持原契约;渲染器按图层/资产键解析宿主实时画面;
+  - wgpu 直接采样 `wgpu::TextureView`(不读回、不上传);soft 用 `render_cpu`
+    的 RGBA 图;
+  - 未修改 `CompositorFrame`/`Op` 契约。
+- `yu-engine`:
+  - wgpu 后端在 boot 时用共享 device/queue 安装宿主;soft 惰性 headless;
+  - tick 后、render 前推进玩家并注册本帧画面;E-mote 图层仍走普通
+    z/alpha/transform/混合路径;
+  - `--emote-key` / `YURIS_EMOTE_KEY`;不硬编码 key;
+  - 非 E-mote 工程跳过 `.psb` 预热与缺资产扫描,soft/wgpu 各跑 5 帧正常。
+- 验证(样本可用时):
+  - `cargo check -p yu-rt -p yu-engine -p yu-emote-host` ✅
+  - `cargo test -p yu-emote-host --test official_psb` ✅(key 由环境变量提供)
+  - `cargo test -p yu-emote-host --test psb_textures_probe` ✅
+  - `cargo test -p yu-engine --lib emote_frame_tests` ✅
+  - `cargo test -p yu-engine --test emote_eris` ✅(已知 DIV-L-002 时显式 SKIP)
+  - `cargo test -p yu-gfx --test psb_probe` ✅
+  - `cargo test -p yu-backend-soft --test external_texture` ✅ 8/8
+  - `cargo test -p yu-backend-wgpu --test external_texture` ✅ 6/6
+  - 非 E-mote `project-eris`:`--backend soft/wgpu --frames 5` 正常出帧。
+- 未闭合风险:
+  - `PLAY=2`/`RATIO` 的混合语义仍是 `yu-emote` 暂定映射,待官方对拍;
+  - wgpu 原生计划不支持时会回退 CPU 合成,回退帧保留作者清屏色,透明图层
+    背景可能不正确(已逐层告警,待对拍);
+  - `EMOTEINFO[DATA]` 覆盖全部变量,其中物理/眼部图控制变量不可直接写,
+    `DATA` 往返只保证可直接写变量;字段集合仍待取证;
+  - 同一 `.psb` 资产被多个图层复用时,资产回退表只保留一份;图层表仍按图层
+    独立,只有无图层上下文的转场路径可能歧义;
+  - 引擎级 E-mote 样例句被既有 `DIV-L-002`(sprite 辅助脚本等待环)挡住,
+    用例显式 SKIP;host/渲染器层已用官方 PSB 全链路验证。
+
+
+## 成果 EMOTE-SCREEN-TARGET (2026-12-15) · E-mote 官方屏幕投影/镜像画布与逐帧时钟
+
+- 根因(见 `docs/divergences/DIV-RT-087-emote-screen-target-and-clock.md`):
+  官方 E-mote 层逻辑尺寸是 `2×2`(`FUN_0040e02c` `0x40e039/0x40e041`),
+  `_DXMODE=1` 时引擎用 `FUN_004148e4` 把角色投影到屏幕尺寸 RT,再由
+  `FUN_00414ba4` 忽略层自身 FX/FY/FBX/FBY 全屏 1:1 直铺;旧内核用
+  `800×1080` 模型画布在缩放/裁剪前就丢掉了模型顶部。旧时钟还把单帧
+  E-mote 推进截到 100ms,卡顿后永久慢放。
+- `yu-emote`:
+  - `EMOTE_UPDATE_MS_CAP=100` 退役;`official_update_ticks` 按官方规则:
+    真实 ms 不截断;`>10000ms` 才替换为 `16.6666ms`(一帧);
+  - `EmotePlayer::set_output_flip_x`:CPU 行镜像 + wgpu final pass 镜像 UV,
+    对齐官方 view `_11` 取反;
+  - `EmoteStage::set_canvas`:宿主可把模型画布改为屏幕/脚本画布。
+- `yu-emote-host`:
+  - `EmoteConfig.dx_mode`;
+  - `dx_mode=0`(当前桌面支持的脚本分支):`2×模型 screenSize` 源画布,
+    角色 1:1 渲染后由脚本 `CGACT_SIZE` 缩放/定位,完整保留头顶/侧发;
+  - `dx_mode!=0`:`FUN_004148e4` 等价姿态 + 屏幕尺寸 RT;
+  - 每帧消费 `FX/FY/FBX/FRZ/FMD`,映射为 Serica 的 coord/scale/rot/color;
+  - 修复 `GfxConfig.dx_mode` 未从 `EngineOptions` 注入(帧报告/VM 同值)。
+- 渲染:
+  - soft/wgpu 对 E-mote 外部画面仅在自然尺寸等于当前渲染目标时执行
+    kind==2 全屏 1:1 直铺;其他尺寸保留通用外部画面变换契约。
+- 验证:
+  - `cargo test --release -p yu-emote -p yu-emote-host` ✅
+    (`serica` 6、`stage` 6、`yuris` 5、`official_psb` 2、纹理探针 1);
+  - `cargo test -p yu-emote --lib` ✅ 8/8(含 150ms→9 tick、
+    >10000ms→1 tick、水平镜像单测);
+  - `cargo test -p yu-backend-soft --test external_texture` ✅ 8/8;
+  - `cargo test -p yu-backend-wgpu --test external_texture` ✅ 6/6;
+  - 官方 demo 800×600 截图对拍(主机角色区 corr 0.9722、顶部带 corr
+    0.9906、不镜像 corr 0.6732;最佳整数位移 0..1px),头顶完整且方向/
+    缩放/位置一致。
+  - `cargo build --workspace --all-targets` ✅(仅 yu-format/yu-movie-plmpeg
+    既有 `unused_mut` 警告,与本改动无关);
+  - 新增 soft 回归 `screen_sized_emote_external_is_drawn_identity_full_viewport`
+    ✅(9/9 external_texture)。
+- 未闭合:官方 Windows `_DXMODE=1` 的 DXBUF backbuffer 复制层
+  (`0x801508` / `0x409cd8`)尚未建模,桌面继续走 `_DXMODE=0` 等价显示
+  路径;GPU/CPU 双重采样的描边抗锯齿与官方直绘有亚像素差异。
+
+## 成果 EMOTE-LIVE-TINT (2026-12-15) · 保持 E-mote 实时图层绑定与 FMD 着色
+
+- 根因（见 `docs/divergences/DIV-RT-088-emote-live-binding-and-tint.md`）：
+  `es.SP.INFO.CHANGE` 的 `CGACT[COPY2]` 被内核当成普通复制，清掉目标层
+  `emote` 并把纹理替换为静态 Snapshot；随后 `CGINFO[TEX]` 不再是 2，
+  `sp_draw` 跳过每帧 FMD/FEX/FEY/FSD，`emote_external_maps` 也不再注册该层，
+  表现为着色丢失、立绘冻结/消失。另 `CGACT[MEIDO/SAIDO]` 被当作普通原地
+  图像加工烘焙，soft 双重着色、wgpu 持久内容缓存遮住外部新帧。
+- `yu-gfx`：
+  - `cgact_copy` 对活跃 E-mote 目标（`emote && Asset`）保持图层种类与玩家
+    绑定，不写 Snapshot、不清 `emote`；
+  - 活跃 E-mote 层的原地滤镜（`MEIDO/SAIDO/...`）不再记入 `image_log`；
+  - `pending_baked` 不再烘焙 E-mote 目标上的图像加工。
+- `yu-backend-wgpu`：
+  - `LayerSurfaces::invalidate_external`；每帧清理外部画面层的常驻内容与
+    已应用前缀，避免旧外部帧被 `contents` 复用。
+- `yu-emote-host`：
+  - 每帧应用 `EmoteLayerView.color`；中性 `0x808080` 复位为 `0x808080FF`。
+- 验证：
+  - `cargo test -p yu-gfx --test emote_live` ✅ 4/4；
+  - `cargo test -p yu-backend-wgpu --test external_texture` ✅ 7/7；
+  - `cargo test -p yu-backend-wgpu --test surfaces` ✅ 44/44；
+  - `cargo test -p yu-backend-soft --test external_texture` ✅ 9/9；
+  - `cargo test -p yu-gfx --test psb_probe --test copy_missing --test emote_live` ✅；
+  - `cargo test -p yu-engine --lib emote_frame_tests` ✅ 1/1。
 ## 成果 YSCFG-LOOSE-REPACK (2026-12-13) · 宽松模式放行汉化重打包的 yscfg 标题损伤
 
 ### 问题

@@ -186,6 +186,30 @@ pub fn compat_mode_flag(
     }
 }
 
+/// `--emote-key`:E-mote PSB body key(十进制或 `0x` 十六进制)。
+///
+/// 缺省 = 读 `YURIS_EMOTE_KEY`;两者都没有只影响加密 PSB。key 是每份运行时
+/// 内嵌的十进制串,不是文件名/资产属性;内核不硬编码任何游戏 key。
+pub fn emote_key_flag(value: Option<String>) -> CliResult<Option<u32>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    let parsed = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    };
+    parsed.map(Some).ok_or_else(|| {
+        Failure::usage(format!(
+            "--emote-key 需要十进制或 0x 十六进制 u32,收到 `{value}`"
+        ))
+    })
+}
+
 /// `--math3d-scale`:MATH3D 位置缩放(引擎构建级常量)。
 ///
 /// 官方 0.474 HD 构建在 `FUN_00441a2c` 里把 `F3/F4/F13/F14/F22/F23`

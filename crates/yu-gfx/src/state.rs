@@ -637,6 +637,16 @@ pub struct GfxState {
     /// 每次调用都构造 WARN/诊断会把轮询变成日志尖峰;这里按层去重,
     /// 层真正被创建后移除,后续删除再探测才会重新留痕。
     missing_cg_reported: BTreeSet<LayerId>,
+    /// `CG[FILE]` 的 `.psb` 探测(宿主注入;`None` = E-mote 不可用)。
+    psb_probe: Option<Box<dyn crate::PsbProbe>>,
+    /// 已确认是 `.psb` 的资产键。引擎预热/缺资产扫描据此跳过图片解码。
+    emote_assets: BTreeSet<Vec<u8>>,
+    /// 宿主外部画面的代次(E-mote 每帧推进时由引擎递增)。
+    ///
+    /// 屏幕快照的契约比对是“图层字段 → 指纹”,同一 `.psb` 资产键跨帧不变;
+    /// 不把外部画面的代次混进指纹,`COPY2 ID=:/W0/` 会复用上一帧的屏幕
+    /// 快照,动画被冻结一帧。
+    external_rev: u64,
 }
 
 /// [`GfxState::text_state`] 的返回视图(字节 / `_TEXT_FLAG` / 样式 / 原点)。
@@ -874,6 +884,9 @@ impl GfxState {
             preload_pending: BTreeSet::new(),
             preloaded: BTreeSet::new(),
             missing_cg_reported: BTreeSet::new(),
+            psb_probe: None,
+            emote_assets: BTreeSet::new(),
+            external_rev: 0,
             pointer: (0, 0),
         };
         s.ensure_w0();
@@ -944,6 +957,57 @@ impl GfxState {
                     self.snapshot_origins.insert(id, origin);
                 }
             }
+        }
+    }
+
+    /// 注入 `CG[FILE]` 的 `.psb` 探测(E-mote 宿主;`None` = 不可用)。
+    ///
+    /// 探测在 `CG` 命令内同步执行,因此同一 tick 紧随的 `CGINFO[TEX]`
+    /// 已能返回 2。
+    pub fn set_psb_probe(&mut self, probe: Box<dyn crate::PsbProbe>) {
+        self.invalidate_frame();
+        self.psb_probe = Some(probe);
+    }
+
+    /// 该资产是否已识别为 `.psb`(引擎预热/缺资产扫描跳过图片解码)。
+    pub fn is_emote_asset(&self, key: &[u8]) -> bool {
+        self.emote_assets.contains(key)
+    }
+
+    /// 宿主外部画面推进了一帧(`COPY2 ID=:/W0/` 的屏幕快照契约据此失效)。
+    pub fn note_external_frame(&mut self) {
+        self.external_rev = self.external_rev.wrapping_add(1);
+    }
+
+    /// `CG` 命令末尾:E-mote 层识别 + 模型画布尺寸回填。
+    ///
+    /// 发现 `.psb` 后资产不再进图片预热队列:后端按宿主注册的实时画面
+    /// 解析 `TextureRef::Asset`,不经过图片解码器。
+    fn note_emote_layer(&mut self, id: &LayerId) {
+        let (seq, asset, size) = {
+            let Some(node) = self.nodes.get(id) else {
+                return;
+            };
+            let TextureRef::Asset(key) = &node.layer.texture else {
+                return;
+            };
+            (node.layer.seq, key.clone(), node.layer.image_size())
+        };
+        let Some(probe) = self.psb_probe.as_mut() else {
+            return;
+        };
+        let emote_size = probe.probe_layer(id, seq, &asset, size);
+        if let Some(size) = emote_size {
+            self.asset_sizes.insert(asset.clone(), size);
+            self.emote_assets.insert(asset.clone());
+            self.preload_pending.remove(&asset);
+            // 本 tick 后续同名 `CG[FILE]` 不再重复探测/入队。
+            self.preloaded.insert(asset);
+        } else {
+            self.preload_pending.remove(&asset);
+        }
+        if let Some(node) = self.nodes.get_mut(id) {
+            Arc::make_mut(&mut node.layer).emote = emote_size.is_some();
         }
     }
 
@@ -1066,6 +1130,7 @@ impl GfxState {
         };
         let layer = Arc::make_mut(&mut node.layer);
         layer.texture = TextureRef::Asset(key);
+        layer.emote = false;
         // 装载分支按**新图头**重写图层矩形(与 `CG[FILE]` 的换图路径同一条
         // 官方规则:空串 1×1、资产按新图尺寸)。读档脚本的固定套路是先
         // `CG[FILE="" A=0]` 预建占位层、再 `CGACT[SIZE]` 摆框、最后
@@ -1460,6 +1525,7 @@ impl GfxState {
             alpha: 256,
             blend: BlendMode::Normal,
             visible: true,
+            emote: false,
             kind: LayerKind::Image {
                 size: Some(SizeU32 {
                     width: overlay.rect.width.max(1) as u32,
@@ -2007,10 +2073,17 @@ impl GfxState {
                     }
                 }
                 if let Some(node) = self.nodes.get(target) {
-                    self.pending_baked.borrow_mut().insert(
-                        target.clone(),
-                        (node.layer.texture.clone(), node.layer.alpha, op.seq),
-                    );
+                    // External E-mote pixels change every frame; the layer's
+                    // `TextureRef::Asset` key is not an immutable base pixel
+                    // identity, so an image op on it must not be baked away.
+                    if !(node.layer.emote
+                        && matches!(node.layer.texture, TextureRef::Asset(_)))
+                    {
+                        self.pending_baked.borrow_mut().insert(
+                            target.clone(),
+                            (node.layer.texture.clone(), node.layer.alpha, op.seq),
+                        );
+                    }
                 }
                 texture_ops.push((op.seq, Op::Image(op)));
             }
@@ -2276,6 +2349,7 @@ impl GfxState {
             &f.text_draws,
             &f.text_revisions,
             f.text_layout.as_ref(),
+            self.external_rev,
         )));
         f
     }
@@ -2494,6 +2568,7 @@ impl GfxState {
             &text_draws,
             &text_revisions,
             text_layout.as_ref(),
+            self.external_rev,
         );
         if self.last_screen_key.get() == Some(contract_key) {
             // 与上一呈现帧完全相同 ⇒ 后端已有 last_screen。
@@ -2579,8 +2654,12 @@ impl GfxState {
         text_draws: &[crate::text::TextDraw],
         text_revisions: &BTreeMap<LayerId, u64>,
         text_layout: Option<&crate::text::TextLayoutFrame>,
+        external_rev: u64,
     ) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        // 宿主外部画面(E-mote)的像素每帧变化,但纹理引用仍是同一个
+        // `TextureRef::Asset`;代次不参与指纹会让整屏快照复用上一帧。
+        h.write_u64(external_rev);
         // 组/屏幕 pass(纹理 pass 由 copy/image 日志直接表达,见下)。
         let pass_count = passes
             .iter()
@@ -2907,6 +2986,10 @@ impl GfxState {
             // `movsx ecx, byte [层+0xa4]`):1 = 图像层,2 = 图层组,0 = 已删。
             // 它不是 `CG[TEX=]` 的写入值回读;`CG[TEX=1]` 在官方是“把空层
             // 转成图像层”的动作(0x42baa5),其它值无副作用。
+            //
+            // E-mote 层:脚本用 `CGINFO[TEX]==2` 判「E-mote レイヤ」并进入
+            // `EMOTE` 驱动分支。普通图像层仍是 1、图层组仍是 2。
+            "TEX" if layer.emote => Value::Int(2),
             "TEX" => Value::Int(match layer.kind {
                 LayerKind::Image { .. } => 1,
                 LayerKind::Group { .. } => 2,
@@ -4597,6 +4680,8 @@ impl GfxState {
             }
         }
         self.record_mask_op(&parsed.path, &params);
+        // `.psb` 识别必须在本命令返回前完成(同一 tick 的 CGINFO[TEX])。
+        self.note_emote_layer(&parsed.path);
         // 取证:`YU_CG_FILE_TRACE=1` 时记录 CG 后该层的可见状态(位置/
         // alpha/Z/尺寸),用于缩略图层“装了图但不显示”的定位。
         if cg_file_trace() {
@@ -5389,6 +5474,30 @@ impl GfxState {
             );
             return;
         }
+        // Live E-mote layer (`kind==2`): the player owns the surface and
+        // redraws it every frame with its per-frame pose/FMD state. Official
+        // `CGACT[COPY/COPY2]` writes the surface pixels but keeps the layer
+        // kind (`+0xa4==2`) and player binding; e.g. `es.SP.INFO.CHANGE`
+        // copies the transition buffer into `$LIDBUF` after every sprite
+        // switch. Replacing its texture with a static Snapshot would demote
+        // the active E-mote buffer: `CGINFO[TEX]` stops returning 2, the
+        // script stops sending FMD/FEX/FEY/FSD, and the host stops rendering
+        // it (`emote_external_maps` only registers live Asset layers).
+        if matches!(kind, CopyKind::Copy | CopyKind::Copy2)
+            && source != dest
+            && self.nodes.get(dest).is_some_and(|node| {
+                node.layer.emote && matches!(node.layer.texture, TextureRef::Asset(_))
+            })
+        {
+            return;
+        }
+        // 像素复制覆写目标表面:目标不再由 E-mote 玩家实时提供。源层是
+        // E-mote 缓冲时,它的外部画面仍由源层自己注册;只清目标标记。
+        if matches!(kind, CopyKind::Copy | CopyKind::Copy2) && source != dest {
+            if let Some(node) = self.nodes.get_mut(dest) {
+                Arc::make_mut(&mut node.layer).emote = false;
+            }
+        }
         // v555 多语言字形链(<v555-4> 正文取证,2026-11-22):`CG[FILE=fnt_s20_nN]`
         // 预制字形页(单资产层)→ `COPY2` 按源区抠 30×30 单元进小号空暂存层
         // (`CG[FILE=""] SX/SY≤256`,实测 80×80、`E=0` 不可见)。这里登记
@@ -5950,6 +6059,7 @@ impl GfxState {
             };
             let layer = Arc::make_mut(&mut s.layer);
             layer.texture = dst.texture.clone();
+            layer.emote = dst.emote;
             layer.fill = dst.fill;
             layer.texture_status = dst.texture_status;
             layer.alpha_aware = dst.alpha_aware;
@@ -5970,6 +6080,7 @@ impl GfxState {
             };
             let layer = Arc::make_mut(&mut d.layer);
             layer.texture = src.texture.clone();
+            layer.emote = src.emote;
             layer.fill = src.fill;
             layer.texture_status = src.texture_status;
             layer.alpha_aware = src.alpha_aware;
@@ -6843,6 +6954,21 @@ impl GfxState {
                 return;
             }
         }
+        // E-mote layers are realtime external surfaces: per-frame FMD drives
+        // the player colour via `SetColor` (`FUN_00413dc8`), while load-time
+        // `CGACT[MEIDO/SAIDO/...]` targets the surface the player redraws
+        // every frame. Executing it as a generic in-place image op would
+        // double-apply colour over the host frame and let persistent wgpu
+        // surfaces cache a stale copy of the external texture. Keep the
+        // layer live and let FMD own the tint.
+        if action.is_in_place_filter() {
+            let t = target.as_ref().unwrap_or(source);
+            if self.nodes.get(t).is_some_and(|node| {
+                node.layer.emote && matches!(node.layer.texture, TextureRef::Asset(_))
+            }) {
+                return;
+            }
+        }
         // 外字链降级(DIV-GFX-076 方案 E):`CG[图]→SIZE2→MEIDO→MERGE2`
         // 的最终合并变成文本层的图像字形绘制项,不进入层表面命令序。
         // 识别看数据流,不看层名;命中即返回,不记录该图像加工。
@@ -7563,6 +7689,7 @@ impl GfxState {
             alpha: 256,
             blend: BlendMode::Normal,
             visible: true,
+            emote: false,
             kind: LayerKind::Group {
                 size: Some(viewport_to_size(self.config.viewport)),
             },
@@ -7606,6 +7733,7 @@ impl GfxState {
             alpha: 256,
             blend: BlendMode::Normal,
             visible: true,
+            emote: false,
             kind: LayerKind::Group { size: None },
             texture: TextureRef::None,
             display_rect: None,
@@ -7670,6 +7798,7 @@ impl GfxState {
             alpha: 256,
             blend: BlendMode::Normal,
             visible: true,
+            emote: false,
             kind: LayerKind::Image { size },
             texture,
             display_rect: None,

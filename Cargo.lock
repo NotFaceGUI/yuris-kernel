@@ -403,6 +403,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1322,6 +1331,12 @@ checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
 dependencies = [
  "either",
 ]
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jni"
@@ -2683,6 +2698,27 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
+name = "serica-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "cmake",
 ]
 
 [[package]]
@@ -4214,6 +4250,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "yu-emote"
+version = "0.1.0"
+dependencies = [
+ "png 0.17.16",
+ "pollster",
+ "serde",
+ "serde_json",
+ "serica-sys",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
+name = "yu-emote-host"
+version = "0.6.0"
+dependencies = [
+ "log",
+ "wgpu",
+ "yu-emote",
+ "yu-format",
+ "yu-gfx",
+ "yu-log",
+ "yu-render-core",
+ "yu-rt",
+ "yu-vfs",
+]
+
+[[package]]
 name = "yu-engine"
 version = "0.6.0"
 dependencies = [
@@ -4225,6 +4289,7 @@ dependencies = [
  "wgpu",
  "yu-backend-soft",
  "yu-backend-wgpu",
+ "yu-emote-host",
  "yu-font",
  "yu-format",
  "yu-gfx",
@@ -4554,6 +4619,12 @@ name = "zlib-rs"
 version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zune-core"

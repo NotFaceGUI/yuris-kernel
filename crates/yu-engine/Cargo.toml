@@ -33,3 +33,4 @@ yu-vfs = { path = "../yu-vfs" }
 # wasm 没有进程级本地时区,不链它(见 host_clock 模块文档)。
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 time = { version = "0.3", features = ["local-offset"] }
+yu-emote-host = { path = "../yu-emote-host" }

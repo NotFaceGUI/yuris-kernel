@@ -608,6 +608,8 @@ pub struct Vm {
     graphics_host: Option<Box<dyn crate::event::GraphicsHost>>,
     /// 声音域同步宿主(可选;SOUND/SOUNDEND 消费 + SOUNDINFO 查询)。
     sound_host: Option<Box<dyn crate::event::SoundHost>>,
+    /// E-mote 域同步宿主(可选;EMOTE 消费 + EMOTEINFO 查询)。
+    emote_host: Option<Box<dyn crate::event::EmoteHost>>,
     /// 存档域同步宿主(可选;SAVE 预约/刷盘 + LOAD 拉取,B1 裁 1-A/2-A)。
     save_host: Option<Box<dyn crate::event::SaveHost>>,
     /// `TASKINFO[SCRIPTPOS]` 的线上格式(按目标存档容器版本由宿主注入;
@@ -973,6 +975,7 @@ impl Vm {
             binding,
             graphics_host: None,
             sound_host: None,
+            emote_host: None,
             scriptpos_wire: crate::scriptpos::WIRE_GOSUB_U8,
             save_host: None,
             registry_host: None,
@@ -1371,6 +1374,19 @@ impl Vm {
     /// 取走声音宿主(便于宿主自己持有 `Rc` 状态)。
     pub fn take_sound_host(&mut self) -> Option<Box<dyn crate::event::SoundHost>> {
         self.sound_host.take()
+    }
+
+    /// 安装 E-mote 域同步宿主。安装后 `EMOTE` 在**命令时刻**同步进入
+    /// 宿主;`EMOTEINFO` 通过 [`crate::event::EmoteHost::query`] 取状态并
+    /// 写 `LET`;`SYSTEMINFO[EMOTE]` 读宿主能力位。
+    /// **调用方不得再把同一批事件 drain 后喂给同一个宿主**。
+    pub fn set_emote_host(&mut self, host: Box<dyn crate::event::EmoteHost>) {
+        self.emote_host = Some(host);
+    }
+
+    /// 取走 E-mote 宿主(便于宿主自己持有 `Rc` 状态)。
+    pub fn take_emote_host(&mut self) -> Option<Box<dyn crate::event::EmoteHost>> {
+        self.emote_host.take()
     }
 
     /// 安装存档域同步宿主(B1)。安装后 `SAVE`/`LOAD`/`SAVEEND` 在**命令
@@ -2284,6 +2300,9 @@ impl Vm {
         if let Some(host) = self.sound_host.as_mut() {
             host.advance(now);
         }
+        if let Some(host) = self.emote_host.as_mut() {
+            host.advance(now);
+        }
         let mut sched = std::mem::take(&mut self.scheduler);
         let report = sched.tick_frame(self, now);
         self.scheduler = sched;
@@ -2306,6 +2325,9 @@ impl Vm {
         self.input.advance(next_frame, timeline);
         self.now_ms = now_ms;
         if let Some(host) = self.sound_host.as_mut() {
+            host.advance(now_ms);
+        }
+        if let Some(host) = self.emote_host.as_mut() {
             host.advance(now_ms);
         }
         // 官方 `FUN_004046fc`(0x4046fc)在每帧调度前推进文本;只对停在

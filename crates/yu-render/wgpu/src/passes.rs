@@ -211,6 +211,8 @@ pub(crate) struct Planner<'a> {
     pub(crate) counted: bool,
     /// `YU_RENDER_TIMING` 下逐层记录几何(位置/尺寸/UV)。
     pub(crate) trace_geometry: bool,
+    /// 本帧宿主外部画面(E-mote 等);`None` = 纯 CG 帧。
+    pub(crate) externals: Option<&'a crate::ExternalTextures>,
 }
 
 impl Planner<'_> {
@@ -602,6 +604,71 @@ impl Planner<'_> {
             );
         }
 
+        // 宿主外部画面(E-mote):资产键仍是 `.psb`,像素按图层注册。
+        // 官方 E-mote 层(kind==2)在 `FUN_00414ba4` 忽略自身
+        // FX/FY/FBX/FBY/FRZ,按屏幕尺寸 RT 1:1 全屏绘制(宿主按
+        // `FUN_004148e4` 的 `_11` 负号已把方向翻好)。
+        if let Some(texture) = self
+            .externals
+            .and_then(|externals| externals.resolve(Some(&layer.id), &layer.texture))
+        {
+            let texture_id = crate::EXTERNAL_TEXTURE_BASE | texture.id;
+            let view = texture.view.clone();
+            let (natural_width, natural_height) = (texture.width, texture.height);
+            // Official E-mote layers always carry a screen-sized player render
+            // target; only then is the kind-2 identity blit applicable.
+            if layer.emote
+                && natural_width == self.dst_width
+                && natural_height == self.dst_height
+            {
+                let dst_w = f64::from(self.dst_width);
+                let dst_h = f64::from(self.dst_height);
+                let filter = pick_filter(
+                    self.frame,
+                    natural_width,
+                    natural_height,
+                    self.dst_width,
+                    self.dst_height,
+                );
+                return self.draw(
+                    out,
+                    blend,
+                    texture_id,
+                    &view,
+                    filter,
+                    0.0,
+                    0.0,
+                    dst_w,
+                    dst_h,
+                    alpha,
+                    DrawKind::Quad,
+                );
+            }
+            let width = explicit_size.map_or(natural_width, |size| size.width);
+            let height = explicit_size.map_or(natural_height, |size| size.height);
+            let filter = pick_filter(self.frame, natural_width, natural_height, width, height);
+            return self.draw(
+                out,
+                blend,
+                texture_id,
+                &view,
+                filter,
+                x,
+                y,
+                f64::from(width) * scale_x,
+                f64::from(height) * scale_y,
+                alpha,
+                DrawKind::Quad,
+            );
+        }
+
+        if layer.emote {
+            // `.psb` 层没有宿主画面 = E-mote 装载/渲染失败;资产管线解不了
+            // PSB,按外部画面缺失显式跳过。
+            self.skip(op, "external.missing");
+            return Ok(());
+        }
+
         match &layer.texture {
             // `YMV[FRAME]`:与快照同型 —— 显式 `CGACT[SIZE]` 存在时按图层矩形
             // 缩放绘制(官方把影片表面画进图层矩形),否则按自然尺寸。
@@ -879,12 +946,23 @@ impl Planner<'_> {
             // 看到的四零透明(见 `resolve_ref` 的 `blank` 说明)。
             SOLID_BLACK_PX,
             self.bases,
+            self.externals,
         )?;
         Ok((tex.id, tex.width, tex.height))
     }
 
     /// 纹理引用 → `(纹理 id, 宽, 高)`。
     fn image_ref(&mut self, texture: &TextureRef) -> Result<(u64, u32, u32), String> {
+        if let Some(external) = self
+            .externals
+            .and_then(|externals| externals.resolve(None, texture))
+        {
+            return Ok((
+                crate::EXTERNAL_TEXTURE_BASE | external.id,
+                external.width,
+                external.height,
+            ));
+        }
         match texture {
             TextureRef::Movie { asset, frame } => {
                 let gpu = &mut *self.gpu;
@@ -1245,6 +1323,8 @@ pub(crate) struct SurfaceWrites<'a> {
     pub(crate) views: &'a mut std::collections::BTreeMap<u64, wgpu::TextureView>,
     pub(crate) textures: &'a mut std::collections::BTreeMap<u64, wgpu::Texture>,
     pub(crate) keepalive: &'a mut std::collections::BTreeMap<u64, std::rc::Rc<TexRef>>,
+    /// 本帧宿主外部画面(E-mote 等);嵌套组重绘沿用同一集合。
+    pub(crate) externals: Option<&'a crate::ExternalTextures>,
 }
 
 impl SurfaceWrites<'_> {

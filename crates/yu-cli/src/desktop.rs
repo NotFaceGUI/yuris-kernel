@@ -105,6 +105,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     let movie_backend = crate::args::movie_backend_flag(args.flag("movie-backend"))?;
     // 数据兼容模式:auto(先严格、失败再宽松)/ strict / loose。
     let compat = crate::args::compat_mode_flag(args.flag("compat-mode"))?;
+    let emote_key = crate::args::emote_key_flag(args.flag("emote-key"))?;
     // MATH3D 位置缩放(引擎构建级常量;0.474 HD 构建 = 1.28)。
     let math3d_scale = crate::args::math3d_scale_flag(args.flag("math3d-scale"))?;
     let patch = match args.flag("patch") {
@@ -222,6 +223,9 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         fps,
         debug_mode,
         screen_color: 32,
+        // 当前内核完整支持 `_DXMODE=0` 脚本分支(固定管线 + E-mote
+        // `CGACT_SIZE` 路径);官方 Windows 带 YSEmote.dll 时 `_DXMODE=1`
+        // 依赖 DXBUF 屏幕复制层,该分支尚未在宿主接入。
         dx_mode: 0,
         // 解耦决策(2026-10-25 v2):`@_OS_SOUND` 是 VM 可见变量,注入恒按
         // 对拍口径 `true`;`--no-sound` 只控制是否注入 cpal 出声端口。
@@ -253,6 +257,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         // `Auto` 选择器回退内置 pl_mpeg(MPEG-1 语料仍可播)。
         movie_backend,
         compat,
+        emote_key,
         math3d_position_scale: math3d_scale,
         movie_external_factory: Some(yu_engine::engine::MovieHostFactory::new(|| {
             Box::new(yu_movie_ffmpeg::FfmpegMovieHost::new())

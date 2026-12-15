@@ -1,0 +1,17 @@
+[package]
+name = "yu-emote-host"
+version = "0.6.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "YU-RIS E-mote host adapter over yu-emote (Serica runtime)"
+
+[dependencies]
+log = "0.4"
+wgpu = "30.0.1"
+yu-emote = { path = "../../yu-emote" }
+yu-format = { path = "../yu-format" }
+yu-gfx = { path = "../yu-gfx" }
+yu-log = { path = "../yu-log" }
+yu-render-core = { path = "../yu-render/core" }
+yu-rt = { path = "../yu-rt" }
+yu-vfs = { path = "../yu-vfs" }

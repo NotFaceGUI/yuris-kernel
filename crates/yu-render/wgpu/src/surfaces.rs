@@ -449,6 +449,15 @@ impl LayerSurfaces {
         self.layers.get(id)?.applied.get(index).copied()
     }
 
+    /// 外部(E-mote)图层每帧由宿主更新像素:常驻表面内容与图像加工
+    /// 前缀不能跨帧复用,否则会遮住新的外部画面(首帧后冻结/消失)。
+    pub fn invalidate_external(&mut self, id: &LayerId) {
+        if let Some(state) = self.layers.get_mut(id) {
+            state.clear();
+            state.base = 0;
+        }
+    }
+
     /// 清掉一层的物化内容(操作前缀被折叠/改写时回到基面)。
     pub fn clear_content(&mut self, id: &LayerId) {
         if let Some(state) = self.layers.get_mut(id) {

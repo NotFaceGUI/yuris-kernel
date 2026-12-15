@@ -15,7 +15,7 @@ use yu_backend_soft::{frame_has_drawable_output, SoftRenderer};
 use yu_backend_wgpu::{DeviceOptions, GpuBackend, WgpuRenderer};
 use yu_gfx::{
     json, probe_order_from_codes, probe_order_from_codes_v500, CompositorFrame, GfxConfig,
-    GfxHost, GfxState, Op, PassTarget, SizeU32, TextureRef, TextureSampler, Viewport,
+    GfxHost, GfxState, ImageFormat, Op, PassTarget, SizeU32, TextureRef, TextureSampler, Viewport,
 };
 use yu_render_core::{png, RenderPhases, RenderReport, Surface, TextureStore};
 use yu_rt::input::{InputFrame, InputTimeline};
@@ -411,6 +411,9 @@ pub struct EngineOptions {
     /// 宽松重试;`Strict` 保留旧行为(索引校验失配 = 启动失败);
     /// `Loose` 容忍第三方补丁包的旧索引哈希(失配告警,继续读取)。
     pub compat: CompatMode,
+    /// E-mote PSB body key。`None` = 读 `YURIS_EMOTE_KEY`;两者都没有
+    /// 只影响加密 PSB(明文模型仍可装载)。绝不硬编码游戏 key。
+    pub emote_key: Option<u32>,
 }
 
 impl Default for EngineOptions {
@@ -447,6 +450,7 @@ impl Default for EngineOptions {
             movie_backend: yu_rt::event::MovieBackend::Auto,
             movie_external_factory: None,
             compat: CompatMode::Auto,
+            emote_key: None,
         }
     }
 }
@@ -705,6 +709,155 @@ enum Renderer {
     },
 }
 
+/// 渲染器外部画面输入(E-mote):wgpu 直接采样 view,soft 消费 CPU 图。
+enum RenderExternal<'a> {
+    Wgpu(&'a yu_backend_wgpu::ExternalTextures),
+    Soft(&'a yu_backend_soft::ExternalImages),
+}
+
+/// `CG[FILE]` 的 `.psb` 探测:gfx 在命令时刻回调,宿主同步建/复用玩家。
+#[cfg(not(target_arch = "wasm32"))]
+struct MountPsbProbe {
+    host: Rc<RefCell<yu_emote_host::EmoteHost>>,
+    mount: yu_vfs::Mount,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl yu_gfx::PsbProbe for MountPsbProbe {
+    fn probe_layer(
+        &mut self,
+        layer: &yu_gfx::LayerId,
+        seq: u64,
+        asset: &[u8],
+        size: Option<yu_gfx::SizeU32>,
+    ) -> Option<yu_gfx::SizeU32> {
+        self.host
+            .borrow_mut()
+            .probe_layer(layer, seq, asset, size, &self.mount)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct KernelEmoteHost {
+    host: Rc<RefCell<yu_emote_host::EmoteHost>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl yu_rt::event::EmoteHost for KernelEmoteHost {
+    fn apply(
+        &mut self,
+        command: &str,
+        args: &[yu_rt::event::NamedArg],
+    ) -> Result<(), yu_log::Diag> {
+        self.host.borrow_mut().apply(command, args)
+    }
+
+    fn query(
+        &mut self,
+        command: &str,
+        args: &[yu_rt::event::NamedArg],
+    ) -> Result<yu_rt::value::Value, yu_log::Diag> {
+        self.host.borrow_mut().query(command, args)
+    }
+
+    fn capability(&self) -> bool {
+        self.host.borrow().capability()
+    }
+}
+
+/// PSB body key 只从配置/`YURIS_EMOTE_KEY` 取(十进制或 `0x` 十六进制)。
+#[cfg(not(target_arch = "wasm32"))]
+fn emote_key_from_env() -> Option<u32> {
+    let raw = std::env::var("YURIS_EMOTE_KEY").ok()?;
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    }
+}
+
+/// 按后端形态建 E-mote 宿主;失败只记日志(`SYSTEMINFO[EMOTE]` 保持 0)。
+#[cfg(not(target_arch = "wasm32"))]
+fn build_emote_host(
+    renderer: &Renderer,
+    opts: &EngineOptions,
+    viewport: Viewport,
+    mut probe_order: Vec<ImageFormat>,
+) -> Option<Rc<RefCell<yu_emote_host::EmoteHost>>> {
+    // 高位版本(0.500+)的 yscfg 扩展码表没有 Psb;E-mote 探测仍要能按
+    // `.psb` 找到无扩展名资产,所以只在本探测链末尾补一项,不改图片解码序。
+    if !probe_order.contains(&ImageFormat::Psb) {
+        probe_order.push(ImageFormat::Psb);
+    }
+    let config = yu_emote_host::EmoteConfig {
+        screen: [viewport.width.max(1), viewport.height.max(1)],
+        key: opts.emote_key.or_else(emote_key_from_env),
+        probe_order,
+        codec: CODEC.to_format(),
+        dx_mode: opts.dx_mode,
+    };
+    let created = match renderer {
+        Renderer::Wgpu { renderer, .. } => yu_emote_host::EmoteHost::new_gpu(
+            renderer.device().clone(),
+            renderer.queue().clone(),
+            config,
+        ),
+        Renderer::Soft(_) => yu_emote_host::EmoteHost::new_cpu(config),
+    };
+    match created {
+        Ok(host) => {
+            log::info!(
+                target: "yu-emote",
+                "[emote] host ready backend={} key={:?}",
+                renderer.backend_name(),
+                opts.emote_key
+            );
+            Some(Rc::new(RefCell::new(host)))
+        }
+        Err(diag) => {
+            log::warn!(
+                target: "yu-emote",
+                "[emote] host 未启用(SYSTEMINFO[EMOTE]=0): {diag}"
+            );
+            None
+        }
+    }
+}
+
+/// 把宿主接到 VM 的同步命令面与 gfx 的 `.psb` 探测面。
+#[cfg(not(target_arch = "wasm32"))]
+fn install_emote_host(
+    vm: &mut Vm,
+    state: &Rc<RefCell<GfxState>>,
+    project: &Project,
+    host: &Rc<RefCell<yu_emote_host::EmoteHost>>,
+) -> bool {
+    let mount = match project.mount() {
+        Ok(mount) => mount,
+        Err(error) => {
+            log::warn!(
+                target: "yu-emote",
+                "[emote] 数据挂载失败,CG[FILE] 无法识别 .psb: {error}"
+            );
+            return false;
+        }
+    };
+    vm.set_emote_host(Box::new(KernelEmoteHost {
+        host: Rc::clone(host),
+    }));
+    state
+        .borrow_mut()
+        .set_psb_probe(Box::new(MountPsbProbe {
+            host: Rc::clone(host),
+            mount,
+        }));
+    true
+}
+
 impl Renderer {
     fn backend_name(&self) -> &'static str {
         match self {
@@ -904,21 +1057,31 @@ impl Renderer {
     fn render(
         &mut self,
         frame: &CompositorFrame,
+        externals: Option<&RenderExternal<'_>>,
     ) -> Result<(Arc<Surface>, Arc<RenderReport>, Option<(u64, u32, u32)>), Failure> {
         match self {
             Renderer::Soft(renderer) => {
-                let out = renderer.render_frame(frame);
+                let out = match externals {
+                    Some(RenderExternal::Soft(images)) => {
+                        renderer.render_frame_with_externals(frame, images)
+                    }
+                    _ => renderer.render_frame(frame),
+                };
                 Ok((out.surface, Arc::new(out.report), None))
             }
             Renderer::Wgpu {
                 renderer, check, ..
             } => {
+                let wgpu_externals = match externals {
+                    Some(RenderExternal::Wgpu(textures)) => Some(*textures),
+                    _ => None,
+                };
                 if check.is_none() {
                     // 流式呈现(桌面宿主常驻路径):读回异步一帧滞后,不再
                     // 每帧同步等 GPU;屏幕纹理经 `Engine::screen_texture`
                     // 由宿主直接采样(省掉读回 CPU → 再整帧上传的两次拷贝)。
                     let streaming = renderer
-                        .render_frame_streaming(frame)
+                        .render_frame_streaming_with_externals(frame, wgpu_externals)
                         .map_err(|d| Failure::runtime(format!("wgpu 渲染失败: {d}")))?;
                     let screen = Some((
                         streaming.screen_id,
@@ -928,10 +1091,15 @@ impl Renderer {
                     return Ok((streaming.surface, Arc::new(streaming.report), screen));
                 }
                 // 首帧(或对账帧):走精确路径,先与软后端对账。
+                let empty = yu_backend_wgpu::ExternalTextures::default();
                 let out = renderer
-                    .render_frame(frame)
+                    .render_frame_with_externals(frame, wgpu_externals.unwrap_or(&empty))
                     .map_err(|d| Failure::runtime(format!("wgpu 渲染失败: {d}")))?;
-                if let Some(soft) = check.as_mut() {
+                if wgpu_externals.is_some() {
+                    // 外部画面只有 GPU view;soft 对账面无法物化同一像素,
+                    // 跳过本帧对账(不是静默:未对账的原因由调用方记录)。
+                    *check = None;
+                } else if let Some(soft) = check.as_mut() {
                     let soft_out = soft.render_frame(frame);
                     compare_reports(&soft_out.report, &out.report)?;
                     *check = None;
@@ -952,6 +1120,9 @@ pub struct Engine {
     uif: Option<crate::uif::UifProfile>,
     vm: Option<Vm>,
     state: Option<Rc<RefCell<GfxState>>>,
+    /// E-mote 图层宿主(仅原生目标;soft 走独立无窗口设备,失败 = 不可用)。
+    #[cfg(not(target_arch = "wasm32"))]
+    emote: Option<Rc<RefCell<yu_emote_host::EmoteHost>>>,
     /// 自动文本 step 增量游标(已应用步数 / 当前层 / 换页代数)。
     text_applied: usize,
     text_page_seq: u64,
@@ -1127,6 +1298,10 @@ impl Engine {
             uif,
             font_fallback,
         } = boot_bundle;
+        // E-mote 资产探测序与渲染器共用同一份工程 yscfg 序;渲染器会
+        // 消费 `probe_order`,这里先留一份给宿主。
+        #[cfg(not(target_arch = "wasm32"))]
+        let emote_probe_order = probe_order.clone();
         // 宽松模式的数据容忍必须落到 VM:补丁包(索引校验失配)里的
         // 汉化/重编译脚本可能有过期窗口 `length`,`0x4d` 字面量需按自定界
         // 补读(DIV-RT-068;0.412 汉化样本 `確認済.txt:SYSTEM@1` 实证)。
@@ -1328,6 +1503,11 @@ impl Engine {
             boot_started.elapsed().as_secs_f64() * 1000.0
         );
 
+        // E-mote:失败只记日志,SYSTEMINFO[EMOTE] 保持 0,不影响非 E-mote 工程。
+        #[cfg(not(target_arch = "wasm32"))]
+        let emote = build_emote_host(&renderer, &opts, viewport, emote_probe_order)
+            .filter(|host| install_emote_host(&mut vm, &state, &project, host));
+
         Ok(Self {
             project,
             opts,
@@ -1335,6 +1515,8 @@ impl Engine {
             uif,
             vm: Some(vm),
             state: Some(state),
+            #[cfg(not(target_arch = "wasm32"))]
+            emote,
             text_applied: 0,
             text_page_seq: 0,
             text_layer_seq: Vec::new(),
@@ -1502,6 +1684,115 @@ impl Engine {
     pub fn backend(&self) -> &'static str {
         self.renderer.backend_name()
     }
+
+    /// E-mote 完整呈现链路是否可用(与 `SYSTEMINFO[EMOTE]` 同源)。
+    pub fn emote_capability(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.emote
+                .as_ref()
+                .is_some_and(|host| host.borrow().capability())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    /// 本帧 E-mote 外部画面:推进玩家、按图层注册渲染目标。
+    #[cfg(not(target_arch = "wasm32"))]
+    fn update_emote(
+        &mut self,
+        frame: &CompositorFrame,
+        now_ms: u32,
+    ) -> (
+        yu_backend_wgpu::ExternalTextures,
+        yu_backend_soft::ExternalImages,
+    ) {
+        let Some(host) = &self.emote else {
+            return (
+                yu_backend_wgpu::ExternalTextures::default(),
+                yu_backend_soft::ExternalImages::default(),
+            );
+        };
+        let (gpu, soft) = Self::emote_external_maps(&mut host.borrow_mut(), frame, now_ms);
+        if !gpu.is_empty() || !soft.is_empty() {
+            if let Some(state) = &self.state {
+                state.borrow_mut().note_external_frame();
+            }
+        }
+        (gpu, soft)
+    }
+
+    /// 推进 E-mote 玩家并把本帧画面注册成渲染器外部纹理。
+///
+/// 输入帧的 E-mote 层仍保持 `TextureRef::Asset(.psb)`;这里只产出
+/// 图层/资产两张查表,不改帧契约。
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn emote_external_maps(
+    host: &mut yu_emote_host::EmoteHost,
+    frame: &CompositorFrame,
+    now_ms: u32,
+) -> (
+    yu_backend_wgpu::ExternalTextures,
+    yu_backend_soft::ExternalImages,
+) {
+    let mut gpu = yu_backend_wgpu::ExternalTextures::default();
+    let mut soft = yu_backend_soft::ExternalImages::default();
+    // E-mote players are tied to the script layer object (official keeps
+    // the player alive while the layer is hidden/off-screen). Do not release
+    // them merely because a frame omits the layer: later `EMOTE` commands
+    // still target the same player. Asset changes/rebuilds are handled by
+    // `EmoteHost::probe_layer`.
+    let mut views = BTreeMap::new();
+    for layer in frame
+        .layers
+        .iter()
+        .filter(|layer| layer.emote && matches!(layer.texture, TextureRef::Asset(_)))
+    {
+        // Official `FUN_00413dc8` consumes the layer's affine fields:
+        // `FX/FY` (pixel ×100), `FBX` (percent ×100), `FRZ` (degrees ×100)
+        // and `FMD` (0xRRGGBB; neutral 0x808080 skips SetColor).
+        let affine = &layer.transform.affine;
+        let md = affine.md;
+        let color = (md != 0x0080_8080).then_some(((md as u32) << 8) | 0xff);
+        let view = yu_emote_host::EmoteLayerView {
+            fx: layer.transform.x as f32,
+            fy: layer.transform.y as f32,
+            scale: (affine.bx / 10000.0) as f32,
+            rotation: -((affine.rz as f32) * std::f32::consts::PI / 18000.0),
+            color,
+        };
+        views.insert(layer.id.as_bytes().to_vec(), view);
+    }
+    if let Err(diag) = host.prepare(now_ms, &views) {
+        log::warn!(target: "yu-emote", "[emote] prepare 失败: {diag}");
+    }
+    for texture in host.frame_textures() {
+        match &texture.image {
+            yu_emote_host::EmoteFrameImage::Gpu {
+                id,
+                view,
+                width,
+                height,
+            } => {
+                let external = yu_backend_wgpu::ExternalTexture {
+                    id: *id,
+                    view: view.clone(),
+                    width: *width,
+                    height: *height,
+                };
+                gpu.insert_asset(&texture.asset, external.clone());
+                gpu.insert_layer(&texture.layer, external);
+            }
+            yu_emote_host::EmoteFrameImage::Cpu { image } => {
+                soft.insert_asset(&texture.asset, Arc::clone(image));
+                soft.insert_layer(&texture.layer, Arc::clone(image));
+            }
+        }
+    }
+    (gpu, soft)
+}
 
     /// 当前实际生效的影片后端标签(`builtin` / `external` / `none`)。
     ///
@@ -2097,11 +2388,16 @@ impl Engine {
         // 官方 `CG[FILE]` 在命令处理体内同步装载纹理。gfx 不做文件 I/O;
         // 这里在 tick 末尾把本 tick 新登记的资产解码 + 上传,渲染首用命中原图。
         // 与官方一样发生在命令所在帧,而不是首次参与合成的帧。
-        let preloads = self
+        let mut preloads = self
             .state
             .as_ref()
             .map(|state| state.borrow_mut().take_preloads())
             .unwrap_or_default();
+        // `.psb` 由 E-mote 宿主直接读原始字节,不能进图片解码预热。
+        if let Some(state) = &self.state {
+            let state = state.borrow();
+            preloads.retain(|key| !state.is_emote_asset(key));
+        }
         if preloads.is_empty() {
             self.last_preload_ms = 0.0;
             self.last_preload_assets = 0;
@@ -2184,6 +2480,24 @@ impl Engine {
             .borrow()
             .frame();
         self.last_frame_build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
+        // E-mote:帧构建完之后、合成之前推进玩家并取本帧外部画面。
+        // 图层的 z/alpha/transform/可见性仍由普通图层路径消费。
+        #[cfg(not(target_arch = "wasm32"))]
+        let (emote_wgpu, emote_soft) = self.update_emote(&frame, now_ms);
+        #[cfg(target_arch = "wasm32")]
+        let (emote_wgpu, emote_soft) = (
+            yu_backend_wgpu::ExternalTextures::default(),
+            yu_backend_soft::ExternalImages::default(),
+        );
+        let emote_external = match &self.renderer {
+            Renderer::Wgpu { .. } if !emote_wgpu.is_empty() => {
+                Some(RenderExternal::Wgpu(&emote_wgpu))
+            }
+            Renderer::Soft(_) if !emote_soft.is_empty() => {
+                Some(RenderExternal::Soft(&emote_soft))
+            }
+            _ => None,
+        };
         let tick_ms = tick_started.elapsed().as_secs_f64() * 1000.0;
         if self.opts.tuning.tick_split && tick_ms >= 8.0 {
             log::warn!(
@@ -2209,6 +2523,9 @@ impl Engine {
         {
             let mut seen: std::collections::BTreeSet<&[u8]> = std::collections::BTreeSet::new();
             for layer in &frame.layers {
+                if layer.emote {
+                    continue;
+                }
                 if let TextureRef::Asset(key) = &layer.texture {
                     if !self.renderer.asset_cached(key) && seen.insert(key.as_slice()) {
                         missing_assets.push(key.clone());
@@ -2248,7 +2565,9 @@ impl Engine {
         // 首帧必须真渲染一次,否则后续没有可复用的三元组。
         let (surface, report, screen, rendered_now) =
             if self.opts.render || self.last_render_out.is_none() {
-                let out = self.renderer.render(&frame)?;
+                let out = self
+                    .renderer
+                    .render(&frame, emote_external.as_ref())?;
                 self.last_render_out = Some(out.clone());
                 (out.0, out.1, out.2, true)
             } else {
@@ -2558,10 +2877,16 @@ impl Engine {
 
     /// 取走内核诊断(含 `rt.cmd.unimplemented` 等)。
     pub fn take_diags(&mut self) -> Vec<yu_log::Diag> {
-        self.vm
+        let mut out = self
+            .vm
             .as_mut()
             .map(|vm| vm.take_diags())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(host) = &self.emote {
+            out.append(&mut host.borrow_mut().take_diags());
+        }
+        out
     }
 
     /// 安装注册表读取宿主(`REGINFO`;桌面宿主持有 Windows 注册表能力)。
@@ -3459,6 +3784,30 @@ impl Engine {
             .and_then(|vm| vm.script_position(script, pc))
     }
 
+    /// 诊断:所有任务节点 `(id, script, pc, wait_frames, enabled, active)`。
+    pub fn debug_tasks(&self) -> Vec<(String, String, u32, u32, bool, bool)> {
+        self.vm
+            .as_ref()
+            .map(|vm| {
+                let tables = vm.tables();
+                vm.scheduler()
+                    .nodes()
+                    .iter()
+                    .map(|node| {
+                        (
+                            node.id.clone(),
+                            tables.script_path(node.script_id),
+                            node.pc,
+                            node.wait_frames,
+                            node.enabled,
+                            node.active,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// 取走命令调用点采样(见 `Vm::take_profile_sites`)。
     pub fn take_profile_sites(&mut self, limit: usize) -> Vec<(String, u32, u32, u64)> {
         self.vm
@@ -3482,6 +3831,10 @@ impl Engine {
     pub fn restart(&mut self) -> CliResult<()> {
         self.vm = None;
         self.state = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.emote = None;
+        }
         self.timeline = InputTimeline::new();
         self.held.clear();
         self.pressed_for.clear();
@@ -3524,12 +3877,27 @@ impl Engine {
             sound,
             save_host,
             viewport,
+            probe_order,
             capture_bridge,
             ..
         } = boot(&self.project, &restart_opts)?;
         self.boot_ms = started.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(not(target_arch = "wasm32"))]
+        let emote_state = Rc::clone(&state);
         self.vm = Some(vm);
         self.state = Some(state);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.emote = build_emote_host(&self.renderer, &self.opts, viewport, probe_order)
+                .filter(|host| {
+                    install_emote_host(
+                        self.vm.as_mut().expect("vm restored"),
+                        &emote_state,
+                        &self.project,
+                        host,
+                    )
+                });
+        }
         self.sound = sound;
         self.movie_audio_file = None;
         self.movie_audio_buf.clear();
@@ -4135,6 +4503,9 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         gfx_config = gfx_config.with_image_probe_order(probe_order.clone());
     }
     gfx_config.cg_timing = opts.tuning.cg_timing;
+    // VM 与帧报告必须看到同一个 `_DXMODE`(脚本分支和 display JSON 审计
+    // 口径);以前只在 BootConfig 注入,帧上恒为 0。
+    gfx_config = gfx_config.with_dx_mode(opts.dx_mode);
     crate::host_ui::report_boot_progress("render", "初始化渲染…");
     let mut gfx_state = GfxState::from_tables(vm.tables(), gfx_config)
         .map_err(|d| Failure::runtime(format!("GfxState 构造失败: {d}")))?;
@@ -4713,5 +5084,158 @@ mod patch_font_engine_tests {
             CompatMode::Strict.checksum_policy(),
             ChecksumPolicy::Strict
         );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod emote_frame_tests {
+    use super::*;
+    use yu_format::yscm::{Arg as FmtArg, Command as FmtCommand, CommandTable};
+    use yu_gfx::{Clear, ParamTable};
+    use yu_rt::event::{ArgValue, Domain, VmEvent};
+    use yu_rt::tables::YscmTable;
+    use yu_rt::value::Value;
+    use yu_vfs::{Codec as VfsCodec, MemSource, Mount};
+
+    fn sample() -> Option<(Vec<u8>, u32)> {
+        let path = std::env::var_os("YURIS_EMOTE_SAMPLE")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("YURIS_SAMPLE_SDK0495").map(|sdk| {
+                    std::path::Path::new(&sdk).join("data/cg/stand/emote_test.psb")
+                })
+            })
+            .or_else(|| {
+                std::env::var_os("YURIS_SAMPLE_ERIS_ROOT").map(|root| {
+                    std::path::Path::new(&root).join("data/cg/stand/emote_test.psb")
+                })
+            })?;
+        if !path.exists() {
+            return None;
+        }
+        let raw = std::env::var("YURIS_EMOTE_KEY").ok()?;
+        let trimmed = raw.trim();
+        let key = if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            trimmed.parse::<u32>().ok()?
+        };
+        Some((std::fs::read(path).ok()?, key))
+    }
+
+    fn frame(asset: &[u8]) -> CompositorFrame {
+        let fmt = CommandTable {
+            version: 495,
+            commands: vec![FmtCommand {
+                name: "CG".into(),
+                argc: 9,
+                args: ["ID", "FILE", "E", "A", "X", "Y", "Z", "SX", "SY"]
+                    .iter()
+                    .map(|name| FmtArg {
+                        name: (*name).into(),
+                        flag: if matches!(*name, "ID" | "FILE") { 1 } else { 0 },
+                        kind: 0,
+                    })
+                    .collect(),
+            }],
+            messages: Vec::new(),
+            key_table: Box::new([0u8; 256]),
+        };
+        let table = ParamTable::new(YscmTable::from_format(fmt).expect("synthetic yscm"));
+        let slot = |name: &str| {
+            table
+                .params("CG")
+                .expect("CG")
+                .iter()
+                .position(|param| param.name == name)
+                .map(|index| u8::try_from(index).expect("slot"))
+                .expect("param")
+        };
+        let arg = |name: &str, value: Value| ArgValue::new(slot(name), value);
+        let mut gfx = GfxState::new(table.clone(), GfxConfig::new(Viewport::new(8, 8)));
+        gfx.consume_events(&[
+            VmEvent::FrameStart { frame: 1 },
+            VmEvent::DomainCall {
+                frame: 1,
+                domain: Domain::Graphics,
+                name: "CG".to_string(),
+                args: vec![
+                    arg("ID", Value::Str(b"SPLBUF1".to_vec())),
+                    arg("FILE", Value::Str(asset.to_vec())),
+                    arg("E", Value::Int(1)),
+                    arg("A", Value::Int(256)),
+                    arg("X", Value::Int(2)),
+                    arg("Y", Value::Int(2)),
+                    arg("Z", Value::Int(0)),
+                    arg("SX", Value::Int(8)),
+                    arg("SY", Value::Int(8)),
+                ],
+                script: None,
+                pc: None,
+            },
+            VmEvent::FrameEnd { frame: 1 },
+        ]);
+        let mut frame = gfx.frame();
+        frame.clear = Clear::explicit([255, 255, 255, 255]);
+        for layer in &mut frame.layers {
+            if layer.id.as_bytes() == b":/W0/SPLBUF1" {
+                std::sync::Arc::make_mut(layer).emote = true;
+            }
+        }
+        for pass in &mut frame.passes {
+            for op in &mut pass.ops {
+                if let Op::Layer(layer) = op {
+                    if layer.id.as_bytes() == b":/W0/SPLBUF1" {
+                        std::sync::Arc::make_mut(layer).emote = true;
+                    }
+                }
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn engine_registers_emote_canvas_by_layer_and_asset() {
+        let Some((bytes, key)) = sample() else {
+            eprintln!("skip: 缺 emote_test.psb / YURIS_EMOTE_KEY,显式跳过");
+            return;
+        };
+        let mut source = MemSource::new(VfsCodec::Cp932);
+        source
+            .insert(b"cg/stand/emote_test.psb", bytes)
+            .expect("insert psb");
+        let mut mount = Mount::new(VfsCodec::Cp932);
+        mount.push(Box::new(source));
+        let mut host = yu_emote_host::EmoteHost::new_cpu(yu_emote_host::EmoteConfig {
+            screen: [8, 8],
+            key: Some(key),
+            probe_order: vec![ImageFormat::Psb],
+            codec: yu_format::Codec::Cp932,
+            dx_mode: 0,
+        })
+        .expect("E-mote host");
+        let layer = yu_gfx::LayerId::new(b":/W0/SPLBUF1".to_vec());
+        let canvas = host
+            .probe_layer(&layer, 1, b"cg/stand/emote_test", None, &mount)
+            .expect("psb recognized");
+        if !host.is_available() {
+            eprintln!("skip: E-mote 设备不可用,显式跳过");
+            return;
+        }
+        assert!(canvas.width > 0 && canvas.height > 0);
+
+        let frame = frame(b"cg/stand/emote_test");
+        let (gpu, soft) = Engine::emote_external_maps(&mut host, &frame, 0);
+        assert!(gpu.is_empty(), "CPU 宿主不应产出 GPU 外部画面");
+        assert_eq!(soft.len(), 1, "按图层注册一张外部画面");
+        assert!(
+            soft.resolve(Some(&layer), &TextureRef::Asset(b"cg/stand/emote_test".to_vec()))
+                .is_some(),
+            "图层/资产键都应解析到同一张画面"
+        );
+        assert!(host.capability(), "首帧渲染成功后能力位应为 true");
     }
 }
