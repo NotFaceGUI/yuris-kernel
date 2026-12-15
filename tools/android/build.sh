@@ -174,6 +174,11 @@ if command -v rustup >/dev/null 2>&1; then
   done
 fi
 
+# rust-cache 恢复的旧 fingerprint 时间可能比 checkout 新，导致子模块 build.rs
+# 改动被 Cargo 误判为 fresh；轻触一下强制重跑 serica-sys 构建脚本（CMake 复
+# 用已有构建目录，增量很快）。
+touch "$REPO_ROOT/yu-emote/crates/serica-sys/build.rs"
+
 for abi in "${ABIS[@]}"; do
   target="$(target_of "$abi")"
   cc_base="$(clang_of "$target")"
