@@ -47,6 +47,7 @@ jobs:
           ref: ${{ github.event.inputs.tag || github.ref_name }}
           fetch-depth: 0
           persist-credentials: false
+          submodules: recursive
 
       - name: Resolve tag
         id: tag
@@ -122,6 +123,7 @@ jobs:
           ref: ${{ needs.meta.outputs.tag }}
           fetch-depth: 1
           persist-credentials: false
+          submodules: recursive
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -181,6 +183,7 @@ jobs:
           ref: ${{ needs.meta.outputs.tag }}
           fetch-depth: 1
           persist-credentials: false
+          submodules: recursive
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -336,6 +339,7 @@ jobs:
           ref: ${{ needs.meta.outputs.tag }}
           fetch-depth: 1
           persist-credentials: false
+          submodules: recursive
 
       - name: Refuse to publish when a build failed
         if: github.event.inputs.dry_run != 'true'
