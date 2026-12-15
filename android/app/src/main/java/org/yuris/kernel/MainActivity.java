@@ -943,6 +943,11 @@ public final class MainActivity extends Activity
                 }
             }
             long started = SystemClock.elapsedRealtime();
+            // 输入先于 tick 注入:让本次 tick 立刻消费点击(旧实现 tick 后
+            // 才把 DOWN/UP 投给内核,内核要下一帧才消费,最坏多等 ~2 帧≈33ms)。
+            if (frameW > 0 && frameH > 0 && !dialogPending) {
+                injectPendingInputs(frameW, frameH);
+            }
             int tickResult = NativeHost.nativeTick();
             if (tickResult == TICK_HOST_SHUTDOWN) {
                 // 内核已在渲染线程上释放会话(壳的 onDestroy 请求)。
@@ -992,6 +997,15 @@ public final class MainActivity extends Activity
                 dialogPending = pending;
                 dialogPresenter.publish(dialogJson);
             }
+            if (dialogPending) {
+                // 模态期游戏不接受输入(桌面 release_all 同口径):清掉排队
+                // 事件,避免回答后它们突然落到游戏里。
+                pendingInputs.clear();
+                pendingCount.set(0);
+                pointerDirty = false;
+                clearCursorAfterRelease = false;
+                cursorClearPending = false;
+            }
 
             // Recoverable 警告不弹给用户(2026-11-25 主人政策:只有真正的
             // 崩溃才提示);它们只留在 logcat / 诊断日志里,不抢游戏焦点。
@@ -1031,80 +1045,6 @@ public final class MainActivity extends Activity
                         frameW, frameH);
             }
             if (zeroCopyPresent || (bitmap != null && pixels.length > 0)) {
-                if (dialogPending) {
-                    // 模态期:游戏不接受输入(桌面对 DIALOG 也是这么做的)。
-                    // 系统对话框窗口已经挡住触摸,这里再清掉 tick 前可能
-                    // 排队的残留事件,避免回答后它们突然落到游戏里。
-                    pendingInputs.clear();
-                    pendingCount.set(0);
-                    pointerDirty = false;
-                    clearCursorAfterRelease = false;
-                    cursorClearPending = false;
-                } else {
-                    // 输入:把触摸点从 Surface 坐标映射回游戏视口坐标(经过缩放与
-                    // 黑边偏移),再按队列顺序投递按下/抬起。
-                    //
-                    // 顺序很关键:光标位置先更新,再投按钮事件 —— 否则内核记录的是
-                    // 上一个位置的按下。
-                    int pLeft = presentLeft;
-                    int pTop = presentTop;
-                    int pWidth = Math.max(1, presentWidth);
-                    int pHeight = Math.max(1, presentHeight);
-                    boolean moved = pointerDirty;
-                    if (moved) {
-                        pointerDirty = false;
-                    }
-                    boolean anyInput = moved || !pendingInputs.isEmpty();
-                    if (anyInput) {
-                        int relX = pointerX - pLeft;
-                        int relY = pointerY - pTop;
-                        int vx = clamp(relX * frameW / pWidth, 0, frameW - 1);
-                        int vy = clamp(relY * frameH / pHeight, 0, frameH - 1);
-                        NativeHost.nativeSetCursor(vx, vy);
-                    }
-                    int[] input;
-                    while ((input = pendingInputs.poll()) != null) {
-                        pendingCount.decrementAndGet();
-                        switch (input[0]) {
-                            case EV_DOWN:
-                                NativeHost.nativeSetInput("MOUSE_L", true);
-                                break;
-                            case EV_UP:
-                                NativeHost.nativeSetInput("MOUSE_L", false);
-                                break;
-                            case EV_WHEEL_U:
-                                // 按下+抬起=一帧脉冲(引擎会把抬起延到下一帧,
-                                // 保证脚本至少看到一次按下)。
-                                NativeHost.nativeSetInput("MOUSE_U", true);
-                                NativeHost.nativeSetInput("MOUSE_U", false);
-                                break;
-                            case EV_WHEEL_D:
-                                NativeHost.nativeSetInput("MOUSE_D", true);
-                                NativeHost.nativeSetInput("MOUSE_D", false);
-                                break;
-                            default:
-                                // 未知事件:忽略(光标移动不排队,见触摸处理)。
-                                break;
-                        }
-                    }
-
-                    // 触摸态抬手后把脚本光标移出视口(等价"鼠标离开窗口"),
-                    // 避免换屏后同位置按钮一直 hover。
-                    //
-                    // **必须推迟一帧**:本帧的 DOWN/UP 是 tick 之后才投给内核的,
-                    // 内核要到下一帧 tick 才消费这次点击。当场移光标会让引擎看到
-                    // 「在视口外(-1,-1)按下」⇒ 按钮完全不响应(触摸点了没反应,
-                    // 而虚拟鼠标模式没有这段清理所以正常)。
-                    if (cursorClearPending && !mouseMode) {
-                        cursorClearPending = false;
-                        NativeHost.nativeSetCursor(-1, -1);
-                    }
-                    if (clearCursorAfterRelease && !mouseMode) {
-                        clearCursorAfterRelease = false;
-                        cursorClearPending = true; // 下一帧再清,让点击先被消费
-                    }
-                }
-
                 if (needPixels) {
                     present(bitmap);
                 }
@@ -1284,6 +1224,68 @@ public final class MainActivity extends Activity
         // 用户滑出系统栏后需要重新隐藏(immersive 的常规做法)。
         if (hasFocus && getWindow().getDecorView().isAttachedToWindow()) {
             applyImmersiveFullscreen();
+        }
+    }
+
+    /**
+     * 把壳排队的光标/触摸事件注入内核(必须在 nativeTick() 之前调用)。
+     *
+     * <p>旧实现放在 tick 之后,内核要到下一帧 tick 才消费,点击→语音
+     * 凭空多等 1~2 帧(~17~33ms)。
+     */
+    private void injectPendingInputs(int frameW, int frameH) {
+        int pLeft = presentLeft;
+        int pTop = presentTop;
+        int pWidth = Math.max(1, presentWidth);
+        int pHeight = Math.max(1, presentHeight);
+        boolean moved = pointerDirty;
+        if (moved) {
+            pointerDirty = false;
+        }
+        boolean anyInput = moved || !pendingInputs.isEmpty();
+        if (cursorClearPending && !mouseMode) {
+            cursorClearPending = false;
+            if (!anyInput) {
+                NativeHost.nativeSetCursor(-1, -1);
+            }
+        }
+        if (anyInput) {
+            int relX = pointerX - pLeft;
+            int relY = pointerY - pTop;
+            int vx = clamp(relX * frameW / pWidth, 0, frameW - 1);
+            int vy = clamp(relY * frameH / pHeight, 0, frameH - 1);
+            NativeHost.nativeSetCursor(vx, vy);
+        }
+        int[] input;
+        while ((input = pendingInputs.poll()) != null) {
+            pendingCount.decrementAndGet();
+            switch (input[0]) {
+                case EV_DOWN:
+                    NativeHost.nativeSetInput("MOUSE_L", true);
+                    break;
+                case EV_UP:
+                    NativeHost.nativeSetInput("MOUSE_L", false);
+                    break;
+                case EV_WHEEL_U:
+                    // 按下+抬起=一帧脉冲(引擎会把抬起延到下一帧,
+                    // 保证脚本至少看到一次按下)。
+                    NativeHost.nativeSetInput("MOUSE_U", true);
+                    NativeHost.nativeSetInput("MOUSE_U", false);
+                    break;
+                case EV_WHEEL_D:
+                    NativeHost.nativeSetInput("MOUSE_D", true);
+                    NativeHost.nativeSetInput("MOUSE_D", false);
+                    break;
+                default:
+                    // 未知事件:忽略(光标移动不排队,见触摸处理)。
+                    break;
+            }
+        }
+        // 触摸态抬手后把脚本光标移出视口(等价"鼠标离开窗口"),避免换屏
+        // 后同位置按钮一直 hover;在本次点击被 tick 消费后的下一帧生效。
+        if (clearCursorAfterRelease && !mouseMode) {
+            clearCursorAfterRelease = false;
+            cursorClearPending = true;
         }
     }
 

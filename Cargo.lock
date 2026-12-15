@@ -4285,6 +4285,7 @@ dependencies = [
  "mimalloc",
  "ndk-context",
  "ndk-sys 0.6.0+11769913",
+ "oboe",
  "raw-window-handle",
  "wgpu",
  "yu-backend-wgpu",

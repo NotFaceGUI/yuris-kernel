@@ -28,6 +28,9 @@ yu-save = { path = "../../yu-save" }
 yu-sound = { path = "../../yu-sound" }
 
 [target.'cfg(target_os = "android")'.dependencies]
+# 低延迟输出:直接开 AAudio/OpenSL ES LowLatency 流(cpal 的 oboe 后端
+# 不暴露 PerformanceMode,默认走大缓冲路径)。
+oboe = "0.6"
 # 全局分配器:Android so 内的 Rust 分配走 mimalloc(JVM/Java 堆不受影响)。
 # `local_dynamic_tls` 是 Android(minSdk 24)的 TLS 模型要求。
 mimalloc = { version = "0.1", default-features = false, features = ["local_dynamic_tls"] }

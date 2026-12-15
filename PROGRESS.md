@@ -20430,3 +20430,55 @@ tools/android/build.sh arm64-v8a(YURIS_SO_ONLY=1)     → ok(so 25M)
   选卡与能力;
 - `[wgpu] 适配器 ... limits 低于请求值,已收紧: ... → ...` 是否被裁;
 - `[text-gpu] 启用 / 禁用,回退 CPU 合成 / 未启用: ...` 文本路径及原因。
+
+## 成果 ANDROID-AUDIO-LATENCY (2026-12-15) · 安卓输出改 Oboe LowLatency + 30ms 环水位 + 触摸 tick 前注入
+
+### 问题
+
+安卓实机点击正文推进时,语音明显慢半拍(桌面端无此现象)。真机日志实证:
+- cpal 的 oboe 后端不暴露 PerformanceMode,默认走大缓冲路径:44.1kHz
+  每次回调 ~42ms(`dev[cbs=24 out=960ms/s]`);
+- 交付环 `TARGET_MS=300`(低水位 240ms)持续预渲染,新语音排在已进环的
+  240~300ms 音频之后;
+- 首次把环降到 60ms 后,低水位 40ms 仍小于设备回调块 42ms,正常播放就会
+  被误判欠载,自适应一路抬到 110~130ms,叠加设备缓冲仍 ~150~200ms。
+
+### 改动
+
+- `host-android/src/sound.rs`:
+  - Android 目标直接用 `oboe` crate 开流:`PerformanceMode::LowLatency` +
+    `Shared` + 48kHz + F32 Stereo(回退 44.1kHz),启动日志打印实际
+    `rate/fpc/cap_frames/perf`;错误回调置 restart,看门狗保留;Start 前先
+    公布新流格式并清环。
+  - 回退环水位:`TARGET_MS=30/BURST_MS=10`(低水位 20ms);欠载 +10ms
+    (上限 100ms),稳定 2s 后 -5ms 收回;空闲不预渲染静音;补货周期不再额外
+    sleep,补到目标水位后才小睡;`SpscRing::pop_into_stereo` 零拷贝
+    供 Oboe 回调直读。
+- `yu-sound/src/state.rs`、`movie.rs`:`has_active_audio()` / `is_playing()`
+  供交付层空闲判定;新增 `has_active_audio_requires_playing_layer` 单测。
+- `android/.../MainActivity.java`:触摸/光标注入从 `nativeTick()` 之后移到
+  之前(省 1~2 帧 ≈17~33ms);模态清队列保留;延迟清光标不吞新点击。
+
+### 验证
+
+```text
+cargo test -p yu-sound --lib         → 21 passed
+cargo test -p yu-sound --test state  → 56 passed
+cargo check -p yu-host-android -p yu-host-desktop → ok
+BUILD_TYPE=release YURIS_APK_VARIANTS=arm64-v8a tools/android/build.sh arm64-v8a → BUILD SUCCESSFUL
+adb install -r target/android-apks/app-release-arm64-v8a.apk → Success(Redmi K80,Android 15)
+```
+
+真机 logcat(改后):
+```text
+[sound] 音频流就绪: device=oboe req_rate=48000 rate=48000 ch=Stereo fpc=0 cap_frames=1536 perf=LowLatency
+```
+26s 实测仅启动阶段一次欠载(30ms→40ms),稳态无欠载日志;主观点击→语音
+同步明显改善(主人确认「好很多了」)。
+
+### 边界
+
+- `cap_frames=1536`(32ms)为设备缓冲容量;fpc=0 由系统决定回调块,
+  LowLatency 快路径生效。高延迟蓝牙路由仍叠加系统自身延迟。
+- 未在其它 Android 机型/模拟器上回归;非 Android 构建仍走 cpal 分支以保证
+  宿主单测可链接。
