@@ -125,10 +125,16 @@ case "$(uname -s)" in
 esac
 
 # 子模块 Serica 的 CMake 构建要靠 NDK 环境变量定位 android.toolchain.cmake；
-# 平台 API 与 app minSdk 对齐。
+# 平台 API 与 app minSdk 对齐。libserica.so 由构建脚本写到专用暂存目录。
 export ANDROID_NDK_HOME="$NDK"
 export ANDROID_NDK_ROOT="$NDK"
 export ANDROID_PLATFORM="${ANDROID_PLATFORM:-android-$API}"
+SERICA_STAGE_DIR="$REPO_ROOT/target/android-serica"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) SERICA_STAGE_DIR="$(cygpath -m "$SERICA_STAGE_DIR")" ;;
+esac
+mkdir -p "$SERICA_STAGE_DIR"
+export YURIS_SERICA_STAGE_DIR="$SERICA_STAGE_DIR"
 
 # Windows 上 NDK 的 CMake 工具链需要 Ninja；SDK 自带的 cmake/ninja 加入 PATH，
 # 避免落到 Visual Studio 生成器。
@@ -199,8 +205,8 @@ for abi in "${ABIS[@]}"; do
   fi
   cp "$CPP_SHARED" "$dst/"
   # Serica 在 Android 上是共享库(公共 C++ API 跨库共享所有权与异常)，
-  # 必须随宿主 so 一起进 jniLibs；serica-sys 构建脚本会先拷到该固定路径。
-  SERICA_SO="$REPO_ROOT/target/$target/release/libserica.so"
+  # 必须随宿主 so 一起进 jniLibs；serica-sys 构建脚本会先写到该暂存目录。
+  SERICA_SO="$SERICA_STAGE_DIR/$abi/libserica.so"
   if [[ ! -f "$SERICA_SO" ]]; then
     echo "错误: 找不到 $abi 的 libserica.so(期望 $SERICA_SO)" >&2
     exit 2
