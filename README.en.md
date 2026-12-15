@@ -44,19 +44,17 @@ The official engine's observable behavior is the single source of truth</p>
 
 ## Overview
 
-`yuris-kernel` is a compatible runtime for the YU-RIS engine. The repository contains no official engine code, game data, or save files.
+`yuris-kernel` is a compatible runtime for the YU-RIS engine. The repository contains no official engine code, game data, or save files. It is written from scratch in Rust, uses the official engine's observable behavior as the single source of truth, and aims to run original game data directly while interoperating with official saves and patches.
 
-- **Multi-version coverage** — official series: BETA 4 mainline (0.450–0.495),
-  BETA 3 (0.276–0.292) and the official commercial 5xx branch (0.500–0.555, one
-  command-table family) are available; BETA 2 (0.255) is still adapting. v500 packs
-  and v555 seven tables are readable, with 0.554 `ysc`/`yse` byte-identical to v555
-  except the version field; 27 ABI tables for 0.255–0.495 are catalogued, plus a
-  v555 1000-slot measured table (`docs/formats/v555-*`).
-- **Two render backends** — `soft` (CPU, deterministic reference) and `wgpu` (GPU, primary desktop / Android path).
-- **Multiple hosts** — Windows desktop, headless / local server, browser presentation (debug), Android.
-- **Text patches and saves** — seven text routes `original` / `gbk` / `big5` / `cp949` / `cp1252` / `utf8` / `tunnel`;
-  `.sd` saves are byte-identical with the desktop build.
-- **Observable** — `yu-trace` records / replays / diffs for frame-by-frame comparison against the official engine.
+### What it does
+
+| Capability | Details |
+| --- | --- |
+| **Run games** | Covers official BETA 2 / BETA 3 / BETA 4 (0.255–0.495) and the official commercial 5xx branch (0.500–0.555); v500 packs and v555 seven tables plus the scenario chain are readable and executable, and 0.554 `ysc`/`yse` are byte-identical to v555 except the version field; commercial samples including 0.263 / 0.289 / 0.290 / 0.454 / 0.466 / 0.474 / 0.481 / 0.494 / 0.500 / 0.555 have reached dialogue, title screens and video playback on real data (see [Demo](#demo)) |
+| **Format parsing** | **Packs**: `.ypf` (0.255–0.495 LenEncNot index / byte-inverted names / zlib, 0.495 name key 0xFF + MurmurHash2; 0.500 Meta22 / plain zlib / xxh32 checksum), `pac/*.ypf` mounted by name + `update1..9.ypf` layered, loose `data/`. **Tables and scripts**: `ysc` (YSCM), `ysl` (YSLB), `ysv` (YSVR), `yst_list` (YSTL), `yse` (YSER), `yst` (YSTD), `yscfg` (YSCF, four header layouts), `yst%05d` (YSTB V5 execution), 5xx `scenario/*.txt` scenario DSL (`#labels`, `\commands`, macros). **Images**: PNG / BMP / JPG / GIF / WebP / JXL / QOI / AVIF, YCG (method 0/1), YDG (QOI/WebP tiles), PSB (recognized). **Audio**: WAV PCM / ACM WAVE, OGG Vorbis, OGG Opus. **Saves**: `.sd` (YSSD) read/write, `yssfs.dat` read |
+| **Video playback** | **Built-in** pure-Rust backend: MPEG-1 program stream (`.mpg` / MPEG-PS disguised as `.ypf`, with MP2 audio) and **YMV** (YSMV two-plane per-frame JPEG with a separate alpha plane, played as a layer frame animation). **Desktop** `auto` additionally invokes system `ffmpeg`/`ffprobe` to play WMV/ASF (VC-1), AVI, FLV, MP4, MKV, WebM and any other container/audio track FFmpeg supports (`--movie-backend` takes `auto` / `builtin` / `external`). **Android** `auto` prefers the built-in full FFmpeg software decoder (~474 decoders / 353 demuxers, covering ASF/WMV, AVI, FLV, RM/RMVB, MPEG-PS/TS, MP4/MKV/WebM plus WMA/MP2/3/AAC/AC-3/DTS/FLAC/Vorbis/Opus audio), falls back to system MediaCodec hardware decoding, then to built-in MPEG-1 |
+| **Save interoperability** | `.sd` read/write covers 0.263 legacy record container (0x107), 0.466 (0xC0), 0.47x (0x138), 0.48x–0.495 and v555 (0x1E0), 0.481 commercial builds (0x1E1) and other layouts; supports zlib / Snappy writing (`--save-codec`), DNO=1024, 500-slot memory packs and official thumbnails; official saves parse → rebuild byte-identically; saves largely interoperate with the official engine (back up important saves first), and desktop / Android `.sd` output is byte-identical |
+| **Localization patches** | **Seven text routes**: `gbk` (Simplified Chinese), `big5` (Traditional Chinese), `cp949` (Korean), `cp1252` (Western European), `utf8` (UTF-8 localized builds), `tunnel` (SJIS tunnel, needs `sjis_ext.bin`), `original` (CP932), with `auto` detection; supports loose `ysbin/` data patches (loose overrides packs), `translate.json` runtime translation (characters / choices / UI literals / body text, CP932 tunnel auto-extension, no data write-back), `hook.ini` + TTF patch fonts, the UIF data layer (`uif_config.json` / `uif_config.dat`), and v555 `config.sd` native multilingual (`scenario/` / `sc_cn_scenario/` / `sc_tw_scenario/`); **does not support** exe/DLL injection patches or automatic write-back into YPF packs |
 
 ## Support
 
@@ -108,8 +106,10 @@ Gaps for Linux / macOS desktop and true wasm (in-memory data source + browser sa
 | | `.psb` (0.495 image code 5) | Recognized, no decoder (explicit `asset.unsupported`) |
 | Audio | WAV PCM / ACM WAVE (non-PCM tags go through system ACM) | Decode |
 | | OGG Vorbis / OGG Opus (0.500) | Decode |
-| Video | MPEG-1 program stream (`.mpg` / MPEG-PS disguised as `.ypf`), YMV (YSMV two-plane frame sequence) | Play |
-| Saves / config | `.sd` (YSSD; 0x138/0x1E0/0x1E1 layouts, DNO=1024, 500-slot memory packs) | Read / write |
+| Video | Built-in: MPEG-1 program stream (`.mpg` / MPEG-PS disguised as `.ypf`, with MP2 audio), YMV (YSMV two-plane frame sequence) | Play |
+| | Desktop external: system `ffmpeg`/`ffprobe` (WMV/ASF, AVI, FLV, MP4, MKV, WebM and any other container/audio track FFmpeg supports) | Play (`auto` prefers it, falls back to built-in if missing) |
+| | Android external: built-in full FFmpeg software decoder + system MediaCodec hardware decoder (`auto` prefers software; `--movie-backend` / settings can force a route) | Play |
+| Saves / config | `.sd` (YSSD; legacy 0x107 record / 0xC0 / 0x138 / 0x1E0 / 0x1E1 layouts, zlib/Snappy, DNO=1024, 500-slot memory packs, thumbnails) | Read / write |
 | | `yssfs.dat` (save-path settings, 128-byte fixed record, `_SAVE_PATH_TYPE` @ +0x54) | Read |
 
 ### Text and fonts
@@ -123,6 +123,20 @@ Gaps for Linux / macOS desktop and true wasm (in-memory data source + browser sa
 | Patch fonts | `hook.ini` + ttf CP932-carrier remap patches are detected at boot and force-injected into every `FONT` request |
 | Missing-glyph fallback | Translation mode enables system-font missing-glyph fallback automatically; `--font` sets the default font and `--font-lock` forces a lock |
 
+
+## Demo
+
+| 0.454 · Dialogue | 0.466 · Dialogue | 0.474 · Title screen |
+| :---: | :---: | :---: |
+| <a href="docs/assets/case/9_d.png"><img src="docs/assets/case/9_d.png" alt="0.454 dialogue" height="150"></a> | <a href="docs/assets/case/6_d.png"><img src="docs/assets/case/6_d.png" alt="0.466 dialogue" height="150"></a> | <a href="docs/assets/case/5_t.png"><img src="docs/assets/case/5_t.png" alt="0.474 title screen" height="150"></a> |
+| **0.481 · Title screen** | **0.481 · Dialogue** | **0.494 · Dialogue** |
+| <a href="docs/assets/case/1_t.png"><img src="docs/assets/case/1_t.png" alt="0.481 title screen" height="150"></a> | <a href="docs/assets/case/1_d.png"><img src="docs/assets/case/1_d.png" alt="0.481 dialogue" height="150"></a> | <a href="docs/assets/case/2_d.png"><img src="docs/assets/case/2_d.png" alt="0.494 dialogue" height="150"></a> |
+| **0.500 · Title screen** | **0.500 · Dialogue** | **0.555 · Dialogue** |
+| <a href="docs/assets/case/7_t.png"><img src="docs/assets/case/7_t.png" alt="0.500 title screen" height="150"></a> | <a href="docs/assets/case/8_d.png"><img src="docs/assets/case/8_d.png" alt="0.500 dialogue" height="150"></a> | <a href="docs/assets/case/3_d.png"><img src="docs/assets/case/3_d.png" alt="0.555 dialogue" height="150"></a> |
+| **0.555 · Official Chinese** | **0.263 · Dialogue** | **0.263 · Title screen** |
+| <a href="docs/assets/case/4_d.png"><img src="docs/assets/case/4_d.png" alt="0.555 official Chinese" height="150"></a> | <a href="docs/assets/case/0_d.png"><img src="docs/assets/case/0_d.png" alt="0.263 dialogue" height="150"></a> | <a href="docs/assets/case/0_t.png"><img src="docs/assets/case/0_t.png" alt="0.263 title screen" height="150"></a> |
+| **0.289 · Dialogue** | **0.290 · Dialogue** | **0.555 · Video playback** |
+| <a href="docs/assets/case/10_d.png"><img src="docs/assets/case/10_d.png" alt="0.289 dialogue" height="150"></a> | <a href="docs/assets/case/11_d.png"><img src="docs/assets/case/11_d.png" alt="0.290 dialogue" height="150"></a> | <a href="docs/assets/case/12_v.png"><img src="docs/assets/case/12_v.png" alt="0.555 video playback" height="150"></a> |
 
 ## Download
 
@@ -215,6 +229,13 @@ target/release/yu-cli run "<project>" --mode desktop --backend wgpu \
 > the language number in `config.sd`, with CP932 / GBK / Big5 codecs respectively;
 > `--patch gbk` is only for translation patches / legacy projects.
 
+<table>
+<tr>
+<td align="center"><img src="docs/assets/patch/gbk.png" alt="GBK patch"><br><sub><b>GBK patch</b></sub></td>
+<td align="center"><img src="docs/assets/patch/tunnel.png" alt="SJIS tunnel"><br><sub><b>SJIS tunnel</b></sub></td>
+</tr>
+</table>
+
 ## Android
 
 .so + lightweight Java shell
@@ -223,6 +244,8 @@ target/release/yu-cli run "<project>" --mode desktop --backend wgpu \
 - After installation, pick a game directory to run; saves go to `<game-dir>/save/`, and `.sd` files are byte-identical with desktop.
 - Input: touch = left mouse button, two-finger vertical swipe = wheel, bottom-right corner toggles the virtual cursor.
 - Exit: after the script `END`, return to the configuration screen.
+
+<p align="center"><img src="docs/assets/android/title.jpg" alt="Android host running on device" width="720"></p>
 
 ## Architecture
 
@@ -311,7 +334,7 @@ The repository ships no game data. Tests that need missing samples explicitly `S
 - Runtime: `CSVINFO` not yet evidenced; `VAR` and `SAVEINFO` aligned with the official no-op behavior.
 - Saves: `FILEACT` layer export not closed out; `FILEACT[EXEC]` refuses to execute (host security policy).
 - Hosts: `REGINFO` is wired on desktop (Windows registry); Linux / macOS desktop and true wasm (in-memory data source + browser saves) are unverified.
-- Movies: MPEG-1 program streams play (video + MP2 audio); MPEG-2 / AVI / FLASH and others need new media / Flash hosts; `MOVIE[PLAY=0]` and A/V clock drift are not aligned.
+- Movies: the built-in backend plays MPEG-1 program streams (video + MP2 audio) and YMV; desktop via system `ffmpeg` and Android via built-in full FFmpeg + MediaCodec cover more containers such as WMV/ASF, AVI, FLV, MP4/MKV/WebM (available under `auto`); FLASH and similar still need a new Flash host; `MOVIE[PLAY=0]` and A/V clock drift are not aligned.
 - E-mote: submodule `yu-emote/`, mainline deferred.
 
 ## Documentation
