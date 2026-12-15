@@ -517,3 +517,15 @@ deformer mesh 继承、wgpu 管线、官方像素对拍。
   可直接写变量;字段集合仍待取证。
 - 同一 `.psb` 被多个图层复用时,渲染器的资产回退表只保留一份;按图层路径正确,
   只有无图层上下文的转场路径存在歧义。
+
+### 9.5 2026-12-15 屏幕投影、镜像画布与官方帧时钟
+
+E-mote 图层逻辑尺寸(`+0x78/+0x7c=2`)、`FUN_004148e4` 的固定
+`LookAtLH + PerspectiveFovLH` 投影、`FUN_00414ba4` 的 kind-2 全屏 1:1
+直铺，以及 `FUN_0041aa70`/`FUN_00414b34` 的真实毫秒 E-mote 时钟已接入：
+- 旧 `800×1080` 模型画布在缩放前裁掉头顶的根因、修复（`_DXMODE=0`
+  脚本路径的 2× 源画布 + 宿主水平镜像；`_DXMODE!=0` 的屏幕 RT 姿态）
+  见 `docs/divergences/DIV-RT-087-emote-screen-target-and-clock.md`；
+- 旧 100ms 单帧上限删除；只有 `dt > 10000ms` 才复位为一帧 16.6666ms；
+- 官方 Windows `_DXMODE=1` 的 `DXBUF` backbuffer 复制层仍未建模，桌面
+  目前使用 `_DXMODE=0` 的等价显示路径；差异与残留见该分歧档 §5。
