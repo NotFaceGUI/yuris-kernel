@@ -20,7 +20,6 @@
   "VM 归因": "Profilage VM",
   "tick 分段": "Découpage tick",
   "translate.json(角色/选项/正文)": "translate.json (personnages/choix/narration)",
-  "「GPU 接口」:自动优先 Vulkan,失败回退 GLES;出现**花屏、黑屏、驱动崩溃**时,手动切 GLES 或 Vulkan 对比。": "**API GPU** : Auto privilégie Vulkan et bascule sur GLES en cas d’échec. En cas d’**artefacts, d’écran noir ou de plantage du pilote**, passez manuellement de GLES à Vulkan pour comparer.",
   "「SIZE 双线性」:手机放大时更平滑;关闭更接近官方最近邻的像素观感。": "**SIZE bilinéaire** : agrandissement plus lisse sur mobile ; désactivé, le rendu se rapproche du plus proche voisin officiel.",
   "「存档压缩」:自动判定(推荐)。zlib / snappy 只在需要与特定工具链对齐时手动指定;**读档始终按实际数据流识别**,选错不会导致旧档读不出来。": "**Compression des sauvegardes** : détection automatique (recommandé). Ne forcez zlib/snappy que pour correspondre à une chaîne d’outils précise ; **le chargement suit toujours le flux réel**, un mauvais choix ne rend donc pas les anciennes sauvegardes illisibles.",
   "「存档目录」默认是**游戏目录/save**;自定义目录只对当前游戏生效,换游戏会回到该游戏自己的 save。": "Le **dossier de sauvegarde** par défaut est **dossier du jeu/save**. Un dossier personnalisé ne s’applique qu’au jeu courant ; en changeant de jeu, on revient au dossier save de ce jeu.",
@@ -188,5 +187,6 @@
   "韩文(CP949)": "Coréen (CP949)",
   "高级设置": "Avancé",
   "默认全关": "Tout désactivé par défaut",
-  "默认字体": "Police par défaut"
+  "默认字体": "Police par défaut",
+  "「GPU 接口」:自动优先 GLES,失败回退 Vulkan;出现**花屏、黑屏、驱动崩溃**时,手动切 GLES 或 Vulkan 对比。": "**API GPU** : Auto privilégie GLES et bascule sur Vulkan en cas d’échec. En cas d’**artefacts, d’écran noir ou de plantage du pilote**, passez manuellement de GLES à Vulkan pour comparer."
 }

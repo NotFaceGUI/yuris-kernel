@@ -34,6 +34,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::sync::Arc;
 
 use yu_gfx::LayerId;
@@ -412,8 +413,266 @@ pub(crate) struct TextGpuRenderer {
 const TEXT_GPU_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 const TEXT_GPU_MAX_ENTRIES: usize = 32;
 
+/// 启动期探针:真跑一次 compute,写入两个像素并读回校验。
+///
+/// # 为什么不能只信能力位
+///
+/// `Rgba8Unorm` 的 `STORAGE_READ_WRITE` 是**适配器声明**。wgpu-hal 的
+/// GLES 后端对 `Rgba8Unorm` 无条件带 `storage` 位(见 `gles/adapter.rs`
+/// 的格式表),但 GLSL ES 3.1 对 `rgba8` 的 `imageLoad` 需要
+/// `GL_EXT_shader_image_load_formatted`;naga 不输出该扩展。华为
+/// Maleoon(实测 Pura 70)的编译器直接拒绝无访问限定符的 image 声明:
+/// `Shader compilation failed: Image has to be qualified as 'readonly',
+/// 'writeonly' or both.` 该错误以 `Error::Internal` 上报,而 wgpu 的
+/// error scope 过滤器只有 Validation/OutOfMemory —— **捕获不到**,于是
+/// `create_compute_pipeline` 仍返回一个 invalid 管线;之后每帧
+/// `set_pipeline` 报 Validation、compute 一个像素都不写,文本层整片
+/// 空白,且目标表面已记 `note_text_baked`,下一帧命中缓存、永不复查。
+/// 这就是「GLES 字体空白」的真身。
+///
+/// 探针在启动期真跑一次 compute:invalid 管线必然在 `set_pipeline`
+/// 触发**可捕获的** Validation;驱动接收但 `imageLoad` 返回垃圾的情况
+/// 则被像素比对拒绝。
+///
+/// # 覆盖范围
+///
+/// - `(0,0)` `blend=0`(replace):只验证 store;
+/// - `(1,0)` `blend=1`(over):验证 read-modify-write,即 `imageLoad`
+///   确实读回了目标表面(空白 bug 的判别点)。
+///
+/// 任一像素不符 ⇒ 返回错误,调用方关闭 GPU 文本、整条回退 CPU 合成
+/// (与 soft 逐像素一致,只是慢)。探针只在设备初始化时跑一次,成本
+/// 约一次 `map_async` 等待。
+fn probe(
+    ctx: &GpuContext,
+    pipeline: &wgpu::ComputePipeline,
+    layout: &wgpu::BindGroupLayout,
+) -> Result<(), String> {
+    use wgpu::util::DeviceExt as _;
+    const SIZE: u32 = 4;
+    // 目标表面预填 `[200,100,50,255]`:over 分支必须读回它才能得出期望值。
+    let fill = [200u8, 100, 50, 255];
+    let filled: Vec<u8> = fill
+        .iter()
+        .copied()
+        .cycle()
+        .take((SIZE * SIZE * 4) as usize)
+        .collect();
+    // 图集两个字形:不透明替换色、半透明混合色。
+    let glyphs: [u8; 8] = [10, 20, 30, 255, 0, 0, 255, 128];
+    let pixels = ctx
+        .checked_oom("GPU 文本探针", || -> Result<[u8; 8], String> {
+            let dst = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("yu-backend-wgpu text probe target"),
+                size: wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
+            ctx.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &dst,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &filled,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(SIZE * 4),
+                    rows_per_image: Some(SIZE),
+                },
+                wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let atlas = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("yu-backend-wgpu text probe atlas"),
+                size: wgpu::Extent3d {
+                    width: 2,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            ctx.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &atlas,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &glyphs,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(8),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 2,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+            let draws = [
+                GpuDraw {
+                    x: 0,
+                    y: 0,
+                    w: 1,
+                    h: 1,
+                    ax: 0,
+                    ay: 0,
+                    blend: 0,
+                    pad: 0,
+                },
+                GpuDraw {
+                    x: 1,
+                    y: 0,
+                    w: 1,
+                    h: 1,
+                    ax: 1,
+                    ay: 0,
+                    blend: 1,
+                    pad: 0,
+                },
+            ];
+            let draw_buf = ctx
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("yu-backend-wgpu text probe draws"),
+                    contents: bytemuck::cast_slice(&draws),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+            let count_buf = ctx
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("yu-backend-wgpu text probe count"),
+                    contents: &(draws.len() as u32).to_le_bytes(),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
+            let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("yu-backend-wgpu text probe bind group"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&dst_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: draw_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: count_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut encoder = ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("yu-backend-wgpu text probe encoder"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("yu-backend-wgpu text probe pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            // 拷第一行(2 个像素,行跨距按 256 对齐)。
+            let padded_row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("yu-backend-wgpu text probe readback"),
+                size: u64::from(padded_row) * u64::from(SIZE),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &dst,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_row),
+                        rows_per_image: Some(SIZE),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: SIZE,
+                    height: SIZE,
+                    depth_or_array_layers: 1,
+                },
+            );
+            ctx.queue.submit(std::iter::once(encoder.finish()));
+            let slice = buffer.slice(..);
+            let (sender, receiver) = mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+            ctx.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|err| format!("探针等待 GPU 失败: {err}"))?;
+            receiver
+                .recv()
+                .map_err(|_| "探针映射回调丢失".to_string())?
+                .map_err(|err| format!("探针缓冲映射失败: {err}"))?;
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|err| format!("探针缓冲范围无效: {err}"))?;
+            let mut pixels = [0u8; 8];
+            pixels.copy_from_slice(&mapped[0..8]);
+            drop(mapped);
+            buffer.unmap();
+            Ok(pixels)
+        })
+        .map_err(|diag| format!("{} {}", diag.code, diag.detail))??;
+    // replace 期望 = 字形原值;over 期望按 shader 的整数公式手算
+    // (见 `over_channel`):r=(0*128+200*255*127/255)/255=99,
+    // g=49,b=152,a=255。
+    let expected: [u8; 8] = [10, 20, 30, 255, 99, 49, 152, 255];
+    if pixels != expected {
+        return Err(format!(
+            "GPU 文本探针像素不符: 实测 {pixels:?},期望 {expected:?}(该后端的 rgba8 storage image 读写不可靠)"
+        ));
+    }
+    Ok(())
+}
+
 impl TextGpuRenderer {
     pub fn new(ctx: &GpuContext) -> Result<Self, Diag> {
+        // 这里只能捕获 Validation/OOM;GLES 驱动把着色器编译失败报成
+        // `Error::Internal`,**抓不到**(且 wgpu 仍返回 invalid 管线)。
+        // 那种情况由紧接其后的 `probe` 兜底(见其文档)。
         let error_scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = ctx
             .device
@@ -491,6 +750,10 @@ impl TextGpuRenderer {
                     .with_detail(format!("GPU 文本管线创建失败: {error}")),
             );
         }
+        probe(ctx, &pipeline, &layout).map_err(|detail| {
+            Diag::fatal(crate::device::code::TARGET, yu_log::Boundary::Platform)
+                .with_detail(format!("GPU 文本探针失败: {detail}"))
+        })?;
         Ok(Self {
             pipeline,
             layout,

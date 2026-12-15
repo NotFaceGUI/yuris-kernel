@@ -485,17 +485,41 @@ impl WgpuRenderer {
         }
         let text_gpu = if ctx.text_storage && tuning.text_gpu {
             match text_gpu::TextGpuRenderer::new(&ctx) {
-                Ok(renderer) => Some(renderer),
+                Ok(renderer) => {
+                    log::info!(
+                        target: "yu-render",
+                        "[text-gpu] 启用: backend={:?} adapter={} (rgba8 storage 读改写探针通过)",
+                        ctx.backend,
+                        ctx.adapter_info.name
+                    );
+                    Some(renderer)
+                }
                 Err(diag) => {
+                    // 现场最需要看的就是这一行:哪个后端/驱动、为什么 GPU
+                    // 文本被停用。停用只影响文本阶段的性能,不影响正确性
+                    // (改走 CPU 合成,与 soft 逐像素一致)。
                     log::warn!(
                         target: "yu-render",
-                        "[text-gpu] 禁用,回退 CPU 合成: {}",
+                        "[text-gpu] 禁用,回退 CPU 合成: backend={:?} adapter={} text_storage=true: {}",
+                        ctx.backend,
+                        ctx.adapter_info.name,
                         diag.detail
                     );
                     None
                 }
             }
         } else {
+            let why = if !tuning.text_gpu {
+                "text_gpu=false(配置关闭)"
+            } else {
+                "text_storage=false(适配器不支持 rgba8 storage read-write)"
+            };
+            log::info!(
+                target: "yu-render",
+                "[text-gpu] 未启用: {why};文本走 CPU 合成(backend={:?} adapter={})",
+                ctx.backend,
+                ctx.adapter_info.name
+            );
             None
         };
         let mut gpu_textures = TextureCache::new();

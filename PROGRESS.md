@@ -20396,3 +20396,162 @@ yu-cli run <tmp-org-root> --mode headless --frames 30
   - `cargo test -p yu-backend-soft --test external_texture` ✅ 9/9；
   - `cargo test -p yu-gfx --test psb_probe --test copy_missing --test emote_live` ✅；
   - `cargo test -p yu-engine --lib emote_frame_tests` ✅ 1/1。
+## 成果 YSCFG-LOOSE-REPACK (2026-12-13) · 宽松模式放行汉化重打包的 yscfg 标题损伤
+
+### 问题
+
+`<v494-exstia-cf>`(0.494,UIF 汉化重打包)用内核启动失败:
+
+```text
+Fatal[fmt.yscf.field] yscfg.ybn@0x4c: 标题长度 255 超过 0x80
+```
+
+同一份数据官方 v494 exe 实测**能正常启动**,窗口标题逐字等于
+`ysbin/yscfg.ybn` 的 GBK 标题(100 字节,文件尾)。
+
+### 取证
+
+- `ysbin/yscfg.ybn` 178B:宽 `+0x10`=1280、高 `+0x14`=720,
+  `+0x4C u16 = 0x00FF`(重打包写成了缓冲容量),标题 @`+0x4E` 到文件尾
+  共 100B,无尾部填充。
+- 官方 exe 对该字段是短读/容忍语义,不要求「长度 ≤0x80 且精确闭合」。
+- 我们的严格裁决同时要求 `titleLen ≤ 0x80`、`titleOff+titleLen == 文件长`
+  且尾部全零,于是拒启。
+
+### 改动
+
+- `yu-format::yscf::parse_lenient`(仅 loose):
+  - 标题长度超 `0x80` 或超出剩余字节 ⇒ 按文件剩余字节截断;
+  - 标题后的非零尾部填充忽略,不参与布局裁决;
+  - 多个布局闭合时,若唯一一个带非空标题则取它(尾部填充会让空标题
+    布局假闭合);其余仍按不唯一失败。
+- `TableSet::load_from_lenient` + `BootConfig::yscf_lenient`;engine 按
+  `project.checksum_policy() == Loose` 注入(compat-mode auto 第二次尝试/
+  显式 loose)。严格模式完全不变。
+
+### 验证
+
+```text
+cargo test -p yu-format --lib yscf   → 10 passed
+cargo test -p yu-rt --lib            → 185 passed
+cargo test -p yu-engine --lib        → 107 passed
+yu-cli run <v494-exstia-cf> --frames 3
+  → auto: strict 失败 → loose 启动成功(identity yuris=0.494),exit 0
+yu-cli run <v494-exstia-cf> --mode desktop --patch gbk
+  → 窗口打开;UIF font_manager(galgame_font.ttf)自动接管
+```
+
+### 边界
+
+- 宽松仍只放宽**非运行期**字段:宽高、`+0x28` thread 等官方校验保持;
+  其它表(ysc/ysl/ysv/yst_list)仍严格解析。
+- 标题长度截断不改变标题显示的字节内容(取文件内实有部分)。
+
+## 成果 YPF-LOOSE-TAIL (2026-12-13) · 宽松模式放行索引任意遗留尾块
+
+### 问题
+
+`compat-mode=loose` 下 YPF 仍只允许三种索引尾部:恰好走满、≤7 字节全零
+对齐、旧代 `4 × entryCount` 遗留块。第三方重打包工具追加其它长度/内容
+的尾部时仍报 `index walk ended ... (delta N)` 拒启。
+
+### 取证
+
+官方 v466/v476 装载器只按 `entryCount` 走条目、尾部从不解析
+(LEGACY-YPF-TAIL 已记);条目本身仍逐项校验 offset/csize/名字哈希。
+尾部字节不参与任何运行期数据。
+
+### 改动
+
+- `parse_index` 新增 `loose` 参数:条目已按 `entryCount` 走满且无条目级
+  reject 时,任意尾部长度/内容置 `loose_tail_ignored`,参与 `closed`。
+- 布局裁决仍由 `Candidate::full()` = 全量名字哈希命中兜底:尾部放宽
+  不会让错误 profile 通过。
+- 严格模式不变;`4×entryCount` 已知规则保留。
+
+### 验证
+
+```text
+cargo test -p yu-vfs --lib            → 60 passed
+yu-cli run <v494-exstia-cf> --frames 3 → 启动成功,exit 0
+yu-cli run <v555-spin2> --patch big5 --frames 3 → 启动成功,exit 0
+```
+
+### 边界
+
+- 只放宽“条目走满后的尾部”;条目不足、条目字段越界、名字哈希全不中
+  仍拒绝。
+- `ysl`/`ysv`/`yst_list` 的尾部仍严格:它们的尾部参与 Old/New 布局
+  裁决,放宽会产生错误表,不属于“确定无危害”。
+
+## 成果 ANDROID-GPU-FALLBACK (2026-12-13) · 移动 GPU 后端回退与 GLES 文本空白收口
+
+### 现象与证据
+
+- 华为 Pura 70(ADY-AL10,Maleoon 910,HarmonyOS 4.2)实机:选 Vulkan 闪退;
+  选 GLES 能进游戏,但**正文全部空白**(菜单/立绘正常)。
+- 对方 `yu-kernel.jsonl`(Tyranor 外置日志)实证:
+  - `gpu: requested=gl actual=Gl adapter=Maleoon 910 text_storage=true`;
+  - `Shader compilation failed: 0:18: S0001: Image has to be qualified as
+    'readonly', 'writeonly' or both.`;
+  - 该错误被 wgpu 报成 `Internal`(uncaptured),但
+    `Device::create_compute_pipeline` 仍返回管线对象;
+  - 之后每帧 `ComputePipeline ... is invalid`(SetPipelineCompute/
+    Queue::submit 校验失败),`atlas` 有字形、`text_cpu[rb=0us x0 ...]`
+    说明 CPU 文本从未接管 → 字形一个像素都没写进图层。
+  - 字体链正常(`SimSun` 导入、238 faces、`locked by host`),
+    **不是鸿蒙没读到字体**。
+- 本机 Adreno 750(Redmi K80,Android 15)logcat:`gpu: gl 不可用:
+  platform.gpu.device request_device 失败 ... Limit
+  'max_storage_buffers_per_shader_stage' value 8 is better than allowed 4`
+  → GLES 兜底整条路失效,两后端都不可用时宿主报 Fatal,表现为闪退。
+
+### 根因
+
+1. `GpuContext::new` 固定请求 `wgpu::Limits::default()`(桌面档,
+   `max_storage_buffers_per_shader_stage=8`),移动 GLES / Vulkan 1.0
+   只保证 4 → `request_device` 直接拒绝,回退到 GLES 也建不出设备。
+2. `TextGpuRenderer::new` 的 error scope 只抓 Validation/OOM,GLES 驱动把
+   着色器编译失败报成 `Internal`,抓不到 → invalid 管线被当成可用;
+   文本目标又已记 `note_text_baked`,缓存命中后永不复查 → 整层空白。
+3. Android `auto` 原为 Vulkan 优先(为绕开 GLES 文本缺陷);移动 Vulkan
+   驱动崩溃率高(Maleoon / 模拟器 gfxstream),而 GLES 文本缺陷已有
+   CPU 合成兜底。
+
+### 改动
+
+- `yu-backend-wgpu::GpuContext::new`:
+  - 请求的 limits 用 `or_worse_values_from(&adapter.limits())` **收紧到
+    适配器支持值**(只降不升),收紧时 WARN 打印摘要;
+  - 启动 INFO 打印选卡快照:`adapter/backend/device_type/vendor/
+    text_storage/rgba8unorm flags/limits`。
+- `text_gpu::probe`:建完管线后**真跑一次 compute**并读回两个像素
+  (`blend=0` replace + `blend=1` over,覆盖 store 与 read-modify-write);
+  任一像素不符(或 invalid 管线在 `set_pipeline` 触发的 Validation)即
+  返回错误,`from_context` 关闭 GPU 文本、改走 CPU 合成。
+  - 成功/失败/未启用三种结果都有 INFO/WARN 日志(含 backend/adapter/原因)。
+- `GpuBackend::android_auto_ladder` 改回 **GLES → Vulkan**;显式
+  `gles`/`vulkan` 仍是单步链、不静默换后端(单测锁定)。
+- host-android:启动时查 `android.hardware.vulkan.version` 平台特性,
+  false 时 auto 跳过 Vulkan、显式 Vulkan 直接报错——避免不完整 loader
+  在 `vkCreateInstance` 内 SIGSEGV。
+  - 该查询必须用 JNI **全局引用**:`ndk-context` 保存的是局部引用,跨
+    JNI 调用使用会崩(实测 ART `GetObjectClass` 空指针)。
+- 帮助文案/i18n 同步为「自动优先 GLES,失败回退 Vulkan」。
+
+### 验证
+
+```text
+cargo check -p yu-host-android                        → ok
+cargo test -p yu-backend-wgpu --lib                   → 17 passed
+cargo test -p yu-backend-wgpu --test wgpu             → 42 passed(桌面 Vulkan,探针通过)
+tools/android/build.sh arm64-v8a(YURIS_SO_ONLY=1)     → ok(so 25M)
+```
+
+### 现场日志速查(给对方排查用)
+
+- `[gpu] platform: android.hardware.vulkan.version=...` 平台能力;
+- `[wgpu] adapter=... backend=... text_storage=... rgba8unorm=... limits[...]`
+  选卡与能力;
+- `[wgpu] 适配器 ... limits 低于请求值,已收紧: ... → ...` 是否被裁;
+- `[text-gpu] 启用 / 禁用,回退 CPU 合成 / 未启用: ...` 文本路径及原因。
