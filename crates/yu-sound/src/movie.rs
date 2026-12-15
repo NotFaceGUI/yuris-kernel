@@ -110,6 +110,12 @@ impl MovieAudio {
         self.playing = playing;
     }
 
+    /// 影片音频当前是否在播放(供交付层判断是否需要持续混音)。
+    #[must_use]
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
     /// 追加交错 PCM(立体声/单声道)。源采样率变化时清空旧队列。
     pub fn push(&mut self, sample_rate: u32, channels: u16, samples: &[i16]) {
         self.push_with_pts(sample_rate, channels, samples, None);

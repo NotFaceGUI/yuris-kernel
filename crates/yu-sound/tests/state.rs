@@ -1536,3 +1536,30 @@ fn gated_v500_opus_loads_header_only_then_streams() {
     let stats = s.take_decode_stats();
     assert!(stats.decoded_frames > 0, "播放时必须解出帧");
 }
+
+/// 交付层(Android 环)空闲时据此跳过预渲染:只有真正在播的层/影片才算活跃。
+#[test]
+fn has_active_audio_requires_playing_layer() {
+    let mut s = state_with(&[("a.wav", wav_ms(50, 8000, 1))]);
+    assert!(!s.has_active_audio(), "空状态应为空闲");
+    let mut load = cmd("VOICE");
+    load.file = Some(b"a.wav".to_vec());
+    s.apply_sound(&load);
+    assert!(!s.has_active_audio(), "只装载(Loaded)不算活跃");
+    let mut play = cmd("VOICE");
+    play.play = Some(1);
+    s.apply_sound(&play);
+    assert!(s.has_active_audio(), "PLAY=1 后应活跃");
+    let mut pause = cmd("VOICE");
+    pause.pause = Some(1);
+    s.apply_sound(&pause);
+    assert!(!s.has_active_audio(), "暂停层不应驱动交付侧预渲染");
+    let mut resume = cmd("VOICE");
+    resume.pause = Some(0);
+    s.apply_sound(&resume);
+    assert!(s.has_active_audio(), "恢复后应重新活跃");
+    let mut stop = cmd("VOICE");
+    stop.play = Some(0);
+    s.apply_sound(&stop);
+    assert!(!s.has_active_audio(), "停止后应回到空闲");
+}

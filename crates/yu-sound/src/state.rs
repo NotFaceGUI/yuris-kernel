@@ -705,6 +705,18 @@ impl SoundState {
         self.layers.len()
     }
 
+    /// 当前是否有需要持续混音的声音(可听层或正在播放的影片音频)。
+    ///
+    /// 交付层(如 Android 环形缓冲)在空闲时据此跳过预渲染,避免把静音
+    /// 提前塞满缓冲导致新声音被排队延后。
+    #[must_use]
+    pub fn has_active_audio(&self) -> bool {
+        self.layers
+            .values()
+            .any(|layer| layer.state.audible() && !layer.paused)
+            || self.movie.borrow().is_playing()
+    }
+
     pub fn layer(&self, id: &[u8]) -> Option<&Layer> {
         let key = crate::path::normalize(id)?.key;
         self.layers.get(&key)
