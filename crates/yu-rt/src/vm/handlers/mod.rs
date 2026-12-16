@@ -45,7 +45,8 @@ use crate::expr::LValue;
 use crate::scriptpos;use crate::task::{Effect, StepOutcome, TaskSeed};
 use crate::value::{ElemType, Value, VarRef, VarSpace};
 use crate::vm::{
-    Cmd, CmdWindow, ExecState, GosubFrame, IfFrame, LoopFrame, VaractPlan, Vm, VmError,
+    ArgSlots, Cmd, CmdWindow, ExecState, GosubFrame, IfFrame, LoopFrame, VaractPlan,
+    VarinfoPlan, VarinfoQuery, Vm, VmError,
 };
 
 /// 引擎嵌套上限(手册 `control/if.html` 64 / `control/loop.html` 64 /
@@ -162,6 +163,12 @@ pub enum HandlerKind {
     /// 官方 0.495 分发表里未覆盖的默认槽 `0x459e90`:报「スクリプト実行
     /// エラー」并返回 -1(本任务本帧让出,不终止)。DIV-RT-043。
     ScriptError,
+    /// 独立运行面(v555)覆盖的处理器:安装时改写 `Vm::handler_of`,执行期
+    /// 直接分派,不再对每条命令做 `other.is_some()` + 名称/语义分支判断。
+    OtherGosub,
+    OtherReturn,
+    OtherTextFile,
+    OtherProduct,
     /// 无处理器(手册无页且非域,且不在官方默认槽清单内)。
     Unknown,
 }
@@ -446,8 +453,8 @@ mod text;
 mod variables;
 
 use helpers::{compose_window_arg, domain_of};
-/// `vm.rs` 的 `VARACT` 计划缓存入口(原 `handlers::build_varact_plan`)。
-pub(crate) use helpers::build_varact_plan;
+/// `vm.rs` 的 `VARACT` / `VARINFO` 计划缓存入口。
+pub(crate) use helpers::{build_varact_plan, build_varinfo_plan};
 
 impl Vm {
     /// 引用型参数槽白名单(DIV-RT-042,B1 裁 1-A):该命令的哪些槽在引擎里
@@ -584,9 +591,9 @@ impl Vm {
         // #38:域命令的 `DomainCall` 与 `Command` 事件用的是**同一批**窗口
         // 求值结果;两次事件之间没有状态变化,因此这里只求值一次:Command
         // 拿一份副本,`DomainCall` 复用原件(旧实现整条命令求值两遍)。
-        let reuse_for_domain = self.domain_uses_generic_args(kind, cmd);
         let mut domain_args: Option<Vec<ArgValue>> = None;
         if self.record_events {
+            let reuse_for_domain = self.domain_uses_generic_args(kind, cmd);
             let args = self.eval_arg_windows(st, cmd);
             let for_command = if reuse_for_domain {
                 domain_args = Some(args.clone());
@@ -595,16 +602,17 @@ impl Vm {
                 args
             };
             self.record_command(st, cmd, for_command);
-        } else {
-            self.record_command(st, cmd, Vec::new());
+        } else if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+            *hit += 1;
         }
 
-        // 独立运行面(精确 555 安装):先拦截商业分支命令;None 交回共享旧路径。
-        if let Some(result) = self.other_intercept_command(st, cmd) {
-            return result;
-        }
-
+        // 独立运行面(精确 555 安装)已在启动期改写 `handler_of`,这里直接
+        // 按表分派(旧版表里不会出现 Other* 类别)。
         match kind {
+            HandlerKind::OtherGosub => self.other_op_gosub(st, cmd),
+            HandlerKind::OtherReturn => self.other_op_return(st, cmd),
+            HandlerKind::OtherTextFile => self.other_op_text_file(st, cmd),
+            HandlerKind::OtherProduct => self.op_product(st, cmd),
             HandlerKind::Gosub => self.op_gosub(st, cmd),
             HandlerKind::Return => self.op_return(st, cmd),
             HandlerKind::Go => self.op_go(st, cmd),

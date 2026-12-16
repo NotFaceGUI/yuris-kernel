@@ -65,7 +65,8 @@ pub(crate) fn apply_script_statics(vm: &mut Vm, script_id: u32) -> Result<(), Di
                 instrs: None,
                 const_value: None,
                 lvalue_plan: None,
-                simple: None,
+                expr_plan: None,
+                param: None,
                 eval_fails: false,
             });
         }

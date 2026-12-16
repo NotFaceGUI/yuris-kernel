@@ -6,15 +6,14 @@
 //! (0.500/0.555)的命令、系统变量、剧本/启动编排。旧版不安装,
 //! 行为保持 `c1549eb`。
 
-mod gosub;
+pub(crate) mod gosub;
 mod handlers;
 mod scenario;
 mod startup;
 mod sysvar;
 
-use crate::task::StepOutcome;
 use crate::value::{Value, VarRef};
-use crate::vm::{Cmd, ExecState, Vm, VmError};
+use crate::vm::{ExecState, Vm};
 use yu_log::Diag;
 
 /// 独立运行面状态(只在安装后存在;旧版 `Vm.other == None`)。
@@ -26,9 +25,8 @@ pub(crate) struct State {
     /// 官方宽度/符号未逐位取证,读写两侧共用本字段。
     pub(crate) drop_file_num: i32,
     pub(crate) last_text_lines: usize,
-    pub(crate) gosub_frames: std::collections::BTreeMap<String, Vec<gosub::GosubFrame>>,
     /// 已执行装载期静态声明的脚本(避免重复 reset)。
-    pub(crate) statics_applied: std::collections::BTreeSet<u32>,
+    pub(crate) statics_applied: rustc_hash::FxHashSet<u32>,
     /// `PRODUCT[COM=22]` 的跨行词法状态(`/* ... */` 块注释)。
     pub(crate) scenario_lex: scenario::LexState,
     /// `_STR`/`_INT` 读侧发现的静默回退(未声明/错型/非字符串系统变量)。
@@ -36,6 +34,8 @@ pub(crate) struct State {
     /// 读路径是 `&Vm`(`debug_sysvar`/表达式求值都只借不可变),不能直接
     /// `report`;这里先入队,`Vm::step_command` 在命令结束后统一带位置发出。
     pub(crate) read_diags: std::cell::RefCell<Vec<Diag>>,
+    /// `read_diags` 非空快判:每条命令只读一次 `Cell`,避免热路径借用 `RefCell`。
+    pub(crate) read_diags_pending: std::cell::Cell<bool>,
 }
 
 impl State {
@@ -44,10 +44,10 @@ impl State {
             drop_files: Vec::new(),
             drop_file_num: 0,
             last_text_lines: 0,
-            gosub_frames: std::collections::BTreeMap::new(),
-            statics_applied: std::collections::BTreeSet::new(),
+            statics_applied: rustc_hash::FxHashSet::default(),
             scenario_lex: scenario::LexState::default(),
             read_diags: std::cell::RefCell::new(Vec::new()),
+            read_diags_pending: std::cell::Cell::new(false),
         }
     }
 }
@@ -69,18 +69,6 @@ pub(crate) fn apply_initial_script_statics(vm: &mut Vm) {
 }
 
 impl Vm {
-    /// 命令拦截入口。`None` = 交回共享旧 handler(旧版路径)。
-    pub(crate) fn other_intercept_command(
-        &mut self,
-        st: &mut ExecState,
-        cmd: &Cmd,
-    ) -> Option<Result<StepOutcome, VmError>> {
-        if self.other.is_none() {
-            return None;
-        }
-        handlers::dispatch(self, st, cmd)
-    }
-
     /// 系统变量读取拦截。`None` = 交回共享 `sysvar::read`。
     pub(crate) fn other_sysvar_get(
         &self,
@@ -121,10 +109,11 @@ impl Vm {
         let Some(state) = self.other.as_ref() else {
             return;
         };
-        // 热路径(每条命令):空队列只做一次 `borrow()` 判空,不分配 Vec。
-        if state.read_diags.borrow().is_empty() {
+        // 热路径(每条命令):没有入队时只读一次 Cell,不碰 RefCell。
+        if !state.read_diags_pending.get() {
             return;
         }
+        state.read_diags_pending.set(false);
         let queued: Vec<Diag> = state.read_diags.borrow_mut().drain(..).collect();
         for d in queued {
             self.report(d);

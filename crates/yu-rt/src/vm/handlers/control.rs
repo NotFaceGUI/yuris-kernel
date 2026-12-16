@@ -22,8 +22,13 @@ impl Vm {
             if w.rec.length == 0 {
                 continue;
             }
-            let (n, ty) = self.param_plan(cmd.opcode, w.rec.kind);
-            let idx = checked_param_index(n, cmd.opcode, w.rec.kind, self, "GOSUB")?;
+            let (idx, ty) = match w.param {
+                Some(p) => (usize::from(p.index), p.ty),
+                None => {
+                    let (n, ty) = self.param_plan(cmd.opcode, w.rec.kind);
+                    (checked_param_index(n, cmd.opcode, w.rec.kind, self, "GOSUB")?, ty)
+                }
+            };
             let value = self.eval_window(st, w)?;
             // 运行时翻译:角色注册(`es.CHAR.NAME`)与选项等按调用点 +
             // 求值顺序替换字符串参数。只改 Str;数字/浮点原样通过。
@@ -34,8 +39,7 @@ impl Vm {
                 None => value,
             };
             arg_ord += 1;
-            frame.args[idx] = Some(ty.coerce(value));
-            frame.arg_flags[idx] = true;
+            frame.set_arg(idx as u8, ty.coerce(value));
         }
         // `YU_SP_TRACE=1`:定点记录 0.500 精灵动画宏的入口参数。
         // 只覆盖 `SP.SETADD.SET`/`SP.GO.SET`/`SP.SET.SET` 三个调用点,
@@ -95,19 +99,23 @@ impl Vm {
             // 基帧 RETURN = 任务结束(手册 `basic/task.html`)。
             return Ok(StepOutcome::Finish);
         }
-        let mut ret: [Option<Value>; 16] = Default::default();
-        let mut flags = [false; 16];
+        let mut ret: Option<Box<ArgSlots>> = None;
+        let mut flags = 0u16;
         for w in &cmd.windows {
             if w.rec.length == 0 {
                 continue;
             }
-            // 与 GOSUB 同一守卫:此前 RETURN 缺这条,**`RINT0` 会 usize 下溢、
-            // `RINT17+` 会越界 panic**(DIV-RT-034「panic 收口」)。
-            let (n, ty) = self.param_plan(cmd.opcode, w.rec.kind);
-            let idx = checked_param_index(n, cmd.opcode, w.rec.kind, self, "RETURN")?;
+            let (idx, ty) = match w.param {
+                Some(p) => (usize::from(p.index), p.ty),
+                None => {
+                    let (n, ty) = self.param_plan(cmd.opcode, w.rec.kind);
+                    (checked_param_index(n, cmd.opcode, w.rec.kind, self, "RETURN")?, ty)
+                }
+            };
             let value = self.eval_window(st, w)?;
-            ret[idx] = Some(ty.coerce(value));
-            flags[idx] = true;
+            ret.get_or_insert_with(|| Box::new(ArgSlots::new()))
+                .set(idx as u8, ty.coerce(value));
+            flags |= 1u16 << idx;
         }
         let frame = st.frames.pop().expect("帧数 > 1");
         // 被调层未闭合的 IF/LOOP 不得泄漏给调用方(块结构按调用层独立)。
@@ -249,14 +257,16 @@ impl Vm {
             )
             .into());
         }
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: cmd.pc,
-            to_pc: to,
-            to_script: st.script_id,
-            kind: JumpKind::IfFalse,
-        });
+        if self.record_events {
+            self.emit(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: cmd.pc,
+                to_pc: to,
+                to_script: st.script_id,
+                kind: JumpKind::IfFalse,
+            });
+        }
         st.pc = to;
         Ok(StepOutcome::Continue)
     }
@@ -450,7 +460,7 @@ impl Vm {
 
     /// `LOOPEND`:手册 `control/loop.html`;引擎 §3.13(opcode 59)。
     pub(super) fn op_loopend(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
-        let Some(top) = st.loops.last().copied() else {
+        let Some(top) = st.loops.last() else {
             return Err(diag::fatal(
                 code::rt::CMD_WINDOWS,
                 Boundary::Script,
@@ -465,20 +475,24 @@ impl Vm {
             counter <= top.limit
         };
         if continue_loop {
+            let body_pc = top.body_pc;
+            let base_a = top.base_a;
             if let Some(f) = st.loops.last_mut() {
                 f.counter = counter;
             }
             // `_LC` 必须读到新值;引擎 LOOPEND 先 +1 再回跳。
-            st.base_a = top.base_a;
-            self.emit_flow(VmEvent::Jump {
-                frame: self.frame(),
-                script: st.script_id,
-                pc: cmd.pc,
-                to_pc: top.body_pc,
-                to_script: st.script_id,
-                kind: JumpKind::LoopBack,
-            });
-            st.pc = top.body_pc;
+            st.base_a = base_a;
+            if self.record_events {
+                self.emit(VmEvent::Jump {
+                    frame: self.frame(),
+                    script: st.script_id,
+                    pc: cmd.pc,
+                    to_pc: body_pc,
+                    to_script: st.script_id,
+                    kind: JumpKind::LoopBack,
+                });
+            }
+            st.pc = body_pc;
         } else {
             st.loops.pop();
         }
@@ -722,6 +736,11 @@ impl Vm {
         index: usize,
         empty_ok: bool,
     ) -> Result<Option<crate::vm::LabelTarget>, VmError> {
+        if index == 0 {
+            if let Some(target) = cmd.label_target {
+                return Ok(Some(target));
+            }
+        }
         let w = cmd
             .windows
             .get(index)
@@ -785,7 +804,9 @@ impl Vm {
         kind: JumpKind,
         from_pc: u32,
     ) -> Result<(), VmError> {
-        self.ensure_script(to_script)?;
+        if to_script != st.script_id || self.tables.script(to_script).is_none() {
+            self.ensure_script(to_script)?;
+        }
         let script = self.tables.script(to_script).ok_or_else(|| {
             diag::fatal(
                 code::rt::INTERNAL,
@@ -804,14 +825,16 @@ impl Vm {
             )
             .into());
         }
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: from_pc,
-            to_pc,
-            to_script,
-            kind,
-        });
+        if self.record_events {
+            self.emit(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: from_pc,
+                to_pc,
+                to_script,
+                kind,
+            });
+        }
         st.script_id = to_script;
         st.pc = to_pc;
         st.base_a = base_a;

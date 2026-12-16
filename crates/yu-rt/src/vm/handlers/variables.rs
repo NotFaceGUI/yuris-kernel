@@ -21,6 +21,22 @@ impl Vm {
             )
             .into());
         }
+        // 最高频形态:普通标量赋值(`code=0`,目标 `@`/`$` 非旧式空间)。
+        // 跳过 LValue 构造/系统变量分支;不满足条件时走完整路径,语义不变。
+        if (cmd.windows[0].rec.slot >> 8) == 0 {
+            if let Some(plan) = &cmd.windows[0].lvalue_plan {
+                let var = plan.var;
+                if plan.indices.is_empty()
+                    && !var.space.is_legacy()
+                    && !matches!(var.space, VarSpace::Other(_))
+                    && var.id >= self.sys_count
+                {
+                    let rhs = self.eval_window(st, &cmd.windows[1])?;
+                    self.store.write_owned(var, &[], rhs)?;
+                    return Ok(StepOutcome::Continue);
+                }
+            }
+        }
         let mut lval = self.eval_lvalue_window(st, &cmd.windows[0])?;
         // ERIS 旧式空间按 id 的声明类型归一化;其它未知前缀挂号继续(DIV-RT-017)。
         // 就地改写:此处原本重建一个 LValue 并克隆 indices,而标量写入
@@ -314,21 +330,17 @@ impl Vm {
                         return Ok(StepOutcome::Continue);
                     }
                     let idx = (n - 1) as usize;
-                    let task = self.current_task().to_string();
-                    let frame = self
-                        .other
-                        .as_ref()
-                        .and_then(|s| s.gosub_frames.get(&task))
-                        .and_then(|f| f.last());
-                    let Some(frame) = frame else {
-                        self.report(diag::recoverable(
-                            code::rt::SYSVAR_WRITE,
-                            Boundary::Script,
-                            "_PINT 写入时不在 GOSUB 帧内(官方 0x18b1e)",
-                        ));
-                        return Ok(StepOutcome::Continue);
+                    let cur = match st.other_gosub_frames.last() {
+                        Some(frame) => frame.arg(0, idx).cloned().unwrap_or(Value::Int(0)),
+                        None => {
+                            self.report(diag::recoverable(
+                                code::rt::SYSVAR_WRITE,
+                                Boundary::Script,
+                                "_PINT 写入时不在 GOSUB 帧内(官方 0x18b1e)",
+                            ));
+                            return Ok(StepOutcome::Continue);
+                        }
                     };
-                    let cur = frame.args_int[idx].clone().unwrap_or(Value::Int(0));
                     let rhs = self.eval_window(st, &cmd.windows[1])?;
                     self.note_lossy_int_rhs("_PINT", &rhs);
                     let rhs = Value::Int(rhs.to_int_lossy());
@@ -338,12 +350,8 @@ impl Vm {
                     } else {
                         compound(op, &cur, &rhs)?
                     };
-                    if let Some(state) = self.other.as_mut() {
-                        if let Some(frame) =
-                            state.gosub_frames.get_mut(&task).and_then(|f| f.last_mut())
-                        {
-                            frame.args_int[idx] = Some(value);
-                        }
+                    if let Some(frame) = st.other_gosub_frames.last_mut() {
+                        frame.set_arg(0, idx, value);
                     }
                     return Ok(StepOutcome::Continue);
                 }
@@ -390,15 +398,40 @@ impl Vm {
         if cmd.windows.is_empty() {
             return Err(windows_error(cmd, "声明命令缺少变量窗口").into());
         }
-        let ty = match cmd.name.as_str() {
-            "INT" | "S_INT" => ElemType::Int,
-            "FLT" | "S_FLT" => ElemType::Float,
-            "STR" | "S_STR" => ElemType::Str,
-            _ => unreachable!(),
+        let ty = match cmd.declare_ty {
+            Some(ty) => ty,
+            None => match cmd.name.as_str() {
+                "INT" | "S_INT" => ElemType::Int,
+                "FLT" | "S_FLT" => ElemType::Float,
+                "STR" | "S_STR" => ElemType::Str,
+                _ => unreachable!(),
+            },
         };
-        let target = self.decl_target(st, &cmd.windows[0])?;
+        // 一次左值求值同时拿到变量与维数(旧实现 decl_target 求一次
+        // 再把窗口交给 target_var 重扫/重解码一遍)。
+        let lval = self.eval_lvalue_window(st, &cmd.windows[0])?;
+        let decl_target = lval.var;
+        // 高频形态:无初值的标量声明(`INT[@x]`/`STR[$s]`)。直接重置
+        // 已有同型标量,跳过 dims/init/coerce 构造;槽不存在或形状不同
+        // 时回退完整声明路径,报错语义不变。
+        if lval.indices.is_empty()
+            && cmd
+                .windows
+                .get(1)
+                .is_none_or(|w| w.payload.is_empty())
+            && self.store.reset_scalar_default(decl_target, ty)
+        {
+            return Ok(StepOutcome::Continue);
+        }
         let dims: smallvec::SmallVec<[usize; 8]> =
-            target.iter().map(|&d| d.max(0) as usize).collect();
+            lval.indices.iter().map(|&d| d.max(0) as usize).collect();
+        // 已存在同型标量槽时直接走所有权写入;保持初始化表达式求值先于
+        // 写入(若求值失败,不修改槽位),失败时退回完整声明路径。
+        let scalar_slot = lval.indices.is_empty()
+            && self
+                .store
+                .slot(decl_target)
+                .is_some_and(|s| s.ty == ty && s.is_scalar() && !s.data.is_empty());
         let init = match cmd.windows.get(1) {
             Some(w) if !w.payload.is_empty() => {
                 // v555: `INT @p = $array[0]` 用作「取字符串数组的槽号」。
@@ -409,7 +442,9 @@ impl Vm {
                 let string_array_ref = ty == ElemType::Int
                     && self.semantics().ref_int_param
                         == crate::semantics::RefIntParamMode::SlotId
-                    && w.lvalue_plan.is_some();
+                    && w.lvalue_plan
+                        .as_ref()
+                        .is_some_and(|plan| !plan.indices.is_empty());
                 if string_array_ref {
                     let lv = self.eval_lvalue_window(st, w)?;
                     let slot_ty = self.store.slot(lv.var).map(|s| s.ty);
@@ -435,28 +470,159 @@ impl Vm {
             }
             _ => ty.default_value(),
         };
+        if scalar_slot {
+            match self.store.reset_scalar_owned(decl_target, ty, init) {
+                Ok(()) => return Ok(StepOutcome::Continue),
+                Err(init) => {
+                    self.store.reset_declared(decl_target, ty, &dims, &init);
+                    return Ok(StepOutcome::Continue);
+                }
+            }
+        }
         // 复用已有槽存储:同型同维时只重置元素值(可观察状态与 `declare`
         // 一致,见 `VariableStore::reset_declared` 文档);循环里反复声明同一
         // 变量时不再每轮重建两个 `Vec` + 一次哈希重插。
-        let decl_target = target_var(&cmd.windows[0])?;
         self.store
             .reset_declared(decl_target, ty, &dims, &init);
         Ok(StepOutcome::Continue)
     }
 
-    /// 声明命令的变量窗口:引用 + 可选各维长度。
-    pub(super) fn decl_target(
+
+    /// `VARINFO` 预编译计划快路径(查询项/参数槽已由 `fill_cmd` 解析)。
+    ///
+    /// 只覆盖 [`crate::vm::VarinfoPlan`] 的简单单查询形态;语义与通用
+    /// 处理体逐项一致(含错误文案/顺序),写回仍走 `write_target`。
+    fn op_varinfo_planned(
         &mut self,
-        st: &ExecState,
-        w: &CmdWindow,
-    ) -> Result<smallvec::SmallVec<[i64; 4]>, VmError> {
-        // 单条变量指令 = 标量;含 `0x29` = 数组(前导值 = 各维长度)。
-        let lv = self.eval_lvalue_window(st, w)?;
-        Ok(lv.indices)
+        st: &mut ExecState,
+        cmd: &Cmd,
+        plan: crate::vm::VarinfoPlan,
+    ) -> Result<StepOutcome, VmError> {
+        let set_idx = usize::from(plan.set_window);
+        let target_idx = plan.target_window.map(usize::from);
+        // 保持窗口字节顺序求值,避免非法左值的报错顺序变化。
+        let (set, target) = match target_idx {
+            Some(t) if t < set_idx => {
+                let target = self.eval_lvalue_window(st, &cmd.windows[t])?;
+                let set = self.eval_lvalue_window(st, &cmd.windows[set_idx])?;
+                (set, Some(target))
+            }
+            Some(t) => {
+                let set = self.eval_lvalue_window(st, &cmd.windows[set_idx])?;
+                let target = self.eval_lvalue_window(st, &cmd.windows[t])?;
+                (set, Some(target))
+            }
+            None => (self.eval_lvalue_window(st, &cmd.windows[set_idx])?, None),
+        };
+        let set_var = set.var;
+        let (shape_ty, shape_dims) = match self.var_shape_small(set_var) {
+            Some(v) => v,
+            None => {
+                return Err(diag::unimplemented(
+                    code::rt::VAR_UNDECLARED,
+                    Boundary::Script,
+                    format!("VARINFO 查询未声明变量 {}", set_var.display()),
+                )
+                .into())
+            }
+        };
+        let result_val = match plan.query {
+            crate::vm::VarinfoQuery::Type => Value::Int(match shape_ty {
+                ElemType::Int => 1,
+                ElemType::Float => 2,
+                ElemType::Str => 3,
+            }),
+            crate::vm::VarinfoQuery::DimNum => Value::Int(shape_dims.len() as i64),
+            crate::vm::VarinfoQuery::DimSize(dim) => match shape_dims.get(usize::from(dim)) {
+                Some(&d) => Value::Int(d as i64),
+                None => {
+                    let name = cmd
+                        .param_names
+                        .get(usize::from(plan.query_slot))
+                        .map(String::as_str)
+                        .unwrap_or("DIMSIZE");
+                    return Err(diag::fatal(
+                        code::rt::VAR_SHAPE,
+                        Boundary::Script,
+                        format!("VARINFO {name} 超出维数 {}", shape_dims.len()),
+                    )
+                    .into());
+                }
+            },
+            crate::vm::VarinfoQuery::Length | crate::vm::VarinfoQuery::StrType => {
+                let mut zero_idx: smallvec::SmallVec<[i64; 4]> = smallvec::SmallVec::new();
+                let indices: &[i64] = if set.indices.is_empty() {
+                    if shape_dims.is_empty() {
+                        &[]
+                    } else {
+                        zero_idx.resize(shape_dims.len(), 0);
+                        &zero_idx
+                    }
+                } else {
+                    &set.indices
+                };
+                let v = self.read_var_cow(st, set_var, indices)?;
+                match plan.query {
+                    crate::vm::VarinfoQuery::Length => match v.as_ref() {
+                        Value::Str(bytes) => Value::Int(str_char_count_with(
+                            self.script_text_codec(st.script_id),
+                            bytes,
+                        ) as i64),
+                        other => {
+                            return Err(diag::fatal(
+                                code::rt::VAR_TYPE,
+                                Boundary::Script,
+                                format!(
+                                    "VARINFO LENGTH 需要字符串变量,得到 {}",
+                                    other.type_name()
+                                ),
+                            )
+                            .into())
+                        }
+                    },
+                    _ => match v.as_ref() {
+                        Value::Str(bytes) if bytes.is_empty() => {
+                            return Err(diag::fatal(
+                                code::rt::VAR_TYPE,
+                                Boundary::Script,
+                                "VARINFO STRTYPE: 字符串为空(官方处理体首字节为 0 时报错 \
+                                 0x18c4a 并返回 -1;REA 0x45674e)",
+                            )
+                            .into())
+                        }
+                        Value::Str(bytes) => Value::Int(
+                            if self.script_text_codec(st.script_id).is_lead(bytes[0]) {
+                                2
+                            } else {
+                                1
+                            },
+                        ),
+                        other => {
+                            return Err(diag::fatal(
+                                code::rt::VAR_TYPE,
+                                Boundary::Script,
+                                format!(
+                                    "VARINFO STRTYPE 需要字符串变量,得到 {}",
+                                    other.type_name()
+                                ),
+                            )
+                            .into())
+                        }
+                    },
+                }
+            }
+        };
+        if let Some(target) = target {
+            self.write_target(st, &target, &result_val)?;
+        }
+        Ok(StepOutcome::Continue)
     }
 
     /// `VARINFO`:手册 `variable/varinfo.html`;引擎 §3.21。
     pub(super) fn op_varinfo(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+        if let Some(plan) = cmd.varinfo_plan {
+            return self.op_varinfo_planned(st, cmd, plan);
+        }
         // 参数名表用 `cmd.param_names`(按调用点缓存一次的 `Rc<[String]>`)。
         // 旧写法每次执行都重新收集 `Vec<String>`:`VARINFO` 单帧可达 2 万次
         // × 20+ 个 `String` 克隆,纯堆分配(与 `op_info` 同一个 bug)。
@@ -559,7 +725,7 @@ impl Vm {
             )
         })?;
         let set_var = set.var;
-        let (shape_ty, shape_dims) = match self.var_shape(set_var) {
+        let (shape_ty, shape_dims) = match self.var_shape_small(set_var) {
             Some(v) => v,
             None => {
                 return Err(diag::unimplemented(
@@ -613,11 +779,11 @@ impl Vm {
                 } else {
                     set.indices.clone()
                 };
-                let v = self.read_var(st, set_var, &idx)?;
-                match v {
+                let v = self.read_var_cow(st, set_var, &idx)?;
+                match v.as_ref() {
                     Value::Str(bytes) => Value::Int(str_char_count_with(
                         self.script_text_codec(st.script_id),
-                        &bytes,
+                        bytes,
                     ) as i64),
                     other => {
                         return Err(diag::fatal(
@@ -642,8 +808,8 @@ impl Vm {
                 } else {
                     set.indices.clone()
                 };
-                let v = self.read_var(st, set_var, &idx)?;
-                match v {
+                let v = self.read_var_cow(st, set_var, &idx)?;
+                match v.as_ref() {
                     Value::Str(bytes) if bytes.is_empty() => {
                         return Err(diag::fatal(
                             code::rt::VAR_TYPE,
@@ -680,8 +846,8 @@ impl Vm {
                 } else {
                     set.indices.clone()
                 };
-                let v = self.read_var(st, set_var, &idx)?;
-                match v {
+                let v = self.read_var_cow(st, set_var, &idx)?;
+                match v.as_ref() {
                     Value::Str(bytes) if bytes.is_empty() => Value::Int(0),
                     Value::Str(bytes) => {
                         let width = yu_format::Codec::Utf8
@@ -731,8 +897,8 @@ impl Vm {
                 } else {
                     set.indices.clone()
                 };
-                let v = self.read_var(st, set_var, &idx)?;
-                match v {
+                let v = self.read_var_cow(st, set_var, &idx)?;
+                match v.as_ref() {
                     Value::Str(bytes) if bytes.is_empty() => Value::Int(0),
                     Value::Str(bytes) => {
                         let first = bytes[0];
@@ -1146,56 +1312,56 @@ impl Vm {
         let target = letv.or(set_lvalue).ok_or_else(|| {
             diag::fatal(code::rt::CMD_SLOT, Boundary::Script, "VARACT 缺 SET/LET")
         })?;
-        let src = self.read_var(st, set_var, &set.indices)?;
-        let Value::Str(bytes) = src else {
-            return Err(diag::fatal(
-                code::rt::VAR_TYPE,
-                Boundary::Script,
-                "VARACT 字符串加工需要字符串源变量",
-            )
-            .into());
-        };
-        let out;
-        let codec = self.script_text_codec(st.script_id);
-        self.varact_bytes = self.varact_bytes.saturating_add(bytes.len() as u64);
-        if flag_slot(plan.copy_slot) || flag_slot(plan.cut_slot) {
-            let pos = num(plan.pos_slot).max(1) as usize;
-            let len = num(plan.length_slot).max(0) as usize;
-            out = if flag_slot(plan.copy_slot) {
-                self.varact_ops[0] = self.varact_ops[0].saturating_add(1);
-                copy_chars(&bytes, pos, len, codec)
-            } else {
-                self.varact_ops[1] = self.varact_ops[1].saturating_add(1);
-                cut_chars(&bytes, pos, len, codec)
+        let (out, op_index, src_len) = {
+            let src = self.read_var_cow(st, set_var, &set.indices)?;
+            let bytes = match src.as_ref() {
+                Value::Str(bytes) => bytes.as_slice(),
+                _ => {
+                    return Err(diag::fatal(
+                        code::rt::VAR_TYPE,
+                        Boundary::Script,
+                        "VARACT 字符串加工需要字符串源变量",
+                    )
+                    .into())
+                }
             };
-        } else if flag_slot(plan.upper_slot) {
-            self.varact_ops[2] = self.varact_ops[2].saturating_add(1);
-            out = ascii_case(&bytes, true, codec);
-        } else if flag_slot(plan.upper2_slot) {
-            self.varact_ops[3] = self.varact_ops[3].saturating_add(1);
-            out = fullwidth_case(&bytes, true, codec);
-        } else if flag_slot(plan.lower_slot) {
-            self.varact_ops[4] = self.varact_ops[4].saturating_add(1);
-            out = ascii_case(&bytes, false, codec);
-        } else if flag_slot(plan.lower2_slot) {
-            self.varact_ops[5] = self.varact_ops[5].saturating_add(1);
-            out = fullwidth_case(&bytes, false, codec);
-        } else if flag_slot(plan.hantozen_slot) {
-            self.varact_ops[6] = self.varact_ops[6].saturating_add(1);
-            // 半角→全角:表/算法逐条见 `crate::case_tables`(0x4546aa..)。
-            out = crate::case_tables::hantozen_with(&bytes, codec);
-        } else if flag_slot(plan.zentohan_slot) {
-            self.varact_ops[7] = self.varact_ops[7].saturating_add(1);
-            // 全角→半角:0x4548cf.. / 0x46b395。
-            out = crate::case_tables::zentohan_with(&bytes, codec);
-        } else {
+            let codec = self.script_text_codec(st.script_id);
+            let src_len = bytes.len();
+            let (out, op_index) = if flag_slot(plan.copy_slot) || flag_slot(plan.cut_slot) {
+                let pos = num(plan.pos_slot).max(1) as usize;
+                let len = num(plan.length_slot).max(0) as usize;
+                if flag_slot(plan.copy_slot) {
+                    (copy_chars(bytes, pos, len, codec), Some(0usize))
+                } else {
+                    (cut_chars(bytes, pos, len, codec), Some(1usize))
+                }
+            } else if flag_slot(plan.upper_slot) {
+                (ascii_case(bytes, true, codec), Some(2))
+            } else if flag_slot(plan.upper2_slot) {
+                (fullwidth_case(bytes, true, codec), Some(3))
+            } else if flag_slot(plan.lower_slot) {
+                (ascii_case(bytes, false, codec), Some(4))
+            } else if flag_slot(plan.lower2_slot) {
+                (fullwidth_case(bytes, false, codec), Some(5))
+            } else if flag_slot(plan.hantozen_slot) {
+                (crate::case_tables::hantozen_with(bytes, codec), Some(6))
+            } else if flag_slot(plan.zentohan_slot) {
+                (crate::case_tables::zentohan_with(bytes, codec), Some(7))
+            } else {
+                (Vec::new(), None)
+            };
+            (out, op_index, src_len)
+        };
+        self.varact_bytes = self.varact_bytes.saturating_add(src_len as u64);
+        let Some(op_index) = op_index else {
             return Err(diag::unimplemented(
                 code::rt::CMD_UNIMPLEMENTED,
                 Boundary::Script,
                 "VARACT 无已识别的操作项(INIT/G_* 无手册页;DIV-RT-011)",
             )
             .into());
-        }
+        };
+        self.varact_ops[op_index] = self.varact_ops[op_index].saturating_add(1);
         self.write_target_owned(st, &target, Value::Str(out))?;
         Ok(StepOutcome::Continue)
     }

@@ -39,8 +39,8 @@ use crate::expr::{Evaluator, LValue, VarAccess};
 use crate::input::{InputBinding, InputState, InputTimeline};
 use crate::tables::{TableSet, VarRecord, WindowRec};
 use crate::task::{
-    ChainReport, Effect, Scheduler, StepOutcome, TaskExecutor, TaskNode, TaskSeed, TaskView,
-    MAIN_TASK_ID,
+    BatchStep, ChainReport, Effect, Scheduler, StepOutcome, TaskExecutor, TaskNode, TaskSeed,
+    TaskView, MAIN_TASK_ID,
 };
 use crate::value::{ElemType, Value, VarRef, VarSpace, VariableStore};
 
@@ -343,6 +343,53 @@ impl Default for MovieState {
     }
 }
 
+/// 稀疏参数/返回值槽位(编号 1..16 → 键 0..15;v555 三组参数用
+/// `group*16 + idx` 合并到同一张表)。只用实际传入的项,避免每次
+/// GOSUB/RETURN 清零并搬运 3×16 个 `Option<Value>`。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ArgSlots {
+    entries: smallvec::SmallVec<[(u8, Value); 4]>,
+}
+
+impl ArgSlots {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn set(&mut self, key: u8, value: Value) {
+        if let Some((_, slot)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            *slot = value;
+        } else {
+            self.entries.push((key, value));
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, key: u8) -> Option<&Value> {
+        self.entries
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, value)| value)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[inline]
+    pub fn entries(&self) -> &[(u8, Value)] {
+        &self.entries
+    }
+}
+
 /// `GOSUB` 一层(引擎命令对象 §3.12 的可执行投影)。
 #[derive(Clone, Debug, Default)]
 pub struct GosubFrame {
@@ -350,12 +397,15 @@ pub struct GosubFrame {
     pub return_pc: u32,
     /// 进入时变量域基址 A(引擎 `task+0x3e`)。
     pub base_a: u8,
-    /// `PINT/PFLT/PSTR`(编号 1..16;`None` = 未传)。
-    pub args: [Option<Value>; 16],
-    pub arg_flags: [bool; 16],
+    /// `PINT/PFLT/PSTR`(编号 1..16;缺失 = 未传)。按需分配:多数
+    /// GOSUB(尤其 v555 的共享控制帧)没有参数,避免每帧搬 2×ArgSlots。
+    pub args: Option<Box<ArgSlots>>,
+    /// 参数存在位图(bit n = `_PFLG(n+1)`)。
+    pub arg_flags: u16,
     /// `RETURN` 填回的 `RINT/RFLT/RSTR`。
-    pub ret: [Option<Value>; 16],
-    pub ret_flags: [bool; 16],
+    pub ret: Option<Box<ArgSlots>>,
+    /// 返回值存在位图(bit n = `_RFLG(n+1)`)。
+    pub ret_flags: u16,
     /// `GOSUB` 进入时的块/循环栈深度;`RETURN` 截断回该深度。
     ///
     /// 证据:引擎 RETURN 处理器 `0x44b418` 用帧里记录的深度 truncate
@@ -376,6 +426,34 @@ impl GosubFrame {
             base_a,
             ..Default::default()
         }
+    }
+
+    #[inline]
+    pub fn set_arg(&mut self, idx: u8, value: Value) {
+        self.args
+            .get_or_insert_with(|| Box::new(ArgSlots::new()))
+            .set(idx, value);
+        self.arg_flags |= 1u16 << idx;
+    }
+
+    #[inline]
+    pub fn arg(&self, idx: u8) -> Option<&Value> {
+        self.args.as_deref().and_then(|a| a.get(idx))
+    }
+
+    #[inline]
+    pub fn arg_all(&self) -> Option<&ArgSlots> {
+        self.args.as_deref()
+    }
+
+    #[inline]
+    pub fn ret(&self, idx: u8) -> Option<&Value> {
+        self.ret.as_deref().and_then(|a| a.get(idx))
+    }
+
+    #[inline]
+    pub fn ret_all(&self) -> Option<&ArgSlots> {
+        self.ret.as_deref()
     }
 }
 
@@ -427,6 +505,9 @@ pub struct ExecState {
     pub task_ints: [i64; 16],
     pub task_floats: [f64; 16],
     pub task_strs: [Vec<u8>; 16],
+    /// v555 独立运行面的 GOSUB 三组参数/返回帧(随任务执行位走,
+    /// 不再按任务名查表;旧版运行面恒为空)。
+    pub(crate) other_gosub_frames: Vec<crate::other::gosub::GosubFrame>,
 }
 
 impl ExecState {
@@ -443,6 +524,7 @@ impl ExecState {
             task_ints: [0; 16],
             task_floats: [0.0; 16],
             task_strs: std::array::from_fn(|_| Vec::new()),
+            other_gosub_frames: Vec::new(),
         }
     }
 }
@@ -465,6 +547,19 @@ pub struct Cmd {
     /// 非 `VARACT` 恒 `None`。参数名来自工程 ysc 表,启动后不变 ⇒ 站点级
     /// 静态事实可缓存。
     pub varact_plan: Option<VaractPlan>,
+    /// `VARINFO` 常见单查询站点的静态计划(参数槽/查询项预解析;`None` = 通用路径)。
+    pub varinfo_plan: Option<VarinfoPlan>,
+    /// 常量标签站点的预解析目标(首窗口为常量标签且已命中标签表)。
+    pub label_target: Option<LabelTarget>,
+    /// `INT/FLT/STR/S_INT/S_FLT/S_STR` 声明目标类型(按命令名预解析一次)。
+    pub declare_ty: Option<ElemType>,
+}
+
+/// `GOSUB`/`RETURN` 窗口的预解析参数槽(编号 0 起 + 目标类型)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParamSlot {
+    pub index: u8,
+    pub ty: crate::expr::ParamTy,
 }
 
 /// `VARACT` 的参数名计划(按 ysc 参数名解析一次;槽号在版本间会位移,
@@ -496,6 +591,27 @@ pub struct VaractPlan {
     pub g_slots: Vec<(u8, Option<(u8, u8)>)>,
 }
 
+/// `VARINFO` 单查询站点的角色预解析(按窗口参数名,与版本槽号解耦)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VarinfoQuery {
+    Type,
+    Length,
+    DimNum,
+    /// `DIMSIZE` / `DIMSIZE2..8`;下标 0 起(对应 `dims[index]`)。
+    DimSize(u8),
+    StrType,
+}
+
+/// `VARINFO` 计划:仅覆盖窗口全为常量查询、单一查询项的常见形态;
+/// 其余(SEARCH/STRFIRST/多标志/非常量查询值)回退通用处理体。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VarinfoPlan {
+    pub query: VarinfoQuery,
+    pub query_slot: u8,
+    pub set_window: u8,
+    pub target_window: Option<u8>,
+}
+
 /// 一个窗口 + 其载荷。
 pub struct CmdWindow {
     pub rec: WindowRec,
@@ -507,8 +623,10 @@ pub struct CmdWindow {
     pub const_value: Option<Value>,
     /// 左值窗口的预编译下标计划(仅首条为变量引用的窗口;`None` = 走通用路径)。
     pub lvalue_plan: Option<crate::expr::LValuePlan>,
-    /// 简单值表达式预编译(IF 条件 / LET 右值等;`None` = 走通用栈机)。
-    pub simple: Option<crate::expr::SimpleExpr>,
+    /// 值表达式预编译计划(IF 条件 / LET 右值 / 参数等;`None` = 回退通用栈机)。
+    pub expr_plan: Option<crate::expr::ExprPlan>,
+    /// `GOSUB`/`RETURN` 窗口的预解析参数槽(其它命令/非法槽为 `None`)。
+    pub param: Option<ParamSlot>,
     /// 静态判定:该窗口**求值必失败**(解码失败或含未实现 opcode)。
     ///
     /// 只用于 `eval_arg_windows` 的事件参数省略路径(那里本来就把 `Err`
@@ -739,6 +857,8 @@ pub struct Vm {
     prof_ns: Vec<u64>,
     /// 采样计数器(每 `prof_sample` 条命令计时一次)。
     prof_calls: u64,
+    /// 采样倒计数(避免逐命令整数取模)。
+    prof_countdown: u64,
     /// 命令计时采样率(默认 32;`1` = 逐条计时,仅诊断用)。
     prof_sample: u64,
     /// 采样窗口内每条 opcode 的命中数(与 `prof_ns` 同窗口)。
@@ -1034,6 +1154,7 @@ impl Vm {
             prof_commands: false,
             prof_ns: vec![0u64; handler_len],
             prof_calls: 0,
+            prof_countdown: 0,
             prof_sample: 32,
             prof_hits: vec![0u64; handler_len],
             globals_restore: Vec::new(),
@@ -1402,6 +1523,22 @@ impl Vm {
     /// 安装独立运行面（仅精确 555 由引擎调用；旧版不调用）。
     pub fn install_other_runtime(&mut self) {
         crate::other::install(self);
+        let text_file = self.semantics().text == crate::semantics::TextMode::FileArray;
+        let textinfo_inert = self.semantics().textinfo == crate::semantics::TextInfoMode::Inert;
+        for kind in &mut self.handler_of {
+            *kind = match *kind {
+                HandlerKind::Gosub => HandlerKind::OtherGosub,
+                HandlerKind::Return => HandlerKind::OtherReturn,
+                HandlerKind::Text if text_file => HandlerKind::OtherTextFile,
+                HandlerKind::Textinfo if textinfo_inert => HandlerKind::Noop,
+                other => other,
+            };
+        }
+        if let Some(index) = self.tables.boot.yscm.index_of("PRODUCT") {
+            if let Some(kind) = self.handler_of.get_mut(index) {
+                *kind = HandlerKind::OtherProduct;
+            }
+        }
         crate::other::apply_initial_script_statics(self);
     }
 
@@ -1571,11 +1708,6 @@ impl Vm {
             .collect();
         out.sort();
         out
-    }
-
-    /// 当前正在执行的任务 id(独立运行面按任务分栈用)。
-    pub(crate) fn current_task(&self) -> &str {
-        &self.cur_task
     }
 
     /// v555 `PRODUCT[COM=21/24]`:按 VFS 目录前缀填充 `_DROPFILE` 表。
@@ -2164,7 +2296,15 @@ impl Vm {
     /// opcode 对应的处理器类别(启动期按工程 `ysc.ybn` 解析;覆盖普查
     /// 用它区分「已实现 / 域事件 / 无处理器」,不靠名字猜测)。
     pub fn handler_kind(&self, opcode: u8) -> Option<HandlerKind> {
-        self.handler_of.get(opcode as usize).copied()
+        // 对外保温层保持「处理器类别」的原始口径:独立运行面的分派覆盖
+        // 只是内部实现细节,不改变覆盖普查看到的已实现/域/no-op 分类。
+        self.handler_of.get(opcode as usize).copied().map(|kind| match kind {
+            HandlerKind::OtherGosub => HandlerKind::Gosub,
+            HandlerKind::OtherReturn => HandlerKind::Return,
+            HandlerKind::OtherTextFile => HandlerKind::Text,
+            HandlerKind::OtherProduct => HandlerKind::Unknown,
+            other => other,
+        })
     }
 
     /// 取走「距上次调用」各命令的执行次数增量(宿主长帧取证的逐帧口径)。
@@ -2237,6 +2377,7 @@ impl Vm {
     /// 采样率(每 N 条计时一次并折算;`1` = 逐条,计时开销会算进成本)。
     pub fn set_command_profile_sample(&mut self, sample: u64) {
         self.prof_sample = sample.max(1);
+        self.prof_countdown = 0;
     }
 
     pub fn set_command_profile(&mut self, on: bool) {
@@ -2253,6 +2394,7 @@ impl Vm {
         self.prof_ns.fill(0);
         self.prof_hits.fill(0);
         self.prof_calls = 0;
+        self.prof_countdown = 0;
         self.prof_varact_sites.clear();
         self.prof_sites.clear();
         self.varact_calls = 0;
@@ -2286,6 +2428,7 @@ impl Vm {
         self.prof_ns.fill(0);
         self.prof_hits.fill(0);
         self.prof_calls = 0;
+        self.prof_countdown = 0;
         (rows, total_ns)
     }
 
@@ -2764,7 +2907,9 @@ impl Vm {
             }
             let const_value = instrs.as_deref().and_then(crate::expr::const_value_instrs);
             let lvalue_plan = instrs.as_deref().and_then(crate::expr::lvalue_plan);
-            let simple = instrs.as_deref().and_then(crate::expr::simple_expr);
+            let expr_plan = instrs
+                .as_deref()
+                .and_then(|ins| crate::expr::compile_expr_plan(ins, window_codec));
             // 解码失败,或含「执行到必然 Err」的指令 ⇒ 事件参数求值可直接跳过
             // (该窗口在 `eval_arg_windows` 里本来就只会被丢弃)。
             let eval_fails = match &instrs {
@@ -2777,7 +2922,8 @@ impl Vm {
                 instrs,
                 const_value,
                 lvalue_plan,
-                simple,
+                expr_plan,
+                param: None,
                 eval_fails,
             });
         }
@@ -2788,6 +2934,41 @@ impl Vm {
         // `VARACT` 的参数名计划:站点级静态事实,执行期不再逐次扫描参数名。
         cmd.varact_plan = (name == "VARACT")
             .then(|| handlers::build_varact_plan(&cmd.param_names, &cmd.windows));
+        cmd.varinfo_plan = (name == "VARINFO")
+            .then(|| handlers::build_varinfo_plan(&cmd.param_names, &cmd.windows))
+            .flatten();
+        cmd.declare_ty = match name {
+            "INT" | "S_INT" => Some(ElemType::Int),
+            "FLT" | "S_FLT" => Some(ElemType::Float),
+            "STR" | "S_STR" => Some(ElemType::Str),
+            _ => None,
+        };
+        // 常量标签(GOSUB/GO)站点级预解析;动态标签/未命中不设,回退原路径。
+        cmd.label_target = if matches!(name, "GOSUB" | "GO") {
+            cmd.windows.first().and_then(|w| match &w.const_value {
+                Some(Value::Str(bytes)) if !bytes.is_empty() => self.find_label_target(bytes),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        // `GOSUB`/`RETURN` 参数槽:按调用点预解析编号+目标类型(跨版本槽名
+        // 不变,编号由工程 ysc 决定);非法编号保留 None 交给原路径报错。
+        if matches!(name, "GOSUB" | "RETURN") {
+            let skip_label = name == "GOSUB";
+            for (index, w) in cmd.windows.iter_mut().enumerate() {
+                if (skip_label && index == 0) || w.rec.length == 0 {
+                    continue;
+                }
+                let (n, ty) = self.param_plan(group.opcode, w.rec.kind);
+                if (1..=16).contains(&n) {
+                    w.param = Some(ParamSlot {
+                        index: (n - 1) as u8,
+                        ty,
+                    });
+                }
+            }
+        }
         if literal_applied > 0 || literal_missing > 0 {
             if let Some(table) = self.translation.as_mut() {
                 table.note_literal_rewrite(literal_applied, literal_missing);
@@ -2832,6 +3013,22 @@ impl Vm {
             return crate::sysvar::read(self, st, var, indices);
         }
         self.store.read(var, indices)
+    }
+
+    /// 只读访问版:普通变量借用存储,系统变量仍求值成 owned;语义与
+    /// [`Self::read_var`] 一致,避免只读消费者(`VARINFO LENGTH`/`VARACT`
+    /// 字符串加工)把整串字节拷贝一份。
+    pub(crate) fn read_var_cow<'a>(
+        &'a self,
+        st: &ExecState,
+        var: VarRef,
+        indices: &[i64],
+    ) -> Result<std::borrow::Cow<'a, Value>, Diag> {
+        if var.id < self.sys_count {
+            Ok(std::borrow::Cow::Owned(self.read_var(st, var, indices)?))
+        } else {
+            Ok(std::borrow::Cow::Borrowed(self.store.read_ref(var, indices)?))
+        }
     }
 
     /// 把 ERIS 旧式变量空间(0x60 数值 / 0x23 字符串)归一化到实际存储空间。
@@ -2882,6 +3079,34 @@ impl Vm {
         self.tables
             .script(script_id)
             .is_some_and(crate::tables::ScriptFile::is_v2)
+    }
+
+    /// `VARINFO` 热路径用:与 [`Self::var_shape`] 同口径,但维数用
+    /// `SmallVec` 返回,避免每次查询克隆/分配 `Vec`(sysvar 的 dims 从
+    /// u32 转 usize,普通变量直接借用 store 形状拷贝到栈上)。
+    pub(crate) fn var_shape_small(
+        &self,
+        var: VarRef,
+    ) -> Option<(crate::value::ElemType, smallvec::SmallVec<[usize; 8]>)> {
+        if var.id < self.sys_count {
+            let d = self.sysvars().get(var.id)?;
+            let ty = match d.value_type {
+                2 => crate::value::ElemType::Float,
+                3 => crate::value::ElemType::Str,
+                _ => crate::value::ElemType::Int,
+            };
+            return Some((ty, d.dims.iter().map(|&x| x as usize).collect()));
+        }
+        if !var.space.is_legacy() {
+            return self
+                .store
+                .shape(var)
+                .map(|(ty, dims)| (ty, dims.iter().copied().collect()));
+        }
+        let canonical = self.canonical_var(var);
+        self.store
+            .shape(canonical)
+            .map(|(ty, dims)| (ty, dims.iter().copied().collect()))
     }
 
     /// 变量的形状(系统变量取工程 ABI 表声明;普通变量取变量域)。
@@ -2936,10 +3161,9 @@ impl Vm {
         if let Some(value) = &w.const_value {
             return Ok(value.clone());
         }
-        if let Some(simple) = w.simple {
-            let codec = self.script_codec;
+        if let Some(plan) = &w.expr_plan {
             let mut access = VmAccess { vm: self, st };
-            return Evaluator::with_codec(&mut access, codec).eval_simple(&simple);
+            return crate::expr::eval_expr_plan(&mut access, plan, false);
         }
         let instrs = match &w.instrs {
             Some(instrs) => Rc::clone(instrs),
@@ -2975,12 +3199,9 @@ impl Vm {
         if let Some(value) = &w.const_value {
             return value.to_int_param();
         }
-        if let Some(simple) = w.simple {
-            let codec = self.script_codec;
+        if let Some(plan) = &w.expr_plan {
             let mut access = VmAccess { vm: self, st };
-            return Evaluator::with_codec(&mut access, codec)
-                .eval_simple(&simple)?
-                .to_int_param();
+            return crate::expr::eval_expr_plan(&mut access, plan, true)?.to_int_param();
         }
         let instrs = match &w.instrs {
             Some(instrs) => Rc::clone(instrs),
@@ -3022,9 +3243,8 @@ impl Vm {
         w: &CmdWindow,
     ) -> Result<LValue, Diag> {
         if let Some(plan) = &w.lvalue_plan {
-            let codec = self.script_codec;
             let mut access = VmAccess { vm: self, st };
-            return Evaluator::with_codec(&mut access, codec).eval_lvalue_plan(plan);
+            return crate::expr::eval_lvalue_plan_with(&mut access, plan);
         }
         let instrs = match &w.instrs {
             Some(instrs) => Rc::clone(instrs),
@@ -3328,6 +3548,13 @@ struct VmAccess<'a> {
 
 impl VarAccess for VmAccess<'_> {
     fn read(&mut self, var: VarRef, indices: &[i64]) -> Result<Value, Diag> {
+        // 最常见形态:`@`/`$` 普通变量,非旧式空间、非系统变量。直接查表,
+        // 跳过下面的 V2/旧式归一化/未知空间分支。
+        if matches!(var.space, VarSpace::At | VarSpace::Dollar)
+            && var.id >= self.vm.sys_count
+        {
+            return self.vm.store.read(var, indices);
+        }
         // 一次空间判别覆盖三种情况:`@`/`$` 直通、ERIS 旧式空间
         // (`@G`/`@L`/`$G`/`$L`)按 id 的声明类型归一化、未知前缀挂号继续
         // (DIV-RT-017)。旧写法先无条件调 `canonical_var` 再做一次 matches,
@@ -3370,6 +3597,12 @@ impl VarAccess for VmAccess<'_> {
     }
 
     fn read_scalar_int(&mut self, var: VarRef) -> Result<Option<i64>, Diag> {
+        // 普通标量读快路径(见 `read` 同款空间/系统变量前置判断)。
+        if matches!(var.space, VarSpace::At | VarSpace::Dollar)
+            && var.id >= self.vm.sys_count
+        {
+            return Ok(self.vm.store.scalar_int(var));
+        }
         // V2 的 `$@` 必须走 `read` 的字符串转换;快速整数路径不适用。
         if var.space == VarSpace::LegacyStr && self.vm.script_is_v2(self.st.script_id) {
             return Ok(None);
@@ -3390,8 +3623,10 @@ impl VarAccess for VmAccess<'_> {
                 ),
             ));
         }
+        // 系统变量读可能带副作用/动态求值,不在这里预读:交回 `read`
+        // 单次求值,保持与通用 Evaluator 完全一致。
         if var.id < self.vm.sys_count {
-            return Ok(crate::sysvar::read(self.vm, self.st, var, &[])?.as_int());
+            return Ok(None);
         }
         Ok(self.vm.store.scalar_int(var))
     }
@@ -3413,78 +3648,73 @@ impl TaskExecutor for Vm {
     }
 
     fn step_command(&mut self, task: &mut TaskNode) -> Result<StepOutcome, String> {
+        self.step_batch(task, 1).outcome
+    }
+
+    fn step_batch(&mut self, task: &mut TaskNode, max: usize) -> BatchStep {
+        let max = max.max(1);
         // 同一任务连续推进时执行位留在 `exec_slot`;首次/换任务才查表。
         // 按调度器创建序号(`u64`)比较,不再逐命令比较 ID 字符串(#47)。
         let cached = self.exec_slot.is_some() && self.exec_slot_seq == task.seq;
         if !cached {
             self.flush_exec_slot();
             let Some((id, st)) = self.exec.remove_entry(&task.id) else {
-                return Ok(StepOutcome::Finish);
+                return BatchStep {
+                    pumped: 1,
+                    outcome: Ok(StepOutcome::Finish),
+                    effects_pending: false,
+                };
             };
             self.exec_slot = Some((id, st));
             self.exec_slot_seq = task.seq;
         }
-        // 执行位必须临时移出 `self`,才能同时借 `&mut self` 跑脚本。
-        // 装箱后这次移动只有指针 + 键,不再是 700B 整块。
-        let (id, mut st) = self.exec_slot.take().expect("刚刚填过");
-        let res = self.step_one(&mut st, task);
-        // 同步任务记录(pc/脚本号;引擎 `task+0x20/+0x3c`)。
-        task.pc = st.pc;
-        task.script_id = st.script_id;
-
-        match res {
-            Ok(out) => {
-                // `END` 也结束执行者本身(全程序退出由调度器收束整条链),
-                // 执行位与 `TaskFinish` 事件口径与基帧 RETURN 一致。
-                let finishing =
-                    matches!(out, StepOutcome::Finish | StepOutcome::ExitProgram { .. });
-                if !finishing {
-                    self.exec_slot = Some((id, st));
-                    // 文本行尾让出:任务级等待(引擎 `task+9`)由调度器记录,
-                    // 推进输入出现时清标志(REA 0x44c451 / 0x4046fc)。
-                } else {
-                    self.emit(VmEvent::TaskFinish {
-                        frame: self.frame,
-                        id: id.clone(),
-                    });
+        // 整个批次只摘/挂一次执行位;批内每条命令省掉 take/put、trait
+        // 虚调用与 drain_effects 空 Vec 往返。遇到任何非 Continue 结果、
+        // 调度 effect、可恢复错误或达到 max 立刻回到调度器。
+        let (mut id, mut st) = self.exec_slot.take().expect("刚刚填过");
+        let mut pumped = 0usize;
+        loop {
+            let res = self.step_one(&mut st, task);
+            // 同步任务记录(pc/脚本号;引擎 `task+0x20/+0x3c`)。
+            task.pc = st.pc;
+            task.script_id = st.script_id;
+            pumped += 1;
+            // 绝大多数命令是 Continue 且无调度副作用:内联走下一轮,
+            // 不构造 finish_step_result 的返回元组/字符串。
+            if let Ok(StepOutcome::Continue) = res {
+                if self.pending_effects.is_empty() && pumped < max {
+                    continue;
                 }
-                Ok(out)
+                self.exec_slot = Some((id, st));
+                return BatchStep {
+                    pumped,
+                    outcome: Ok(StepOutcome::Continue),
+                    effects_pending: !self.pending_effects.is_empty(),
+                };
             }
-            Err(e) => {
-                // 错误也是事件(architecture §8);带脚本位置(R11)。
-                let (VmError::Fatal(d) | VmError::Diag(d)) = &e;
-                let code = d.code.to_string();
-                let detail = d.detail.clone();
-                let recoverable = matches!(
-                    d.severity,
-                    yu_log::Severity::Unimplemented | yu_log::Severity::Recoverable
-                );
-                if matches!(d.severity, yu_log::Severity::Unimplemented) {
-                    let name = self
-                        .current_cmd()
-                        .map(|cmd| cmd.name.clone())
-                        .unwrap_or_default();
-                    self.note_unimplemented(&name);
+            let (slot, outcome) = self.finish_step_result(id, st, res);
+            match outcome {
+                Ok(StepOutcome::Continue)
+                    if self.pending_effects.is_empty() && pumped < max =>
+                {
+                    let Some((id2, st2)) = slot else {
+                        return BatchStep {
+                            pumped,
+                            outcome: Ok(StepOutcome::Continue),
+                            effects_pending: false,
+                        };
+                    };
+                    id = id2;
+                    st = st2;
                 }
-                let positioned = self.locate(d.clone());
-                self.events.push(VmEvent::Diag {
-                    frame: self.frame,
-                    code,
-                    detail,
-                });
-                self.emit_diag(positioned);
-                if recoverable {
-                    // `Unimplemented`/`Recoverable` = 挂号留痕后**继续**执行下一条
-                    // (该命令按未实装处理,无副作用)。architecture §8。
-                    self.exec_slot = Some((id, st));
-                    Ok(StepOutcome::Continue)
-                } else {
-                    // `Fatal`:任务终止(官方继续策略未取证 ⇒ DIV-RT-005)。
-                    self.events.push(VmEvent::TaskFinish {
-                        frame: self.frame,
-                        id: id.clone(),
-                    });
-                    Err(e.to_string())
+                other => {
+                    self.exec_slot = slot;
+                    let effects_pending = !self.pending_effects.is_empty();
+                    return BatchStep {
+                        pumped,
+                        outcome: other,
+                        effects_pending,
+                    };
                 }
             }
         }
@@ -3553,6 +3783,79 @@ impl TaskExecutor for Vm {
 }
 
 impl Vm {
+    /// 收口一条命令的结果(统一 `step_command` 与批处理路径的
+    /// `TaskFinish`/错误诊断/可恢复继续语义)。
+    ///
+    /// 返回 `(留在 exec_slot 的执行位, 对外结果)`:
+    /// - `Continue`/`Yield`/`TextYield` 保留执行位;
+    /// - `Finish`/`ExitProgram`/致命错误归还 `None` 并落 `TaskFinish`;
+    /// - 可恢复错误换算为 `Ok(Continue)` 并保留执行位。
+    fn finish_step_result(
+        &mut self,
+        id: String,
+        st: Box<ExecState>,
+        res: Result<StepOutcome, VmError>,
+    ) -> (
+        Option<(String, Box<ExecState>)>,
+        Result<StepOutcome, String>,
+    ) {
+        match res {
+            Ok(out) => {
+                // `END` 也结束执行者本身(全程序退出由调度器收束整条链),
+                // 执行位与 `TaskFinish` 事件口径与基帧 RETURN 一致。
+                let finishing =
+                    matches!(out, StepOutcome::Finish | StepOutcome::ExitProgram { .. });
+                if finishing {
+                    self.emit(VmEvent::TaskFinish {
+                        frame: self.frame,
+                        id: id.clone(),
+                    });
+                    (None, Ok(out))
+                } else {
+                    // 文本行尾让出:任务级等待(引擎 `task+9`)由调度器记录,
+                    // 推进输入出现时清标志(REA 0x44c451 / 0x4046fc)。
+                    (Some((id, st)), Ok(out))
+                }
+            }
+            Err(e) => {
+                // 错误也是事件(architecture §8);带脚本位置(R11)。
+                let (VmError::Fatal(d) | VmError::Diag(d)) = &e;
+                let code = d.code.to_string();
+                let detail = d.detail.clone();
+                let recoverable = matches!(
+                    d.severity,
+                    yu_log::Severity::Unimplemented | yu_log::Severity::Recoverable
+                );
+                if matches!(d.severity, yu_log::Severity::Unimplemented) {
+                    let name = self
+                        .current_cmd()
+                        .map(|cmd| cmd.name.clone())
+                        .unwrap_or_default();
+                    self.note_unimplemented(&name);
+                }
+                let positioned = self.locate(d.clone());
+                self.events.push(VmEvent::Diag {
+                    frame: self.frame,
+                    code,
+                    detail,
+                });
+                self.emit_diag(positioned);
+                if recoverable {
+                    // `Unimplemented`/`Recoverable` = 挂号留痕后**继续**执行下一条
+                    // (该命令按未实装处理,无副作用)。architecture §8。
+                    (Some((id, st)), Ok(StepOutcome::Continue))
+                } else {
+                    // `Fatal`:任务终止(官方继续策略未取证 ⇒ DIV-RT-005)。
+                    self.events.push(VmEvent::TaskFinish {
+                        frame: self.frame,
+                        id: id.clone(),
+                    });
+                    (None, Err(e.to_string()))
+                }
+            }
+        }
+    }
+
     fn step_one(
         &mut self,
         st: &mut ExecState,
@@ -3576,7 +3879,18 @@ impl Vm {
         // 抽样计时(1/32):`Instant::now()` 本身 ~20–25ns × 2,逐条计时会把
         // 采样器开销算进命令成本;命中数仍逐条累加(数组自增,便宜)。
         let rate = self.prof_sample;
-        let sample = self.prof_commands && self.prof_calls % rate == 0;
+        let sample = if self.prof_commands {
+            let c = self.prof_countdown;
+            if c == 0 {
+                self.prof_countdown = rate.saturating_sub(1);
+                true
+            } else {
+                self.prof_countdown = c - 1;
+                false
+            }
+        } else {
+            false
+        };
         self.prof_calls = self.prof_calls.wrapping_add(1);
         let opcode = cmd.opcode as usize;
         if self.prof_commands {
@@ -3616,14 +3930,19 @@ impl Vm {
             self.fill_cmd(st, &mut cmd)?;
             return Ok(Rc::new(cmd));
         }
+        if let Some(hit) = self
+            .cmd_cache
+            .get(script)
+            .and_then(|list| list.get(pc))
+            .and_then(Option::as_ref)
+        {
+            return Ok(Rc::clone(hit));
+        }
         if self.cmd_cache.len() <= script {
             self.cmd_cache.resize_with(script + 1, Vec::new);
         }
         if self.cmd_cache[script].len() <= pc {
             self.cmd_cache[script].resize_with(pc + 1, || None);
-        }
-        if let Some(hit) = self.cmd_cache[script].get(pc).and_then(Option::as_ref) {
-            return Ok(Rc::clone(hit));
         }
         let mut cmd = Cmd::default();
         self.fill_cmd(st, &mut cmd)?;

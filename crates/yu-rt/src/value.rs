@@ -494,14 +494,16 @@ fn type_mix(op: &str, a: &Value, b: &Value) -> yu_log::Diag {
 pub struct VarSlot {
     pub ty: ElemType,
     pub dims: Vec<usize>,
-    pub data: Vec<Value>,
+    /// 标量/首元素内联在槽内,避免每变量一次 `Vec` 堆分配与热路径二次
+    /// 指针追堆;数组超过内联容量后仍溢出到堆,行为不变。
+    pub data: smallvec::SmallVec<[Value; 1]>,
 }
 
 impl VarSlot {
     pub fn new(ty: ElemType, dims: &[usize], init: &Value) -> Self {
         let n = element_count(dims);
         // 引擎写路径:标量值填满整个数组(§3.10 结论一)。
-        let mut data = Vec::with_capacity(n);
+        let mut data: smallvec::SmallVec<[Value; 1]> = smallvec::SmallVec::with_capacity(n);
         for _ in 0..n {
             data.push(coerce_to(ty, init));
         }
@@ -735,8 +737,8 @@ pub fn linear_offset_prefix_for(
 /// ERIS 实测到 4596 项 × 8 字节 = 37 KB。
 #[derive(Clone, Debug, Default)]
 pub struct VariableStore {
-    /// 直接索引区(按 space 分表,下标 = id)。
-    dense: [Vec<Option<Box<VarSlot>>>; 2],
+    /// 直接索引区(按 space 分表,下标 = id);槽内联存储,热路径免 `Box` 追堆。
+    dense: [Vec<Option<VarSlot>>; 2],
     /// `id >= DENSE_CAP` 的兜底(当前不可达,见类型文档)。
     overflow: rustc_hash::FxHashMap<(VarSpace, u16), VarSlot>,
     /// 每次可观察状态变化 +1。`VARACT[INIT]` 的“同掩码且期间无写入”
@@ -776,7 +778,7 @@ impl VariableStore {
         }
         self.dense[dense_index(r.space)]
             .get(index)
-            .and_then(Option::as_deref)
+            .and_then(Option::as_ref)
     }
 
     #[inline]
@@ -787,7 +789,7 @@ impl VariableStore {
         }
         self.dense[dense_index(r.space)]
             .get_mut(index)
-            .and_then(Option::as_deref_mut)
+            .and_then(Option::as_mut)
     }
 
     pub fn is_declared(&self, r: VarRef) -> bool {
@@ -862,9 +864,41 @@ impl VariableStore {
             if table.len() <= index {
                 table.resize_with(index + 1, || None);
             }
-            table[index] = Some(Box::new(slot));
+            table[index] = Some(slot);
         }
         self.bump();
+    }
+
+    /// 标量默认值声明快速路径(INT/STR/FLT 无初值高频声明)。
+    /// 仅当槽已存在、同类型且是标量时重置为类型零值并返回 true;
+    /// 否则返回 false,由调用方回退完整 `reset_declared`(保留声明/形状错误语义)。
+    pub fn reset_scalar_default(&mut self, r: VarRef, ty: ElemType) -> bool {
+        if let Some(slot) = self.cell_mut(r) {
+            if slot.ty == ty && slot.dims.is_empty() && slot.data.len() == 1 {
+                slot.data[0] = ty.default_value();
+                self.bump();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 已有同型标量槽带初值声明:所有权写入并返回 `Ok`;槽形状/类型不符
+    /// 时把 `value` 原样退回,交回完整声明路径。
+    pub fn reset_scalar_owned(
+        &mut self,
+        r: VarRef,
+        ty: ElemType,
+        value: Value,
+    ) -> Result<(), Value> {
+        if let Some(slot) = self.cell_mut(r) {
+            if slot.ty == ty && slot.is_scalar() && !slot.data.is_empty() {
+                slot.data[0] = coerce_to_owned(ty, value);
+                self.bump();
+                return Ok(());
+            }
+        }
+        Err(value)
     }
 
     /// 声明并**尽量复用已有存储**:类型/维数不变时只重置元素值。
@@ -985,7 +1019,7 @@ impl VariableStore {
             self.overflow.remove(&(r.space, r.id))
         } else {
             let table = &mut self.dense[dense_index(r.space)];
-            table.get_mut(index).and_then(Option::take).map(|b| *b)
+            table.get_mut(index).and_then(Option::take)
         };
         if removed.is_some() {
             self.bump();
@@ -1008,6 +1042,32 @@ impl VariableStore {
         } else {
             linear_offset_for(Some(r), dims, indices)
         }
+    }
+
+    /// 借读(标量或数组元素),不克隆 `Value`。语义/报错与 [`Self::read`]
+    /// 完全一致,供只读消费者(`VARINFO`/`VARACT` 字符串加工)避免整串复制。
+    pub fn read_ref(&self, r: VarRef, indices: &[i64]) -> Result<&Value, yu_log::Diag> {
+        let slot = self.cell(r).ok_or_else(|| {
+            diag::fatal(
+                code::rt::VAR_UNDECLARED,
+                Boundary::Script,
+                format!(
+                    "读取未声明变量 {}(引擎错误「変数を初期化しないで使用しようとしました。」;                     声明来自工程 ysv/声明命令)",
+                    r.display()
+                ),
+            )
+        })?;
+        if slot.is_scalar() && indices.is_empty() {
+            return Ok(&slot.data[0]);
+        }
+        let flat = Self::flat_offset(self.partial_index, r, &slot.dims, indices)?;
+        slot.data.get(flat).ok_or_else(|| {
+            diag::fatal(
+                code::rt::VAR_UNDECLARED,
+                Boundary::Script,
+                format!("读取数组下标越界 {}", r.display()),
+            )
+        })
     }
 
     /// 读取(标量或数组元素)。未声明 → `rt.var.undeclared`。
@@ -1129,7 +1189,7 @@ impl VariableStore {
                 ),
             ));
         }
-        slot.data = data;
+        slot.data = smallvec::SmallVec::from_vec(data);
         self.bump();
         Ok(())
     }
@@ -1179,7 +1239,7 @@ impl VariableStore {
                 VarSpace::At
             };
             for (id, cell) in table.iter().enumerate() {
-                if let Some(slot) = cell.as_deref() {
+                if let Some(slot) = cell.as_ref() {
                     rows.push((space, id as u16, slot));
                 }
             }

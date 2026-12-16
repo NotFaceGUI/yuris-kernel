@@ -252,6 +252,20 @@ pub struct ChainReport {
     pub program_exit: Option<ProgramExit>,
 }
 
+/// 一次批量泵命令的结果(见 [`TaskExecutor::step_batch`])。
+#[derive(Debug)]
+pub struct BatchStep {
+    /// 本批实际执行并计入 `commands_pumped` 的命令数(含最后停在
+    /// Yield/Finish/Err 或产生 effect 的那一条)。
+    pub pumped: usize,
+    /// 最后一条命令的结果(Continue 表示可继续泵,但可能因 effect/cap 停止)。
+    pub outcome: Result<StepOutcome, String>,
+    /// 停止时执行器仍有待处理调度副作用;调用方必须 `drain_effects`。
+    /// 默认实现恒为 true(保持旧逐条 drain 语义);Vm 快速路径仅在真正
+    /// 有 effect/错误/让出时置位,避免每条命令一次 `Vec` 往返。
+    pub effects_pending: bool,
+}
+
 /// 命令执行器抽象。由 `Vm` 实现(分派 + 求值 + 事件发射)。
 pub trait TaskExecutor {
     /// 逻辑帧开始(帧号已推进)。执行器据此重置帧内状态、发帧边界事件。
@@ -261,6 +275,22 @@ pub trait TaskExecutor {
     fn end_logical_frame(&mut self, _frame: u64) {}
     /// 泵一条命令。`task.pc` 由执行器在返回前同步。
     fn step_command(&mut self, task: &mut TaskNode) -> Result<StepOutcome, String>;
+    /// 批量泵同一任务的连续 `Continue` 命令,最多 `max` 条。
+    ///
+    /// 默认实现退回逐条 `step_command`(每批一条,恒要求 drain_effects),
+    /// 保证测试/探针执行器语义不变。`Vm` 覆写为真正的紧密循环:省掉
+    /// 每条命令的 `&mut dyn TaskExecutor` 派发、`exec_slot` 摘挂与
+    /// `drain_effects` 空 `Vec` 往返;遇到任何非 Continue 结果、待处理
+    /// effect、可恢复错误或达到 max 立即返回。
+    fn step_batch(&mut self, task: &mut TaskNode, max: usize) -> BatchStep {
+        let _ = max.max(1);
+        let outcome = self.step_command(task);
+        BatchStep {
+            pumped: 1,
+            outcome,
+            effects_pending: true,
+        }
+    }
     /// 同步本步可见的任务链投影(`TASKINFO` 的数据源)。
     /// 调用方把**拥有权**交给执行器(直接接管,不再复制一遍)。
     fn sync_task_view(&mut self, _view: Vec<TaskView>) {}
@@ -658,58 +688,64 @@ fn pump_node(
                 index
             }
         };
-        let out = exec.step_command(&mut nodes[cur]);
+        let remaining = match cap {
+            Some(cap) => cap.saturating_sub(pumped),
+            None => usize::MAX,
+        };
+        let batch = exec.step_batch(&mut nodes[cur], remaining);
         let mut chain_changed = false;
-        for effect in exec.drain_effects() {
-            match effect {
-                Effect::RequestExtraFrame => ctx.extra = true,
-                Effect::SpawnTask(seed) => {
-                    if let Some(n) = nodes.iter_mut().find(|n| n.id == seed.id) {
-                        n.reconfigure(seed);
-                    } else if let Some(n) = ctx.pending.iter_mut().find(|n| n.id == seed.id) {
-                        n.reconfigure(seed);
-                    } else {
-                        let s = ctx.next_seq;
-                        ctx.next_seq = ctx.next_seq.wrapping_add(1);
-                        ctx.pending.push(TaskNode::from_seed(seed, s));
-                    }
-                    chain_changed = true;
-                }
-                Effect::SetEnabled(id, on) => {
-                    // 同一次泵里刚 `TASK` 生成的任务还在 `pending`;引擎的任务
-                    // 链表已包含它,所以 E 变更必须同时作用于 pending。
-                    if let Some(n) = nodes.iter_mut().find(|n| n.id == id) {
-                        n.enabled = on;
-                    } else if let Some(n) = ctx.pending.iter_mut().find(|n| n.id == id) {
-                        n.enabled = on;
-                    }
-                    // `TASKINFO[E]` 读的是 task_view 投影;E 变化后必须同步,
-                    // 否则同一次泵里后续 TASKINFO 看到旧值。
-                    chain_changed = true;
-                }
-                Effect::SetActive(id, on) => {
-                    if let Some(n) = nodes.iter_mut().find(|n| n.id == id) {
-                        n.active = on;
-                    } else if let Some(n) = ctx.pending.iter_mut().find(|n| n.id == id) {
-                        n.active = on;
-                    }
-                    chain_changed = true;
-                }
-                Effect::FinishTask(id) => {
-                    // 引擎 `TASKEND` 处理体对非自身目标:查找 → `0x452364` 摘链
-                    // → 返回 0(自身目标返回 -1,由处理器直接 Finish)。这里立即
-                    // 摘链,使 `TASKINFO EXIST` 与后续 `TASK[#=…]` 都看到"不存在"。
-                    if let Some(pos) = nodes.iter().position(|n| n.id == id && !n.finished) {
-                        let removed = nodes.remove(pos);
-                        exec.task_removed(&id);
-                        if removed.seq == seq {
-                            finished = true;
+        if batch.effects_pending {
+            for effect in exec.drain_effects() {
+                match effect {
+                    Effect::RequestExtraFrame => ctx.extra = true,
+                    Effect::SpawnTask(seed) => {
+                        if let Some(n) = nodes.iter_mut().find(|n| n.id == seed.id) {
+                            n.reconfigure(seed);
+                        } else if let Some(n) = ctx.pending.iter_mut().find(|n| n.id == seed.id) {
+                            n.reconfigure(seed);
+                        } else {
+                            let s = ctx.next_seq;
+                            ctx.next_seq = ctx.next_seq.wrapping_add(1);
+                            ctx.pending.push(TaskNode::from_seed(seed, s));
                         }
-                    } else if let Some(pos) = ctx.pending.iter().position(|n| n.id == id) {
-                        ctx.pending.remove(pos);
-                        exec.task_removed(&id);
+                        chain_changed = true;
                     }
-                    chain_changed = true;
+                    Effect::SetEnabled(id, on) => {
+                        // 同一次泵里刚 `TASK` 生成的任务还在 `pending`;引擎的任务
+                        // 链表已包含它,所以 E 变更必须同时作用于 pending。
+                        if let Some(n) = nodes.iter_mut().find(|n| n.id == id) {
+                            n.enabled = on;
+                        } else if let Some(n) = ctx.pending.iter_mut().find(|n| n.id == id) {
+                            n.enabled = on;
+                        }
+                        // `TASKINFO[E]` 读的是 task_view 投影;E 变化后必须同步,
+                        // 否则同一次泵里后续 TASKINFO 看到旧值。
+                        chain_changed = true;
+                    }
+                    Effect::SetActive(id, on) => {
+                        if let Some(n) = nodes.iter_mut().find(|n| n.id == id) {
+                            n.active = on;
+                        } else if let Some(n) = ctx.pending.iter_mut().find(|n| n.id == id) {
+                            n.active = on;
+                        }
+                        chain_changed = true;
+                    }
+                    Effect::FinishTask(id) => {
+                        // 引擎 `TASKEND` 处理体对非自身目标:查找 → `0x452364` 摘链
+                        // → 返回 0(自身目标返回 -1,由处理器直接 Finish)。这里立即
+                        // 摘链,使 `TASKINFO EXIST` 与后续 `TASK[#=…]` 都看到"不存在"。
+                        if let Some(pos) = nodes.iter().position(|n| n.id == id && !n.finished) {
+                            let removed = nodes.remove(pos);
+                            exec.task_removed(&id);
+                            if removed.seq == seq {
+                                finished = true;
+                            }
+                        } else if let Some(pos) = ctx.pending.iter().position(|n| n.id == id) {
+                            ctx.pending.remove(pos);
+                            exec.task_removed(&id);
+                        }
+                        chain_changed = true;
+                    }
                 }
             }
         }
@@ -721,6 +757,9 @@ fn pump_node(
             ctx.view_dirty = false;
         }
         if finished {
+            // 与旧逐条实现一致:被副作用摘掉的那一条不计入 pumped,
+            // 但同一批里它之前的 Continue 命令仍要计入。
+            pumped += batch.pumped.saturating_sub(1);
             break;
         }
         // `Continue` 不写节点计数,下一轮用缓存索引继续;只有
@@ -732,22 +771,21 @@ fn pump_node(
                 Some(cur)
             }
         };
-        match out {
+        if chain_changed && nodes.iter().position(|n| n.seq == seq).is_none() {
+            pumped += batch.pumped.saturating_sub(1);
+            break;
+        }
+        match batch.outcome {
             Ok(StepOutcome::Continue) => {
-                // 链变化时当前节点可能已被副作用摘掉;旧实现在计数前会
-                // 重定位失败即 break,这里保持一致(不把这条算进 pumped)。
-                if chain_changed && nodes.iter().position(|n| n.seq == seq).is_none() {
-                    break;
-                }
-                pumped += 1;
+                pumped += batch.pumped;
             }
             Ok(StepOutcome::Yield | StepOutcome::TextYield) => {
                 let Some(cur) = node_now(nodes) else {
                     break;
                 };
-                pumped += 1;
+                pumped += batch.pumped;
                 nodes[cur].steps += 1;
-                if matches!(out, Ok(StepOutcome::TextYield)) {
+                if matches!(batch.outcome, Ok(StepOutcome::TextYield)) {
                     nodes[cur].text_rest = true;
                 }
                 break;
@@ -756,7 +794,7 @@ fn pump_node(
                 let Some(cur) = node_now(nodes) else {
                     break;
                 };
-                pumped += 1;
+                pumped += batch.pumped;
                 nodes[cur].finished = true;
                 nodes[cur].steps += 1;
                 // 自然结束也是链变化:同逻辑帧内后续任务的泵入口必须看到
@@ -771,7 +809,7 @@ fn pump_node(
                 // 官方 END 不结束单个任务,而是置全程序退出字节并让主循环
                 // 停泵(REA 0x441334 / 0x403bfc)。执行者这一步的 TaskFinish
                 // 事件已由 Vm::step_command 落;这里立即收束整条链。
-                pumped += 1;
+                pumped += batch.pumped;
                 nodes[cur].finished = true;
                 nodes[cur].steps += 1;
                 ctx.program_exit = Some(ProgramExit { restart });
@@ -795,6 +833,7 @@ fn pump_node(
                 if main {
                     report.main_finished = true;
                 }
+                pumped += batch.pumped;
                 nodes[cur].finished = true;
                 nodes[cur].steps += 1;
                 ctx.view_dirty = true;

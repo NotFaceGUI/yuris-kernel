@@ -59,6 +59,9 @@ use crate::code;
 use crate::diag;
 use crate::value::{Value, VarRef, VarSpace};
 
+mod plan;
+pub use plan::{compile_expr_plan, eval_expr_plan, ExprPlan};
+
 /// 一条已切分的表达式记录。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawInstr {
@@ -104,6 +107,16 @@ impl ParamTy {
                 other => Value::Str(other.to_event_repr().into_bytes()),
             },
             ParamTy::Raw => v,
+        }
+    }
+
+    /// v555 三组参数/返回槽的分组键:0=INT/Raw、1=FLT、2=STR。
+    #[inline]
+    pub(crate) fn group(self) -> u8 {
+        match self {
+            ParamTy::Float => 1,
+            ParamTy::Str => 2,
+            ParamTy::Int | ParamTy::Raw => 0,
         }
     }
 }
@@ -256,6 +269,18 @@ pub struct LValuePlan {
 #[must_use]
 pub fn lvalue_plan(instrs: &[RawInstr]) -> Option<LValuePlan> {
     let (first, rest) = instrs.split_first()?;
+    // 标量左值窗口(编译器生成单条 `0x48` 取值指令;通用左值路径对单条
+    // 变量指令直接接受)。多指令 `0x48` 不是合法左值窗口,仍回退通用路径。
+    if first.op == 0x48 {
+        if !rest.is_empty() {
+            return None;
+        }
+        let var = var_of(first)?;
+        return Some(LValuePlan {
+            var,
+            indices: Vec::new(),
+        });
+    }
     if !matches!(first.op, 0x56 | 0x76) {
         return None;
     }
@@ -371,6 +396,132 @@ pub struct Evaluator<'a> {
     /// 默认 `false`(按运行期值类型分派);仅官方整数参数的求值入口
     /// (`Vm::eval_window_int`)打开。
     int_flavor: bool,
+}
+
+/// 预编译简单表达式的具体访问器版本(单态化,去掉 `&mut dyn VarAccess`
+/// 虚调用)。与 [`Evaluator::eval_simple`] 语义完全相同。
+pub fn eval_simple_with<A: VarAccess + ?Sized>(
+    access: &mut A,
+    expr: &SimpleExpr,
+) -> Result<Value, yu_log::Diag> {
+    match *expr {
+        SimpleExpr::Const(value) => Ok(Value::Int(value)),
+        SimpleExpr::Var(var) => match access.read_scalar_int(var)? {
+            Some(value) => Ok(Value::Int(value)),
+            None => access.read(var, &[]),
+        },
+        SimpleExpr::VarOpConst { var, op, value } => {
+            let lhs = match access.read_scalar_int(var)? {
+                Some(value) => Value::Int(value),
+                None => access.read(var, &[])?,
+            };
+            binary(op, &lhs, &Value::Int(value))
+        }
+        SimpleExpr::ConstOpVar { value, op, var } => {
+            let rhs = match access.read_scalar_int(var)? {
+                Some(value) => Value::Int(value),
+                None => access.read(var, &[])?,
+            };
+            binary(op, &Value::Int(value), &rhs)
+        }
+        SimpleExpr::VarOpVar { lhs, op, rhs } => {
+            let a = match access.read_scalar_int(lhs)? {
+                Some(value) => Value::Int(value),
+                None => access.read(lhs, &[])?,
+            };
+            let b = match access.read_scalar_int(rhs)? {
+                Some(value) => Value::Int(value),
+                None => access.read(rhs, &[])?,
+            };
+            binary(op, &a, &b)
+        }
+    }
+}
+
+/// 预编译左值计划的单态化版本(与 [`Evaluator::eval_lvalue_plan`] 同语义)。
+pub fn eval_lvalue_plan_with<A: VarAccess + ?Sized>(
+    access: &mut A,
+    plan: &LValuePlan,
+) -> Result<LValue, yu_log::Diag> {
+    if plan.indices.is_empty() {
+        return Ok(LValue {
+            var: plan.var,
+            indices: smallvec::SmallVec::new(),
+        });
+    }
+    // 整数快路径:常见下标为常量/整数变量/整数变量±常量,直接收成 i64,
+    // 避免构造 Value 栈槽与二次扫描。任一非整数变量回退通用两阶段求值,
+    // 保持「先求值全部下标、再校验类型」的错误优先级。
+    let mut indices = smallvec::SmallVec::<[i64; 4]>::with_capacity(plan.indices.len());
+    let mut all_int = true;
+    for expr in &plan.indices {
+        match *expr {
+            IndexExpr::Const(v) => indices.push(v),
+            IndexExpr::Var(var) => match access.read_scalar_int(var)? {
+                Some(v) => indices.push(v),
+                None => {
+                    all_int = false;
+                    break;
+                }
+            },
+            IndexExpr::VarOpConst { var, op, value } => match access.read_scalar_int(var)? {
+                Some(lhs) => match binary(op, &Value::Int(lhs), &Value::Int(value))? {
+                    Value::Int(v) => indices.push(v),
+                    other => {
+                        return Err(diag::fatal(
+                            code::rt::VAR_TYPE,
+                            Boundary::Script,
+                            format!("下标必须是整数,得到 {}", other.type_name()),
+                        ))
+                    }
+                },
+                None => {
+                    all_int = false;
+                    break;
+                }
+            },
+        }
+    }
+    if all_int {
+        return Ok(LValue {
+            var: plan.var,
+            indices,
+        });
+    }
+    let mut values: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
+    for expr in &plan.indices {
+        values.push(match *expr {
+            IndexExpr::Const(v) => Value::Int(v),
+            IndexExpr::Var(var) => match access.read_scalar_int(var)? {
+                Some(value) => Value::Int(value),
+                None => access.read(var, &[])?,
+            },
+            IndexExpr::VarOpConst { var, op, value } => {
+                let lhs = match access.read_scalar_int(var)? {
+                    Some(value) => Value::Int(value),
+                    None => access.read(var, &[])?,
+                };
+                binary(op, &lhs, &Value::Int(value))?
+            }
+        });
+    }
+    let mut indices = smallvec::SmallVec::<[i64; 4]>::new();
+    for value in values {
+        match value {
+            Value::Int(v) => indices.push(v),
+            other => {
+                return Err(diag::fatal(
+                    code::rt::VAR_TYPE,
+                    Boundary::Script,
+                    format!("下标必须是整数,得到 {}", other.type_name()),
+                ))
+            }
+        }
+    }
+    Ok(LValue {
+        var: plan.var,
+        indices,
+    })
 }
 
 impl<'a> Evaluator<'a> {
@@ -585,38 +736,7 @@ impl<'a> Evaluator<'a> {
 
     /// 预编译简单表达式的执行(IF/LET 热路径;语义与通用栈机一致)。
     pub fn eval_simple(&mut self, expr: &SimpleExpr) -> Result<Value, yu_log::Diag> {
-        match *expr {
-            SimpleExpr::Const(value) => Ok(Value::Int(value)),
-            SimpleExpr::Var(var) => match self.access.read_scalar_int(var)? {
-                Some(value) => Ok(Value::Int(value)),
-                None => self.access.read(var, &[]),
-            },
-            SimpleExpr::VarOpConst { var, op, value } => {
-                let lhs = match self.access.read_scalar_int(var)? {
-                    Some(value) => Value::Int(value),
-                    None => self.access.read(var, &[])?,
-                };
-                binary(op, &lhs, &Value::Int(value))
-            }
-            SimpleExpr::ConstOpVar { value, op, var } => {
-                let rhs = match self.access.read_scalar_int(var)? {
-                    Some(value) => Value::Int(value),
-                    None => self.access.read(var, &[])?,
-                };
-                binary(op, &Value::Int(value), &rhs)
-            }
-            SimpleExpr::VarOpVar { lhs, op, rhs } => {
-                let a = match self.access.read_scalar_int(lhs)? {
-                    Some(value) => Value::Int(value),
-                    None => self.access.read(lhs, &[])?,
-                };
-                let b = match self.access.read_scalar_int(rhs)? {
-                    Some(value) => Value::Int(value),
-                    None => self.access.read(rhs, &[])?,
-                };
-                binary(op, &a, &b)
-            }
-        }
+        eval_simple_with(self.access, expr)
     }
 
     /// 预编译左值计划的执行(与通用路径同语义,省掉槽栈与逐指令分派)。
@@ -624,40 +744,7 @@ impl<'a> Evaluator<'a> {
     /// 先求值全部下标再统一校验整数,与 `eval_lvalue_instrs_with` 的
     /// 「表达式错误优先、下标类型错误在后」顺序一致。
     pub fn eval_lvalue_plan(&mut self, plan: &LValuePlan) -> Result<LValue, yu_log::Diag> {
-        let mut values: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
-        for expr in &plan.indices {
-            values.push(match *expr {
-                IndexExpr::Const(v) => Value::Int(v),
-                IndexExpr::Var(var) => match self.access.read_scalar_int(var)? {
-                    Some(value) => Value::Int(value),
-                    None => self.access.read(var, &[])?,
-                },
-                IndexExpr::VarOpConst { var, op, value } => {
-                    let lhs = match self.access.read_scalar_int(var)? {
-                        Some(value) => Value::Int(value),
-                        None => self.access.read(var, &[])?,
-                    };
-                    binary(op, &lhs, &Value::Int(value))?
-                }
-            });
-        }
-        let mut indices = smallvec::SmallVec::<[i64; 4]>::new();
-        for value in values {
-            match value {
-                Value::Int(v) => indices.push(v),
-                other => {
-                    return Err(diag::fatal(
-                        code::rt::VAR_TYPE,
-                        Boundary::Script,
-                        format!("下标必须是整数,得到 {}", other.type_name()),
-                    ))
-                }
-            }
-        }
-        Ok(LValue {
-            var: plan.var,
-            indices,
-        })
+        eval_lvalue_plan_with(self.access, plan)
     }
 
     fn step(
@@ -1664,6 +1751,90 @@ mod tests {
             .expect("generic");
         assert_eq!(simplified, generic);
         assert_eq!(simplified, Value::Int(1));
+    }
+
+    fn assert_plan_matches_generic(
+        raw: &[u8],
+        scalar: Value,
+        array: Vec<Value>,
+        int_flavor: bool,
+    ) {
+        let instrs = decode(raw).expect("decode");
+        let plan = compile_expr_plan(&instrs, yu_format::Codec::Cp932).expect("expr plan");
+        let mut plan_acc = Fixed {
+            scalar: scalar.clone(),
+            array: array.clone(),
+        };
+        let mut generic_acc = Fixed { scalar, array };
+        let mut evaluator = Evaluator::new(&mut generic_acc);
+        if int_flavor {
+            evaluator = evaluator.with_int_flavor();
+        }
+        let generic = evaluator.eval_value_instrs(&instrs, &mut Vec::new());
+        let planned = eval_expr_plan(&mut plan_acc, &plan, int_flavor);
+        match (generic, planned) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "raw={raw:02x?} int={int_flavor}"),
+            (Err(a), Err(b)) => assert_eq!(
+                a.code, b.code,
+                "raw={raw:02x?} int={int_flavor}: {} vs {}",
+                a.detail, b.detail
+            ),
+            (a, b) => panic!("raw={raw:02x?} int={int_flavor}: {a:?} vs {b:?}"),
+        }
+    }
+
+    #[test]
+    fn expr_plan_matches_generic_for_arrays_ops_and_casts() {
+        // @arr[1] * 2 + @scalar
+        let raw = [
+            0x56, 3, 0, 0x40, 0x10, 0x00, 0x42, 1, 0, 1, 0x29, 1, 0, 0, 0x42, 1, 0, 2, 0x2a,
+            0, 0, 0x48, 3, 0, 0x40, 0x10, 0x00, 0x2b, 0, 0,
+        ];
+        assert_plan_matches_generic(
+            &raw,
+            Value::Int(5),
+            vec![Value::Int(10), Value::Int(20)],
+            false,
+        );
+        // 一元负号 / 数值转字符串
+        assert_plan_matches_generic(
+            &[0x48, 3, 0, 0x40, 0x10, 0x00, 0x52, 0, 0],
+            Value::Int(7),
+            Vec::new(),
+            false,
+        );
+        assert_plan_matches_generic(
+            &[0x48, 3, 0, 0x40, 0x10, 0x00, 0x73, 0, 0],
+            Value::Int(7),
+            Vec::new(),
+            false,
+        );
+        // 字符串拼接比较
+        let mut raw = vec![0x4d, 5, 0, b'"', b'A', b'B', b'C', b'"'];
+        raw.extend_from_slice(&[0x4d, 6, 0, b'"', b'.', b'B', b'M', b'P', b'"', 0x2b, 0, 0]);
+        raw.extend_from_slice(&[0x4d, 9, 0, b'"', b'A', b'B', b'C', b'.', b'B', b'M', b'P', b'"']);
+        raw.extend_from_slice(&[0x3d, 0, 0]);
+        assert_plan_matches_generic(&raw, Value::Int(0), Vec::new(), false);
+    }
+
+    #[test]
+    fn expr_plan_int_flavor_and_errors_match_generic() {
+        // 8*2/trunc(16.6667):整数系走 i64 除法。
+        let mut raw = vec![0x48, 3, 0, 0x40, 0x10, 0x00, 0x42, 1, 0, 2, 0x2a, 0, 0];
+        raw.extend_from_slice(&[0x46, 8, 0]);
+        raw.extend_from_slice(&16.666666666666668f64.to_bits().to_le_bytes());
+        raw.push(0x2f);
+        raw.extend_from_slice(&[0, 0]);
+        assert_plan_matches_generic(&raw, Value::Int(8), Vec::new(), true);
+        assert_plan_matches_generic(&raw, Value::Int(8), Vec::new(), false);
+
+        // 非整数数组下标:两侧都必须报 rt.var.type。
+        let bad_idx = [0x56, 3, 0, 0x40, 0x10, 0x00, 0x48, 3, 0, 0x40, 0x11, 0x00, 0x29, 1, 0, 0];
+        assert_plan_matches_generic(&bad_idx, Value::Str(b"x".to_vec()), Vec::new(), false);
+
+        // 缺操作数的畸形窗口不编译计划(回退通用路径报错)。
+        let malformed = decode(&[0x42, 1, 0, 1, 0x2a, 0, 0]).expect("decode");
+        assert!(compile_expr_plan(&malformed, yu_format::Codec::Cp932).is_none());
     }
 }
 

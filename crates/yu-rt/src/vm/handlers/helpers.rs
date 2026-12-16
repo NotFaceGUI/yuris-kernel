@@ -91,6 +91,72 @@ pub(super) fn family_index(name: &str, prefix: &str) -> Option<usize> {
     (idx < 16).then_some(idx)
 }
 
+/// 构建 `VARINFO` 常见单查询站点的静态计划。
+///
+/// 只接受「一个常量非零查询项 + 可选 SET/LET 左值」的简单形态
+/// (TYPE/LENGTH/DIMNUM/DIMSIZE*/STRTYPE);SEARCH/STRFIRST/UTF8CODE/
+/// SJISCODE、多查询标志、非常量查询值等返回 `None`,交回完整处理体。
+pub(crate) fn build_varinfo_plan(
+    names: &[String],
+    windows: &[CmdWindow],
+) -> Option<VarinfoPlan> {
+    let mut set_window: Option<u8> = None;
+    let mut target_window: Option<u8> = None;
+    let mut query: Option<(VarinfoQuery, u8)> = None;
+    for (index, w) in windows.iter().enumerate() {
+        if w.rec.length == 0 {
+            continue;
+        }
+        let index = u8::try_from(index).ok()?;
+        match w.rec.kind {
+            0 => {
+                if set_window.replace(index).is_some() {
+                    return None;
+                }
+            }
+            1 => {
+                if target_window.replace(index).is_some() {
+                    return None;
+                }
+            }
+            slot => {
+                if query.is_some() {
+                    return None;
+                }
+                let name = names.get(usize::from(slot))?.as_str();
+                let kind = match name {
+                    "TYPE" => VarinfoQuery::Type,
+                    "LENGTH" => VarinfoQuery::Length,
+                    "DIMNUM" => VarinfoQuery::DimNum,
+                    "STRTYPE" => VarinfoQuery::StrType,
+                    other => {
+                        let digits = other.strip_prefix("DIMSIZE")?;
+                        let n = if digits.is_empty() {
+                            1usize
+                        } else {
+                            digits.parse::<usize>().ok()?
+                        };
+                        let dim = u8::try_from(n.checked_sub(1)?).ok()?;
+                        VarinfoQuery::DimSize(dim)
+                    }
+                };
+                match &w.const_value {
+                    Some(Value::Int(n)) if *n != 0 => {}
+                    _ => return None,
+                }
+                query = Some((kind, slot));
+            }
+        }
+    }
+    let (query, query_slot) = query?;
+    Some(VarinfoPlan {
+        query,
+        query_slot,
+        set_window: set_window?,
+        target_window,
+    })
+}
+
 /// 构建 `VARACT` 站点计划:参数名 → 槽号解析一次(`fill_cmd` 调用)。
 ///
 /// 语义与旧的就地扫描逐项等价:旗标按**参数名**判定(槽号跨版本会位移),
@@ -373,90 +439,129 @@ pub(super) fn compound(code: u8, cur: &Value, rhs: &Value) -> Result<Value, yu_l
     })
 }
 
-/// 声明窗口的目标变量(单条变量指令或数组引用)。
-///
-/// 复用 `fill_cmd` 预解码的 `instrs`(#45);只有未预解码时才回退 `decode`。
-pub(super) fn target_var(w: &CmdWindow) -> Result<VarRef, yu_log::Diag> {
-    let decoded;
-    let instrs: &[crate::expr::RawInstr] = match &w.instrs {
-        Some(instrs) => instrs,
-        None => {
-            decoded = crate::expr::decode(&w.payload)?;
-            &decoded
-        }
-    };
-    let first = instrs
-        .iter()
-        .find(|i| matches!(i.op, 0x48 | 0x56 | 0x76))
-        .ok_or_else(|| {
-            diag::fatal(
-                code::rt::EXPR_MALFORMED,
-                Boundary::Script,
-                "声明窗口不含变量引用",
-            )
-        })?;
-    if first.payload.len() != 3 {
-        return Err(diag::fatal(
-            code::rt::EXPR_MALFORMED,
-            Boundary::Script,
-            "变量引用载荷不是 3 字节",
-        ));
-    }
-    Ok(VarRef::new(
-        VarSpace::from_prefix(first.payload[0]),
-        u16::from_le_bytes([first.payload[1], first.payload[2]]),
-    ))
-}
 
 /// CP932 字符串的字符数(前导字节吞掉后继)。
+///
+/// 单字节码页直接 `len`;多字节按 `char_len_at` 前进一步,越界尾部
+/// 仍按 1 字符计数(与逐字符宽度扫描一致)。
+#[inline]
 pub fn str_char_count_with(codec: yu_format::Codec, bytes: &[u8]) -> usize {
-    let mut i = 0;
-    let mut n = 0;
-    while i < bytes.len() {
-        i += codec.char_len_at(bytes, i);
-        n += 1;
+    fn count_with(bytes: &[u8], is_lead: impl Fn(u8) -> bool) -> usize {
+        let mut i = 0usize;
+        let mut n = 0usize;
+        while i < bytes.len() {
+            i += if is_lead(bytes[i]) && i + 1 < bytes.len() {
+                2
+            } else {
+                1
+            };
+            n += 1;
+        }
+        n
     }
-    n
+    if bytes.is_empty() {
+        return 0;
+    }
+    match codec {
+        yu_format::Codec::Cp1252 => bytes.len(),
+        yu_format::Codec::Utf8 => {
+            let mut i = 0usize;
+            let mut n = 0usize;
+            while i < bytes.len() {
+                i = i.saturating_add(match bytes[i] {
+                    0xC2..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF4 => 4,
+                    _ => 1,
+                });
+                n += 1;
+            }
+            n
+        }
+        yu_format::Codec::Cp932 => count_with(bytes, |b| matches!(b, 0x81..=0x9F | 0xE0..=0xFC)),
+        _ => count_with(bytes, |b| (0x81..=0xFE).contains(&b)),
+    }
+}
+
+/// 从 `bytes[start_char]`(0 基字符下标)扫到字节偏移;返回
+/// `(byte_offset, reached)`(`reached=false` 表示字符数不足,偏移=len)。
+#[inline]
+fn char_offset(codec: yu_format::Codec, bytes: &[u8], start_char: usize) -> (usize, bool) {
+    if codec == yu_format::Codec::Cp1252 {
+        let off = start_char.min(bytes.len());
+        return (off, start_char <= bytes.len());
+    }
+    let mut i = 0usize;
+    let mut remaining = start_char;
+    while remaining > 0 {
+        if i >= bytes.len() {
+            return (bytes.len(), false);
+        }
+        let step = codec.char_len_at(bytes, i).max(1);
+        i = i.saturating_add(step);
+        remaining -= 1;
+    }
+    (i.min(bytes.len()), true)
 }
 
 /// 按字符位置取子串(1 起算;手册 `VARACT` 例 5)。
 ///
-/// 字符边界统一走 [`crate::cp932_text`](CP932 lead byte 跳步),不在本文件
-/// 另写一套 —— 见该模块文档里的片头 LOGO 事故。
+/// 单趟前向扫到起始字符与长度边界后直接切片;旧实现先全串统计字符数
+/// 再建整串 `spans: Vec<(usize,usize)>` 再扫一遍,`_strmid` 逐字提取是
+/// O(n²) 分配。字符边界仍统一走 [`yu_format::Codec::char_len_at`]。
 pub(super) fn copy_chars(bytes: &[u8], pos: usize, len: usize, codec: yu_format::Codec) -> Vec<u8> {
-    let n = str_char_count_with(codec, bytes);
-    let start = pos.saturating_sub(1).min(n);
-    slice_chars_with(codec, bytes, start, start + len)
+    if bytes.is_empty() || len == 0 {
+        return Vec::new();
+    }
+    let (start, ok) = char_offset(codec, bytes, pos.saturating_sub(1));
+    if !ok || start >= bytes.len() {
+        return Vec::new();
+    }
+    let (mut i, mut remaining) = (start, len);
+    if codec == yu_format::Codec::Cp1252 {
+        let end = start.saturating_add(len).min(bytes.len());
+        return bytes[start..end].to_vec();
+    }
+    while remaining > 0 && i < bytes.len() {
+        let step = codec.char_len_at(bytes, i).max(1);
+        i = i.saturating_add(step);
+        remaining -= 1;
+    }
+    let end = i.min(bytes.len());
+    bytes[start..end].to_vec()
 }
 
 /// 挖掉 `[pos, pos+len)` 字符,保留头尾(手册 `VARACT` 例 6)。
 pub(super) fn cut_chars(bytes: &[u8], pos: usize, len: usize, codec: yu_format::Codec) -> Vec<u8> {
-    let n = str_char_count_with(codec, bytes);
-    let start = pos.saturating_sub(1).min(n);
-    let end = (start + len).min(n);
-    let mut out = slice_chars_with(codec, bytes, 0, start);
-    out.extend_from_slice(&slice_chars_with(codec, bytes, end, n));
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let (start, ok) = char_offset(codec, bytes, pos.saturating_sub(1));
+    let start = if ok { start } else { bytes.len() };
+    if start >= bytes.len() {
+        // 起始位置在末尾/越界:等同原实现 start=end=n,保留整串。
+        return bytes.to_vec();
+    }
+    let end = if len == 0 {
+        start
+    } else if codec == yu_format::Codec::Cp1252 {
+        start.saturating_add(len).min(bytes.len())
+    } else {
+        let mut i = start;
+        let mut remaining = len;
+        while remaining > 0 && i < bytes.len() {
+            let step = codec.char_len_at(bytes, i).max(1);
+            i = i.saturating_add(step);
+            remaining -= 1;
+        }
+        i.min(bytes.len())
+    };
+    let mut out = Vec::with_capacity(start + bytes.len().saturating_sub(end));
+    out.extend_from_slice(&bytes[..start]);
+    out.extend_from_slice(&bytes[end..]);
     out
 }
 
-pub(super) fn slice_chars_with(codec: yu_format::Codec, bytes: &[u8], start: usize, end: usize) -> Vec<u8> {
-    if start >= end {
-        return Vec::new();
-    }
-    let mut spans = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let step = codec.char_len_at(bytes, i);
-        spans.push((i, i + step));
-        i += step;
-    }
-    let start = start.min(spans.len());
-    let end = end.min(spans.len());
-    if start >= end {
-        return Vec::new();
-    }
-    bytes[spans[start].0..spans[end - 1].1].to_vec()
-}
 
 /// 半角 ASCII 大小写(`VARACT[UPPER/LOWER]`;手册 `variable/varact.html`
 /// 只列半角,引擎 §3.26)。

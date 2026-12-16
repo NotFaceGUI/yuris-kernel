@@ -34,9 +34,28 @@ pub fn read(vm: &Vm, st: &ExecState, var: VarRef, indices: &[i64]) -> Result<Val
         ));
     };
     let name = decl.name.as_str();
-    // 独立运行面(精确 555)优先;None 时走共享旧路径。
-    if let Some(result) = vm.other_sysvar_get(st, var, indices) {
-        return result;
+    // 独立运行面(精确 555)优先;只对 555 专属系统变量尝试,避免每个
+    // `_LC`/`_TEXT`/`_KEY_*` 读取都多做一次 ABI 查名+BTreeMap 查帧。
+    if vm.other.is_some()
+        && matches!(
+            name,
+            "_PINT"
+                | "_PFLT"
+                | "_PSTR"
+                | "_RINT"
+                | "_RFLT"
+                | "_RSTR"
+                | "_PFLG"
+                | "_RFLG"
+                | "_DROPFILE_NUM"
+                | "_DROPFILE"
+                | "_STR"
+                | "_INT"
+        )
+    {
+        if let Some(result) = vm.other_sysvar_get(st, var, indices) {
+            return result;
+        }
     }
     match name {
         // ---- 循环计数器 --------------------------------------------------
@@ -63,22 +82,26 @@ pub fn read(vm: &Vm, st: &ExecState, var: VarRef, indices: &[i64]) -> Result<Val
                 )
             })?;
             match name {
-                "_PINT" => Ok(frame.args[n].clone().unwrap_or(Value::Int(0))),
+                "_PINT" => Ok(frame.arg(n as u8).cloned().unwrap_or(Value::Int(0))),
                 "_PFLT" => Ok(Value::Float(
-                    frame.args[n]
-                        .as_ref()
+                    frame
+                        .arg(n as u8)
                         .and_then(|v| v.as_f64())
                         .unwrap_or(0.0),
                 )),
-                _ => Ok(frame.args[n]
-                    .clone()
+                _ => Ok(frame
+                    .arg(n as u8)
+                    .cloned()
                     .unwrap_or_else(|| Value::Str(Vec::new()))),
             }
         }
         "_PFLG" => {
             let n = param_index(indices)?;
             Ok(Value::Int(
-                st.frames.last().map(|f| f.arg_flags[n] as i64).unwrap_or(0),
+                st.frames
+                    .last()
+                    .map(|f| ((f.arg_flags >> n) & 1) as i64)
+                    .unwrap_or(0),
             ))
         }
         "_RINT" | "_RFLT" | "_RSTR" => {
@@ -91,22 +114,26 @@ pub fn read(vm: &Vm, st: &ExecState, var: VarRef, indices: &[i64]) -> Result<Val
                 )
             })?;
             match name {
-                "_RINT" => Ok(frame.ret[n].clone().unwrap_or(Value::Int(0))),
+                "_RINT" => Ok(frame.ret(n as u8).cloned().unwrap_or(Value::Int(0))),
                 "_RFLT" => Ok(Value::Float(
-                    frame.ret[n]
-                        .as_ref()
+                    frame
+                        .ret(n as u8)
                         .and_then(|v| v.as_f64())
                         .unwrap_or(0.0),
                 )),
-                _ => Ok(frame.ret[n]
-                    .clone()
+                _ => Ok(frame
+                    .ret(n as u8)
+                    .cloned()
                     .unwrap_or_else(|| Value::Str(Vec::new()))),
             }
         }
         "_RFLG" => {
             let n = param_index(indices)?;
             Ok(Value::Int(
-                st.frames.last().map(|f| f.ret_flags[n] as i64).unwrap_or(0),
+                st.frames
+                    .last()
+                    .map(|f| ((f.ret_flags >> n) & 1) as i64)
+                    .unwrap_or(0),
             ))
         }
 
