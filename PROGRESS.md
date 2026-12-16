@@ -20668,3 +20668,44 @@ APK 校验: 三个 APK 均含对应 ABI 的 libserica.so/libc++_shared.so
 gradle --offline --no-daemon :app:assembleRelease → BUILD SUCCESSFUL
 adb install -r target/android-apks/app-release-ui-preview.apk → Success(Redmi K80)
 ```
+
+## 成果 ANDROID-SERICA-STATIC (2026-12-16) · Serica 静态链入宿主 so,恢复单宿主 so + libc++_shared 的简单打包
+
+### 改动
+
+- `yu-emote` 子模块 `vendor/serica/CMakeLists.txt`:Android 默认仍产出共享库
+  (保持既有使用方行为),新增 `SERICA_ANDROID_SHARED` 选项;传 `OFF` 时产出
+  静态库,不再强制 `libserica.so`。
+- `yu-emote` 子模块 `crates/serica-sys/build.rs`:Android 目标传
+  `-DSERICA_ANDROID_SHARED=OFF`,改为 `static=serica` 链接;删除 `libserica.so`
+  查找/暂存逻辑与 `YURIS_SERICA_STAGE_DIR`。C++ 运行时仍用 `c++_shared`。
+- `tools/android/build.sh`:删除 Serica 暂存目录与 `libserica.so` 拷贝/strip;
+  清掉旧 `libserica.so`;`libc++_shared.so` 改为 strip 后打包(9.1M → 1.4M)。
+- `docs/release.md`、`.github/workflows/release.yml`:Android so 包清单改为
+  `libyu_host_android.so` + `libc++_shared.so`。
+
+### 验证
+
+```text
+YURIS_SO_ONLY=1 BUILD_TYPE=release bash tools/android/build.sh arm64-v8a x86_64
+  → Finished `release` profile [optimized] target(s) in 1m 19s
+  → arm64-v8a: yu_host=26M libc++_shared=1.4M
+  → x86_64:     yu_host=30M libc++_shared=1.4M
+
+llvm-readelf -d libyu_host_android.so | grep NEEDED
+  → libc++_shared.so / liblog / libOpenSLES / libdl / libz / libm
+    / libandroid / libmediandk / libc;**无 libserica.so**
+llvm-readelf -sW target/aarch64-linux-android/release/libyu_host_android.so
+  → 118 个 serica_* 符号(LOCAL,已静态链入)
+jniLibs/<abi>/ 实际文件:libyu_host_android.so + libc++_shared.so
+  (libserica.so 已删除)
+cargo check -p yu-emote-host -p yu-host-android
+  → Finished `dev` profile [unoptimized + debuginfo] target(s) in 13.56s
+```
+
+### 边界
+
+- 仅完成 SO 交叉编译与 ELF 依赖校验;尚未打 APK / 真机跑 E-mote 场景。
+- 发现既有 warning(非本次改动):`serica_player.inc:318` 的 `'\\0'` 是多字符
+  常量,实际写入 `'0'` 而非 NUL,建议后续单独修正。
+

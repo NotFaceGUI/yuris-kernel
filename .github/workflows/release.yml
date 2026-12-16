@@ -312,7 +312,8 @@ jobs:
           cp "$apk_dir/app-release-universal.apk"  "dist/yuris-kernel-$TAG-android-universal.apk"
           cp "$apk_dir/app-release-arm64-v8a.apk"  "dist/yuris-kernel-$TAG-android-arm64-v8a.apk"
           cp "$apk_dir/app-release-x86_64.apk"     "dist/yuris-kernel-$TAG-android-x86_64.apk"
-          # 宿主 so 及它依赖的 libserica.so / libc++_shared.so 一起给，方便自己塞进别的壳。
+          # 宿主 so 及它依赖的 libc++_shared.so 一起给，方便自己塞进别的壳。
+          # Serica 已静态链入宿主 so，不再单独分发 libserica.so。
           ( cd android/app/src/main/jniLibs && zip -qr "$GITHUB_WORKSPACE/dist/yuris-kernel-$TAG-android-so.zip" . )
           ls -l dist
 

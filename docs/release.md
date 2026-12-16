@@ -51,7 +51,7 @@ Android universal APK 用同款徽章，另附 ABI 瘦包与 so / 许可证链�
 | `yuris-kernel-vX.Y.Z-android-universal.apk` | 正式签名通用包，arm64-v8a + x86_64 两套 so 都在包里 |
 | `yuris-kernel-vX.Y.Z-android-arm64-v8a.apk` | 正式签名瘦包，只含 arm64-v8a（绝大多数真机） |
 | `yuris-kernel-vX.Y.Z-android-x86_64.apk` | 正式签名瘦包，只含 x86_64（模拟器 / x86 Chromebook） |
-| `yuris-kernel-vX.Y.Z-android-so.zip` | `libyu_host_android.so` + `libserica.so` + `libc++_shared.so`（按 ABI 分目录） |
+| `yuris-kernel-vX.Y.Z-android-so.zip` | `libyu_host_android.so` + `libc++_shared.so`（按 ABI 分目录；Serica 已静态链入宿主 so） |
 | `yuris-kernel-vX.Y.Z-licenses.zip` | `LICENSE`、`NOTICE`、`THIRD-PARTY-NOTICES.md`、`licenses/`；Android 产物不内嵌这些文件，随此包分发 |
 | `yuris-kernel-vX.Y.Z-translation-skill.zip` | `.agents/skills/yuris-translation/`（SKILL.md、schema/style 参考、校验脚本）+ `translation-workflow.md`；覆盖角色/选项/UI literals/正文与全角宽度规则，可直接放入 AI 工具的 skills 目录 |
 

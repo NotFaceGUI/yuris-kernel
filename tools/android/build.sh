@@ -125,16 +125,10 @@ case "$(uname -s)" in
 esac
 
 # 子模块 Serica 的 CMake 构建要靠 NDK 环境变量定位 android.toolchain.cmake；
-# 平台 API 与 app minSdk 对齐。libserica.so 由构建脚本写到专用暂存目录。
+# 平台 API 与 app minSdk 对齐。Serica 以静态库链入宿主 so，不再单独分发。
 export ANDROID_NDK_HOME="$NDK"
 export ANDROID_NDK_ROOT="$NDK"
 export ANDROID_PLATFORM="${ANDROID_PLATFORM:-android-$API}"
-SERICA_STAGE_DIR="$REPO_ROOT/target/android-serica"
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*) SERICA_STAGE_DIR="$(cygpath -m "$SERICA_STAGE_DIR")" ;;
-esac
-mkdir -p "$SERICA_STAGE_DIR"
-export YURIS_SERICA_STAGE_DIR="$SERICA_STAGE_DIR"
 
 # Windows 上 NDK 的 CMake 工具链需要 Ninja；SDK 自带的 cmake/ninja 加入 PATH，
 # 避免落到 Visual Studio 生成器。
@@ -209,19 +203,14 @@ for abi in "${ABIS[@]}"; do
     CPP_SHARED="$TOOLCHAIN/../sysroot/usr/lib/$target/libc++_shared.so"
   fi
   cp "$CPP_SHARED" "$dst/"
-  # Serica 在 Android 上是共享库(公共 C++ API 跨库共享所有权与异常)，
-  # 必须随宿主 so 一起进 jniLibs；serica-sys 构建脚本会先写到该暂存目录。
-  SERICA_SO="$SERICA_STAGE_DIR/$abi/libserica.so"
-  if [[ ! -f "$SERICA_SO" ]]; then
-    echo "错误: 找不到 $abi 的 libserica.so(期望 $SERICA_SO)" >&2
-    exit 2
-  fi
-  cp "$SERICA_SO" "$dst/libserica.so"
+  # NDK 自带的 libc++_shared.so 未 strip(约 9MB);裁到 1.4MB 左右再打包。
+  "$TOOLCHAIN/llvm-strip" --strip-unneeded "$dst/libc++_shared.so"
+  # Serica 已静态链入宿主 so；清掉旧版本遗留的 libserica.so，避免被打进 APK。
+  rm -f "$dst/libserica.so"
   "$TOOLCHAIN/llvm-strip" --strip-unneeded "$dst/libyu_host_android.so"
-  "$TOOLCHAIN/llvm-strip" --strip-unneeded "$dst/libserica.so"
-  printf '==> %s: yu_host=%s serica=%s\n' "$abi" \
+  printf '==> %s: yu_host=%s libc++_shared=%s\n' "$abi" \
     "$(du -h "$dst/libyu_host_android.so" | cut -f1)" \
-    "$(du -h "$dst/libserica.so" | cut -f1)"
+    "$(du -h "$dst/libc++_shared.so" | cut -f1)"
 done
 
 if [[ "$SO_ONLY" == "1" ]]; then
