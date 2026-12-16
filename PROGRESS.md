@@ -20646,3 +20646,25 @@ APK 校验: 三个 APK 均含对应 ABI 的 libserica.so/libc++_shared.so
 
 - 尚无连接真机做 E-mote 实机运行回归;已通过 ELF 依赖与 APK 打包校验。
 - 仅覆盖 arm64-v8a / x86_64(与 app minSdk 24 一致)。
+
+## 成果 ANDROID-SHELL-OVERLAY (2026-12-16) · 安卓壳右上角悬浮控制条与局内信息开关
+
+### 改动
+
+- `MainActivity.java`:移除右下角常驻小圆钮,改为右上角低透明度悬浮控制条:
+  - 固定右上角(上 16dp / 右 20dp),启动首次自动展示约 6 秒后 q 弹动画收起;
+  - 收起后显示右上角边缘短条,8 秒后滑出隐藏;手动滑动短条区域
+    (右侧 36dp、短条上下 20~100dp)第一次显示短条、第二次拉出面板;
+  - 面板手动打开不自动消失,可点外部/右滑/收起按钮/返回键关闭;
+  - 面板按钮:收起、触摸/鼠标模式、INFO(同时切换 FPS 浮层与版本角标,
+    初态跟随传入 show_hud / version_badge)、CTRL(快进,点击画面自动松开)、ESC;
+  - 系统返回手势与旧 onBackPressed 拦截为面板开关,全面屏返回不退出游戏;
+  - 右侧标记区域申请系统手势排除,避免手势被系统抢走。
+- 展开/收起用 Overshoot/AnticipateOvershoot 缓动,边缘短条用 260ms 平移显隐。
+
+### 验证
+
+```text
+gradle --offline --no-daemon :app:assembleRelease → BUILD SUCCESSFUL
+adb install -r target/android-apks/app-release-ui-preview.apk → Success(Redmi K80)
+```

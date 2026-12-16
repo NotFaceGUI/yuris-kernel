@@ -139,8 +139,8 @@ public final class MainActivity extends Activity
     private TextView bootLabel;
     /** 左下角版本角标(初始化拿到引擎版本后才显示)。 */
     private TextView versionBadgeView;
-    /** 版本角标开关(配置界面「高级设置」,默认开)。 */
-    private boolean showVersionBadge = true;
+    /** 版本角标开关(配置界面「高级设置」,默认开;局内 INFO 可动态切换)。 */
+    private volatile boolean showVersionBadge = true;
     private volatile boolean running;
     private Thread renderThread;
     /** 本次会话是否以"游戏正常结束"收尾(决定是否 finish 回配置界面)。 */
@@ -182,6 +182,17 @@ public final class MainActivity extends Activity
     /** 滚轮一格(上/下)。引擎侧是 `_MOUSE_U`/`_MOUSE_D` 的按下+抬起对。 */
     private static final int EV_WHEEL_U = 3;
     private static final int EV_WHEEL_D = 4;
+    private static final int EV_CTRL_DOWN = 10;
+    private static final int EV_CTRL_UP = 11;
+    private static final int EV_ESC_DOWN = 12;
+    private static final int EV_ESC_UP = 13;
+    private static final int PANEL_WIDTH_DP = 52;
+    private static final int PANEL_HEIGHT_DP = 252;
+    private static final int PANEL_TOP_DP = 16;
+    private static final int PANEL_RIGHT_DP = 20;
+    private static final long PANEL_INTRO_HIDE_MS = 6000L;
+    private static final long EDGE_HINT_AUTO_HIDE_MS = 8000L;
+    private static final float PANEL_EDGE_SWIPE_DP = 8f;
 
     private volatile int pointerX;
     private volatile int pointerY;
@@ -208,8 +219,10 @@ public final class MainActivity extends Activity
     private volatile String statusLine = "";
     /** 已提交给浮层的文本(节流用;只由渲染线程读写)。 */
     private String hudText = "";
-    /** 状态浮层是否启用(壳侧开关;关掉后不再调 nativeStatus)。 */
-    private boolean showHud;
+    /** 状态浮层是否启用(壳侧开关;初始值来自传入配置,局内可动态切换)。 */
+    private volatile boolean showHud;
+    /** 局内打开浮层时,让渲染线程立刻刷新一次 HUD。 */
+    private volatile boolean hudRefreshRequested;
     /** 调试日志是否启用(壳侧开关;关掉后不写 logcat、不落 JSONL)。 */
     private boolean debugEnabled;
     /** 虚拟鼠标模式(false = 直接触摸)。启动值由配置界面决定,游戏内可临时切换。 */
@@ -233,7 +246,28 @@ public final class MainActivity extends Activity
     /** 光标清理已排队(下一帧执行);见帧循环里的时序说明。 */
     private boolean cursorClearPending;
     private OverlayView overlayView;
-    private ModeButton modeButton;
+    private ControlPanel controlPanel;
+    private boolean panelOpen;
+    private long panelHideDelayMs;
+    private boolean edgeHintVisible;
+    private float edgeHintSlide = 1f;
+    private android.animation.ValueAnimator edgeHintAnimator;
+    private int edgeHintAnimGen;
+    private boolean ctrlHeld;
+    private boolean suppressTouch;
+    private boolean initialPanelShown;
+    private Handler uiHandler;
+    private android.window.OnBackInvokedCallback platformBackCallback;
+    private final Runnable panelAutoHide = () -> {
+        if (panelOpen) {
+            collapsePanel();
+        }
+    };
+    private final Runnable edgeHintAutoHide = () -> {
+        if (!panelOpen) {
+            hideEdgeHint();
+        }
+    };
     private int touchSlopPx;
     /** 浮层:标签(灰)/ 数值(青)/ fps 标签与数值(加粗、更大)。 */
     private final Paint statusLabelPaint = new Paint();
@@ -276,17 +310,33 @@ public final class MainActivity extends Activity
         // 输入方式必须在建 View 之前定下来:onSurfaceTextureAvailable 会用
         // 它决定是否把虚拟光标放到画面中心。
         resolveInitialInputMode();
+        uiHandler = new Handler(Looper.getMainLooper());
 
         // TextureView(不是 SurfaceView):它能把自己的 Surface 直接交给 wgpu
         // 做零拷贝呈现,同时允许上层叠加普通 View 做状态浮层。
         textureView = new android.view.TextureView(this);
         textureView.setSurfaceTextureListener(this);
         touchSlopPx = (int) (16 * getResources().getDisplayMetrics().density);
+        textureView.addOnLayoutChangeListener((v, left, top, right, bottom,
+                oldLeft, oldTop, oldRight, oldBottom) -> updateSystemGestureExclusion());
         textureView.setOnTouchListener(new View.OnTouchListener() {
             @Override
             public boolean onTouch(View view, MotionEvent event) {
                 switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
+                        suppressTouch = false;
+                        if (panelOpen) {
+                            // 点击面板外收起悬浮层,不把这次触摸漏给游戏。
+                            collapsePanel();
+                            suppressTouch = true;
+                            return true;
+                        }
+                        if (ctrlHeld) {
+                            // 快进中点击画面:先松开 CTRL,本次点击不推进剧情。
+                            setCtrlHeld(false);
+                            suppressTouch = true;
+                            return true;
+                        }
                         activePointers = 1;
                         scrolling = false;
                         dragging = false;
@@ -319,6 +369,9 @@ public final class MainActivity extends Activity
                         dragLastY = averageY(event);
                         return true;
                     case MotionEvent.ACTION_MOVE:
+                        if (suppressTouch) {
+                            return true;
+                        }
                         if (scrolling || event.getPointerCount() >= 2) {
                             scrolling = true;
                             float y = averageY(event);
@@ -366,6 +419,11 @@ public final class MainActivity extends Activity
                         dragLastY = event.getY();
                         return true;
                     case MotionEvent.ACTION_UP:
+                        if (suppressTouch) {
+                            suppressTouch = false;
+                            activePointers = 0;
+                            return true;
+                        }
                         activePointers = 0;
                         if (scrolling) {
                             scrolling = false;
@@ -401,6 +459,7 @@ public final class MainActivity extends Activity
                         pressedSent = false;
                         return true;
                     case MotionEvent.ACTION_CANCEL:
+                        suppressTouch = false;
                         activePointers = 0;
                         scrolling = false;
                         dragging = false;
@@ -418,7 +477,7 @@ public final class MainActivity extends Activity
             }
         });
         // 容器:TextureView 铺满,状态浮层叠在上层(TextView,数值着色)。
-        FrameLayout container = new FrameLayout(this);
+        FrameLayout container = new ShellContainer(this);
         container.addView(textureView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -442,14 +501,20 @@ public final class MainActivity extends Activity
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 模式切换按钮:右下角,半透明、小尺寸,不遮挡画面主体。
-        modeButton = new ModeButton(this);
-        FrameLayout.LayoutParams modeParams = new FrameLayout.LayoutParams(
-                dp(28), dp(28), Gravity.BOTTOM | Gravity.END);
-        modeParams.setMargins(0, 0, dp(6), dp(8));
-        container.addView(modeButton, modeParams);
+        // 右侧悬浮控制条:默认完全收起,从屏幕右边缘向内滑动才拉起;
+        // 低透明度、可点击外部/右滑/自动收起,尽量不遮画面。
+        controlPanel = new ControlPanel(this);
+        FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(
+                dp(PANEL_WIDTH_DP), dp(PANEL_HEIGHT_DP),
+                Gravity.TOP | Gravity.END);
+        // 固定在右上角,与上/右边缘留白,四周都不贴边。
+        panelParams.setMargins(0, dp(PANEL_TOP_DP), dp(PANEL_RIGHT_DP), 0);
+        controlPanel.setVisibility(View.GONE);
+        controlPanel.setTranslationX(panelHiddenTranslationX());
+        container.addView(controlPanel, panelParams);
 
-        // 左下角版本角标:右下角已被模式按钮占用;初始化拿到引擎版本前保持隐藏。
+        // 左下角版本角标:初始化拿到引擎版本前保持隐藏;INFO 可在局内控制。
+        showHud = getIntent().getBooleanExtra(EXTRA_SHOW_HUD, false);
         showVersionBadge = getIntent().getBooleanExtra(EXTRA_VERSION_BADGE, true);
         versionBadgeView = new TextView(this);
         versionBadgeView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 12f);
@@ -491,6 +556,12 @@ public final class MainActivity extends Activity
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
         setContentView(container);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            platformBackCallback = this::handleBackGesture;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    platformBackCallback);
+        }
         startBootProgressPolling();
         // 沉浸式要在 setContentView 之后:onCreate 早期 decorView 还没挂上,
         // `getInsetsController()` 会返回 null 并抛 NPE(实机崩溃已复现)。
@@ -575,6 +646,49 @@ public final class MainActivity extends Activity
     public void onSurfaceTextureSizeChanged(android.graphics.SurfaceTexture surfaceTexture,
                                              int width, int height) {
         NativeHost.nativeResizeSurface(Math.max(1, width), Math.max(1, height));
+        updateSystemGestureExclusion();
+    }
+
+    /**
+     * 右侧悬浮条手势区申请系统手势排除:避免从右边框向内滑时被系统
+     * 全面屏返回手势抢走。Android 10+ 才支持,旧系统只能靠更宽热区。
+     */
+    private void updateSystemGestureExclusion() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || textureView == null) {
+            return;
+        }
+        int w = textureView.getWidth();
+        int h = textureView.getHeight();
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        int left = w - Math.max(1, Math.round(dpf(PANEL_RIGHT_DP + 16f)));
+        int top = Math.round(dpf(PANEL_TOP_DP + 4f));
+        int bottom = Math.round(dpf(PANEL_TOP_DP + 20f + 48f + 16f));
+        android.graphics.Rect strip = new android.graphics.Rect(left, top, w, bottom);
+        java.util.List<android.graphics.Rect> rects =
+                java.util.Collections.singletonList(strip);
+        textureView.setSystemGestureExclusionRects(rects);
+        View parent = (View) textureView.getParent();
+        if (parent != null) {
+            parent.setSystemGestureExclusionRects(rects);
+        }
+    }
+
+    /** 系统返回手势(含全面屏边缘返回):不退出游戏,按两次进入逻辑开关面板。 */
+    private void handleBackGesture() {
+        if (panelOpen) {
+            collapsePanel();
+        } else if (edgeHintVisible) {
+            openPanel();
+        } else {
+            showEdgeHint(EDGE_HINT_AUTO_HIDE_MS);
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        handleBackGesture();
     }
 
     @Override
@@ -597,6 +711,12 @@ public final class MainActivity extends Activity
     @Override
     protected void onPause() {
         super.onPause();
+        if (ctrlHeld) {
+            setCtrlHeld(false);
+        }
+        if (panelOpen) {
+            collapsePanel();
+        }
         // 挂起 = 停时钟停泵（架构 §2.5.2 ④）。内核侧 nativeSuspend() 丢弃
         // 暂停期间的真实时间（恢复不快进）并静音；壳侧只关泵闸 ——
         // **渲染线程常驻**：会话在它的 thread_local 里,杀线程 = 丢会话 =
@@ -629,6 +749,19 @@ public final class MainActivity extends Activity
         //    在下一帧 tick 前释放引擎(旧实现在这里静默返回 -1,会话根本没释放)。
         dialogPresenter.dismissAll();
         hideBootLoading();
+        if (uiHandler != null) {
+            uiHandler.removeCallbacks(panelAutoHide);
+            uiHandler.removeCallbacks(edgeHintAutoHide);
+        }
+        if (edgeHintAnimator != null) {
+            edgeHintAnimator.cancel();
+            edgeHintAnimator = null;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && platformBackCallback != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(platformBackCallback);
+            platformBackCallback = null;
+        }
         stopRenderLoop();
         NativeHost.nativeShutdown();
         super.onDestroy();
@@ -1069,12 +1202,23 @@ public final class MainActivity extends Activity
                                 ? String.format("fps=%.1f %s taps=%d dropped=%d",
                                         fps, nativeText, tapCount, inputDropped)
                                 : String.format("fps=%.1f", fps);
-                        updateHud();
+                        updateHud(false);
                     }
                     if (debugEnabled) {
                         Log.i(TAG, nativeText + " fps=" + String.format("%.1f", fps)
                                 + " taps=" + tapCount + " dropped=" + inputDropped);
                     }
+                }
+            }
+            if (hudRefreshRequested) {
+                hudRefreshRequested = false;
+                if (showHud) {
+                    String nativeText = debugEnabled ? NativeHost.nativeStatus() : "";
+                    statusLine = debugEnabled
+                            ? String.format("fps=%.1f %s taps=%d dropped=%d",
+                                    fps, nativeText, tapCount, inputDropped)
+                            : String.format("fps=%.1f", fps);
+                    updateHud(true);
                 }
             }
 
@@ -1186,6 +1330,17 @@ public final class MainActivity extends Activity
             bootOverlay = null;
             bootLabel = null;
         }
+        // 首次进入游戏:自动展示一次悬浮条(告诉用户入口),随后收起。
+        if (sessionReady && !initialPanelShown && !isFinishing() && !isDestroyed()) {
+            initialPanelShown = true;
+            if (uiHandler != null) {
+                uiHandler.postDelayed(() -> {
+                    if (running && !panelOpen && !isFinishing() && !isDestroyed()) {
+                        openPanel(PANEL_INTRO_HIDE_MS);
+                    }
+                }, 350);
+            }
+        }
     }
 
     private void applyImmersiveFullscreen() {
@@ -1276,6 +1431,18 @@ public final class MainActivity extends Activity
                     NativeHost.nativeSetInput("MOUSE_D", true);
                     NativeHost.nativeSetInput("MOUSE_D", false);
                     break;
+                case EV_CTRL_DOWN:
+                    NativeHost.nativeSetInput("KEY_CTRL", true);
+                    break;
+                case EV_CTRL_UP:
+                    NativeHost.nativeSetInput("KEY_CTRL", false);
+                    break;
+                case EV_ESC_DOWN:
+                    NativeHost.nativeSetInput("KEY_ESC", true);
+                    break;
+                case EV_ESC_UP:
+                    NativeHost.nativeSetInput("KEY_ESC", false);
+                    break;
                 default:
                     // 未知事件:忽略(光标移动不排队,见触摸处理)。
                     break;
@@ -1349,6 +1516,10 @@ public final class MainActivity extends Activity
      * 「只有数值变色」——标签保持白色,fps 数值加粗。
      */
     private void updateHud() {
+        updateHud(false);
+    }
+
+    private void updateHud(boolean force) {
         if (hudView == null) {
             return;
         }
@@ -1356,11 +1527,44 @@ public final class MainActivity extends Activity
         // 且状态行每秒才更新一次,这里按"同一份文本只提交一次"节流,
         // 避免每帧都往主线程丢一条 Runnable。
         String text = statusLine;
-        if (text.equals(hudText)) {
+        if (!force && text.equals(hudText)) {
             return;
         }
         hudText = text;
         runOnUiThread(() -> applyHudText(text));
+    }
+
+    /** 局内动态开关额外信息:同时控制 FPS/调试浮层与左下角版本角标。 */
+    private void toggleHud() {
+        boolean next = !(showHud || showVersionBadge);
+        showHud = next;
+        showVersionBadge = next;
+        if (showHud) {
+            hudRefreshRequested = true;
+        } else if (hudView != null) {
+            runOnUiThread(() -> {
+                if (hudView != null) {
+                    hudView.setVisibility(View.GONE);
+                }
+            });
+        }
+        if (versionBadgeView != null) {
+            runOnUiThread(this::applyVersionBadgeVisibility);
+        }
+        if (controlPanel != null) {
+            controlPanel.invalidate();
+        }
+    }
+
+    /** 按当前版本角标开关刷新左下角角标可见性(主线程)。 */
+    private void applyVersionBadgeVisibility() {
+        if (versionBadgeView == null) {
+            return;
+        }
+        boolean hasText = versionBadgeView.getText() != null
+                && versionBadgeView.getText().length() > 0;
+        versionBadgeView.setVisibility(showVersionBadge && hasText
+                ? View.VISIBLE : View.GONE);
     }
 
     /** 真正更新 TextView(主线程)。 */
@@ -1417,7 +1621,7 @@ public final class MainActivity extends Activity
      * 着色:支持绿、不支持红。旧 so 没有该字段时保持隐藏。
      */
     private void updateVersionBadge(String init) {
-        if (!showVersionBadge || versionBadgeView == null) {
+        if (versionBadgeView == null) {
             return;
         }
         String version = summaryField(init, "yuris");
@@ -1430,7 +1634,7 @@ public final class MainActivity extends Activity
         runOnUiThread(() -> {
             versionBadgeView.setText("YU-RIS " + version);
             versionBadgeView.setTextColor(color);
-            versionBadgeView.setVisibility(showVersionBadge ? View.VISIBLE : View.GONE);
+            applyVersionBadgeVisibility();
         });
     }
 
@@ -1614,9 +1818,181 @@ public final class MainActivity extends Activity
         if (overlayView != null) {
             overlayView.invalidate();
         }
-        if (modeButton != null) {
-            modeButton.invalidate();
+        if (controlPanel != null) {
+            controlPanel.invalidate();
         }
+    }
+
+    private float panelHiddenTranslationX() {
+        // 面板右侧有留白,滑出距离要盖过面板宽度+右边距。
+        return dpf(PANEL_WIDTH_DP + PANEL_RIGHT_DP + 8f);
+    }
+
+    /** 只显示右上角边缘短条;hideDelayMs<=0 时保持常显(面板开启期间)。 */
+    private void showEdgeHint(long hideDelayMs) {
+        if (uiHandler != null) {
+            uiHandler.removeCallbacks(edgeHintAutoHide);
+        }
+        edgeHintVisible = true;
+        animateEdgeHint(0f);
+        if (uiHandler != null && hideDelayMs > 0) {
+            uiHandler.postDelayed(edgeHintAutoHide, hideDelayMs);
+        }
+    }
+
+    /** 边缘短条滑出并隐藏(关闭后延迟触发)。 */
+    private void hideEdgeHint() {
+        if (uiHandler != null) {
+            uiHandler.removeCallbacks(edgeHintAutoHide);
+        }
+        if (!edgeHintVisible) {
+            edgeHintSlide = 1f;
+            return;
+        }
+        animateEdgeHint(1f);
+    }
+
+    private void animateEdgeHint(float target) {
+        final int gen = ++edgeHintAnimGen;
+        if (edgeHintAnimator != null) {
+            edgeHintAnimator.cancel();
+        }
+        if (overlayView == null) {
+            edgeHintSlide = target;
+            edgeHintVisible = target < 0.5f;
+            return;
+        }
+        edgeHintAnimator = android.animation.ValueAnimator.ofFloat(edgeHintSlide, target);
+        edgeHintAnimator.setDuration(260);
+        edgeHintAnimator.setInterpolator(
+                new android.view.animation.AccelerateDecelerateInterpolator());
+        edgeHintAnimator.addUpdateListener(animation -> {
+            edgeHintSlide = (float) animation.getAnimatedValue();
+            if (overlayView != null) {
+                overlayView.invalidate();
+            }
+        });
+        edgeHintAnimator.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator animation) {
+                if (gen != edgeHintAnimGen) {
+                    return;
+                }
+                if (target > 0.5f) {
+                    edgeHintVisible = false;
+                    edgeHintSlide = 1f;
+                } else {
+                    edgeHintSlide = 0f;
+                }
+                if (overlayView != null) {
+                    overlayView.invalidate();
+                }
+            }
+        });
+        edgeHintAnimator.start();
+    }
+
+    /** 拉起右上角悬浮控制条(位置固定,始终与自动展示一致)。 */
+    private void openPanel() {
+        // 手动打开:不自动收起,由用户关闭。
+        openPanel(0L);
+    }
+
+    private void openPanel(long autoHideMs) {
+        if (controlPanel == null || panelOpen) {
+            return;
+        }
+        // 开启状态边缘短条保持常显;手动打开的面板不自动消失。
+        showEdgeHint(0);
+        panelHideDelayMs = autoHideMs;
+        panelOpen = true;
+        if (uiHandler != null) {
+            uiHandler.removeCallbacks(panelAutoHide);
+        }
+        controlPanel.animate().cancel();
+        controlPanel.setVisibility(View.VISIBLE);
+        controlPanel.setTranslationY(0f);
+        controlPanel.setTranslationX(panelHiddenTranslationX());
+        controlPanel.setAlpha(0.7f);
+        controlPanel.setScaleX(0.94f);
+        controlPanel.setScaleY(0.94f);
+        controlPanel.animate()
+                .translationX(0f)
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(460)
+                .setInterpolator(new android.view.animation.OvershootInterpolator(1.8f))
+                .start();
+        controlPanel.invalidate();
+        if (overlayView != null) {
+            overlayView.invalidate();
+        }
+        if (autoHideMs > 0) {
+            resetPanelAutoHide(autoHideMs);
+        }
+    }
+
+    /** 收起悬浮控制条;收起后边缘短条保留一段时间再滑出隐藏。 */
+    private void collapsePanel() {
+        if (controlPanel == null || !panelOpen) {
+            panelOpen = false;
+            return;
+        }
+        panelOpen = false;
+        if (uiHandler != null) {
+            uiHandler.removeCallbacks(panelAutoHide);
+        }
+        controlPanel.animate().cancel();
+        controlPanel.animate()
+                .translationX(panelHiddenTranslationX())
+                .alpha(0f)
+                .scaleX(0.96f)
+                .scaleY(0.96f)
+                .setDuration(420)
+                .setInterpolator(new android.view.animation.AnticipateOvershootInterpolator(1.1f))
+                .withEndAction(() -> {
+                    if (!panelOpen && controlPanel != null) {
+                        controlPanel.setVisibility(View.GONE);
+                        // 关闭后边缘短条继续显示一段时间，再平移动画隐藏。
+                        showEdgeHint(EDGE_HINT_AUTO_HIDE_MS);
+                    }
+                })
+                .start();
+        controlPanel.invalidate();
+        if (overlayView != null) {
+            overlayView.invalidate();
+        }
+    }
+
+    private void resetPanelAutoHide() {
+        resetPanelAutoHide(panelHideDelayMs);
+    }
+
+    private void resetPanelAutoHide(long holdMs) {
+        if (uiHandler == null) {
+            return;
+        }
+        uiHandler.removeCallbacks(panelAutoHide);
+        if (panelOpen && holdMs > 0) {
+            uiHandler.postDelayed(panelAutoHide, holdMs);
+        }
+    }
+
+    private void setCtrlHeld(boolean held) {
+        if (ctrlHeld == held) {
+            return;
+        }
+        ctrlHeld = held;
+        enqueueInput(held ? EV_CTRL_DOWN : EV_CTRL_UP);
+        if (controlPanel != null) {
+            controlPanel.invalidate();
+        }
+    }
+
+    private void pulseEsc() {
+        enqueueInput(EV_ESC_DOWN);
+        enqueueInput(EV_ESC_UP);
     }
 
     /** 移动虚拟光标(视图坐标,带边界钳制)。 */
@@ -1633,10 +2009,81 @@ public final class MainActivity extends Activity
         }
     }
 
-    /** 虚拟鼠标光标(只画,不吃触摸)。 */
+    /**
+     * 最外层容器:统一拦截右侧边框向内滑动,不依赖子 View 是否消费触摸。
+     * 面板已打开时不拦截,正常交给面板/画面处理。
+     */
+    private final class ShellContainer extends FrameLayout {
+        private float edgeDownX;
+        private float edgeDownY;
+        private boolean trackingEdge;
+
+        ShellContainer(Context context) {
+            super(context);
+        }
+
+        /** 只在右上角边缘短条附近触发，不覆盖整个右边缘。 */
+        private boolean inPanelEdgeZone(float x, float y) {
+            float left = getWidth() - dpf(PANEL_RIGHT_DP + 16f);
+            float top = dpf(PANEL_TOP_DP + 4f);
+            float bottom = dpf(PANEL_TOP_DP + 20f + 48f + 16f);
+            return x >= left && y >= top && y <= bottom;
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    trackingEdge = !panelOpen
+                            && inPanelEdgeZone(event.getX(), event.getY());
+                    edgeDownX = event.getX();
+                    edgeDownY = event.getY();
+                    return false;
+                case MotionEvent.ACTION_MOVE:
+                    if (trackingEdge) {
+                        float dx = event.getX() - edgeDownX;
+                        float dy = event.getY() - edgeDownY;
+                        if (dx < -dpf(PANEL_EDGE_SWIPE_DP)
+                                && Math.abs(dx) > Math.abs(dy) * 0.75f) {
+                            trackingEdge = false;
+                            if (!edgeHintVisible) {
+                                // 第一次滑动只显示右上角边缘提示条。
+                                showEdgeHint(EDGE_HINT_AUTO_HIDE_MS);
+                            } else {
+                                // 第二次滑动拉出右上角面板(手动打开不自动收起)。
+                                openPanel();
+                            }
+                            return true;
+                        }
+                        if (Math.hypot(dx, dy) > touchSlopPx) {
+                            trackingEdge = false;
+                        }
+                    }
+                    return false;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    trackingEdge = false;
+                    return false;
+                default:
+                    return false;
+            }
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                trackingEdge = false;
+            }
+            return true;
+        }
+    }
+
+    /** 虚拟鼠标光标与收起后的边缘提示(只画,不吃触摸)。 */
     private final class OverlayView extends View {
         private final android.graphics.Paint fill = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         private final android.graphics.Paint edge = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Paint hint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         private final android.graphics.Path arrow = new android.graphics.Path();
 
         OverlayView(Context context) {
@@ -1647,10 +2094,22 @@ public final class MainActivity extends Activity
             edge.setStyle(android.graphics.Paint.Style.STROKE);
             edge.setStrokeWidth(dpf(1.5f));
             edge.setColor(0xCC000000);
+            hint.setStyle(android.graphics.Paint.Style.FILL);
+            hint.setColor(0x66FFFFFF);
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
+            // 边缘短条:内缩避开曲面屏边缘,上下位置靠右上但不贴顶,
+            // 显隐用水平滑入/滑出平移动画。
+            if (edgeHintVisible) {
+                float w = dpf(4.5f);
+                float h = dpf(48f);
+                float slide = edgeHintSlide * dpf(PANEL_RIGHT_DP + 16f);
+                float x = getWidth() - dpf(7f) - w + slide;
+                float y = dpf(PANEL_TOP_DP + 20f);
+                canvas.drawRoundRect(x, y, x + w, y + h, w / 2f, w / 2f, hint);
+            }
             if (!mouseMode || virtualX < 0) {
                 return;
             }
@@ -1670,32 +2129,144 @@ public final class MainActivity extends Activity
         }
     }
 
-    /** 右下角的模式切换按钮:半透明、只占一小块,点击切换触摸/鼠标。 */
-    private final class ModeButton extends View {
-        private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+    /** 右侧可收起的低透明度控制条:默认隐藏,右边缘向内滑入。 */
+    private final class ControlPanel extends View {
+        private static final int BUTTONS = 5;
+        private static final int BTN_COLLAPSE = 0;
+        private static final int BTN_MODE = 1;
+        private static final int BTN_HUD = 2;
+        private static final int BTN_CTRL = 3;
+        private static final int BTN_ESC = 4;
+        private final android.graphics.Paint panelPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Paint strokePaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Paint activePaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         private final android.graphics.Paint iconPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Paint textPaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         private final android.graphics.Path arrow = new android.graphics.Path();
+        private final android.graphics.Path chevron = new android.graphics.Path();
+        private final android.graphics.RectF panelRect = new android.graphics.RectF();
+        private final android.graphics.RectF rowRect = new android.graphics.RectF();
+        private int pressedIndex = -1;
+        private float downX, downY;
+        private boolean swipeCollapse;
 
-        ModeButton(Context context) {
+        ControlPanel(Context context) {
             super(context);
             setClickable(true);
-            paint.setStyle(android.graphics.Paint.Style.FILL);
-            // 尽量不起眼:只是一层极淡的轮廓,几乎看不见。
-            paint.setColor(0x0AFFFFFF);
+            setFocusable(false);
+            panelPaint.setStyle(android.graphics.Paint.Style.FILL);
+            // 低透明度,只做一层很淡的玻璃底板,不能喧宾夺主。
+            panelPaint.setColor(0x59141A22);
+            strokePaint.setStyle(android.graphics.Paint.Style.STROKE);
+            strokePaint.setStrokeWidth(dpf(1f));
+            strokePaint.setColor(0x1FFFFFFF);
+            activePaint.setStyle(android.graphics.Paint.Style.FILL);
             iconPaint.setStyle(android.graphics.Paint.Style.FILL);
-            iconPaint.setColor(0x59FFFFFF);
-            setOnClickListener(v -> toggleMouseMode());
+            iconPaint.setColor(0xA6FFFFFF);
+            textPaint.setColor(0xA6FFFFFF);
+            textPaint.setTextAlign(android.graphics.Paint.Align.CENTER);
+            textPaint.setTextSize(dpf(10f));
+        }
+
+        private float pad() {
+            return dpf(6f);
+        }
+
+        private float gap() {
+            return dpf(5f);
+        }
+
+        private float buttonHeight(float h) {
+            return (h - pad() * 2 - gap() * (BUTTONS - 1)) / BUTTONS;
+        }
+
+        private void buttonRect(int index, float w, float h, android.graphics.RectF out) {
+            float bh = buttonHeight(h);
+            float top = pad() + index * (bh + gap());
+            out.set(pad(), top, w - pad(), top + bh);
+        }
+
+        private int hitIndex(float x, float y) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return -1;
+            }
+            float x0 = pad();
+            float x1 = w - pad();
+            if (x < x0 || x > x1) {
+                return -1;
+            }
+            float bh = buttonHeight(h);
+            for (int i = 0; i < BUTTONS; i++) {
+                float top = pad() + i * (bh + gap());
+                if (y >= top && y <= top + bh) {
+                    return i;
+                }
+            }
+            return -1;
         }
 
         @Override
         protected void onDraw(Canvas canvas) {
-            float r = Math.min(getWidth(), getHeight()) / 2f;
-            canvas.drawCircle(getWidth() / 2f, getHeight() / 2f, r, paint);
-            float cx = getWidth() / 2f;
-            float cy = getHeight() / 2f;
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            panelRect.set(0, 0, w, h);
+            canvas.drawRoundRect(panelRect, dpf(14), dpf(14), panelPaint);
+            canvas.drawRoundRect(panelRect, dpf(14), dpf(14), strokePaint);
+            for (int i = 0; i < BUTTONS; i++) {
+                buttonRect(i, w, h, rowRect);
+                boolean active = (i == BTN_CTRL && ctrlHeld)
+                        || (i == BTN_HUD && (showHud || showVersionBadge));
+                boolean pressed = (i == pressedIndex);
+                if (active || pressed) {
+                    activePaint.setColor(active ? 0x2E6BD5FF : 0x1FFFFFFF);
+                    canvas.drawRoundRect(rowRect, dpf(10), dpf(10), activePaint);
+                }
+                float cx = rowRect.centerX();
+                float cy = rowRect.centerY();
+                switch (i) {
+                    case BTN_COLLAPSE:
+                        drawChevron(canvas, cx, cy);
+                        break;
+                    case BTN_MODE:
+                        drawModeIcon(canvas, cx, cy, Math.min(rowRect.width(), rowRect.height()));
+                        break;
+                    case BTN_HUD:
+                        drawLabel(canvas, "INFO", cx, cy, active);
+                        break;
+                    case BTN_CTRL:
+                        drawLabel(canvas, "CTRL", cx, cy, active);
+                        break;
+                    case BTN_ESC:
+                        drawLabel(canvas, "ESC", cx, cy, false);
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+
+        private void drawChevron(Canvas canvas, float cx, float cy) {
+            float s = dpf(4.2f);
+            chevron.reset();
+            chevron.moveTo(cx - s * 0.35f, cy - s);
+            chevron.lineTo(cx + s * 0.55f, cy);
+            chevron.lineTo(cx - s * 0.35f, cy + s);
+            iconPaint.setStyle(android.graphics.Paint.Style.STROKE);
+            iconPaint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            canvas.drawPath(chevron, iconPaint);
+            iconPaint.setStyle(android.graphics.Paint.Style.FILL);
+            iconPaint.setStrokeCap(android.graphics.Paint.Cap.BUTT);
+        }
+
+        private void drawModeIcon(Canvas canvas, float cx, float cy, float size) {
+            iconPaint.setStyle(android.graphics.Paint.Style.FILL);
             if (mouseMode) {
-                // 鼠标:箭头
-                float s = r * 0.42f;
+                float s = size * 0.22f;
                 arrow.reset();
                 arrow.moveTo(cx - s * 0.5f, cy - s);
                 arrow.lineTo(cx - s * 0.5f, cy + s * 0.9f);
@@ -1707,12 +2278,95 @@ public final class MainActivity extends Activity
                 arrow.close();
                 canvas.drawPath(arrow, iconPaint);
             } else {
-                // 触摸:手指圆点
-                canvas.drawCircle(cx, cy, r * 0.34f, iconPaint);
+                float r = size * 0.16f;
+                canvas.drawCircle(cx, cy, r, iconPaint);
                 iconPaint.setStyle(android.graphics.Paint.Style.STROKE);
-                iconPaint.setStrokeWidth(dpf(1.6f));
-                canvas.drawCircle(cx, cy, r * 0.56f, iconPaint);
+                iconPaint.setStrokeWidth(dpf(1.5f));
+                canvas.drawCircle(cx, cy, r * 1.7f, iconPaint);
                 iconPaint.setStyle(android.graphics.Paint.Style.FILL);
+            }
+        }
+
+        private void drawLabel(Canvas canvas, String label, float cx, float cy, boolean active) {
+            textPaint.setColor(active ? 0xF2EAF8FF : 0xA6FFFFFF);
+            android.graphics.Paint.FontMetrics metrics = textPaint.getFontMetrics();
+            float baseline = cy - (metrics.ascent + metrics.descent) / 2f;
+            canvas.drawText(label, cx, baseline, textPaint);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = event.getX();
+                    downY = event.getY();
+                    swipeCollapse = false;
+                    pressedIndex = hitIndex(downX, downY);
+                    resetPanelAutoHide();
+                    invalidate();
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    float dx = event.getX() - downX;
+                    float dy = event.getY() - downY;
+                    if (dx > dpf(18f) && dx > Math.abs(dy) * 1.2f) {
+                        swipeCollapse = true;
+                        pressedIndex = -1;
+                        invalidate();
+                        return true;
+                    }
+                    if (pressedIndex >= 0 && Math.hypot(dx, dy) > touchSlopPx) {
+                        pressedIndex = -1;
+                        invalidate();
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP: {
+                    int index = pressedIndex;
+                    pressedIndex = -1;
+                    invalidate();
+                    if (swipeCollapse) {
+                        swipeCollapse = false;
+                        collapsePanel();
+                        return true;
+                    }
+                    if (index >= 0 && hitIndex(event.getX(), event.getY()) == index) {
+                        activateButton(index);
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_CANCEL:
+                    pressedIndex = -1;
+                    swipeCollapse = false;
+                    invalidate();
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        private void activateButton(int index) {
+            switch (index) {
+                case BTN_COLLAPSE:
+                    collapsePanel();
+                    break;
+                case BTN_MODE:
+                    toggleMouseMode();
+                    resetPanelAutoHide();
+                    break;
+                case BTN_HUD:
+                    toggleHud();
+                    resetPanelAutoHide();
+                    break;
+                case BTN_CTRL:
+                    setCtrlHeld(!ctrlHeld);
+                    resetPanelAutoHide();
+                    break;
+                case BTN_ESC:
+                    pulseEsc();
+                    resetPanelAutoHide();
+                    break;
+                default:
+                    break;
             }
         }
     }
