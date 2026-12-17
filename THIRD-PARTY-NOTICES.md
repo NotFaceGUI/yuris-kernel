@@ -2,7 +2,7 @@
 
 <!-- 本文件由 tools/release/gen_third_party_notices.py 生成，请勿手工编辑。 -->
 
-> 生成依据：`cargo metadata --locked`（`Cargo.lock` sha256 `f5f4f4b2f685221f4ad7e2cb6b74494f3e214289932adcecf8f5ad2f930c2e15`）；第三方 crate 共 **432** 个。
+> 生成依据：`cargo metadata --locked`（`Cargo.lock` sha256 `698f420a2931e488063199ca68166cdaafe9e4b9be7c90a0e914c34c064b0de2`）；第三方 crate 共 **432** 个。
 >
 > 本项目自身代码以 **GPL-3.0-or-later** 发布，见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)。本文件随发行产物一并分发；许可证全文见 [`third_party/licenses/`](third_party/licenses/)。
 
