@@ -62,3 +62,4 @@ ios/**/xcuserdata/
 
 # 本地探针/翻译测试产物(导出的 translate.json、截图等)
 /.tmp/
+/tmp/
