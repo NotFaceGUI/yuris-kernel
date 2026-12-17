@@ -252,6 +252,92 @@ fn resize_updates_layer_rect_for_cginfo() {
     assert_eq!(q("SY"), yu_rt::value::Value::Int(720));
 }
 
+/// 5xx 立绘淡入收尾:源层 `RESIZE` 加边后 `COPY2`,复制目标的显示矩形
+/// (官方 `FUN_0042f809` 把目标 `+0x78/+0x7c` 写成源层当前矩形)必须是
+/// 加边后的尺寸,而不是源纹理上一份快照的旧尺寸。
+///
+/// 0.554 `es_Sprite`/`es.CGACT_SIZE`(`<v555-1>` 归位帧立绘被竖切):
+/// `SPLBUFa601` 750×1747 → `RESIZE` 上边+150/左边+336 → 1086×1897 →
+/// `COPY2 → SPLBUF601` → `CGINFO[SX](SPLBUF601)` 必须读回 1086;若仍按
+/// 旧快照记 750,脚本按 `750-80-1=669` 裁切可见宽,立绘右侧 336px 消失。
+#[test]
+fn copy2_from_resized_snapshot_layer_records_resized_rect() {
+    let table = table();
+    let mut gfx = state();
+    gfx.set_asset_size(
+        b"cg/sprite",
+        yu_gfx::SizeU32 {
+            width: 750,
+            height: 1747,
+        },
+    );
+    gfx.consume_events(&[
+        frame_start(1),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("CACHE")),
+                arg(&table, "CG", "FILE", s("cg/sprite")),
+            ],
+        ),
+        // cache → a:COPY2 目标矩形 = 资产 750×1747(display_rect)。
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s(":/W0/CACHE")),
+                arg(&table, "CGACT", "ID2", s(":/W0/a")),
+                arg(&table, "CGACT", "COPY2", i(1)),
+            ],
+        ),
+        // RESIZE 加边改写层矩形(并清掉 COPY 矩形):750×1747 → 1086×1897。
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s(":/W0/a")),
+                arg(&table, "CGACT", "RESIZE", i(1)),
+                arg(&table, "CGACT", "Y", i(150)),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s(":/W0/a")),
+                arg(&table, "CGACT", "RESIZE", i(1)),
+                arg(&table, "CGACT", "X", i(336)),
+            ],
+        ),
+        // a → b 全幅 COPY2:目标矩形应为 a 当前矩形 1086×1897。
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s(":/W0/a")),
+                arg(&table, "CGACT", "ID2", s(":/W0/b")),
+                arg(&table, "CGACT", "COPY2", i(1)),
+            ],
+        ),
+        frame_end(1),
+    ]);
+    let q = |id: &str, flag: &str| {
+        gfx.query_info(
+            "CGINFO",
+            &[
+                arg(&table, "CGINFO", "ID", s(id)),
+                arg(&table, "CGINFO", flag, i(1)),
+            ],
+        )
+        .expect("CGINFO 尺寸查询")
+    };
+    assert_eq!(q(":/W0/a", "SX"), yu_rt::value::Value::Int(1086));
+    assert_eq!(q(":/W0/a", "SY"), yu_rt::value::Value::Int(1897));
+    assert_eq!(q(":/W0/b", "SX"), yu_rt::value::Value::Int(1086));
+    assert_eq!(q(":/W0/b", "SY"), yu_rt::value::Value::Int(1897));
+}
+
 #[test]
 fn empty_file_on_existing_layer_resets_rect_to_1x1() {
     let table = table();

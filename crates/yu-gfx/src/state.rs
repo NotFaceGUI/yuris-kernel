@@ -1224,6 +1224,39 @@ impl GfxState {
         &self.copy_log
     }
 
+    /// 命令时刻 `COPY2 ID=:/W0/`(主窗口屏幕复制)冻结的屏幕快照。
+    ///
+    /// 按该屏幕复制的 `CopyId` 取。`SAVE[ID]` 抓帧沿复制链回到屏幕源时
+    /// 必须优先用它:当前/上一呈现帧在存档页或菜单打开后已是界面本身,
+    /// 而官方 `:/W0/` 复制读到的是复制命令时刻的画面(见 `GfxCapture`)。
+    pub fn screen_snapshot(
+        &self,
+        id: CopyId,
+    ) -> Option<&std::sync::Arc<crate::frame::ScreenSnapshot>> {
+        self.screen_snapshots.get(&id)
+    }
+
+    /// 当前逻辑帧号(`frame()` 投影的 `CompositorFrame::frame`)。
+    pub fn frame_number(&self) -> u64 {
+        self.frame
+    }
+
+    /// 只含全局呈现参数的空白帧壳(`viewport`/`clear`/`dx_mode`/`filter`/
+    /// `image_probe_order`/`color_space`),供冻结 `ScreenSnapshot` 软合成。
+    ///
+    /// 与 [`Self::frame`] 不同:不构建 passes,也不写 `last_screen_key`
+    /// (抓帧发生在命令时刻,不能改写同 tick 后续 `COPY2 :/W0/` 的契约基准)。
+    pub fn frame_shell(&self) -> CompositorFrame {
+        let mut f = CompositorFrame::new(self.frame, self.config.viewport);
+        f.dx_mode = self.config.dx_mode;
+        f.clear = self.config.clear;
+        f.filter = self.config.filter;
+        f.image_probe_order
+            .clone_from(&self.config.image_probe_order);
+        f.color_space = ColorSpace::GammaEncodedSrgb8;
+        f
+    }
+
     /// 快照元数据表规模(诊断/回归:`(尺寸表, 文件名表)` 条数)。
     ///
     /// 这两张表必须与 `copy_log` 同生命周期地收缩;只增不减时,反复开关
@@ -3183,6 +3216,12 @@ impl GfxState {
         let result = match flag {
             "ONMOUSE2" => i64::from(px[3]),
             "ONMOUSE3" => i64::from((rgb as i32) | (i64::from(px[3]) as i32) << 24),
+            // 0.479 存/读档槽位：`BT.MASK` 为 E=0 的全透明占位图，鼠标命中
+            // 判定用 `CGINFO[ONMOUSE]` 的返回值与 `MAP.A=1` 比较。下方可见层
+            // 若是纯黑不透明（back_load 槽位底图），RGB 为 0 会被脚本当成
+            // 未命中；此时用 alpha 作为命中值（非透明即有像素），保留真彩色
+            // 像素原值。窗口缩放/工作区 5xx 改动均与此无关。
+            _ if flag == "ONMOUSE" && rgb == 0 && px[3] != 0 && !layer.visible => i64::from(px[3]),
             // `rgb` 是 24 位无符号;引擎的 32 位结果对 ONMOUSE 不会溢出符号位。
             _ => rgb,
         };
@@ -5711,22 +5750,49 @@ impl GfxState {
                 .and_then(|n| n.layer.group_size())
                 .or_else(|| Some(viewport_to_size(self.config.viewport)));
         } else if let Some(src_node) = self.nodes.get(source) {
-            snap_size = match &src_node.layer.texture {
-                TextureRef::Asset(key) => {
-                    snap_file = Some(key.clone());
-                    self.asset_sizes.get(key).copied()
+            // 源层**当前显示矩形**优先(官方 `FUN_0042f809` 的 COPY 把目标
+            // `+0x78/+0x7c` 写成源矩形,`CGINFO[SX/SY]` 同序读取):
+            // - `display_rect`:最近一次 COPY 留下的矩形(区域尺寸);
+            // - `Image.size`:`RESIZE`/`SIZE`/`CG[SX/SY]` 改写后的层矩形
+            //   (它们同时清 `display_rect`,见 `DIV-GFX-077` §2.4);
+            // - 都没有才按纹理来源(资产元数据/旧快照/影片/1×1)推。
+            //
+            // 5xx 立绘淡入(0.554 `es_Sprite`/`es.CGACT_SIZE`):`SPLBUFa601`
+            // `RESIZE` 加边到 1086×1897 后 `COPY2 → SPLBUF601`;若仍按源纹理
+            // 的旧快照尺寸 750×1747 记目标矩形,`CGINFO[SX](SPLBUF601)=750`
+            // ⇒ 脚本把可见宽算成 669(少 336px),立绘归位帧被竖切半截。
+            snap_size = if let Some(id) = src_node.layer.display_rect {
+                snap_source = Some(id);
+                self.snapshot_display_size(id)
+            } else if let Some(size) = src_node.layer.image_size() {
+                // 显式矩形(含 `RESIZE` 改写后的 `Image.size`)定尺寸,
+                // 但仍保留来源元数据(`MFILE`/派生链查询用)。
+                match &src_node.layer.texture {
+                    TextureRef::Asset(key) => snap_file = Some(key.clone()),
+                    TextureRef::Snapshot(id) => snap_source = Some(*id),
+                    _ => {}
                 }
-                TextureRef::Snapshot(id) => {
-                    snap_source = Some(*id);
-                    self.snapshot_display_size(*id)
-                }
-                TextureRef::Offscreen(id) => self.nodes.get(id).and_then(|n| n.layer.group_size()),
-                TextureRef::Movie { asset, .. } => self.movie_metas.get(asset).map(|m| SizeU32 {
-                    width: m.width,
-                    height: m.height,
-                }),
-                TextureRef::None | TextureRef::SolidBlack1x1 => {
-                    src_node.layer.image_size().or_else(|| {
+                Some(size)
+            } else {
+                match &src_node.layer.texture {
+                    TextureRef::Asset(key) => {
+                        snap_file = Some(key.clone());
+                        self.asset_sizes.get(key).copied()
+                    }
+                    TextureRef::Snapshot(id) => {
+                        snap_source = Some(*id);
+                        self.snapshot_display_size(*id)
+                    }
+                    TextureRef::Offscreen(id) => {
+                        self.nodes.get(id).and_then(|n| n.layer.group_size())
+                    }
+                    TextureRef::Movie { asset, .. } => {
+                        self.movie_metas.get(asset).map(|m| SizeU32 {
+                            width: m.width,
+                            height: m.height,
+                        })
+                    }
+                    TextureRef::None | TextureRef::SolidBlack1x1 => {
                         // 官方 `CG[FILE=""]` 的层构造默认矩形就是 1×1
                         // (`FUN_0040c5f4` 写 `+0x78/+0x7c=1`)。`COPY2` 的
                         // 快照显示尺寸因此是 1×1，不是“无尺寸”。
@@ -5736,7 +5802,7 @@ impl GfxState {
                                 height: 1,
                             },
                         )
-                    })
+                    }
                 }
             };
         }

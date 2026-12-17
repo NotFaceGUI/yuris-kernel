@@ -1992,3 +1992,72 @@ fn cginfo_lint2_reads_layer_button_number() {
     assert_eq!(query("BT"), Value::Int(23), "写入的按钮号应回读");
     assert_eq!(query("NO.SUCH.LAYER"), Value::Int(0), "缺层 = 没有按钮");
 }
+
+/// 0.479 存/读档槽位:隐形 `E=0` 的全透明 `BT.MASK` 层压在不透明纯黑
+/// 背景层上时,`CGINFO[ONMOUSE]` 不能返回 0(脚本 `@col>=MAP.A=1`
+/// 会判未命中,只剩 overlay 少量彩色像素可点);按命中像素的 alpha
+/// 返回非 0 值,使整块槽位恢复可点击。
+#[test]
+fn invisible_mask_onmouse_hits_over_opaque_black_underlay() {
+    struct Probe;
+    impl yu_gfx::TextureSampler for Probe {
+        fn size(&mut self, _t: &yu_gfx::TextureRef) -> Option<yu_gfx::SizeU32> {
+            Some(yu_gfx::SizeU32 {
+                width: 100,
+                height: 100,
+            })
+        }
+        fn sample(
+            &mut self,
+            t: &yu_gfx::TextureRef,
+            _x: i64,
+            _y: i64,
+        ) -> Option<[u8; 4]> {
+            match t {
+                yu_gfx::TextureRef::Asset(k) if k == b"back" => Some([0, 0, 0, 255]),
+                yu_gfx::TextureRef::Asset(k) if k == b"mask" => Some([0, 0, 0, 0]),
+                _ => None,
+            }
+        }
+    }
+
+    let table = table();
+    let mut gfx = state();
+    gfx.consume_events(&[
+        frame_start(1),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("BG")),
+                arg(&table, "CG", "FILE", s("back")),
+                arg(&table, "CG", "E", i(1)),
+            ],
+        ),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("BT.MASK")),
+                arg(&table, "CG", "FILE", s("mask")),
+                arg(&table, "CG", "E", i(0)),
+                arg(&table, "CG", "X", i(10)),
+                arg(&table, "CG", "Y", i(20)),
+            ],
+        ),
+        frame_end(1),
+    ]);
+    gfx.set_pointer(20, 30);
+    let mut probe = Probe;
+    let out = gfx
+        .query_info_with(
+            "CGINFO",
+            &[
+                arg(&table, "CGINFO", "ID", s("BT.MASK")),
+                arg(&table, "CGINFO", "ONMOUSE", i(1)),
+            ],
+            Some(&mut probe),
+        )
+        .expect("CGINFO[ONMOUSE]");
+    assert_eq!(out, Value::Int(255), "不透明纯黑下层上应按 alpha 命中");
+}
