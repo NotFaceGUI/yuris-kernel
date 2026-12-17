@@ -38,7 +38,7 @@ fn table() -> ParamTable {
     let fmt = CommandTable {
         version: 495,
         commands: vec![
-            command("CG", &["ID", "IDNO", "FILE", "Z", "A", "SX", "SY"]),
+            command("CG", &["ID", "IDNO", "FILE", "Z", "A", "SX", "SY", "E"]),
             command("CGACT", &["ID", "ID2", "COPY", "COPY2"]),
         ],
         messages: Vec::new(),
@@ -380,4 +380,95 @@ fn same_tick_screen_copy_prefers_backend_screen_surface() {
         "必须用后端真实屏幕面,不能用黑的 last_screen"
     );
     assert_eq!(*calls.borrow(), 1, "read_screen 只读一次");
+}
+
+/// 历史屏幕复制(此前帧的 `COPY2 :/W0/ → SLTEMP_ → SLTEMP`)在存档页/菜单
+/// 打开后(随后帧 `SLTEMP2 = COPY2(SLTEMP)` + `SAVE[ID]`)必须取复制命令
+/// 时刻冻结的 `ScreenSnapshot`,不能取当前/上一呈现的存档界面。
+///
+/// 2026-12-17 真机:0.554 `<game-a>` 存档 DNO=3 存成 DATA SAVE 界面本身,
+/// 官方同槽缩略图是游戏 CG;根因是 `screen_frame_for` 在 `CopySource::Screen`
+/// 直接读 `read_screen`/`last_screen`(此时已是存档页)。
+#[test]
+fn historical_screen_copy_thumbnail_uses_frozen_screen_snapshot() {
+    let table = table();
+    let red = Surface::new(8, 8, [200, 30, 40, 255]);
+    let green = Surface::new(8, 8, [20, 220, 20, 255]);
+    let mut source = MemSource::new(Codec::Cp932);
+    source
+        .insert(b"game.png", png::png_bytes(&red).expect("game png"))
+        .expect("insert");
+    source
+        .insert(b"ui.png", png::png_bytes(&green).expect("ui png"))
+        .expect("insert");
+    let store = TextureStore::new(
+        Box::new(source),
+        Codec::Cp932,
+        vec![yu_gfx::ImageFormat::Png],
+    );
+    let mut capture = GfxCapture::new(store, SharedMem::new(Codec::Cp932));
+    // 存档页打开后的当前/上一呈现帧 = UI 画面(绿色)。
+    capture.set_last_screen(Some(std::sync::Arc::new(green.clone())));
+    capture.set_eager(false);
+
+    let mut config = GfxConfig::new(Viewport::new(8, 8));
+    config.image_probe_order = vec![yu_gfx::ImageFormat::Png];
+    let mut gfx = GfxState::new(table.clone(), config);
+
+    let cg = |id: &str, e: Option<i64>, file: &[u8], z: Option<i64>| {
+        let mut args = vec![
+            arg(&table, "CG", "ID", Value::Str(id.as_bytes().to_vec())),
+            arg(&table, "CG", "FILE", Value::Str(file.to_vec())),
+        ];
+        if let Some(e) = e {
+            args.push(arg(&table, "CG", "E", Value::Int(e)));
+        }
+        if let Some(z) = z {
+            args.push(arg(&table, "CG", "Z", Value::Int(z)));
+        }
+        args
+    };
+    let copy2 = |src: &str, dst: &str| {
+        vec![
+            arg(&table, "CGACT", "ID", Value::Str(src.as_bytes().to_vec())),
+            arg(&table, "CGACT", "ID2", Value::Str(dst.as_bytes().to_vec())),
+            arg(&table, "CGACT", "COPY2", Value::Int(1)),
+        ]
+    };
+
+    // 帧 2(场景画面):显示游戏 CG;截图暂存层隐藏;屏幕复制到 SLTEMP_,
+    // 再全幅复制到 SLTEMP(与 s19 `ES.SCENARIO.SS` pc721–727 同序)。
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 2 },
+        call(2, "CG", cg("GAME", Some(1), b"game", None)),
+        call(2, "CG", cg("SLTEMP", Some(0), b"", Some(1))),
+        call(2, "CG", cg("SLTEMP_", Some(0), b"", Some(1))),
+        call(2, "CGACT", copy2(":/W0/", "SLTEMP_")),
+        call(2, "CGACT", copy2("SLTEMP_", "SLTEMP")),
+        VmEvent::FrameEnd { frame: 2 },
+    ]);
+    // 帧 3(存档页打开):UI 画面覆盖屏幕。
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 3 },
+        call(3, "CG", cg("SAVEUI", Some(1), b"ui", Some(10))),
+        VmEvent::FrameEnd { frame: 3 },
+    ]);
+    // 帧 4(点击存档槽):SLTEMP2 = COPY2(SLTEMP),随后 SAVE[ID=SLTEMP2]。
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 4 },
+        call(4, "CG", cg("SLTEMP2", Some(0), b"", Some(1))),
+        call(4, "CGACT", copy2("SLTEMP", "SLTEMP2")),
+        VmEvent::FrameEnd { frame: 4 },
+    ]);
+
+    let image = capture
+        .capture(&gfx, b"SLTEMP2")
+        .expect("capture")
+        .expect("缩略图必须产出");
+    assert_eq!((image.width, image.height), (8, 8));
+    assert_eq!(
+        &image.rgba[..4],
+        &[200, 30, 40, 255],
+        "缩略图必须是帧 2 冻结的游戏画面(红),不能是当前存档 UI(绿)"
+    );
 }

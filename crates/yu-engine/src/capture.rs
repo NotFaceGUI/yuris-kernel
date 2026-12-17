@@ -160,6 +160,36 @@ impl GfxCapture {
         self.last_screen = screen;
     }
 
+    /// 历史屏幕复制(`COPY2 ID=:/W0/`)的命令时刻冻结像素。
+    ///
+    /// `state.screen_snapshots` 按该屏幕复制的 `CopyId` 保存了复制命令时刻
+    /// 的图层/绘制契约。复制发生在更早帧时(存档页/菜单打开前的最后画面),
+    /// 它就是官方 `:/W0/` 复制读到的像素;当前或上一呈现帧此时已是存档
+    /// 界面本身,退回首映面会把缩略图存成 UI 截图。
+    ///
+    /// 同帧快照不在这里占用:同 tick `COPY2→SAVE` 仍按既有顺序走后端屏幕
+    /// 面/上一呈现面快路径(避免整帧软回放吃掉同帧淡入淡出)。
+    ///
+    /// 取像素顺序:后端快照注册表/抓帧镜像 → 用冻结 `ScreenSnapshot` 软合成。
+    fn frozen_screen_pixels(&mut self, id: CopyId, state: &GfxState) -> Option<Rc<Texture>> {
+        let snapshot = state.screen_snapshot(id)?;
+        if snapshot.frame == state.frame_number() {
+            return None;
+        }
+        if let Some(pixels) = self.snapshot_pixels(id) {
+            return Some(pixels);
+        }
+        let frame = state.frame_shell();
+        let surface = self.soft.compose_frozen_screen(&frame, snapshot)?;
+        let texture = Rc::new(Texture {
+            width: surface.width,
+            height: surface.height,
+            rgba: surface.rgba,
+        });
+        self.pixels.insert(id, Rc::clone(&texture));
+        Some(texture)
+    }
+
     /// 主窗口整屏快照(`COPY2 ID=:/W0/`)的**同 tick** 回退:上一帧呈现面。
     ///
     /// 沿层复制链找到根;根是主组拷贝时,命令时刻还没有 GPU 像素可用
@@ -175,8 +205,12 @@ impl GfxCapture {
                     copy.id == current && copy.status == yu_gfx::OpStatus::Executable
                 })?;
             match &copy.source {
-                // 屏幕源是类型化的 `:/W0/`:优先读后端保存的真实上一帧。
+                // 屏幕源是类型化的 `:/W0/`:历史复制取命令时刻冻结快照;
+                // 同帧复制优先读后端保存的真实屏幕面,再退回上一帧。
                 CopySource::Screen(_) => {
+                    if let Some(pixels) = self.frozen_screen_pixels(current, state) {
+                        return Some(pixels);
+                    }
                     let screen = match self
                         .source
                         .as_mut()

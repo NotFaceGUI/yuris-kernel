@@ -210,6 +210,29 @@ impl SoftRenderer {
         self.last_screen = screen;
     }
 
+    /// 用命令时刻冻结的 `ScreenSnapshot` 合成一张屏幕面。
+    ///
+    /// 与主渲染路径 `CopySource::Screen` 命中 `frame.screen_snapshots` 的
+    /// 分支同口径(先画组离屏 pass 再画屏幕 pass),供 `SAVE[ID]` 抓帧取
+    /// 历史屏幕复制的命令时刻像素;不改变本渲染器的 `last_screen`/快照表
+    /// 在下一帧的呈现语义(临时 side effects 由合成函数自行回滚)。
+    pub fn compose_frozen_screen(
+        &mut self,
+        frame: &CompositorFrame,
+        snapshot: &ScreenSnapshot,
+    ) -> Option<Surface> {
+        let empty = crate::ExternalImages::default();
+        // 冻结快照是「按命令时刻重放」的只读查询:DIFFUSION 的 LCG 状态
+        // 不能被这次查询推进,否则后续 replay_snapshot 的像素会漂移。
+        let seed = self.diffusion_seed;
+        let mut st = RenderState::new(frame, &mut self.text, &mut self.diffusion_seed, &empty);
+        let result =
+            compose_screen_snapshot(&mut self.textures, &self.snapshots, frame, snapshot, &mut st)
+                .ok();
+        self.diffusion_seed = seed;
+        result
+    }
+
     /// 取一帧内捕获的快照表面(`CGACT[COPY/COPY2]` 的落点)。
     ///
     /// 用于 `SAVE[ID]`:命令时刻的图层像素就是快照表面(官方读的是同一块
