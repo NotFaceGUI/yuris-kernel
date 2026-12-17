@@ -149,17 +149,20 @@ pub enum WindowPayloadMode {
 
 /// 存档缩略图块(btype 1)的描述符布局。
 ///
-/// v555 与 0.495 共用容器版本 `0x1E0`,但官方描述符不同:
+/// 5xx 商业族(500..=555)与 0.495 共用容器版本 `0x1E0`,但官方描述符不同:
 /// - 0.495 系:A=1600,w/h 在 +0x78;
-/// - v555:A=1680,w/h 在 +0x88(官方 `<v555-kuro>` 存档 DNO=3 实测
-///   `A=1680 B=55896`,B/4=137×102,A+0x88=137/102)。
+/// - 5xx 族(500..=555):A=1680,w/h 在 +0x88。0.554 官方 `<game-a>`
+///   (`save00001.sd`)DNO=3 实测 `A=1680 B=90852`(w/h 在 A+0x88;
+///   201×113×4=90852),官方 0.554 exe 的 LOAD 硬校验 `A==0x690`(1680);
+///   v555 官方 `<v555-kuro>` 存档 DNO=3 实测 `A=1680 B=55896`(137×102,
+///   A+0x88)。
 ///
 /// 556/600 没有取证,继续按容器版本档案。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveImageMode {
     /// 按容器版本档案选(0.479=A1536,0.495/0.481=A1600)。
     ContainerProfile,
-    /// v555:A=1680,+0x88。
+    /// 5xx 族(500..=555):A=1680,+0x88。
     V555,
 }
 
@@ -289,11 +292,18 @@ impl SemanticProfile {
                 RefIntParamMode::Value
             },
             partial_index: v555,
-            // 缩略图块只对**精确 555** 取证(A=1680/+0x88)。0.500 官方
-            // 存档(`<v500-relirium>/save/*.sd`,195 块)没有 DNO=3 缩略图块,
-            // 也没有 btype=1 配置块;写侧若按 1680 描述符落盘会与官方产物
-            // 不同形 ⇒ 0.500 保持容器档案,等有 0.500 DNO=3 样本再裁决。
-            save_image: if version == 555 {
+            // 缩略图块跟随 5xx 商业族(500..=555)统一门控:A=1680/+0x88。
+            // - 0.554 官方 `<game-a>` 存档 `save00001.sd` DNO=3
+            //   `A=1680 B=90852`(w/h@+0x88=201/113),官方 exe 的
+            //   LOAD 硬校验 `A==0x690`;
+            // - 0.555 官方 `<v555-kuro>` 存档同布局(A=1680/+0x88);
+            // - 0.500 盘上样本无 DNO=3 块,但 0.500 官方 exe LOAD 图像块
+            //   解析 VA `0x475aab` 同样硬校验 `cmp esi,0x690`、w/h 从描述符
+            //   `+0x88/+0x8c` 读出(VA `0x475b1a..0x475b48`),与 554/555
+            //   同套描述符;5xx 按族统一,不再按版本枚举 554/555(否则
+            //   501..=553 等族内构建会漏掉)。
+            // 556/600 不在族内且无样本,保持容器档案。
+            save_image: if v555 {
                 SaveImageMode::V555
             } else {
                 SaveImageMode::ContainerProfile
@@ -386,8 +396,8 @@ mod tests {
         assert_eq!(p.save_image, SaveImageMode::V555);
         assert!(p.save_mem_pack);
 
-        // 0.500 是 555 商业族:命令表/处理体同族;缩略图块没有 0.500 样本,
-        // 保持 `ContainerProfile`(见 `from_yscm_version` 的字段注释)。
+        // 0.500 是 555 商业族:命令表/处理体同族;缩略图块按族统一
+        // 为 `V555`(A=1680/+0x88)。
         let p = SemanticProfile::from_yscm_version(500);
         assert_eq!(p.ysc_version, 500);
         assert_eq!(p.window_payload, WindowPayloadMode::RecordDelimited);
@@ -398,15 +408,15 @@ mod tests {
         assert_eq!(p.script_decls, ScriptDeclMode::LoadTime);
         assert_eq!(p.ref_int_param, RefIntParamMode::SlotId);
         assert!(p.partial_index);
-        assert_eq!(p.save_image, SaveImageMode::ContainerProfile);
+        assert_eq!(p.save_image, SaveImageMode::V555);
         assert!(p.save_mem_pack);
         assert!(!p.is_v555(), "精确 555 判据不得吞并 0.500");
         assert!(p.is_v555_family());
 
         // 0.554 是 5xx 区间里的构建:`ysc.ybn`/`yse.ybn` 与 0.555 样本逐字节
-        // 相同(仅版本字段差 1),全部走 555 家族形态;缩略图块只对精确 555
-        // 取证,554 保持 `ContainerProfile`。
-        for version in [501, 530, 554] {
+        // 相同(仅版本字段差 1),全部走 555 家族形态;缩略图块按族统一
+        // 写 `V555`(A=1680/+0x88)。
+        for version in [501, 553, 554] {
             let p = SemanticProfile::from_yscm_version(version);
             assert_eq!(p.ysc_version, version);
             assert_eq!(p.window_payload, WindowPayloadMode::RecordDelimited, "{version}");
@@ -417,9 +427,9 @@ mod tests {
             assert_eq!(p.script_decls, ScriptDeclMode::LoadTime, "{version}");
             assert_eq!(p.ref_int_param, RefIntParamMode::SlotId, "{version}");
             assert!(p.partial_index, "{version}");
-            assert_eq!(p.save_image, SaveImageMode::ContainerProfile, "{version}");
+            assert_eq!(p.save_image, SaveImageMode::V555, "{version}");
             assert!(p.save_mem_pack, "{version}");
-            assert!(!p.is_v555(), "{version}:精确 555 判据不得吞并 554");
+            assert!(!p.is_v555(), "{version}:精确 555 判据不得吞并族内其它版本");
             assert!(p.is_v555_family(), "{version}");
         }
 

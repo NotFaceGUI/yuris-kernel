@@ -44,9 +44,12 @@ gfx.info.unsupported x2822 / gfx.info.missing x1642 (CGINFO[LINT2])
 - `SemanticProfile::from_yscm_version`:500 与 555 共用
   `RecordDelimited`/`FileArray`/`Inert`/`EndOnly`/`FirstChar`/
   `LoadTime`/`SlotId`/`partial_index`;新增 `is_v555_family()`。
-- `save_image` 仍是**精确 555** 才 `V555`(A=1680):0.500 官方存档
-  (`<v500-relirium>/save/*.sd`,195 块)没有 DNO=3 缩略图块,写侧保持
-  `ContainerProfile`,等有 0.500 缩略图样本再裁决。
+- `save_image`:5xx 族(500..=555)统一 `V555`(A=1680/+0x88)。
+  0.500 盘上样本没有 DNO=3 块是脚本未保存缩略图,不是布局反证:
+  0.500 官方 exe LOAD 图像块解析 VA `0x475aab` 硬校验 `cmp esi,0x690`,
+  并从描述符 `+0x88/+0x8c` 读 w/h(`0x475b1a..0x475b48`),与 554/555
+  同套描述符。原「0.500 保持 ContainerProfile」结论已勘误(2026-12-17,
+  见 `DIV-RT-089-save-image-layout-5xx-family.md`)。
 - 引擎:555 族(500/555)安装独立运行面;`CGINFO[LINT/LINT2]` 回读
   对 555 族开启。
 - 分发表:555 族用 555 默认/空操作清单;0.500 另把

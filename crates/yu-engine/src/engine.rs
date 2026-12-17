@@ -4600,8 +4600,8 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
                 .save_codec
                 .unwrap_or_else(|| detect_block_codec(project.root()));
             state.set_block_codec(codec);
-            // v555 与 0.495 共用容器 0x1E0,但缩略图描述符是 A=1680/+0x88;
-            // 由语义层决定,不在这里比较版本号。
+            // 5xx 商业族(500..=555)与 0.495 共用容器 0x1E0,但缩略图描述符是
+            // A=1680/+0x88;由语义层按族门控,不在这里比较版本号。
             if vm.semantics().save_image == yu_rt::semantics::SaveImageMode::V555 {
                 state.set_image_layout_override(Some(yu_save::image_block::LAYOUT_V555));
             }
