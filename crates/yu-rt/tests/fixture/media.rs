@@ -447,12 +447,35 @@ fn movieend_clears_mode_and_resets_volume() {
 #[test]
 fn movie_missing_file_keeps_state_and_reports() {
     let mut b = ProjectBuilder::new();
-    movie_params(&mut b, "MOVIE", vec![("FILE", 1, 0)]);
-    let op_movie = opcode_of(&b, "MOVIE");
+    let target = b.sysvars.len() as u16;
+    b.vars = vec![VarSpec {
+        kind: 1,
+        group: 0,
+        script_id: 0,
+        var_id: target,
+        value_type: 1,
+        dims: vec![],
+        init: Init::Int(-1),
+    }];
+    movie_params(&mut b, "MOVIE", vec![("FILE", 1, 0), ("PLAY", 0, 0)]);
+    movie_params(
+        &mut b,
+        "MOVIEINFO",
+        vec![("PLAY", 0, 0), ("LET", 0, 0)],
+    );
+    let (op_movie, op_info) = (opcode_of(&b, "MOVIE"), opcode_of(&b, "MOVIEINFO"));
     b.labels = vec![("SYSTEM_START", 0, 0, 0)];
     b.entry(0, 0);
     b.scripts = vec![vec![
-        GroupSpec::new(op_movie).window(0, ex::s("pac/nope.mpg")),
+        // 文件缺失时仍按脚本写法发 PLAY=1 —— 常见 E-RIS 的 es_movieplay 正是
+        // 这样进入 MOVIEINFO[PLAY] 轮询的。
+        GroupSpec::new(op_movie)
+            .window(0, ex::s("pac/nope.mpg"))
+            .window(1, ex::i8_(1)),
+        // MOVIEINFO[PLAY=1 LET=@target]
+        GroupSpec::new(op_info)
+            .window(0, ex::i8_(1))
+            .window(1, ex::r#ref(0x40, target)),
         GroupSpec::new(OP_END),
     ]];
     let mut vm = boot(b);
@@ -464,6 +487,13 @@ fn movie_missing_file_keeps_state_and_reports() {
             .iter()
             .any(|e| matches!(e, yu_rt::VmEvent::Diag { .. })),
         "缺文件必须留诊断"
+    );
+    assert_eq!(
+        vm.store()
+            .read(VarRef::new(VarSpace::At, target), &[])
+            .unwrap(),
+        Value::Int(0),
+        "没有已装载影片时 MOVIEINFO[PLAY] 不得因 PLAY 意图位恒报 1"
     );
 }
 
