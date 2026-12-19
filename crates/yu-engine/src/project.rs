@@ -520,13 +520,39 @@ fn parent_dir(path: &Path) -> PathBuf {
 fn scan_dirs(roots: &[&Path]) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::with_capacity(roots.len() * 2);
     for base in roots {
-        for candidate in [base.to_path_buf(), base.join("pac")] {
+        let mut candidates = vec![base.to_path_buf()];
+        if let Some(pac) = find_subdir_ci(base, "pac") {
+            candidates.push(pac);
+        }
+        for candidate in candidates {
             if !dirs.iter().any(|d| d == &candidate) {
                 dirs.push(candidate);
             }
         }
     }
     dirs
+}
+
+/// Windows release packages are case-insensitive; Linux is not.  A few
+/// real packages ship `PAC/` (or `YSBIN/`) instead of the canonical lowercase
+/// name.  Resolve a known directory marker by ASCII-case-insensitive name.
+fn find_subdir_ci(dir: &Path, name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut hits: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        // Follow symlinks: managed installs may link a data directory
+        // (e.g. `pac -> /storage/.../PAC`). DirEntry::file_type() itself
+        // reports the link, not the linked directory.
+        .filter(|e| e.path().is_dir())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .map(|e| e.path())
+        .collect();
+    hits.sort();
+    hits.into_iter().next()
 }
 
 fn is_ypf_name(path: &Path) -> bool {
@@ -560,7 +586,7 @@ fn looks_like_data_root(dir: &Path) -> bool {
     dir.is_dir()
         && CONTENT_MARKERS
             .iter()
-            .any(|marker| dir.join(marker).is_dir())
+            .any(|marker| find_subdir_ci(dir, marker).is_some())
 }
 
 fn open_ypf(path: &Path, checksum_policy: ChecksumPolicy) -> Result<YpfSource, Failure> {
@@ -843,6 +869,36 @@ mod tests {
         assert_eq!(info.kind, "packed");
         assert_eq!((info.packs, info.updates, info.skipped), (2, 1, 1));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Windows-origin packages may contain an uppercase `PAC` directory.
+    /// On a case-sensitive Linux filesystem it must still be discovered.
+    #[test]
+    fn pac_directory_is_found_case_insensitively() {
+        let root = temp_root("PAC-case");
+        write_pack(&root.join("PAC/bn.ypf"), &[(b"ysbin/a.ybn", b"script")]);
+
+        let project = Project::discover(&root, None).unwrap();
+        assert_eq!(project.describe().packs, 1);
+        let source = project.open_source().unwrap();
+        assert_eq!(lookup(source.as_ref(), b"ysbin/a.ybn"), b"script");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_pac_directory_is_found() {
+        let root = temp_root("pac-symlink");
+        let real = temp_root("pac-symlink-real");
+        write_pack(&real.join("bn.ypf"), &[(b"ysbin/a.ybn", b"script")]);
+        std::os::unix::fs::symlink(&real, root.join("pac")).unwrap();
+
+        let project = Project::discover(&root, None).unwrap();
+        assert_eq!(project.describe().packs, 1);
+        let source = project.open_source().unwrap();
+        assert_eq!(lookup(source.as_ref(), b"ysbin/a.ybn"), b"script");
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&real).ok();
     }
 
     /// 根目录与 `pac/` 两处的包都要扫到(引擎的扫描范围是根 + pac)。
