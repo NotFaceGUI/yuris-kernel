@@ -1,7 +1,5 @@
 <div align="center">
 
-<img src="docs/assets/logo.png" alt="yuris-kernel" width="112">
-
 <h1>yuris-kernel</h1>
 
 <p><b>A YU-RIS compatible runtime</b><br>
@@ -24,7 +22,6 @@ The official engine's observable behavior is the single source of truth</p>
 <p>
 <a href="#overview">Overview</a> ·
 <a href="#support">Support</a> ·
-<a href="#demo">Demo</a> ·
 <a href="#download">Download</a> ·
 <a href="#quick-start">Quick start</a> ·
 <a href="#android">Android</a> ·
@@ -42,13 +39,13 @@ The official engine's observable behavior is the single source of truth</p>
 
 ## Overview
 
-`yuris-kernel` is a compatible runtime for the YU-RIS engine. The repository contains no official engine code, game data, or save files. It is written from scratch in Rust, uses the official engine's observable behavior as the single source of truth, and aims to run original game data directly while interoperating with official saves and patches.
+`yuris-kernel` is a compatible runtime for the YU-RIS engine. The repository contains no official engine code, game data, saves, or game assets. It is written from scratch in Rust, uses the official engine's observable behavior as the single source of truth, and aims to run original game data directly while interoperating with official saves and patches.
 
 ### What it does
 
 | Capability | Details |
 | --- | --- |
-| **Run games** | Covers official BETA 2 / BETA 3 / BETA 4 (0.255–0.495) and the official commercial 5xx branch (0.500–0.555); v500 packs and v555 seven tables plus the scenario chain are readable and executable, and 0.554 `ysc`/`yse` are byte-identical to v555 except the version field; commercial samples including 0.263 / 0.289 / 0.290 / 0.454 / 0.466 / 0.474 / 0.481 / 0.494 / 0.500 / 0.555 have reached dialogue, title screens and video playback on real data (see [Demo](#demo)) |
+| **Run games** | Covers official BETA 2 / BETA 3 / BETA 4 (0.255–0.495) and the official commercial 5xx branch (0.500–0.555); v500 packs and v555 seven tables plus the scenario chain are readable and executable, and 0.554 `ysc`/`yse` are byte-identical to v555 except the version field; commercial samples including 0.263 / 0.289 / 0.290 / 0.454 / 0.466 / 0.474 / 0.481 / 0.494 / 0.500 / 0.555 have reached dialogue, title screens and video playback on real data |
 | **Format parsing** | **Packs**: `.ypf` (0.255–0.495 LenEncNot index / byte-inverted names / zlib, 0.495 name key 0xFF + MurmurHash2; 0.500 Meta22 / plain zlib / xxh32 checksum), `pac/*.ypf` mounted by name + `update1..9.ypf` layered, loose `data/`. **Tables and scripts**: `ysc` (YSCM), `ysl` (YSLB), `ysv` (YSVR), `yst_list` (YSTL), `yse` (YSER), `yst` (YSTD), `yscfg` (YSCF, four header layouts), `yst%05d` (YSTB V5 execution), 5xx `scenario/*.txt` scenario DSL (`#labels`, `\commands`, macros). **Images**: PNG / BMP / JPG / GIF / WebP / JXL / QOI / AVIF, YCG (method 0/1), YDG (QOI/WebP tiles), PSB (0.495 image code 5; E-mote models parsed/rendered via `yu-emote`). **Audio**: WAV PCM / ACM WAVE, OGG Vorbis, OGG Opus. **Saves**: `.sd` (YSSD) read/write, `yssfs.dat` read |
 | **Video playback** | **Built-in** pure-Rust backend: MPEG-1 program stream (`.mpg` / MPEG-PS disguised as `.ypf`, with MP2 audio) and **YMV** (YSMV two-plane per-frame JPEG with a separate alpha plane, played as a layer frame animation). **Desktop** `auto` additionally invokes system `ffmpeg`/`ffprobe` to play WMV/ASF (VC-1), AVI, FLV, MP4, MKV, WebM and any other container/audio track FFmpeg supports (`--movie-backend` takes `auto` / `builtin` / `external`). **Android** `auto` prefers the built-in full FFmpeg software decoder (~474 decoders / 353 demuxers, covering ASF/WMV, AVI, FLV, RM/RMVB, MPEG-PS/TS, MP4/MKV/WebM plus WMA/MP2/3/AAC/AC-3/DTS/FLAC/Vorbis/Opus audio), falls back to system MediaCodec hardware decoding, then to built-in MPEG-1 |
 | **E-mote** | Built-in Serica-based `yu-emote` submodule: `.psb` model loading, `EMOTE` / `EMOTEINFO` driving and layer compositing (soft / wgpu); supports live layer binding and FMD tinting, official screen projection / mirrored canvas and per-frame clock alignment; the model body key is supplied by `--emote-key` or `YURIS_EMOTE_KEY` (never hard-coded) |
@@ -122,20 +119,6 @@ Gaps for Linux / macOS desktop and true wasm (in-memory data source + browser sa
 | Patch fonts | `hook.ini` + ttf CP932-carrier remap patches are detected at boot and force-injected into every `FONT` request |
 | Missing-glyph fallback | Translation mode enables system-font missing-glyph fallback automatically; `--font` sets the default font and `--font-lock` forces a lock |
 
-
-## Demo
-
-| 0.454 · Dialogue | 0.466 · Dialogue | 0.474 · Title screen |
-| :---: | :---: | :---: |
-| <a href="docs/assets/case/9_d.png"><img src="docs/assets/case/9_d.png" alt="0.454 dialogue" height="150"></a> | <a href="docs/assets/case/6_d.png"><img src="docs/assets/case/6_d.png" alt="0.466 dialogue" height="150"></a> | <a href="docs/assets/case/5_t.png"><img src="docs/assets/case/5_t.png" alt="0.474 title screen" height="150"></a> |
-| **0.481 · Title screen** | **0.481 · Dialogue** | **0.494 · Dialogue** |
-| <a href="docs/assets/case/1_t.png"><img src="docs/assets/case/1_t.png" alt="0.481 title screen" height="150"></a> | <a href="docs/assets/case/1_d.png"><img src="docs/assets/case/1_d.png" alt="0.481 dialogue" height="150"></a> | <a href="docs/assets/case/2_d.png"><img src="docs/assets/case/2_d.png" alt="0.494 dialogue" height="150"></a> |
-| **0.500 · Title screen** | **0.500 · Dialogue** | **0.555 · Dialogue** |
-| <a href="docs/assets/case/7_t.png"><img src="docs/assets/case/7_t.png" alt="0.500 title screen" height="150"></a> | <a href="docs/assets/case/8_d.png"><img src="docs/assets/case/8_d.png" alt="0.500 dialogue" height="150"></a> | <a href="docs/assets/case/3_d.png"><img src="docs/assets/case/3_d.png" alt="0.555 dialogue" height="150"></a> |
-| **0.555 · Official Chinese** | **0.263 · Dialogue** | **0.263 · Title screen** |
-| <a href="docs/assets/case/4_d.png"><img src="docs/assets/case/4_d.png" alt="0.555 official Chinese" height="150"></a> | <a href="docs/assets/case/0_d.png"><img src="docs/assets/case/0_d.png" alt="0.263 dialogue" height="150"></a> | <a href="docs/assets/case/0_t.png"><img src="docs/assets/case/0_t.png" alt="0.263 title screen" height="150"></a> |
-| **0.289 · Dialogue** | **0.290 · Dialogue** | **0.555 · Video playback** |
-| <a href="docs/assets/case/10_d.png"><img src="docs/assets/case/10_d.png" alt="0.289 dialogue" height="150"></a> | <a href="docs/assets/case/11_d.png"><img src="docs/assets/case/11_d.png" alt="0.290 dialogue" height="150"></a> | <a href="docs/assets/case/12_v.png"><img src="docs/assets/case/12_v.png" alt="0.555 video playback" height="150"></a> |
 
 ## Download
 
@@ -231,13 +214,6 @@ target/release/yu-cli run "<project>" --mode desktop --emote-key 0x175058C9
 > the language number in `config.sd`, with CP932 / GBK / Big5 codecs respectively;
 > `--patch gbk` is only for translation patches / legacy projects.
 
-<table>
-<tr>
-<td align="center"><img src="docs/assets/patch/gbk.png" alt="GBK patch"><br><sub><b>GBK patch</b></sub></td>
-<td align="center"><img src="docs/assets/patch/tunnel.png" alt="SJIS tunnel"><br><sub><b>SJIS tunnel</b></sub></td>
-</tr>
-</table>
-
 ## Android
 
 .so + lightweight Java shell
@@ -246,8 +222,6 @@ target/release/yu-cli run "<project>" --mode desktop --emote-key 0x175058C9
 - After installation, pick a game directory to run; saves go to `<game-dir>/save/`, and `.sd` files are byte-identical with desktop.
 - Input: touch = left mouse button, two-finger vertical swipe = wheel, bottom-right corner toggles the virtual cursor.
 - Exit: after the script `END`, return to the configuration screen.
-
-<p align="center"><img src="docs/assets/android/title.jpg" alt="Android host running on device" width="720"></p>
 
 ## Architecture
 
@@ -373,10 +347,33 @@ The repository ships no game data. Tests that need missing samples explicitly `S
 
 ## Disclaimer
 
-- This project is an independently implemented YU-RIS compatible runtime and is not affiliated with, authorized by, or endorsed by the developer or publisher of the YU-RIS engine; product names and trademarks belong to their respective owners.
-- The repository contains no official engine code, game data, saves, or game assets. Screenshots in the documentation are only for demonstrating compatibility; rights belong to the respective game rights holders. Users must obtain the game and related assets legally on their own.
-- This project is for personal study, research, and compatibility testing. Please comply with local laws and game license agreements, and do not use it for piracy, unauthorized data distribution, or other infringing purposes.
-- The software is provided "as is", without any warranty of compatibility, stability, or save/data integrity; use is at your own risk.
+### Purpose
+
+This project is a general-purpose YU-RIS compatible runtime, provided solely for technical study, research, interoperability testing, and lawful game development. It is an independent clean-room implementation and is not affiliated with, authorized by, sponsored by, or endorsed by the developers or publishers of the YU-RIS engine or related works; product names and trademarks such as YU-RIS and E-mote belong to their respective owners.
+
+### Prohibited uses
+
+You must not use this software to create, distribute, or disseminate any content that violates the laws or regulations of your jurisdiction, including but not limited to obscene or pornographic material, violence, fraud, infringing material, or other unlawful information. You must not use this software to circumvent any content moderation, age verification, copyright protection, or other safety or security mechanism, nor for piracy, unauthorized data distribution, or other infringing purposes.
+
+### Content and data
+
+This repository contains no official engine code, game data, saves, game assets, or original SDK files, and provides no game content. Documentation no longer includes game screenshots. Some YU-RIS games may be subject to age ratings or regional legal restrictions; you are responsible for confirming that you meet applicable age and content requirements and for obtaining the game, patches, and related assets lawfully. You must not use this software to distribute game data or assets you are not entitled to distribute.
+
+### User responsibility
+
+You bear sole and full responsibility for all content you create, distribute, or operate using this software and for your conduct. You must ensure your use complies with applicable laws and regulations, platform policies, age-rating requirements, and third-party rights (including copyright, trademark, personality, and other rights). The authors and contributors are not responsible for the acts of any user or third party.
+
+### No warranty and limitation of liability
+
+The software is provided "as is", without any express or implied warranty of any kind, including but not limited to merchantability, fitness for a particular purpose, compatibility, stability, save/data integrity, or non-infringement. To the maximum extent permitted by applicable law, the authors and contributors shall not be liable for any direct, indirect, incidental, special, or consequential damages (including but not limited to loss of data or saves, device damage, or third-party claims) arising from the use or misuse of this software.
+
+### Response to known misuse
+
+The authors reserve the right to refuse technical support, terminate collaboration, remove related content, or take other reasonable measures upon becoming aware that this software is being used for unlawful or prohibited purposes.
+
+### License relationship
+
+This disclaimer does not modify the terms of the project's open-source license (GPL-3.0-or-later) and does not replace any statement in [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), or [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md). By using this software you acknowledge that you have read and agree to this disclaimer.
 
 ## License
 

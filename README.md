@@ -1,7 +1,5 @@
 <div align="center">
 
-<img src="docs/assets/logo.png" alt="yuris-kernel" width="112">
-
 <h1>yuris-kernel</h1>
 
 <p><b>YU-RIS 兼容运行时</b><br>
@@ -24,7 +22,6 @@
 <p>
 <a href="#简介">简介</a> ·
 <a href="#支持范围">支持范围</a> ·
-<a href="#演示">演示</a> ·
 <a href="#下载">下载</a> ·
 <a href="#快速开始">快速开始</a> ·
 <a href="#android">Android</a> ·
@@ -42,13 +39,13 @@
 
 ## 简介
 
-`yuris-kernel` 是 YU-RIS 引擎的兼容运行时，仓库不包含官方引擎代码、游戏数据或存档。它用 Rust 从零实现，以官方引擎的可观测行为为唯一真值，目标是直接运行原版游戏数据并与官方存档、补丁互通。
+`yuris-kernel` 是 YU-RIS 引擎的兼容运行时，仓库不包含官方引擎代码、游戏数据、存档或游戏素材。它用 Rust 从零实现，以官方引擎的可观测行为为唯一真值，目标是直接运行原版游戏数据并与官方存档、补丁互通。
 
 ### 能做什么
 
 | 能力 | 说明 |
 | --- | --- |
-| **运行游戏** | 覆盖官方 BETA 2 / BETA 3 / BETA 4（0.255–0.495）与官方商业 5xx 分支（0.500–0.555）；v500 封包、v555 七表与剧本链可读可执行，0.554 的 `ysc`/`yse` 与 v555 逐字节相同（仅版本字段差 1）；0.263 / 0.289 / 0.290 / 0.454 / 0.466 / 0.474 / 0.481 / 0.494 / 0.500 / 0.555 等商业样本已实机跑到对话、标题与播片（见[演示](#演示)） |
+| **运行游戏** | 覆盖官方 BETA 2 / BETA 3 / BETA 4（0.255–0.495）与官方商业 5xx 分支（0.500–0.555）；v500 封包、v555 七表与剧本链可读可执行，0.554 的 `ysc`/`yse` 与 v555 逐字节相同（仅版本字段差 1）；0.263 / 0.289 / 0.290 / 0.454 / 0.466 / 0.474 / 0.481 / 0.494 / 0.500 / 0.555 等商业样本已实机跑到对话、标题与播片 |
 | **格式解析** | **封包**：`.ypf`（0.255–0.495 LenEncNot 索引 / 逐字节取反名 / zlib，0.495 名字键 0xFF + MurmurHash2；0.500 Meta22 / 明文 zlib / xxh32 校验）、`pac/*.ypf` 按名挂载 + `update1..9.ypf` 叠加、散盘 `data/`。**表与脚本**：`ysc`（YSCM）、`ysl`（YSLB）、`ysv`（YSVR）、`yst_list`（YSTL）、`yse`（YSER）、`yst`（YSTD）、`yscfg`（YSCF，四种头部布局）、`yst%05d`（YSTB V5 执行）、5xx `scenario/*.txt` 剧本 DSL（`#标签`、`\命令`、宏）。**图像**：PNG / BMP / JPG / GIF / WebP / JXL / QOI / AVIF、YCG（method 0/1）、YDG（QOI/WebP 瓦片）、PSB（0.495 图像码 5，E-mote 模型经 `yu-emote` 解析/渲染）。**音频**：WAV PCM / ACM WAVE、OGG Vorbis、OGG Opus。**存档**：`.sd`（YSSD）读写、`yssfs.dat` 读取 |
 | **影片播放** | **内置**纯 Rust 后端：MPEG-1 program stream（`.mpg` / 伪装成 `.ypf` 的 MPEG-PS，含 MP2 音频）与 **YMV**（YSMV 双平面逐帧 JPEG，带独立 alpha，作为图层帧动画）。**桌面** `auto` 额外调用系统 `ffmpeg`/`ffprobe` 播放 WMV/ASF（VC-1）、AVI、FLV、MP4、MKV、WebM 等 FFmpeg 支持的任意容器与音轨（`--movie-backend` 取 `auto` / `builtin` / `external`）。**Android** `auto` 优先内置全量 FFmpeg 软解（约 474 解码器 / 353 解复用器，覆盖 ASF/WMV、AVI、FLV、RM/RMVB、MPEG-PS/TS、MP4/MKV/WebM，以及 WMA/MP2/3/AAC/AC-3/DTS/FLAC/Vorbis/Opus 等音轨），打不开再用系统 MediaCodec 硬解，最后回退内置 MPEG-1 |
 | **E-mote** | 内置 Serica 版 `yu-emote` 子模块：`.psb` 模型装载、`EMOTE` / `EMOTEINFO` 驱动与图层合成（soft / wgpu）；支持实时图层绑定与 FMD 着色、官方屏幕投影 / 镜像画布与逐帧时钟对齐；模型 body key 通过 `--emote-key` 或 `YURIS_EMOTE_KEY` 提供（不硬编码） |
@@ -121,21 +118,6 @@ Linux / macOS 桌面与真 wasm（内存数据源 + 浏览器存档）的缺口�
 | 传统位图字体 `.fnt/.fon` | 参考工程与官方产物都没有这类独立位图字库文件；本内核不实现该文件格式，遇到也不静默回退（显式不支持） |
 | 补丁字体 | `hook.ini` + ttf 的 CP932 载体字重映射补丁由 `yu-engine` 启动时检测并强制注入全部 `FONT` 请求 |
 | 缺字回退 | 翻译模式与非 CP932 补丁路线（GBK/Big5/CP949/CP1252/UTF-8）自动开启系统字体缺字回退；`--font` 指定默认字体，`--font-lock` 强制锁定 |
-
-
-## 演示
-
-| 0.454 · 对话 | 0.466 · 对话 | 0.474 · 标题画面 |
-| :---: | :---: | :---: |
-| <a href="docs/assets/case/9_d.png"><img src="docs/assets/case/9_d.png" alt="0.454 对话" height="150"></a> | <a href="docs/assets/case/6_d.png"><img src="docs/assets/case/6_d.png" alt="0.466 对话" height="150"></a> | <a href="docs/assets/case/5_t.png"><img src="docs/assets/case/5_t.png" alt="0.474 标题画面" height="150"></a> |
-| **0.481 · 标题画面** | **0.481 · 对话** | **0.494 · 对话** |
-| <a href="docs/assets/case/1_t.png"><img src="docs/assets/case/1_t.png" alt="0.481 标题画面" height="150"></a> | <a href="docs/assets/case/1_d.png"><img src="docs/assets/case/1_d.png" alt="0.481 对话" height="150"></a> | <a href="docs/assets/case/2_d.png"><img src="docs/assets/case/2_d.png" alt="0.494 对话" height="150"></a> |
-| **0.500 · 标题画面** | **0.500 · 对话** | **0.555 · 对话** |
-| <a href="docs/assets/case/7_t.png"><img src="docs/assets/case/7_t.png" alt="0.500 标题画面" height="150"></a> | <a href="docs/assets/case/8_d.png"><img src="docs/assets/case/8_d.png" alt="0.500 对话" height="150"></a> | <a href="docs/assets/case/3_d.png"><img src="docs/assets/case/3_d.png" alt="0.555 对话" height="150"></a> |
-| **0.555 · 官方中文** | **0.263 · 对话** | **0.263 · 标题画面** |
-| <a href="docs/assets/case/4_d.png"><img src="docs/assets/case/4_d.png" alt="0.555 官方中文" height="150"></a> | <a href="docs/assets/case/0_d.png"><img src="docs/assets/case/0_d.png" alt="0.263 对话" height="150"></a> | <a href="docs/assets/case/0_t.png"><img src="docs/assets/case/0_t.png" alt="0.263 标题画面" height="150"></a> |
-| **0.289 · 对话** | **0.290 · 对话** | **0.555 · 视频播放** |
-| <a href="docs/assets/case/10_d.png"><img src="docs/assets/case/10_d.png" alt="0.289 对话" height="150"></a> | <a href="docs/assets/case/11_d.png"><img src="docs/assets/case/11_d.png" alt="0.290 对话" height="150"></a> | <a href="docs/assets/case/12_v.png"><img src="docs/assets/case/12_v.png" alt="0.555 视频播放" height="150"></a> |
 
 
 ## 下载
@@ -299,13 +281,6 @@ flowchart LR
 > `sc_tw_scenario/` 三份变体由 `config.sd` 的语言号选择，codec 分别为
 > CP932 / GBK / Big5；`--patch gbk` 只用于汉化补丁/旧工程。
 
-<table>
-<tr>
-<td align="center"><img src="docs/assets/patch/gbk.png" alt="GBK 汉化"><br><sub><b>GBK 汉化</b></sub></td>
-<td align="center"><img src="docs/assets/patch/tunnel.png" alt="SJIS 隧道"><br><sub><b>SJIS 隧道</b></sub></td>
-</tr>
-</table>
-
 ## Android
 
 so + 轻量 Java 壳
@@ -314,8 +289,6 @@ so + 轻量 Java 壳
 - 安装后选游戏目录即可运行；存档写 `<游戏目录>/save/`，`.sd` 与桌面字节一致。
 - 输入：触摸 = 鼠标左键，双指上下滑 = 滚轮，右下角切换虚拟光标。
 - 退出：脚本 `END` 后回到配置界面。
-
-<p align="center"><img src="docs/assets/android/title.jpg" alt="Android 宿主实机运行" width="720"></p>
 
 ## 架构
 
@@ -485,14 +458,33 @@ cargo test --workspace
 
 ## 免责声明
 
-- 本项目是独立实现的 YU-RIS 兼容运行时，与 YU-RIS 引擎的开发商、发行商无隶属、
-  授权或背书关系；相关产品名与商标归其权利人所有。
-- 仓库不包含官方引擎代码、游戏数据、存档或游戏素材文件；文档中的运行截图仅用于
-  展示兼容性，相关权利归原游戏权利人。使用者需自行合法取得游戏本体及相关素材。
-- 本项目面向个人学习、研究与兼容性测试。请遵守所在地法律与游戏许可协议，
-  不要用于盗版、未经授权的数据分发或其他侵权用途。
-- 软件按“现状”提供，不对兼容性、稳定性或存档/数据完整性作任何担保；
-  使用风险由使用者自行承担。
+### 项目定位
+
+本项目是一个通用的 YU-RIS 兼容运行时，仅供技术学习、研究、兼容性测试与合法的游戏开发用途。本项目是独立实现的净室工程，与 YU-RIS 引擎及其相关作品的开发商、发行商无隶属、授权、合作或背书关系；YU-RIS、E-mote 等产品名与商标归其各自权利人所有。
+
+### 禁止用途
+
+使用者不得将本软件用于制作、传播、分发任何违反其所在司法管辖区法律法规的内容，包括但不限于淫秽色情、暴力、欺诈、侵权或其他违法信息；不得利用本软件规避任何内容审核、年龄验证、版权保护或其他安全检测机制；不得用于盗版、未经授权的数据分发或其他侵权用途。
+
+### 内容与数据
+
+本仓库不包含官方引擎代码、游戏数据、存档、游戏素材或 SDK 原文件，也不提供任何游戏内容。部分 YU-RIS 游戏可能受年龄分级或地域法律限制，使用者须自行确认已满足所在地的年龄与内容合规要求，并自行合法取得游戏本体、补丁及相关素材。使用者不得将本软件用于分发其无权分发的游戏数据或素材。
+
+### 使用者责任
+
+使用者对其使用本软件创作、分发、运营的全部内容及行为承担独立且全部的责任。使用者应自行确保其行为符合所在地法律法规、平台政策、年龄分级要求及第三方权利（包括但不限于著作权、商标权、人格权等）。本项目作者及贡献者不对使用者或任何第三方的行为负责。
+
+### 无担保与责任限制
+
+本软件按“现状”提供，不附带任何形式的明示或默示担保，包括但不限于适销性、特定用途适用性、兼容性、稳定性、存档/数据完整性及非侵权性。在适用法律允许的最大范围内，作者及贡献者不对因使用或误用本软件而产生的任何直接、间接、附带、特殊或后果性损害（包括但不限于数据或存档丢失、设备损坏、第三方索赔）承担责任。
+
+### 知情处置
+
+作者保留在知悉本软件被用于违法或禁止用途时，拒绝提供技术支持、终止协作、删除相关内容或采取其他合理措施的权利。
+
+### 许可关系
+
+本免责声明不修改本项目所采用的开源许可证（GPL-3.0-or-later）条款，也不替代 [`LICENSE`](LICENSE)、[`NOTICE`](NOTICE) 与 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) 中的任何声明。使用本软件即表示您已阅读并同意本声明。
 
 ## 许可
 

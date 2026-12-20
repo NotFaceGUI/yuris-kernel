@@ -6,14 +6,16 @@
 >
 > 本项目自身代码以 **GPL-3.0-or-later** 发布，见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)。本文件随发行产物一并分发；许可证全文见 [`third_party/licenses/`](third_party/licenses/)。
 
-## 1. 随仓库分发的第三方组件
+## 1. 随仓库或发行产物分发的第三方组件
 
 | 组件 | 位置 | 许可 | 许可文本 |
 | --- | --- | --- | --- |
 | swash（本地 fork） | `third_party/swash/` | Apache-2.0 OR MIT | `third_party/swash/LICENSE-APACHE`、`LICENSE-MIT` |
 | egui 默认字体（`epaint_default_fonts`） | crate 依赖 | OFL-1.1 AND Ubuntu-font-1.0 | `third_party/licenses/OFL-1.1.txt`、`third_party/licenses/Ubuntu-font-1.0.txt` |
 | libpng（`libpng-sys` vendored） | crate 依赖 | Libpng | `third_party/licenses/Libpng.txt` |
-| `yu-emote/` 子模块 | 独立仓库 | MIT OR Apache-2.0 | 见子模块 `LICENSE-*`；不属于本工作区构建 |
+| FFmpeg 7.1.1 | `third_party/ffmpeg/`（源码与静态库不入库，由 `tools/android/build-ffmpeg.sh` 现场构建并静态链接进 Android 产物；桌面端调用系统 `ffmpeg`，不随仓库分发） | LGPL-2.1-or-later（未启用 `--enable-gpl` / `--enable-version3`） | `third_party/licenses/LGPL-2.1.txt`、`third_party/licenses/FFmpeg-LICENSE.md` |
+| `yu-emote/` 子模块（含内嵌 `vendor/serica`） | 子模块，经 `yu-emote-host` 接入工作区并静态链接进 Android 产物 | 整体 GPL-3.0-or-later；项目自有文件按文件声明另可作 MIT OR Apache-2.0；Serica 为 GPL-3.0-or-later；eluna 派生文件遵循 MPL-2.0；可选桌面 demo 的 ANGLE 为 BSD-3-Clause | 子模块 `LICENSE-GPL-3.0`、`NOTICE`、`LICENSE-APACHE`、`LICENSE-MIT`、`LICENSE-MPL-2.0`；`third_party/licenses/Apache-2.0.txt`、`MIT.txt`、`BSD-3-Clause.txt` |
+| `libc++_shared.so`（Android NDK 运行库） | Android 产物与 `-android-so.zip` 随包分发（由 NDK sysroot 拷贝并 strip） | Apache-2.0 WITH LLVM-exception | `third_party/licenses/Apache-2.0-WITH-LLVM-exception.txt` |
 
 ## 2. Rust crate 依赖清单
 
@@ -744,10 +746,147 @@ The `cfg_aliases!` macro uses a lot of the code from [`tectonic_cfg_support::tar
 ---
 ```
 
+### FFmpeg 7.1.1 — `LICENSE.md`
+
+```text
+# License
+
+Most files in FFmpeg are under the GNU Lesser General Public License version 2.1
+or later (LGPL v2.1+). Read the file `COPYING.LGPLv2.1` for details. Some other
+files have MIT/X11/BSD-style licenses. In combination the LGPL v2.1+ applies to
+FFmpeg.
+
+Some optional parts of FFmpeg are licensed under the GNU General Public License
+version 2 or later (GPL v2+). See the file `COPYING.GPLv2` for details. None of
+these parts are used by default, you have to explicitly pass `--enable-gpl` to
+configure to activate them. In this case, FFmpeg's license changes to GPL v2+.
+
+Specifically, the GPL parts of FFmpeg are:
+
+- libpostproc
+- optional x86 optimization in the files
+    - `libavcodec/x86/flac_dsp_gpl.asm`
+    - `libavcodec/x86/idct_mmx.c`
+    - `libavfilter/x86/vf_removegrain.asm`
+- the following building and testing tools
+    - `compat/solaris/make_sunver.pl`
+    - `doc/t2h.pm`
+    - `doc/texi2pod.pl`
+    - `libswresample/tests/swresample.c`
+    - `tests/checkasm/*`
+    - `tests/tiny_ssim.c`
+- the following filters in libavfilter:
+    - `signature_lookup.c`
+    - `vf_blackframe.c`
+    - `vf_boxblur.c`
+    - `vf_colormatrix.c`
+    - `vf_cover_rect.c`
+    - `vf_cropdetect.c`
+    - `vf_delogo.c`
+    - `vf_eq.c`
+    - `vf_find_rect.c`
+    - `vf_fspp.c`
+    - `vf_histeq.c`
+    - `vf_hqdn3d.c`
+    - `vf_kerndeint.c`
+    - `vf_lensfun.c` (GPL version 3 or later)
+    - `vf_mcdeint.c`
+    - `vf_mpdecimate.c`
+    - `vf_nnedi.c`
+    - `vf_owdenoise.c`
+    - `vf_perspective.c`
+    - `vf_phase.c`
+    - `vf_pp.c`
+    - `vf_pp7.c`
+    - `vf_pullup.c`
+    - `vf_repeatfields.c`
+    - `vf_sab.c`
+    - `vf_signature.c`
+    - `vf_smartblur.c`
+    - `vf_spp.c`
+    - `vf_stereo3d.c`
+    - `vf_super2xsai.c`
+    - `vf_tinterlace.c`
+    - `vf_uspp.c`
+    - `vf_vaguedenoiser.c`
+    - `vsrc_mptestsrc.c`
+
+Should you, for whatever reason, prefer to use version 3 of the (L)GPL, then
+the configure parameter `--enable-version3` will activate this licensing option
+for you. Read the file `COPYING.LGPLv3` or, if you have enabled GPL parts,
+`COPYING.GPLv3` to learn the exact legal terms that apply in this case.
+
+There are a handful of files under other licensing terms, namely:
+
+* The files `libavcodec/jfdctfst.c`, `libavcodec/jfdctint_template.c` and
+  `libavcodec/jrevdct.c` are taken from libjpeg, see the top of the files for
+  licensing details. Specifically note that you must credit the IJG in the
+  documentation accompanying your program if you only distribute executables.
+  You must also indicate any changes including additions and deletions to
+  those three files in the documentation.
+* `tests/reference.pnm` is under the expat license.
+
+
+## External libraries
+
+FFmpeg can be combined with a number of external libraries, which sometimes
+affect the licensing of binaries resulting from the combination.
+
+### Compatible libraries
+
+The following libraries are under GPL version 2:
+- avisynth
+- frei0r
+- libcdio
+- libdavs2
+- librubberband
+- libvidstab
+- libx264
+- libx265
+- libxavs
+- libxavs2
+- libxvid
+
+When combining them with FFmpeg, FFmpeg needs to be licensed as GPL as well by
+passing `--enable-gpl` to configure.
+
+The following libraries are under LGPL version 3:
+- gmp
+- libaribb24
+- liblensfun
+
+When combining them with FFmpeg, use the configure option `--enable-version3` to
+upgrade FFmpeg to the LGPL v3.
+
+The VMAF, mbedTLS, RK MPI, OpenCORE and VisualOn libraries are under the Apache License
+2.0. That license is incompatible with the LGPL v2.1 and the GPL v2, but not with
+version 3 of those licenses. So to combine these libraries with FFmpeg, the
+license version needs to be upgraded by passing `--enable-version3` to configure.
+
+The smbclient library is under the GPL v3, to combine it with FFmpeg,
+the options `--enable-gpl` and `--enable-version3` have to be passed to
+configure to upgrade FFmpeg to the GPL v3.
+
+### Incompatible libraries
+
+There are certain libraries you can combine with FFmpeg whose licenses are not
+compatible with the GPL and/or the LGPL. If you wish to enable these
+libraries, even in circumstances that their license may be incompatible, pass
+`--enable-nonfree` to configure. This will cause the resulting binary to be
+unredistributable.
+
+The Fraunhofer FDK AAC and OpenSSL libraries are under licenses which are
+incompatible with the GPLv2 and v3. To the best of our knowledge, they are
+compatible with the LGPL.
+```
+
 ## 5. 说明
 
 - SPDX 表达式中的 `OR` 表示双许可；本项目按宽松项使用。
 - `LicenseRef-NSL-1.0 OR GPL-3.0-or-later` 的包按 GPL-3.0-or-later 选项使用，不适用 NSL 条款。
+- `southstar-codecs` 内嵌的 pl_mpeg 为 MIT 许可；该包整体按上表所列许可选项使用。
+- FFmpeg 在 Android 产物中以 LGPL-2.1-or-later 静态链接（仅启用 LGPL 组件）；对应源码与构建脚本见 `tools/android/build-ffmpeg.sh` 及 FFmpeg 7.1.1 源码包（构建时下载并校验 sha256）。
+- `yu-emote/` 通过 `yu-emote-host` 接入工作区构建，Android 产物静态链接其 Serica 核心；整体按 GPL-3.0-or-later 分发。其 `NOTICE` 另列 FreeMote、NekoWebShow、KrKr2-Next 等仅作格式/行为参考、未引入代码的项目。
 - 表中没有自带许可文件的包，以 crate 元数据中的 `license` 字段为准；完整依赖图固定在 `Cargo.lock`。
 - 清单覆盖工作区全部依赖（含开发/测试与平台条件依赖），单个发行包实际链接的子集可能更小。
 - 本文件是发布合规清单，不构成法律意见；如用作商业分发，请自行复核。

@@ -107,7 +107,7 @@ def render(metadata: dict) -> str:
         "[`third_party/licenses/`](third_party/licenses/)。"
     )
     out.append("")
-    out.append("## 1. 随仓库分发的第三方组件")
+    out.append("## 1. 随仓库或发行产物分发的第三方组件")
     out.append("")
     out.append("| 组件 | 位置 | 许可 | 许可文本 |")
     out.append("| --- | --- | --- | --- |")
@@ -125,8 +125,28 @@ def render(metadata: dict) -> str:
         "`third_party/licenses/Libpng.txt` |"
     )
     out.append(
-        "| `yu-emote/` 子模块 | 独立仓库 | MIT OR Apache-2.0 | "
-        "见子模块 `LICENSE-*`；不属于本工作区构建 |"
+        "| FFmpeg 7.1.1 | `third_party/ffmpeg/`（源码与静态库不入库，由 "
+        "`tools/android/build-ffmpeg.sh` 现场构建并静态链接进 Android 产物；"
+        "桌面端调用系统 `ffmpeg`，不随仓库分发） | LGPL-2.1-or-later"
+        "（未启用 `--enable-gpl` / `--enable-version3`） | "
+        "`third_party/licenses/LGPL-2.1.txt`、"
+        "`third_party/licenses/FFmpeg-LICENSE.md` |"
+    )
+    out.append(
+        "| `yu-emote/` 子模块（含内嵌 `vendor/serica`） | 子模块，经 "
+        "`yu-emote-host` 接入工作区并静态链接进 Android 产物 | 整体 "
+        "GPL-3.0-or-later；项目自有文件按文件声明另可作 MIT OR Apache-2.0；"
+        "Serica 为 GPL-3.0-or-later；eluna 派生文件遵循 MPL-2.0；"
+        "可选桌面 demo 的 ANGLE 为 BSD-3-Clause | 子模块 `LICENSE-GPL-3.0`、"
+        "`NOTICE`、`LICENSE-APACHE`、`LICENSE-MIT`、`LICENSE-MPL-2.0`；"
+        "`third_party/licenses/Apache-2.0.txt`、`MIT.txt`、"
+        "`BSD-3-Clause.txt` |"
+    )
+    out.append(
+        "| `libc++_shared.so`（Android NDK 运行库） | Android 产物与 "
+        "`-android-so.zip` 随包分发（由 NDK sysroot 拷贝并 strip） | "
+        "Apache-2.0 WITH LLVM-exception | "
+        "`third_party/licenses/Apache-2.0-WITH-LLVM-exception.txt` |"
     )
     out.append("")
     out.append("## 2. Rust crate 依赖清单")
@@ -182,12 +202,35 @@ def render(metadata: dict) -> str:
     if notice_count == 0:
         out.append("（未发现依赖携带 NOTICE 文件。）")
         out.append("")
+    ffmpeg_license = REPO_ROOT / "third_party" / "licenses" / "FFmpeg-LICENSE.md"
+    if ffmpeg_license.exists():
+        out.append("### FFmpeg 7.1.1 — `LICENSE.md`")
+        out.append("")
+        out.append("```text")
+        out.append(ffmpeg_license.read_text(encoding="utf-8").strip())
+        out.append("```")
+        out.append("")
     out.append("## 5. 说明")
     out.append("")
     out.append("- SPDX 表达式中的 `OR` 表示双许可；本项目按宽松项使用。")
     out.append(
         "- `LicenseRef-NSL-1.0 OR GPL-3.0-or-later` 的包按 GPL-3.0-or-later "
         "选项使用，不适用 NSL 条款。"
+    )
+    out.append(
+        "- `southstar-codecs` 内嵌的 pl_mpeg 为 MIT 许可；该包整体按上表"
+        "所列许可选项使用。"
+    )
+    out.append(
+        "- FFmpeg 在 Android 产物中以 LGPL-2.1-or-later 静态链接（仅启用 "
+        "LGPL 组件）；对应源码与构建脚本见 `tools/android/build-ffmpeg.sh` "
+        "及 FFmpeg 7.1.1 源码包（构建时下载并校验 sha256）。"
+    )
+    out.append(
+        "- `yu-emote/` 通过 `yu-emote-host` 接入工作区构建，Android 产物"
+        "静态链接其 Serica 核心；整体按 GPL-3.0-or-later 分发。其 `NOTICE` "
+        "另列 FreeMote、NekoWebShow、KrKr2-Next 等仅作格式/行为参考、未引入"
+        "代码的项目。"
     )
     out.append(
         "- 表中没有自带许可文件的包，以 crate 元数据中的 `license` 字段为准；"

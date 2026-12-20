@@ -20811,3 +20811,29 @@ cargo test -p yu-gfx --test info_query invisible_mask_onmouse_hits_over_opaque_b
   1 passed
 主人实机验证修复 release 0.479:存档/读档槽位整块 hover/点击恢复正常
 ```
+
+## 成果 DOCS-DISCLAIMER-LICENSES (2026-12-20) · README 去图与免责声明、第三方许可补齐 FFmpeg / yu-emote
+
+### 改动
+
+- 删除 `docs/assets/` 全部图片（logo、演示截图、补丁截图、Android 实机图）；
+  README.md / README.en.md 移除演示区块与所有本地图片引用，替换为适配本项目的
+  中英文免责声明（项目定位、禁止用途、内容与数据、使用者责任、无担保与责任限制、
+  知情后的处置、许可关系）。
+- 第三方许可补齐：`third_party/licenses/LGPL-2.1.txt` 与
+  `third_party/licenses/FFmpeg-LICENSE.md`（取自 FFmpeg 7.1.1 源码包）；
+  `yu-emote` 子模块改记为整体 GPL-3.0-or-later（含内嵌 Serica、MPL-2.0 派生文件、
+  可选 demo 的 ANGLE），并注明经 `yu-emote-host` 接入工作区/Android 产物；
+  增列 Android NDK `libc++_shared.so`（Apache-2.0 WITH LLVM-exception）。
+- `tools/release/gen_third_party_notices.py` 同步第 1 节与说明，重新生成
+  `THIRD-PARTY-NOTICES.md`；更新 `NOTICE`、`third_party/licenses/README.md`、
+  `docs/release.md`。
+
+### 验证
+
+```text
+python tools/release/gen_third_party_notices.py
+  wrote THIRD-PARTY-NOTICES.md (63081 bytes)
+grep -rn 'docs/assets' README.md README.en.md docs/ crates/ android/ tools/ .github/
+  无命中（PROGRESS.md 历史记录除外）
+```

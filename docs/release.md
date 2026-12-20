@@ -73,6 +73,9 @@ python tools/release/gen_third_party_notices.py
 ```
 
 `third_party/licenses/` 存放清单中出现的许可证全文或模板；新增许可证家族时同步补充。
+非 crate 第三方组件（FFmpeg 7.1.1 的 LGPL-2.1-or-later、`yu-emote` 子模块及其内嵌
+Serica 的 GPL-3.0-or-later、Android NDK 的 `libc++_shared.so` 等）同样由生成器写入
+清单第 1 节；FFmpeg 的许可文本取自其源码包（`LGPL-2.1.txt`、`FFmpeg-LICENSE.md`）。
 发布产物会带上 `NOTICE`、`THIRD-PARTY-NOTICES.md` 与 `licenses/`。
 
 ## Android 签名
