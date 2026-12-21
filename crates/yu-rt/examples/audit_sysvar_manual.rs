@@ -1,4 +1,4 @@
-//! 全量重审 v2:族谱前缀归并后的手册未记载项(字节级)。
+//! 全量重审 族谱前缀归并后的手册未记载项(字节级)。
 fn main() {
     let sdk495 = std::env::var("YURIS_SAMPLE_SDK0495").expect("set YURIS_SAMPLE_SDK0495");
     let sdk479 = std::env::var("YURIS_SAMPLE_SDK0479").expect("set YURIS_SAMPLE_SDK0479");

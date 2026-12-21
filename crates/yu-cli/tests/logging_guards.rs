@@ -2,7 +2,7 @@
 //!
 //! 1. `src/` 生产代码零终端宏:任何 crate 的 `src/`(排除文件尾
 //!    `#[cfg(test)]` 模块)不许直接 `println!/print!/eprintln!/dbg!`
-//!    (K2 §0.1 既有纪律;终端输出只经 `yu_engine::output` 或 `yu_log::console`);
+//!    (终端输出只经 `yu_engine::output` 或 `yu_log::console`);
 //! 2. stdout 无 ANSI:ANSI 转义字面量只允许出现在 `yu-log/src/console.rs`
 //!    (唯一着色点;`output::line/raw` 这两个 stdout 出口无色无前缀,机器
 //!    可读产品输出永不经日志通道);
@@ -156,7 +156,7 @@ fn src_has_no_direct_terminal_macros() {
     }
     assert!(
         offenders.is_empty(),
-        "src/ 出现直写终端宏(纪律 K2 §0.1 / AGENTS §4):\n{}",
+        "src/ 出现直写终端宏(应经 yu_engine::output / yu_log::console):\n{}",
         offenders.join("\n")
     );
 }

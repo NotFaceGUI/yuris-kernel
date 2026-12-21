@@ -18,7 +18,7 @@ fn setup() -> Option<(support::TestFont, FontRenderer)> {
             yu_font::FontSource::load_system_fonts().ok()?
         },
         CacheLimits::default(),
-    );
+    Box::new(yu_font_freetype::FreeTypeRasterizer::new()));
     Some((font, renderer))
 }
 

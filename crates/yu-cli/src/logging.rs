@@ -31,7 +31,7 @@ pub fn open_jsonl_truncating(path: &Path) -> Result<JsonlFile, String> {
                 .map_err(|e| format!("创建日志目录 {:?} 失败: {e}", parent))?;
         }
     }
-    // 每次启动截断:一次运行 = 一个现场,避免上一轮 panic 混进本轮证据。
+    // 每次启动截断:一次运行 = 一个现场,避免上次 panic 混入本次日志。
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

@@ -26,7 +26,7 @@ fn run() -> Result<(), String> {
 
     let project = Project::discover(Path::new(&root), None).map_err(|e| e.message.clone())?;
     let opts = EngineOptions {
-        backend: Backend::Soft,
+        backend: Backend::Wgpu,
         ..EngineOptions::default()
     };
     let mut engine = Engine::new(project, opts).map_err(|e| e.message.clone())?;

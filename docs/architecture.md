@@ -1,5 +1,12 @@
 # yuris-kernel 架构
 
+> **v2.1 现状对账(2026-12-20 Phase 0)**:工作区实际 **25 个 member**(含
+> `yu-platform/{host-desktop,host-disk,host-wasm,host-android,host-ios,
+> movie-plmpeg,movie-android,movie-libav,movie-ffmpeg,input}`、
+> `yu-render/{core,soft,wgpu}`、`yu-emote-host` 等);`device` feature 已删除,
+> 声音端口由 `yu-engine::AudioOut` + 宿主实现;wasm 为呈现端,Linux/macOS 进
+> CI check。v2 rewrite 的架构决策以 `docs/v2-rewrite-report-2026-12-20.md` 为准。
+
 > 状态:实现现状 v1.3(2026-10-22 审查后修订)。上位文档:`README.md`(目标)、
 > `docs/sdk-eris-analysis.md`(语义一手分析)、`docs/oracle.md`(对拍方法)、
 > `CONTEXT.md`(术语)。
@@ -19,9 +26,9 @@
 > - 帧契约字段以 `crates/yu-gfx/src/frame.rs` 为准(含 `dx_mode`,
 >   见 §5.1 的范围说明)。
 >
-> **v1.4 补充(2026-10-27)**:两个后端是**互相独立的实现** —— `soft` = CPU 模式
-> (兼语义参考与逐像素对拍基线),`wgpu` = GPU 模式且**像素工作必须由 GPU 完成**;
-> 运行期不得把像素算法委托给 soft,也不得在 GPU 初始化失败时自动降级到 CPU。
+> **v2 现状补充(2026-12-21)**:产品渲染路径只有 `wgpu` + 命令时刻
+> `SurfaceStore`;`yu-backend-soft` 仅保留为 tests-only 确定性参考/对拍基线,
+> 不进产品依赖树。`--backend soft` 明确报错,GPU 初始化失败不回退。
 > 判定规则、现状账本、迁移顺序与耦合审查见
 > [`architecture/backends.md`](architecture/backends.md)。
 >
@@ -432,18 +439,17 @@ CompositorFrame {
     image_probe_order, windows, layers[], passes[], text[], diagnostics[]
 }
 Pass { target: Screen | Offscreen(LayerId) | Texture(LayerId), ops[] }
-Op   { Layer | Group | Transition | Mask | Copy | Image }
+Op   { Layer | Group | Transition }  // Copy/Image/Text/Swap 是命令时刻 SurfaceCommand
 ```
 
 后端各自实现“把 passes 忠实搬到像素”,共享的是**数据与像素算法**,不是接口:
 
-- `yu-backend-soft`:CPU RGBA8,确定性参考;`apply_rect_paint`/`scale_region`/
-  `apply_reverse`/`apply_horizontal` 与 `Surface`/`RenderReport` 被 wgpu 复用。
+- `yu-backend-soft`:tests-only CPU RGBA8 确定性参考（不进产品依赖树）；
+  共享 `Surface`/`RenderReport`/像素原语定义在 `yu-render-core`。
 - `yu-backend-wgpu`:GPU 执行;管线按 `BlendMode` 缓存,过渡用独立 WGSL
   (`shaders/transition_psc|psd.wgsl`),快照用 `copy_texture_to_texture`。
 - 两个后端必须输出**逐字段相同**的 `RenderReport`(ops/drawn/skipped/
-  passes/offscreen/missing_assets);`yu-cli --reconcile` 首帧对账,
-  `frame_walk`/`wgpu_frame_walk` 逐帧比对。
+  passes/offscreen/missing_assets);运行期 `--reconcile` 已删除；对拍保留在 tests/examples/case 中显式调用。
 - 浏览器侧:`yu-host-wasm` 只做 `present(rgba, w, h)`;合成仍在 native。
   页面 shim 用 `alphaMode:'opaque'`,与 native 的屏幕 alpha 归一一一致。
 

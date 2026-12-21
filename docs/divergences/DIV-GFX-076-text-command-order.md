@@ -1,7 +1,9 @@
 # DIV-GFX-076 · `CGACT[TEXT]` 与图像加工的命令序(外字链根因)
 
-- 状态: **open(通用原地命令序);外字链已由方案 E 修复(2026-11-04);
+- 状态: **reopen(v2 表面模型实现);历史状态: open(通用原地命令序);外字链已由方案 E 修复(2026-11-04);
   跨层读取的源层文字已修复(2026-12-12,§8)**
+- v2 更正(2026-12-20):官方 `CGACT[TEXT]` 直接写目标层 `+0x90`(见报告 §2.0/§12);
+  文本进入统一命令序,删除层末 `apply_text`/`TextDraw` 去重/`TextDraw.image` 降级。
 - 影响面: `crates/yu-gfx/src/state.rs`、`crates/yu-render/{core,soft,wgpu}`、
   ERIS 外字链(`es_font.yst` s11)、`BT.CGCLEAR` 标签清屏、
   ERIS 精灵字幕(`es.SP.LOADCGT` → `es.CGACT_SIZE`,§8)

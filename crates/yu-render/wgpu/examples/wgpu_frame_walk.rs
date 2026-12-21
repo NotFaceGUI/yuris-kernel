@@ -1,4 +1,4 @@
-//! 600 帧逐帧基线(任务 J3 P0):wgpu 后端。
+//! 600 帧逐帧基线:wgpu 后端。
 //!
 //! 输出 TSV 与 `yu-backend-soft` 的同名 example 完全同列,供逐帧对拍:
 //! tick / frame / ops / drawn / skipped / transition / copy / image /
@@ -28,6 +28,11 @@ use yu_gfx::{CompositorFrame, GfxConfig, GfxHost, GfxState, Op, Viewport};
 use yu_rt::input::InputTimeline;
 use yu_rt::{BootConfig, Vm};
 use yu_vfs::{Codec, DirSource, Mount, YpfSource};
+
+
+fn freetype_factory() -> yu_render_core::text::RasterizerFactory {
+    Box::new(|| Box::new(yu_font_freetype::FreeTypeRasterizer::new()))
+}
 
 fn main() {
     if let Err(message) = run() {
@@ -63,7 +68,7 @@ fn run() -> Result<(), String> {
         record_events: false,
         // 标题锚点用工程配置运行值 @_DEBUGMODE=0
         // (<project-eris>/save/data/config/projectconfig.txt DEBUGMODE=0);
-        // `YURIS_DEBUG_MODE=1` 走 debug 分支对照(B4:debug=true 已可进 title,
+        // `YURIS_DEBUG_MODE=1` 走 debug 分支对照(debug=true 已可进 title,
         // DIV-L-001 复核;黑帧根因 = _MOUSE_X2 误判按钮,已修)。
         debug_mode: std::env::var("YURIS_DEBUG_MODE")
             .map(|v| v == "1")
@@ -100,7 +105,7 @@ fn run() -> Result<(), String> {
     let probe_order = state.borrow().frame().image_probe_order.clone();
     let store = TextureStore::new(Box::new(mount), Codec::Cp932, probe_order);
     let options = device_options()?;
-    let mut renderer = match WgpuRenderer::new_with_options(store, &options) {
+    let mut renderer = match WgpuRenderer::new_with_options(store, &options, freetype_factory()) {
         Ok(renderer) => renderer,
         Err(diag) if diag.code == code::ADAPTER_UNAVAILABLE => {
             return Err(format!("没有可用 GPU 适配器: {}", diag.detail));
@@ -179,8 +184,6 @@ fn counts(frame: &CompositorFrame) -> (usize, usize, usize) {
         for op in &pass.ops {
             match op {
                 Op::Transition(_) => transition += 1,
-                Op::Copy(_) => copy += 1,
-                Op::Image(_) => image += 1,
                 _ => {}
             }
         }
@@ -251,7 +254,7 @@ fn workspace_root() -> PathBuf {
 }
 
 /// `_DXMODE` 的宿主注入(本示例用环境变量;CLI/wasm 由宿主参数传入)。
-/// 0 = 固定管线(J3 基线);非 0 = 引擎 effect 转场路径。
+/// 0 = 固定管线;非 0 = 引擎 effect 转场路径。
 fn dx_mode() -> u32 {
     std::env::var("YURIS_DX_MODE")
         .ok()

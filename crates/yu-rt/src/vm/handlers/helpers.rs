@@ -352,7 +352,7 @@ pub(super) fn coerce_param(name: &str, v: Value) -> Value {
 }
 
 /// 复合赋值码(语料实测 0..8;`LET` 窗口 `slot` 高字节)。
-pub(super) fn compound(code: u8, cur: &Value, rhs: &Value) -> Result<Value, yu_log::Diag> {
+pub(crate) fn compound(code: u8, cur: &Value, rhs: &Value) -> Result<Value, yu_log::Diag> {
     Ok(match code {
         0 => rhs.clone(),
         1 => cur.add(rhs)?,
@@ -849,7 +849,7 @@ pub(super) fn domain_of(name: &str) -> Domain {
         || name == "MIDIEND"
         || name == "MIDIINFO"
     {
-        // CDDA 与 MIDI 族同域(B2:官方 0x429fb0 空桩也在声音域;coverage §8)。
+        // CDDA 与 MIDI 族同域(官方 0x429fb0 空桩也在声音域;coverage §8)。
         Domain::Sound
     } else if name == "SAVE" || name == "LOAD" || name.starts_with("SAVEINFO") || name == "SAVEEND"
     {

@@ -255,6 +255,14 @@ pub struct LValuePlan {
 /// 中间只允许常量、取值引用、`0x2c` 空操作与可折叠的整数二元运算。
 #[must_use]
 pub fn lvalue_plan(instrs: &[RawInstr]) -> Option<LValuePlan> {
+    // 单条变量指令 = 标量左值(与 `eval_lvalue_instrs_with` 的单条快路径
+    // 同形;该特判不看 opcode,只要求 3 字节变量引用载荷)。
+    if instrs.len() == 1 {
+        return var_of(&instrs[0]).map(|var| LValuePlan {
+            var,
+            indices: Vec::new(),
+        });
+    }
     let (first, rest) = instrs.split_first()?;
     if !matches!(first.op, 0x56 | 0x76) {
         return None;
@@ -873,32 +881,49 @@ fn int_of(v: &Value) -> Option<i64> {
 /// 仅数值操作数走 i64;字符串仍交给 [`binary`](`+` 拼接/比较的已验证语义),
 /// 避免把字符串表达式误送进整数算术。除零与 `%` 的 0 结果沿用
 /// [`Value::div`]/[`Value::rem`] 的官方口径(0x4294ec/0x4295a0)。
-fn binary_int(op: u8, lhs: &Value, rhs: &Value) -> Result<Value, yu_log::Diag> {
-    let (Some(a), Some(b)) = (int_of(lhs), int_of(rhs)) else {
-        return binary(op, lhs, rhs);
-    };
-    Ok(match op {
-        0x2a => Value::Int(a.wrapping_mul(b)),
-        0x2b => Value::Int(a.wrapping_add(b)),
-        0x2d => Value::Int(a.wrapping_sub(b)),
-        0x2f => Value::Int(if b == 0 { 0 } else { a.wrapping_div(b) }),
-        0x25 => Value::Int(if b == 0 { 0 } else { a.wrapping_rem(b) }),
-        0x41 => Value::Int(a & b),
-        0x4f => Value::Int(a | b),
-        0x5e => Value::Int(a ^ b),
-        0x21 => Value::Int((a != b) as i64),
-        0x3d => Value::Int((a == b) as i64),
-        0x3c => Value::Int((a < b) as i64),
-        0x3e => Value::Int((a > b) as i64),
-        0x53 => Value::Int((a <= b) as i64),
-        0x5a => Value::Int((a >= b) as i64),
-        0x26 => Value::Int(((a != 0) && (b != 0)) as i64),
-        0x7c => Value::Int(((a != 0) || (b != 0)) as i64),
+#[inline]
+pub(crate) fn binary_int_i64(op: u8, a: i64, b: i64) -> Value {
+    Value::Int(match op {
+        0x2a => a.wrapping_mul(b),
+        0x2b => a.wrapping_add(b),
+        0x2d => a.wrapping_sub(b),
+        0x2f => {
+            if b == 0 {
+                0
+            } else {
+                a.wrapping_div(b)
+            }
+        }
+        0x25 => {
+            if b == 0 {
+                0
+            } else {
+                a.wrapping_rem(b)
+            }
+        }
+        0x41 => a & b,
+        0x4f => a | b,
+        0x5e => a ^ b,
+        0x21 => (a != b) as i64,
+        0x3d => (a == b) as i64,
+        0x3c => (a < b) as i64,
+        0x3e => (a > b) as i64,
+        0x53 => (a <= b) as i64,
+        0x5a => (a >= b) as i64,
+        0x26 => ((a != 0) && (b != 0)) as i64,
+        0x7c => ((a != 0) || (b != 0)) as i64,
         _ => unreachable!("binary_int() 调用点已限定 opcode"),
     })
 }
 
-fn binary(op: u8, lhs: &Value, rhs: &Value) -> Result<Value, yu_log::Diag> {
+pub(crate) fn binary_int(op: u8, lhs: &Value, rhs: &Value) -> Result<Value, yu_log::Diag> {
+    let (Some(a), Some(b)) = (int_of(lhs), int_of(rhs)) else {
+        return binary(op, lhs, rhs);
+    };
+    Ok(binary_int_i64(op, a, b))
+}
+
+pub(crate) fn binary(op: u8, lhs: &Value, rhs: &Value) -> Result<Value, yu_log::Diag> {
     match op {
         0x21 => Ok(Value::Int(lhs.ne(rhs)? as i64)),
         0x25 => lhs.rem(rhs),

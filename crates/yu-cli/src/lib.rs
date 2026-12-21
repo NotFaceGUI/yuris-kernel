@@ -1,6 +1,6 @@
 //! `yu-cli` · 桌面唯一入口(headless + `--mode desktop`)+ 本地服务 + 用例执行器。
 //!
-//! 架构(2026-10-25 v2,H1/H3):引擎装配在 `yu-engine`(所有宿主同一份);
+//! 架构(,H1/H3):引擎装配在 `yu-engine`(所有宿主同一份);
 //! 桌面窗口是本 crate 的运行期模式,不再单独编译 `yu-desktop` exe。
 //! 浏览器/Android 等编译目标为**预留**(各自宿主 + `yu-engine`),不经本 crate。
 //!
@@ -16,10 +16,12 @@ pub mod build_info;
 pub mod case;
 pub mod clock;
 pub mod dev;
+#[cfg(feature = "tools-export")]
 pub mod export;
 pub mod logging;
 pub mod run;
 pub mod server;
+pub mod shader_plan;
 pub mod unpack;
 pub mod ws;
 pub mod ws_client;

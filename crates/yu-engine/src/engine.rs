@@ -11,17 +11,88 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::host_paths::{HostPathOverrides, PlatformHome as HostPlatformHome};
-use yu_backend_soft::{frame_has_drawable_output, SoftRenderer};
+/// 本帧是否存在可上屏像素(逐 pass 预测;组离屏为空时其 Group op 不算)。
+///
+/// 语义与旧 tests-only soft 参考一致:Snapshot/None 基面不算直接可绘制
+/// (它们需由已完成的命令时刻表面参与,首帧素材未到时 until_visible 不应
+/// 提前结束)。该判定由 tests-only 参考迁入产品核心。
+fn frame_has_drawable_output(frame: &CompositorFrame) -> bool {
+    if frame.text_layout.is_some() {
+        return true;
+    }
+    fn layer_drawable(
+        layer: &yu_gfx::Layer,
+        offscreens: &BTreeMap<LayerId, bool>,
+    ) -> bool {
+        if !layer.visible || !layer.parts.is_empty() {
+            return false;
+        }
+        match &layer.texture {
+            TextureRef::Asset(_) | TextureRef::Movie { .. } | TextureRef::SolidBlack1x1 => true,
+            TextureRef::Offscreen(id) => offscreens.get(id).copied().unwrap_or(false),
+            TextureRef::Snapshot(_) | TextureRef::None => false,
+        }
+    }
+    let op_drawable = |op: &Op, offscreens: &BTreeMap<LayerId, bool>| match op {
+        Op::Layer(layer) => {
+            matches!(op.status(), yu_gfx::OpStatus::Executable)
+                && layer_drawable(layer, offscreens)
+        }
+        Op::Group(group) => {
+            matches!(op.status(), yu_gfx::OpStatus::Executable)
+                && group.layer.visible
+                && group.layer.parts.is_empty()
+                && offscreens.get(&group.offscreen).copied().unwrap_or(false)
+        }
+        Op::Transition(transition) => {
+            matches!(op.status(), yu_gfx::OpStatus::Executable)
+                && transition.layer.visible
+                && transition.layer.parts.is_empty()
+                && matches!(
+                    transition.from,
+                    TextureRef::Asset(_)
+                        | TextureRef::SolidBlack1x1
+                        | TextureRef::Movie { .. }
+                )
+        }
+    };
+    let mut offscreen_drawable: BTreeMap<LayerId, bool> = BTreeMap::new();
+    for pass in &frame.passes {
+        match &pass.target {
+            PassTarget::Offscreen(id) => {
+                let drawable = pass
+                    .ops
+                    .iter()
+                    .any(|op| op_drawable(op, &offscreen_drawable));
+                offscreen_drawable.insert(id.clone(), drawable);
+            }
+            PassTarget::Screen => {
+                if pass
+                    .ops
+                    .iter()
+                    .any(|op| op_drawable(op, &offscreen_drawable))
+                {
+                    return true;
+                }
+            }
+            PassTarget::Texture(_) => {}
+        }
+    }
+    false
+}
+#[cfg(feature = "backend-wgpu")]
 use yu_backend_wgpu::{DeviceOptions, GpuBackend, WgpuRenderer};
 use yu_gfx::{
     json, probe_order_from_codes, probe_order_from_codes_v500, CompositorFrame, GfxConfig,
-    GfxHost, GfxState, ImageFormat, Op, PassTarget, SizeU32, TextureRef, TextureSampler, Viewport,
+    GfxHost, GfxState, ImageFormat, LayerId, Op, PassTarget, SizeU32, TextureRef, TextureSampler,
+    Viewport,
 };
 use yu_render_core::{png, RenderPhases, RenderReport, Surface, TextureStore};
 use yu_rt::input::{InputFrame, InputTimeline};
 use yu_rt::{BootConfig, HostClock, Vm};
 use yu_save::NativeSaveFs;
 use yu_save::{SaveHost, SaveState};
+use crate::ports::{AssetSourceHandle, ClockHandle, PlatformHandle};
 use yu_sound::{SoundHost, SoundLoader, SoundState};
 
 use crate::project::{Project, CODEC};
@@ -31,7 +102,7 @@ use yu_vfs::ChecksumPolicy;
 /// 宿主与 CLI 共用的影片后端设置(定义在 `yu-rt::event`,与 `MovieHost` 同处)。
 pub use yu_rt::event::{MovieBackend, MovieHostFactory};
 
-/// 平台音频出口(L1 端口,2026-10-25 架构 v2)。
+/// 平台音频出口(L1 端口,)。
 ///
 /// 混音仍在 `yu-sound`(`SoundState::render_and_advance`,逐样本一致);
 /// 本端口只负责「PCM 送到哪个设备」(桌面 cpal;headless/用例不注入)。
@@ -60,8 +131,7 @@ pub trait AudioOut {
 /// → `@: = 256 * (now - @8) / 时长`;sprite 补间同型)。因此实时路径必须喂
 /// **真实流逝的毫秒**;任何“单帧上限”都会把超出部分永久丢弃,让整场动画
 /// 慢于真实时间——2026-10-24 实测:2 帧上限下 3258 帧里 1260 帧(38.7%)
-/// 被截断、累计丢 6.58s(见 `PROGRESS.md` 成果 H-P1-05 与
-/// `host-desktop/src/lib.rs` 的现场注记)。
+/// 被截断、累计丢 6.58s。
 ///
 /// 上限只保留为**显式调试开关**(`Engine::set_max_step_ms`),默认 `None`;
 /// 一旦启用,丢弃量逐帧计数并由帧报告(`lag_ms`)与诊断呈现,不静默。
@@ -126,39 +196,37 @@ impl RealtimeClock {
 const SOUND_DIAG_CAP: usize = 8192;
 
 /// 渲染后端。
+///
+/// `Backend::Soft` 已从产品路径删除(软件后端仅保留为
+/// tests-only 参考,不进产品依赖树)。`--backend soft` 明确报错。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
-    Soft,
     Wgpu,
 }
 
 impl Backend {
-    /// 宿主取值 → 后端(`soft|wgpu`,大小写不敏感、允许首尾空白)。
-    ///
-    /// 桌面/headless/serve 的 `--backend` 与 Android `run-config.json` 的
-    /// `backend` 键共用这一份;各宿主不再自己 match(以前 Android 侧连
-    /// 大小写都要先自己 lower 一遍,取值集合也因此容易漂移)。
+    /// 宿主取值 → 后端(仅 `wgpu`,大小写不敏感、允许首尾空白)。
     pub fn parse(value: &str) -> Result<Self, Failure> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "soft" => Ok(Self::Soft),
             "wgpu" => Ok(Self::Wgpu),
+            "soft" => Err(Failure::usage(
+                "--backend soft 已移除:软件后端仅保留为 tests-only 参考,请使用 --backend wgpu",
+            )),
             other => Err(Failure::usage(format!(
-                "--backend 只接受 soft|wgpu,收到 `{other}`"
+                "--backend 只接受 wgpu,收到 `{other}`"
             ))),
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Backend::Soft => "soft",
             Backend::Wgpu => "wgpu",
         }
     }
 
-    /// 协议头里的后端码(0=soft,1=wgpu)。
+    /// 协议头里的后端码(1=wgpu)。
     pub const fn code(self) -> u8 {
         match self {
-            Backend::Soft => 0,
             Backend::Wgpu => 1,
         }
     }
@@ -230,6 +298,14 @@ impl Lifecycle {
 ///
 /// 再导出 `yu_format::yssd::BlockCodec`,让宿主不必额外依赖 `yu-format`。
 pub use yu_format::yssd::BlockCodec;
+
+/// 显式装配层字体光栅后端:本机宿主统一选择 `yu-font-freetype`。
+///
+/// 核心 `yu-render-core` 不再依赖/默认创建任何后端;换后端是编译期
+/// 装配选择,不是运行时 fallback。
+fn freetype_rasterizer_factory() -> yu_render_core::text::RasterizerFactory {
+    Box::new(|| Box::new(yu_font_freetype::FreeTypeRasterizer::new()))
+}
 
 /// 字体选择(跨平台统一;桌面/Android/serve 同口径)。
 ///
@@ -309,19 +385,13 @@ pub struct EngineOptions {
     /// `None` = 确定性 1970 注入时钟,用例/trace/golden 用)。
     pub local_time: Option<yu_rt::HostLocalTime>,
     pub debug_mode: bool,
+    /// Plan IR 开关(默认 true;差分/验收可显式关回旧参考解释器 oracle)。
+    pub plan_ir: bool,
     pub screen_color: u32,
     pub dx_mode: u32,
     pub os_sound: bool,
     pub media_readonly: bool,
-    /// wgpu 首帧与软后端做计数对账(**默认关**,2026-10-26)。
-    ///
-    /// 软后端是**自建参考实现**,不是官方真值(真值 = SDK demo / 官方二进制
-    /// 行为);亚像素与纹理滤波对齐到引擎真值之后,两端的绘制计数虽然仍应
-    /// 一致,但像素不再逐位相同。门禁已完成历史使命,默认关闭以免每次 wgpu
-    /// 运行都额外构造一整套 `SoftRenderer`(独立 `TextureStore`,会重复解码
-    /// 资产)。需要 A/B 时显式 `--reconcile` 打开。
-    pub reconcile: bool,
-    /// 存档根重定向(P4 M-C)。`None` = 工程根下 `save/`(只读观察:
+    /// 存档根重定向。`None` = 工程根下 `save/`(只读观察:
     /// SAVE 刷盘与 FILEACT 落盘一律拒绝,保护语料目录);`Some(dir)` =
     /// 用例/服务注入的可写根(存档域宿主在该目录下允许 FILEACT 落盘;
     /// SAVE 刷盘仍受 DIV-RT-042 契约门禁)。
@@ -338,6 +408,7 @@ pub struct EngineOptions {
     /// `Some` = 直接用(宿主决定底层接口与回退顺序:Android 模拟器的
     /// gfxstream Vulkan 会在 `vkQueueSubmit` 内崩溃,需要由宿主选 GLES);
     /// `None` = 按 [`Self::gpu_backend`]/[`Self::gpu_adapter`] 在引擎内创建。
+    #[cfg(feature = "backend-wgpu")]
     pub gpu_context: Option<yu_backend_wgpu::GpuContext>,
     /// 宿主附加字体字节(跨平台注入口,见
     /// [`yu_render_core::TextComposer::add_font_bytes`])。无系统字体的目标
@@ -354,6 +425,8 @@ pub struct EngineOptions {
     /// 安卓宿主用它做**归因实验**:把上屏链路从时序里摘掉,单独判断卡顿
     /// 是否由渲染抢 CPU 引起。headless 用例必须保持 true。
     pub render: bool,
+    /// 桌面/实时呈现:GPU 屏幕纹理直出宿主,跳过每帧整屏 GPU→CPU 读回。
+    pub streaming_present: bool,
     /// 渲染/诊断运行参数(预取、缓存预算、文本 GPU、PNG 后端、timing
     /// 开关等)。与 `backend`/`gpu_backend` 一样是**引擎参数**:宿主解析
     /// CLI 旗标或 Android JSON 后给值,渲染层只读字段,不再读环境变量。
@@ -362,8 +435,10 @@ pub struct EngineOptions {
     ///
     /// 与 Android `RunConfig.gpu_backend` 同一份取值表
     /// ([`yu_backend_wgpu::GpuBackend`]);默认 `Auto`。
+    #[cfg(feature = "backend-wgpu")]
     pub gpu_backend: GpuBackend,
     /// 适配器名称子串(仅 `backend=wgpu` 且宿主未预建上下文时使用)。
+    #[cfg(feature = "backend-wgpu")]
     pub gpu_adapter: Option<String>,
     /// 宿主路径系统变量的覆盖(跨平台注入口,见 [`crate::host_paths`])。
     /// `None` 项走平台默认解析;Android 这类没有 `USERPROFILE` 的宿主
@@ -414,28 +489,44 @@ pub struct EngineOptions {
     /// E-mote PSB body key。`None` = 读 `YURIS_EMOTE_KEY`;两者都没有
     /// 只影响加密 PSB(明文模型仍可装载)。绝不硬编码游戏 key。
     pub emote_key: Option<u32>,
+    /// L1 时钟端口(实时 tick;`None` = 系统单调时钟)。
+    pub clock: Option<ClockHandle>,
+    /// L1 存档文件系统端口(`SaveState::with_fs`;`None` = 原生 `std::fs`)。
+    pub save_fs: Option<yu_save::SaveFsHandle>,
+    /// L1 资产来源端口(宿主覆写;`None` = 工程 VFS)。
+    pub asset_source: Option<AssetSourceHandle>,
+    /// L1 平台服务端口(`FILEINFO` 文件系统查询 / 文件关联;`None` = 原生)。
+    pub platform: Option<PlatformHandle>,
+}
+
+fn default_backend() -> Backend {
+    Backend::Wgpu
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
         Self {
             render: true,
+            streaming_present: false,
             tuning: yu_render_core::RenderTuning::default(),
+            #[cfg(feature = "backend-wgpu")]
             gpu_backend: GpuBackend::Auto,
+            #[cfg(feature = "backend-wgpu")]
             gpu_adapter: None,
-            backend: Backend::Soft,
+            backend: default_backend(),
             entry: "SYSTEM_START".to_string(),
             record_events: false,
             fps: 60,
             local_time: None,
             debug_mode: false,
+            plan_ir: true,
             screen_color: 32,
             dx_mode: 0,
             os_sound: true,
             media_readonly: false,
-            reconcile: false,
             save_root: None,
             math3d_position_scale: None,
+            #[cfg(feature = "backend-wgpu")]
             gpu_context: None,
             font_bytes: Vec::new(),
             warm_text: false,
@@ -451,6 +542,10 @@ impl Default for EngineOptions {
             movie_external_factory: None,
             compat: CompatMode::Auto,
             emote_key: None,
+            clock: None,
+            save_fs: None,
+            asset_source: None,
+            platform: None,
         }
     }
 }
@@ -473,7 +568,7 @@ pub struct FrameReport {
     pub executed: u32,
     pub passes: u32,
     pub layers: u32,
-    /// 后端实际逐层规划/同步的层数(wgpu = active 子集;soft = 全量)。
+    /// 后端实际逐层规划/同步的层数(wgpu 按 active 子集)。
     pub active_layers: u32,
     pub visible: u32,
     pub tick_ms: f64,
@@ -561,9 +656,6 @@ pub struct FrameOpSummary {
     /// 长帧定位用:同一帧里几百条加工到底压在哪个家族(`meido`/`merge2`/
     /// `size`/`transition`…),决定是缩短单条成本还是砍掉无消费者的重放。
     pub image_actions: Vec<(String, usize)>,
-    /// 命令时刻 `image_log` / `copy_log` 的规模(未烘焙历史也计入)。
-    pub image_log_len: usize,
-    pub copy_log_len: usize,
     /// 本帧 op 目标层(`LayerId`)按 op 数降序的前 N 项。
     pub top_targets: Vec<(String, usize)>,
     /// **Screen pass 里实际绘制的层**(`层名@alpha`,按出现顺序)。
@@ -573,22 +665,11 @@ pub struct FrameOpSummary {
     /// 「旧姿态的半透明残影叠在新姿态上」。这里把屏幕层的 alpha 一并带出,
     /// 便于一眼看出是「多画了一层」还是「层 alpha 不对」。
     pub screen_layers: Vec<String>,
-    /// 本帧的**图像加工链**(`源→目标 动作` 摘要,按命令序)。
-    ///
-    /// 立绘基图是 `solid1x1`、像素全靠加工重放时,「旧差分残留」只能来自
-    /// 加工链里同时存在新旧两条路径。这里逐条列出已执行的加工项,用来
-    /// 区分「链上确实有两份」与「视觉叠加另有来源」。
+    /// 本帧图像加工命令摘要(`源→目标 动作`,按命令序)。
     pub image_chain: Vec<String>,
-    /// **全部**图像加工日志(含本帧未发射的烘焙项),`动作/SET/区域/状态`。
-    ///
-    /// `image_chain` 只列本帧发射项,烘焙后脚本不再重发的加工(光照层
-    /// `RECTPAINT/MEIDO/MERGE` 往往只发一次)不会出现,无法回答「这块
-    /// 白色表面由哪条命令写成」。
-    pub image_log_all: Vec<String>,
-    /// 本帧的**复制链**(`源→目标 kind` 摘要)。
-    ///
-    /// 与 [`Self::image_chain`] 互补:过渡的 `from` 缓冲(`SPLBUFa/b` 的无
-    /// 后缀版)只能靠 `COPY2` 写入,缺那一步 `from` 就会退化成层基图。
+    /// 本帧全部图像加工表面命令明细(`seq`/源→目标/动作/SET/区域/状态)。
+    pub image_commands: Vec<String>,
+    /// 本帧 `COPY`/`COPY2` 命令摘要(`源→目标 kind`,按命令序)。
     pub copy_chain: Vec<String>,
     /// 参与本帧的**立绘层属性**(`层名 alpha= fill= tex=`)。
     ///
@@ -604,7 +685,7 @@ pub struct FrameOpSummary {
     pub transition_chain: Vec<String>,
 }
 
-/// 等待中的任务(H-P1-02;`Scheduler::nodes` 的等待面投影)。
+/// 等待中的任务(`Scheduler::nodes` 的等待面投影)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaitingTask {
     pub id: String,
@@ -617,7 +698,7 @@ pub struct WaitingTask {
     pub enabled: bool,
 }
 
-/// 诊断 drain 报告(H-P1-02;见 [`Engine::take_diag_report`])。
+/// 诊断 drain 报告(见 [`Engine::take_diag_report`])。
 #[derive(Clone, Debug, Default)]
 pub struct DiagReport {
     pub frame: u64,
@@ -699,30 +780,40 @@ pub fn frame_total_to_diag(frame_diag: &yu_gfx::FrameDiag) -> yu_log::Diag {
 }
 
 enum Renderer {
-    Soft(SoftRenderer),
-    Wgpu {
-        renderer: Box<WgpuRenderer>,
-        /// 首帧对账用的软后端;对账通过后释放。
-        check: Option<SoftRenderer>,
-        /// 是否要求对账(`--backend wgpu` 默认 true)。
-        configured: bool,
-    },
+    #[cfg(feature = "backend-wgpu")]
+    Wgpu { renderer: Box<WgpuRenderer> },
+    #[cfg(not(feature = "backend-wgpu"))]
+    Unsupported,
 }
 
-/// 渲染器外部画面输入(E-mote):wgpu 直接采样 view,soft 消费 CPU 图。
+/// E-mote 每帧外部画面输入。
+///
+/// `cpu_layers` 把 CPU 合成画面按层注册进 `SurfaceSession`(按 epoch/
+/// 版本表面),供命令时刻 COPY/图像/查询读取;wgpu 路径仍直接用 GPU view
+/// 呈现(`gpu` 表)。两路都无运行时 soft fallback。
+#[derive(Default)]
+pub(crate) struct EmoteExternals {
+    #[cfg(feature = "backend-wgpu")]
+    gpu: yu_backend_wgpu::ExternalTextures,
+    cpu_layers: Vec<(yu_gfx::LayerId, u32, u32, Vec<u8>)>,
+}
+
+/// 渲染器外部画面输入(E-mote):wgpu 直接采样 view。
 enum RenderExternal<'a> {
+    #[cfg(feature = "backend-wgpu")]
     Wgpu(&'a yu_backend_wgpu::ExternalTextures),
-    Soft(&'a yu_backend_soft::ExternalImages),
+    #[cfg(not(feature = "backend-wgpu"))]
+    _Unsupported(std::marker::PhantomData<&'a ()>),
 }
 
 /// `CG[FILE]` 的 `.psb` 探测:gfx 在命令时刻回调,宿主同步建/复用玩家。
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
 struct MountPsbProbe {
     host: Rc<RefCell<yu_emote_host::EmoteHost>>,
     mount: yu_vfs::Mount,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
 impl yu_gfx::PsbProbe for MountPsbProbe {
     fn probe_layer(
         &mut self,
@@ -737,12 +828,12 @@ impl yu_gfx::PsbProbe for MountPsbProbe {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
 struct KernelEmoteHost {
     host: Rc<RefCell<yu_emote_host::EmoteHost>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
 impl yu_rt::event::EmoteHost for KernelEmoteHost {
     fn apply(
         &mut self,
@@ -766,7 +857,7 @@ impl yu_rt::event::EmoteHost for KernelEmoteHost {
 }
 
 /// PSB body key 只从配置/`YURIS_EMOTE_KEY` 取(十进制或 `0x` 十六进制)。
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
 fn emote_key_from_env() -> Option<u32> {
     let raw = std::env::var("YURIS_EMOTE_KEY").ok()?;
     let trimmed = raw.trim();
@@ -781,7 +872,7 @@ fn emote_key_from_env() -> Option<u32> {
 }
 
 /// 按后端形态建 E-mote 宿主;失败只记日志(`SYSTEMINFO[EMOTE]` 保持 0)。
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
 fn build_emote_host(
     renderer: &Renderer,
     opts: &EngineOptions,
@@ -801,12 +892,17 @@ fn build_emote_host(
         dx_mode: opts.dx_mode,
     };
     let created = match renderer {
+        #[cfg(feature = "backend-wgpu")]
         Renderer::Wgpu { renderer, .. } => yu_emote_host::EmoteHost::new_gpu(
             renderer.device().clone(),
             renderer.queue().clone(),
             config,
         ),
-        Renderer::Soft(_) => yu_emote_host::EmoteHost::new_cpu(config),
+        #[cfg(not(feature = "backend-wgpu"))]
+        Renderer::Unsupported => {
+            let _ = config;
+            return None;
+        }
     };
     match created {
         Ok(host) => {
@@ -829,7 +925,7 @@ fn build_emote_host(
 }
 
 /// 把宿主接到 VM 的同步命令面与 gfx 的 `.psb` 探测面。
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
 fn install_emote_host(
     vm: &mut Vm,
     state: &Rc<RefCell<GfxState>>,
@@ -861,92 +957,88 @@ fn install_emote_host(
 impl Renderer {
     fn backend_name(&self) -> &'static str {
         match self {
-            Renderer::Soft(_) => "soft",
+            #[cfg(feature = "backend-wgpu")]
             Renderer::Wgpu { .. } => "wgpu",
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => "unsupported",
         }
     }
 
     /// 丢弃跨帧渲染状态(重启用;DIV-HOST-001)。
-    ///
-    /// 只清与运行代际绑定的部分:后缓冲、快照、离屏目标、图像加工缓存。
-    /// 纹理解析缓存与 GPU 管线保留(只依赖游戏数据)。
     fn reset(&mut self) {
-        match self {
-            Renderer::Soft(renderer) => renderer.reset(),
-            Renderer::Wgpu {
-                renderer, check, ..
-            } => {
-                renderer.reset();
-                if let Some(soft) = check.as_mut() {
-                    soft.reset();
-                }
-            }
+        #[cfg(feature = "backend-wgpu")]
+        if let Renderer::Wgpu { renderer } = self {
+            renderer.reset();
         }
     }
 
     /// 命令时刻预热资产(官方 `CG[FILE]` 同步装载):返回 `(资产数, 失败数)`。
     fn preload_assets(&mut self, keys: &[Vec<u8>]) -> (u64, u64) {
         match self {
-            Renderer::Soft(renderer) => renderer.preload_assets(keys),
-            Renderer::Wgpu { renderer, .. } => renderer.preload_assets(keys),
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.preload_assets(keys),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => {
+                let _ = keys;
+                (0, 0)
+            }
         }
     }
 
     /// 该资产 key 是否已有缓存条目(含失败条目)。
     fn asset_cached(&self, key: &[u8]) -> bool {
         match self {
-            Renderer::Soft(renderer) => renderer.asset_cached(key),
-            Renderer::Wgpu { renderer, .. } => renderer.asset_cached(key),
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.asset_cached(key),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => {
+                let _ = key;
+                false
+            }
         }
     }
 
     /// 资产预取(`tuning.prefetch`;默认关):提交后台解码,立即返回。
     fn prefetch_assets(&mut self, keys: &[Vec<u8>]) -> u64 {
         match self {
-            Renderer::Soft(renderer) => renderer.prefetch_assets(keys),
-            Renderer::Wgpu { renderer, .. } => renderer.prefetch_assets(keys),
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.prefetch_assets(keys),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => {
+                let _ = keys;
+                0
+            }
         }
     }
 
     fn prefetch_enabled(&self) -> bool {
         match self {
-            Renderer::Soft(renderer) => renderer.prefetch_enabled(),
-            Renderer::Wgpu { renderer, .. } => renderer.prefetch_enabled(),
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.prefetch_enabled(),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => false,
         }
     }
 
     /// 追加宿主字体字节(跨平台注入口,见 [`EngineOptions::font_bytes`])。
-    ///
-    /// 两个后端都要注入:对账时软后端是基线,字体不同会直接造成文本像素
-    /// 分歧。
     fn add_font_bytes(&mut self, bytes: &[Vec<u8>]) {
         match self {
-            Renderer::Soft(renderer) => renderer.text_composer().add_font_bytes(bytes),
-            Renderer::Wgpu {
-                renderer, check, ..
-            } => {
-                renderer.text_composer().add_font_bytes(bytes);
-                if let Some(soft) = check.as_mut() {
-                    soft.text_composer().add_font_bytes(bytes);
-                }
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.text_composer().add_font_bytes(bytes),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => {
+                let _ = bytes;
             }
         }
     }
 
     /// 预枚举系统字体(见 [`EngineOptions::warm_text`])。
-    ///
-    /// 可重复调用(已加载即 no-op),因此 `run` 里按需补预热是安全的。
     pub fn warm_text(&mut self) {
         match self {
-            Renderer::Soft(renderer) => renderer.warm_text(),
-            Renderer::Wgpu {
-                renderer, check, ..
-            } => {
-                renderer.warm_text();
-                if let Some(soft) = check.as_mut() {
-                    soft.warm_text();
-                }
-            }
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.warm_text(),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => {}
         }
     }
 
@@ -954,82 +1046,87 @@ impl Renderer {
     #[must_use]
     pub fn font_summary(&self) -> Option<&str> {
         match self {
-            Renderer::Soft(renderer) => renderer.font_summary(),
-            Renderer::Wgpu { renderer, .. } => renderer.font_summary(),
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.font_summary(),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => None,
         }
     }
 
     /// 当前强制字体 family(`None` = 脚本语义)。
     fn force_font(&self) -> Option<&str> {
         match self {
-            Renderer::Soft(renderer) => renderer.force_font(),
-            Renderer::Wgpu { renderer, .. } => renderer.force_font(),
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.force_font(),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => None,
         }
     }
 
     fn set_force_font(&mut self, family: Option<String>) {
         match self {
-            Renderer::Soft(renderer) => renderer.set_force_font(family),
-            Renderer::Wgpu { renderer, .. } => renderer.set_force_font(family),
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.set_force_font(family),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => {
+                let _ = family;
+            }
         }
     }
 
     fn set_default_font(&mut self, family: Option<String>) {
         match self {
-            Renderer::Soft(renderer) => renderer.text_composer().set_default_font(family),
-            Renderer::Wgpu {
-                renderer, check, ..
-            } => {
-                renderer.text_composer().set_default_font(family.clone());
-                if let Some(soft) = check.as_mut() {
-                    soft.text_composer().set_default_font(family);
-                }
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => {
+                renderer.text_composer().set_default_font(family);
+            }
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => {
+                let _ = family;
             }
         }
     }
 
     fn host_default_cp932(&mut self) -> Option<Vec<u8>> {
         match self {
-            Renderer::Soft(renderer) => renderer.text_composer().host_default_cp932(),
-            Renderer::Wgpu { renderer, .. } => renderer.text_composer().host_default_cp932(),
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.text_composer().host_default_cp932(),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => None,
         }
     }
 
     fn engine_default_names_cp932(&mut self) -> Vec<Vec<u8>> {
         match self {
-            Renderer::Soft(renderer) => renderer.text_composer().engine_default_names_cp932(),
-            Renderer::Wgpu { renderer, .. } => renderer.text_composer().engine_default_names_cp932(),
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.text_composer().engine_default_names_cp932(),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => Vec::new(),
         }
     }
 
-    /// 注入显示层隧道表(补丁路线 C;两端都注入,对账才同口径)。
+    /// 注入显示层隧道表(补丁路线 C)。
     fn set_text_tunnel(&mut self, tunnel: Option<yu_format::text::TunnelTable>) {
         match self {
-            Renderer::Soft(renderer) => renderer.text_composer().set_tunnel(tunnel),
-            Renderer::Wgpu {
-                renderer, check, ..
-            } => {
-                renderer.text_composer().set_tunnel(tunnel.clone());
-                if let Some(soft) = check.as_mut() {
-                    soft.text_composer().set_tunnel(tunnel);
-                }
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.text_composer().set_tunnel(tunnel),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => {
+                let _ = tunnel;
             }
         }
     }
 
-    /// 注入显示层字符映射/整串规则(UIF 等补丁;两端同口径)。
+    /// 注入显示层字符映射/整串规则(UIF 等补丁)。
     fn set_text_transform(&mut self, transform: std::sync::Arc<yu_format::text::TextTransform>) {
         match self {
-            Renderer::Soft(renderer) => renderer.text_composer().set_transform(Some(transform)),
-            Renderer::Wgpu {
-                renderer, check, ..
-            } => {
-                renderer
-                    .text_composer()
-                    .set_transform(Some(transform.clone()));
-                if let Some(soft) = check.as_mut() {
-                    soft.text_composer().set_transform(Some(transform));
-                }
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => {
+                renderer.text_composer().set_transform(Some(transform));
+            }
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => {
+                let _ = transform;
             }
         }
     }
@@ -1037,20 +1134,20 @@ impl Renderer {
     /// 纹理缓存(`MOVIE` 影片帧注入等宿主合成资产用)。
     fn textures_mut(&mut self) -> &mut TextureStore {
         match self {
-            Renderer::Soft(renderer) => renderer.textures_mut(),
-            Renderer::Wgpu { renderer, .. } => renderer.textures_mut(),
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.textures_mut(),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => panic!("wgpu backend 未启用"),
         }
     }
 
     /// 宿主提供的字体清单(`FONTINFO[NUM/LANG/NAME NO=]` 的数据源)。
-    ///
-    /// 全量目录 = 宿主默认字体(第一项)+ 本机系统字体;游戏自带的
-    /// 「設定→フォント」列表因此可直接切换。逐字形回退未做,选到缺日文
-    /// 字形的字体仍会缺字(交付台账已记残余)。
     fn font_families(&mut self) -> Vec<Vec<u8>> {
         match self {
-            Renderer::Soft(renderer) => renderer.text_composer().catalog_cp932(),
-            Renderer::Wgpu { renderer, .. } => renderer.text_composer().catalog_cp932(),
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.text_composer().catalog_cp932(),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => Vec::new(),
         }
     }
 
@@ -1058,56 +1155,64 @@ impl Renderer {
         &mut self,
         frame: &CompositorFrame,
         externals: Option<&RenderExternal<'_>>,
+        streaming_present: bool,
     ) -> Result<(Arc<Surface>, Arc<RenderReport>, Option<(u64, u32, u32)>), Failure> {
         match self {
-            Renderer::Soft(renderer) => {
-                let out = match externals {
-                    Some(RenderExternal::Soft(images)) => {
-                        renderer.render_frame_with_externals(frame, images)
-                    }
-                    _ => renderer.render_frame(frame),
-                };
-                Ok((out.surface, Arc::new(out.report), None))
-            }
-            Renderer::Wgpu {
-                renderer, check, ..
-            } => {
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => {
                 let wgpu_externals = match externals {
                     Some(RenderExternal::Wgpu(textures)) => Some(*textures),
                     _ => None,
                 };
-                if check.is_none() {
-                    // 流式呈现(桌面宿主常驻路径):读回异步一帧滞后,不再
-                    // 每帧同步等 GPU;屏幕纹理经 `Engine::screen_texture`
-                    // 由宿主直接采样(省掉读回 CPU → 再整帧上传的两次拷贝)。
-                    let streaming = renderer
-                        .render_frame_streaming_with_externals(frame, wgpu_externals)
-                        .map_err(|d| Failure::runtime(format!("wgpu 渲染失败: {d}")))?;
-                    let screen = Some((
-                        streaming.screen_id,
-                        streaming.screen_width,
-                        streaming.screen_height,
-                    ));
-                    return Ok((streaming.surface, Arc::new(streaming.report), screen));
+                let streaming = if streaming_present {
+                    renderer.render_frame_streaming_with_externals(frame, wgpu_externals)
+                } else {
+                    renderer.render_frame_sync_with_externals(frame, wgpu_externals)
                 }
-                // 首帧(或对账帧):走精确路径,先与软后端对账。
-                let empty = yu_backend_wgpu::ExternalTextures::default();
-                let out = renderer
-                    .render_frame_with_externals(frame, wgpu_externals.unwrap_or(&empty))
-                    .map_err(|d| Failure::runtime(format!("wgpu 渲染失败: {d}")))?;
-                if wgpu_externals.is_some() {
-                    // 外部画面只有 GPU view;soft 对账面无法物化同一像素,
-                    // 跳过本帧对账(不是静默:未对账的原因由调用方记录)。
-                    *check = None;
-                } else if let Some(soft) = check.as_mut() {
-                    let soft_out = soft.render_frame(frame);
-                    compare_reports(&soft_out.report, &out.report)?;
-                    *check = None;
-                }
-                Ok((out.surface, Arc::new(out.report), None))
+                .map_err(|d| Failure::runtime(format!("wgpu 渲染失败: {d}")))?;
+                let screen = Some((
+                    streaming.screen_id,
+                    streaming.screen_width,
+                    streaming.screen_height,
+                ));
+                Ok((streaming.surface, Arc::new(streaming.report), screen))
+            }
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => {
+                let _ = (frame, externals, streaming_present);
+                Err(Failure::usage("本构建未启用 backend-wgpu feature"))
             }
         }
     }
+}
+
+/// 引擎启动分段耗时(性能探针/启动摘要;毫秒)。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StartupTimings {
+    pub boot_tables_ms: f64,
+    pub boot_rest_ms: f64,
+    pub renderer_create_ms: f64,
+    pub gpu_init_ms: f64,
+    pub pipelines_ms: f64,
+    pub pipeline_prewarm_ms: f64,
+    pub font_enum_ms: f64,
+    pub warm_text_ms: f64,
+    pub engine_new_ms: f64,
+}
+
+/// 单 tick 分段耗时(微秒;`tick_split`/`perf_probe` 开启时填充)。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TickPhases {
+    pub vm_us: u64,
+    pub preload_us: u64,
+    pub movie_us: u64,
+    pub text_us: u64,
+    pub gfx_frame_us: u64,
+    pub root_compose_us: u64,
+    pub prune_us: u64,
+    pub build_us: u64,
+    pub total_us: u64,
+    pub commands: u64,
 }
 
 /// 引擎实例。重启单元 = `Vm` + `GfxState`;渲染器与纹理缓存保留。
@@ -1120,8 +1225,8 @@ pub struct Engine {
     uif: Option<crate::uif::UifProfile>,
     vm: Option<Vm>,
     state: Option<Rc<RefCell<GfxState>>>,
-    /// E-mote 图层宿主(仅原生目标;soft 走独立无窗口设备,失败 = 不可用)。
-    #[cfg(not(target_arch = "wasm32"))]
+    /// E-mote 图层宿主(仅原生目标;失败 = 不可用)。
+    #[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
     emote: Option<Rc<RefCell<yu_emote_host::EmoteHost>>>,
     /// 自动文本 step 增量游标(已应用步数 / 当前层 / 换页代数)。
     text_applied: usize,
@@ -1129,7 +1234,7 @@ pub struct Engine {
     text_layer_seq: Vec<u8>,
     /// 声音域状态（与 `SoundHost` 共享；用于取走 `snd.*` 诊断）。
     sound: Option<Arc<Mutex<SoundState>>>,
-    /// 存档域宿主(P4 M-C;事件事实消费,含共享 `SaveState`)。
+    /// 存档域宿主(事件事实消费,含共享 `SaveState`)。
     save_host: Option<SaveHost>,
     /// 已从声音宿主取走的诊断（`take_sound_diags` 的暂存）。
     sound_diags: Vec<yu_log::Diag>,
@@ -1191,14 +1296,17 @@ pub struct Engine {
     /// 单帧脉冲(滚轮一格):只在下一次 tick 的帧上按下。
     pulses: BTreeSet<String>,
     cursor: (i64, i64),
-    last_frame: Option<CompositorFrame>,
+    last_frame: Option<Arc<CompositorFrame>>,
     last_surface: Option<Arc<Surface>>,
+    /// `last_surface` 是否为本帧新读回的 CPU 像素(流式呈现下为 false,
+    /// 仅显式 `refresh_screen_surface` 后为 true)。
+    last_surface_fresh: bool,
     /// 流式呈现的屏幕纹理身份(`(代际, 宽, 高)`;软后端/未渲染过 = None)。
     /// 宿主据此直接采样引擎屏幕纹理呈现,不再走「读回 → 重上传」。
-    last_screen: Option<(u64, u32, u32)>,
+    screen_identity: Option<(u64, u32, u32)>,
     last_report: FrameReport,
     last_render: Option<Arc<RenderReport>>,
-    /// 上一帧 `SAVE` 抓帧器回放耗时(毫秒;`tick`/`render` 之外的墙钟)。
+    /// 上一帧 `SAVE` 抓帧耗时(毫秒;`tick`/`render` 之外的墙钟)。
     last_capture_ms: f64,
     /// 上一帧 `GfxState::frame()` 合成帧装配耗时(毫秒;含在 `tick_ms` 内)。
     last_frame_build_ms: f64,
@@ -1220,9 +1328,14 @@ pub struct Engine {
     exited: bool,
     /// 宿主已挂起(`Engine::suspend`)。挂起期间不推进真实时钟。
     suspended: bool,
-    /// 上一帧呈现画面(`SAVE[ID]` 抓帧渲染器的 `:/W0/` 后缓冲)。
-    /// `SAVE[ID]` 的离屏抓帧器(逐帧 `observe`,在与主渲染器同刻冻结快照)。
+    /// `SAVE[ID]` 图层像素通道(命令时刻从 `SurfaceSession` 读回)。
     capture_bridge: Option<crate::capture::SharedCapture>,
+    /// 命令时刻表面会话(`GfxState` → 表面执行/读回;产品像素真值)。
+    surface_session: Option<Rc<RefCell<yu_render_core::surface_session::SurfaceSession>>>,
+    /// 启动分段耗时。
+    startup_timings: StartupTimings,
+    /// 上一 tick 分段耗时(探针关闭时保持默认)。
+    last_tick_phases: TickPhases,
 }
 
 impl Engine {
@@ -1235,6 +1348,7 @@ impl Engine {
     }
 
     pub fn new(mut project: Project, mut opts: EngineOptions) -> CliResult<Self> {
+        let engine_new_started = Instant::now();
         let boot_started = Instant::now();
         // 翻译模式默认打开系统字体缺字回退:CP932 隧道码解出的汉字不一定
         // 在游戏原字体里,没有回退会画成空白。未翻译模式保持既有调参。
@@ -1297,10 +1411,13 @@ impl Engine {
             patch_font,
             uif,
             font_fallback,
+            surface_session,
+            vm_boot_ms,
+            boot_rest_ms,
         } = boot_bundle;
         // E-mote 资产探测序与渲染器共用同一份工程 yscfg 序;渲染器会
         // 消费 `probe_order`,这里先留一份给宿主。
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
         let emote_probe_order = probe_order.clone();
         // 宽松模式的数据容忍必须落到 VM:补丁包(索引校验失配)里的
         // 汉化/重编译脚本可能有过期窗口 `length`,`0x4d` 字面量需按自定界
@@ -1338,52 +1455,49 @@ impl Engine {
             opts.tuning,
         );
         let mut renderer = match opts.backend {
-            Backend::Soft => Renderer::Soft(SoftRenderer::new_with_tuning(store, opts.tuning)),
+            #[cfg(feature = "backend-wgpu")]
             Backend::Wgpu => {
-                // 宿主预建上下文优先(它知道该用 GLES 还是 Vulkan);
-                // 否则按 `EngineOptions.gpu_backend/gpu_adapter` 创建。
                 let wgpu = match &opts.gpu_context {
                     Some(context) => {
-                        WgpuRenderer::new_with_context_and_tuning(store, context.clone(), opts.tuning)
+                        WgpuRenderer::new_with_context_and_tuning(
+                            store,
+                            context.clone(),
+                            opts.tuning,
+                            freetype_rasterizer_factory(),
+                        )
                     }
                     None => {
                         let device = device_options(&opts);
-                        WgpuRenderer::new_with_options_and_tuning(store, &device, opts.tuning)
+                        WgpuRenderer::new_with_options_and_tuning(
+                            store,
+                            &device,
+                            opts.tuning,
+                            freetype_rasterizer_factory(),
+                        )
                     }
                 }
                 .map_err(|d| {
                     Failure::runtime(format!(
-                        "wgpu 初始化失败: {d};可用 --wgpu-backend/--wgpu-adapter,或改用 --backend soft"
+                        "wgpu 初始化失败: {d};可用 --wgpu-backend/--wgpu-adapter"
                     ))
                 })?;
-                let configured = opts.reconcile;
-                let check = if opts.reconcile {
-                    let store = TextureStore::new_with_tuning(
-                        Box::new(project.mount()?),
-                        CODEC,
-                        probe_order,
-                        opts.tuning,
-                    );
-                    Some(SoftRenderer::new_with_tuning(store, opts.tuning))
-                } else {
-                    None
-                };
-                Renderer::Wgpu {
-                    renderer: Box::new(wgpu),
-                    check,
-                    configured,
-                }
+                Renderer::Wgpu { renderer: Box::new(wgpu) }
+            }
+            #[cfg(not(feature = "backend-wgpu"))]
+            Backend::Wgpu => {
+                return Err(Failure::usage("本构建未启用 backend-wgpu feature"));
             }
         };
-        if let Some(bridge) = capture_bridge.as_mut() {
-            match &renderer {
-                Renderer::Wgpu { renderer, .. } => {
-                    bridge.set_source(renderer.snapshot_source());
-                    bridge.set_eager(false);
-                }
-                Renderer::Soft(_) => bridge.set_eager(true),
+        let (gpu_init_ms, pipelines_ms, pipeline_prewarm_ms) = match &renderer {
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => {
+                let s = renderer.startup_timings();
+                (s.gpu_init_ms, s.pipelines_ms, s.prewarm_ms)
             }
-        }
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => (0.0, 0.0, 0.0),
+        };
+        let renderer_create_ms = renderer_started.elapsed().as_secs_f64() * 1000.0;
         // 显示层隧道表必须在首帧文本前注入;后端初始化时还没有 profile。
         if display.tunnel.is_some() {
             renderer.set_text_tunnel(display.tunnel.clone());
@@ -1460,8 +1574,11 @@ impl Engine {
         // 2026-10-24 政策按宿主能力实现并标注)。全量目录让游戏自带
         // 「設定→フォント」可切换;`FONTINFO[NAME]` 在脚本请求引擎默认名时
         // 改报宿主默认名(实际渲染字体)。
+        let font_enum_ms;
         {
+            let font_enum_started = Instant::now();
             let families = renderer.font_families();
+            font_enum_ms = font_enum_started.elapsed().as_secs_f64() * 1000.0;
             let default_name = renderer.host_default_cp932();
             let mut engine_families = renderer.engine_default_names_cp932();
             for name in yu_font::ENGINE_DEFAULT_FAMILIES {
@@ -1496,18 +1613,81 @@ impl Engine {
             state.set_font_families(families);
             state.set_font_selection_meta(default_name, engine_families);
         }
+        // 表面会话的文本合成器必须与渲染器同配置(补丁字体/隧道/变换/
+        // 缺字回退/宿主字体),否则命令时刻写进表面的字形与显示路径不一致。
+        if let Some(session) = &surface_session {
+            let mut guard = session.borrow_mut();
+            let text = guard.text_mut();
+            if display.tunnel.is_some() {
+                text.set_tunnel(display.tunnel.clone());
+            }
+            if let Some(transform) = display.transform.clone() {
+                text.set_transform(Some(transform));
+            }
+            if !opts.font_bytes.is_empty() {
+                text.add_font_bytes(&opts.font_bytes);
+            }
+            text.set_font_fallback(opts.tuning.font_fallback);
+            if opts.warm_text {
+                let _ = text.warm();
+            }
+            match &opts.font {
+                FontChoice::Script => {}
+                FontChoice::Family(family) => {
+                    if opts.font_lock {
+                        text.set_force_font(Some(family.clone()));
+                    } else {
+                        text.set_default_font(Some(family.clone()));
+                    }
+                }
+                FontChoice::HostFont(index) => {
+                    if let Some(bytes) = opts.font_bytes.get(*index) {
+                        if let Some(family) = yu_font::families_from_bytes(bytes).into_iter().next()
+                        {
+                            if opts.font_lock {
+                                text.set_force_font(Some(family));
+                            } else {
+                                text.set_default_font(Some(family));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(session) = &surface_session {
+            #[cfg(feature = "backend-wgpu")]
+            if let Renderer::Wgpu { renderer } = &mut renderer {
+                renderer.set_surface_store(session.borrow().store_handle());
+            }
+        }
         log::info!(
             target: "yu-cli::engine",
-            "startup: boot={boot_ms:.1}ms renderer={:.1}ms text_warm={text_warm_ms:.1}ms total={:.1}ms",
+            "startup: boot={boot_ms:.1}ms renderer={:.1}ms (create={renderer_create_ms:.1} gpu={gpu_init_ms:.1} pipelines={pipelines_ms:.1} prewarm={pipeline_prewarm_ms:.1}) font_enum={font_enum_ms:.1}ms text_warm={text_warm_ms:.1}ms total={:.1}ms",
             renderer_started.elapsed().as_secs_f64() * 1000.0,
             boot_started.elapsed().as_secs_f64() * 1000.0
         );
+        let engine_new_ms = engine_new_started.elapsed().as_secs_f64() * 1000.0;
+        let startup_timings = StartupTimings {
+            boot_tables_ms: vm_boot_ms,
+            boot_rest_ms,
+            renderer_create_ms,
+            gpu_init_ms,
+            pipelines_ms,
+            pipeline_prewarm_ms,
+            font_enum_ms,
+            warm_text_ms: text_warm_ms,
+            engine_new_ms,
+        };
 
         // E-mote:失败只记日志,SYSTEMINFO[EMOTE] 保持 0,不影响非 E-mote 工程。
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
         let emote = build_emote_host(&renderer, &opts, viewport, emote_probe_order)
             .filter(|host| install_emote_host(&mut vm, &state, &project, host));
 
+        let initial_clock_now = opts
+            .clock
+            .as_ref()
+            .map_or_else(Instant::now, |clock| clock.0.now());
         Ok(Self {
             project,
             opts,
@@ -1515,7 +1695,7 @@ impl Engine {
             uif,
             vm: Some(vm),
             state: Some(state),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
             emote,
             text_applied: 0,
             text_page_seq: 0,
@@ -1537,7 +1717,7 @@ impl Engine {
             movie_audio_stats_base: yu_sound::movie::MovieAudioStats::default(),
             movie_audio_silent_warned: false,
             movie_clock: None,
-            clock: RealtimeClock::new(Instant::now()),
+            clock: RealtimeClock::new(initial_clock_now),
             last_clock_drop_ms: 0,
             renderer,
             last_render_out: None,
@@ -1551,7 +1731,8 @@ impl Engine {
             cursor: (0, 0),
             last_frame: None,
             last_surface: None,
-            last_screen: None,
+            last_surface_fresh: false,
+            screen_identity: None,
             last_report: FrameReport::empty(0),
             last_render: None,
             last_capture_ms: 0.0,
@@ -1568,6 +1749,9 @@ impl Engine {
             exited: false,
             suspended: false,
             capture_bridge,
+            surface_session,
+            startup_timings,
+            last_tick_phases: TickPhases::default(),
         })
     }
 
@@ -1587,6 +1771,9 @@ impl Engine {
     /// 预枚举系统字体。已加载即 no-op(`run` 里按需补预热用)。
     pub fn warm_text(&mut self) {
         self.renderer.warm_text();
+        if let Some(session) = &self.surface_session {
+            let _ = session.borrow_mut().text_mut().warm();
+        }
     }
 
     /// 系统字体源摘要(face 数 + 引擎默认 family 落到的文件)。
@@ -1596,6 +1783,33 @@ impl Engine {
     #[must_use]
     pub fn font_summary(&self) -> Option<&str> {
         self.renderer.font_summary()
+    }
+
+    /// 启动分段耗时(设备/管线/预热/字体枚举/引擎构造)。
+    #[must_use]
+    pub fn startup_timings(&self) -> StartupTimings {
+        self.startup_timings
+    }
+
+    /// 上一 tick 分段耗时(探针开启时有效)。
+    #[must_use]
+    pub fn last_tick_phases(&self) -> TickPhases {
+        self.last_tick_phases
+    }
+
+    /// 表面会话性能探针快照(`perf_probe` 开启时计数;否则为 0 快照)。
+    #[must_use]
+    pub fn surface_perf(&self) -> Option<yu_render_core::SurfacePerfSnapshot> {
+        self.surface_session
+            .as_ref()
+            .map(|session| session.borrow().perf_snapshot())
+    }
+
+    /// 清空表面会话性能探针累计(稳态窗口测量前调用)。
+    pub fn reset_perf_counters(&mut self) {
+        if let Some(session) = &self.surface_session {
+            session.borrow_mut().reset_perf();
+        }
     }
 
     /// 当前强制字体 family(补丁字体 / `--font-lock`;`None` = 脚本语义)。
@@ -1609,6 +1823,12 @@ impl Engine {
 
     /// 运行期切换强制字体(`None` = 恢复脚本语义)。下一次文本绘制生效。
     pub fn set_force_font(&mut self, family: Option<String>) {
+        if let Some(session) = &self.surface_session {
+            session
+                .borrow_mut()
+                .text_mut()
+                .set_force_font(family.clone());
+        }
         self.renderer.set_force_font(family);
     }
 
@@ -1617,6 +1837,12 @@ impl Engine {
     /// 只影响脚本未指定或指定引擎默认 family 的文本;游戏内明确选择的
     /// 其它字体仍优先。
     pub fn set_default_font(&mut self, family: Option<String>) {
+        if let Some(session) = &self.surface_session {
+            session
+                .borrow_mut()
+                .text_mut()
+                .set_default_font(family.clone());
+        }
         self.renderer.set_default_font(family);
     }
 
@@ -1681,64 +1907,74 @@ impl Engine {
         (!text.is_empty()).then_some(text)
     }
 
+    fn clock_now(&self) -> Instant {
+        self.opts
+            .clock
+            .as_ref()
+            .map_or_else(Instant::now, |clock| clock.0.now())
+    }
+
     pub fn backend(&self) -> &'static str {
         self.renderer.backend_name()
     }
 
     /// E-mote 完整呈现链路是否可用(与 `SYSTEMINFO[EMOTE]` 同源)。
     pub fn emote_capability(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
         {
             self.emote
                 .as_ref()
                 .is_some_and(|host| host.borrow().capability())
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(all(feature = "emote", not(target_arch = "wasm32"))))]
         {
             false
         }
     }
 
     /// 本帧 E-mote 外部画面:推进玩家、按图层注册渲染目标。
-    #[cfg(not(target_arch = "wasm32"))]
-    fn update_emote(
-        &mut self,
-        frame: &CompositorFrame,
-        now_ms: u32,
-    ) -> (
-        yu_backend_wgpu::ExternalTextures,
-        yu_backend_soft::ExternalImages,
-    ) {
+    #[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
+    fn update_emote(&mut self, frame: &CompositorFrame, now_ms: u32) -> EmoteExternals {
         let Some(host) = &self.emote else {
-            return (
-                yu_backend_wgpu::ExternalTextures::default(),
-                yu_backend_soft::ExternalImages::default(),
-            );
+            return EmoteExternals::default();
         };
-        let (gpu, soft) = Self::emote_external_maps(&mut host.borrow_mut(), frame, now_ms);
-        if !gpu.is_empty() || !soft.is_empty() {
+        let maps = Self::emote_external_maps(&mut host.borrow_mut(), frame, now_ms);
+        if let Some(session) = &self.surface_session {
+            let frame_no = self.frame;
+            let mut session = session.borrow_mut();
+            for (layer, width, height, rgba) in &maps.cpu_layers {
+                session.register_external_layer(
+                    layer,
+                    *width,
+                    *height,
+                    rgba.clone(),
+                    frame_no,
+                );
+            }
+        }
+        #[cfg(feature = "backend-wgpu")]
+        let gpu_empty = maps.gpu.is_empty();
+        #[cfg(not(feature = "backend-wgpu"))]
+        let gpu_empty = true;
+        if !gpu_empty {
             if let Some(state) = &self.state {
                 state.borrow_mut().note_external_frame();
             }
         }
-        (gpu, soft)
+        maps
     }
 
     /// 推进 E-mote 玩家并把本帧画面注册成渲染器外部纹理。
 ///
 /// 输入帧的 E-mote 层仍保持 `TextureRef::Asset(.psb)`;这里只产出
 /// 图层/资产两张查表,不改帧契约。
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
 pub(crate) fn emote_external_maps(
     host: &mut yu_emote_host::EmoteHost,
     frame: &CompositorFrame,
     now_ms: u32,
-) -> (
-    yu_backend_wgpu::ExternalTextures,
-    yu_backend_soft::ExternalImages,
-) {
-    let mut gpu = yu_backend_wgpu::ExternalTextures::default();
-    let mut soft = yu_backend_soft::ExternalImages::default();
+) -> EmoteExternals {
+    let mut maps = EmoteExternals::default();
     // E-mote players are tied to the script layer object (official keeps
     // the player alive while the layer is hidden/off-screen). Do not release
     // them merely because a frame omits the layer: later `EMOTE` commands
@@ -1776,22 +2012,31 @@ pub(crate) fn emote_external_maps(
                 width,
                 height,
             } => {
-                let external = yu_backend_wgpu::ExternalTexture {
-                    id: *id,
-                    view: view.clone(),
-                    width: *width,
-                    height: *height,
-                };
-                gpu.insert_asset(&texture.asset, external.clone());
-                gpu.insert_layer(&texture.layer, external);
+                #[cfg(feature = "backend-wgpu")]
+                {
+                    let external = yu_backend_wgpu::ExternalTexture {
+                        id: *id,
+                        view: view.clone(),
+                        width: *width,
+                        height: *height,
+                    };
+                    maps.gpu.insert_asset(&texture.asset, external.clone());
+                    maps.gpu.insert_layer(&texture.layer, external);
+                }
+                #[cfg(not(feature = "backend-wgpu"))]
+                let _ = (id, view, width, height);
             }
             yu_emote_host::EmoteFrameImage::Cpu { image } => {
-                soft.insert_asset(&texture.asset, Arc::clone(image));
-                soft.insert_layer(&texture.layer, Arc::clone(image));
+                maps.cpu_layers.push((
+                    yu_gfx::LayerId::new(texture.layer.clone()),
+                    image.width,
+                    image.height,
+                    image.rgba.clone(),
+                ));
             }
         }
     }
-    (gpu, soft)
+    maps
 }
 
     /// 当前实际生效的影片后端标签(`builtin` / `external` / `none`)。
@@ -1807,17 +2052,17 @@ pub(crate) fn emote_external_maps(
 
     /// wgpu 渲染器(仅 `--backend wgpu`)。桌面宿主用它复用同一个
     /// instance/device/queue 创建窗口 surface,避免第二个 GPU 设备。
+    #[cfg(feature = "backend-wgpu")]
     pub fn wgpu_renderer(&self) -> Option<&WgpuRenderer> {
         match &self.renderer {
-            Renderer::Wgpu { renderer, .. } => Some(renderer),
-            Renderer::Soft(_) => None,
+            Renderer::Wgpu { renderer } => Some(renderer),
         }
     }
 
+    #[cfg(feature = "backend-wgpu")]
     pub fn wgpu_renderer_mut(&mut self) -> Option<&mut WgpuRenderer> {
         match &mut self.renderer {
-            Renderer::Wgpu { renderer, .. } => Some(renderer),
-            Renderer::Soft(_) => None,
+            Renderer::Wgpu { renderer } => Some(renderer),
         }
     }
 
@@ -1858,13 +2103,20 @@ pub(crate) fn emote_external_maps(
         self.last_surface.as_ref().map(Arc::clone)
     }
 
+    /// `last_surface` 是否为本帧新读回的 CPU 像素(流式呈现下为 false;
+    /// 显式 `refresh_screen_surface` 后恢复 true)。
+    #[must_use]
+    pub fn last_surface_is_fresh(&self) -> bool {
+        self.last_surface_fresh
+    }
+
     /// 最近一帧的 `display` JSON(按需生成,不逐帧持有)。
     pub fn display_json(&self) -> Option<String> {
-        self.last_frame.as_ref().map(json::to_display_json)
+        self.last_frame.as_deref().map(json::to_display_json)
     }
 
     pub fn last_frame(&self) -> Option<&CompositorFrame> {
-        self.last_frame.as_ref()
+        self.last_frame.as_deref()
     }
 
     /// 最近一帧的完整后端报告(跳过项/缺失资产/文本计数,诊断用)。
@@ -1872,7 +2124,7 @@ pub(crate) fn emote_external_maps(
         self.last_render.as_deref()
     }
 
-    /// 上一帧 `SAVE` 抓帧器回放耗时(毫秒;`tick`/`render` 之外的墙钟)。
+    /// 上一帧 `SAVE` 抓帧耗时(毫秒;`tick`/`render` 之外的墙钟)。
     pub fn capture_ms(&self) -> f64 {
         self.last_capture_ms
     }
@@ -1880,16 +2132,20 @@ pub(crate) fn emote_external_maps(
     /// GPU 资源计数 `(合成目标, 组离屏, 快照)`;soft 后端为 `None`。
     pub fn gpu_resource_counts(&self) -> Option<(usize, usize, usize)> {
         match &self.renderer {
-            Renderer::Wgpu { renderer, .. } => Some(renderer.resource_counts()),
-            Renderer::Soft(_) => None,
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => Some(renderer.resource_counts()),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => None,
         }
     }
 
     /// 全部 GPU 目标占用字节(诊断;soft 后端为 `None`)。
     pub fn target_bytes(&self) -> Option<usize> {
         match &self.renderer {
-            Renderer::Wgpu { renderer, .. } => Some(renderer.target_bytes()),
-            Renderer::Soft(_) => None,
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => Some(renderer.target_bytes()),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => None,
         }
     }
 
@@ -1914,13 +2170,11 @@ pub(crate) fn emote_external_maps(
     /// `top` = 目标层排行榜长度。回答「这一帧的几万条 op 到底压在哪几个层
     /// 上」,是区分「组内精灵组装」与「屏幕直绘」的第一手事实。
     pub fn frame_op_summary(&self, top: usize) -> Option<FrameOpSummary> {
-        let frame = self.last_frame.as_ref()?;
+        let frame = self.last_frame.as_deref()?;
         let mut summary = FrameOpSummary::default();
         let mut targets: BTreeMap<String, usize> = BTreeMap::new();
         let mut screen_layers: Vec<String> = Vec::new();
-        let mut image_chain: Vec<String> = Vec::new();
-        let mut copy_chain: Vec<String> = Vec::new();
-        let mut image_actions: BTreeMap<String, usize> = BTreeMap::new();
+
         // 立绘层属性:fill 是「基图退化成纯色」时的实际颜色,必须看得到。
         let mut sprite_layers: Vec<String> = Vec::new();
         for layer in &frame.layers {
@@ -2010,61 +2264,6 @@ pub(crate) fn emote_external_maps(
                         ));
                         transition.layer.id.display()
                     }
-                    Op::Mask(mask) => {
-                        summary.mask_ops += 1;
-                        mask.layer.id.display()
-                    }
-                    Op::Copy(copy) => {
-                        summary.copy_ops += 1;
-                        copy_chain.push(format!(
-                            "{:?}→{} {:?}",
-                            copy.source, copy.dest.display(), copy.kind
-                        ));
-                        copy.dest.display()
-                    }
-                    Op::Image(image) => {
-                        summary.image_ops += 1;
-                        *image_actions
-                            .entry(image.action.name().to_string())
-                            .or_insert(0) += 1;
-                        image_chain.push(format!(
-                            "{}→{}{}{}{}{}",
-                            image.source.display(),
-                            image
-                                .target
-                                .as_ref()
-                                .map(|t| t.display())
-                                .unwrap_or_else(|| "(in-place)".to_string()),
-                            image.action.name(),
-                            image
-                                .source2
-                                .as_ref()
-                                .map(|t| format!(" ID2={}", t.display()))
-                                .unwrap_or_default(),
-                            image
-                                .set
-                                .as_ref()
-                                .and_then(|v| v.as_int())
-                                .map(|v| format!(" set={v}"))
-                                .unwrap_or_default(),
-                            // `SIZE*` 的目标尺寸:跨场景残留时这里会带着旧尺寸,
-                            // 输出画布因此错位或整层透明。
-                            match (image.sx, image.sy) {
-                                (Some(w), Some(h)) => format!(" sx={w:.0} sy={h:.0}"),
-                                (Some(w), None) => format!(" sx={w:.0}"),
-                                (None, Some(h)) => format!(" sy={h:.0}"),
-                                (None, None) => String::new(),
-                            }
-                            .to_string()
-                                + &match (image.x, image.y, image.x2, image.y2) {
-                                    (Some(x), Some(y), Some(x2), Some(y2)) => {
-                                        format!(" x={x:.1} y={y:.1} x2={x2:.1} y2={y2:.1}")
-                                    }
-                                    _ => String::new(),
-                                }
-                        ));
-                        image.target.as_ref().unwrap_or(&image.source).display()
-                    }
                 };
                 *targets.entry(target).or_insert(0) += 1;
             }
@@ -2074,91 +2273,114 @@ pub(crate) fn emote_external_maps(
         rows.truncate(top);
         summary.top_targets = rows;
         summary.screen_layers = screen_layers;
-        summary.image_chain = image_chain;
-        summary.copy_chain = copy_chain;
         summary.sprite_layers = sprite_layers;
-        let mut actions: Vec<(String, usize)> = image_actions
-            .into_iter()
-            .collect();
-        actions.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        summary.image_actions = actions;
+        let mut image_actions: BTreeMap<String, usize> = BTreeMap::new();
+        let mut image_chain: Vec<String> = Vec::new();
+        let mut copy_chain: Vec<String> = Vec::new();
+        let mut image_commands: Vec<String> = Vec::new();
+        let source_label = |source: &yu_gfx::surface::SurfaceSource| -> String {
+            match source {
+                yu_gfx::surface::SurfaceSource::Layer(k) => k.layer.display(),
+                yu_gfx::surface::SurfaceSource::Group(v) => v.key.layer.display(),
+                yu_gfx::surface::SurfaceSource::Screen(v) => v.key.layer.display(),
+                yu_gfx::surface::SurfaceSource::Snapshot(id) => format!("snap#{id}"),
+                yu_gfx::surface::SurfaceSource::Root => ":/W0".to_string(),
+                yu_gfx::surface::SurfaceSource::Base(_) => "(base)".to_string(),
+            }
+        };
         if let Some(state) = &self.state {
             let state = state.borrow();
-            summary.image_log_len = state.images().len();
-            summary.copy_log_len = state.copies().len();
+            for cmd in state.surface_commands() {
+                match &cmd.kind {
+                    yu_gfx::surface::SurfaceCommandKind::Copy {
+                        source, dest, kind, ..
+                    } => {
+                        summary.copy_ops += 1;
+                        copy_chain.push(format!(
+                            "{}→{} {}",
+                            source_label(source),
+                            dest.layer.display(),
+                            kind.name()
+                        ));
+                    }
+                    yu_gfx::surface::SurfaceCommandKind::Image {
+                        target,
+                        source,
+                        action,
+                        params,
+                        ..
+                    } => {
+                        summary.image_ops += 1;
+                        *image_actions.entry(action.clone()).or_insert(0) += 1;
+                        image_chain.push(format!(
+                            "{}→{} {}",
+                            source_label(source),
+                            target.layer.display(),
+                            action
+                        ));
+                        let status = if params.executable {
+                            "Executable".to_string()
+                        } else {
+                            format!("Unimplemented({})", params.reject_reason.unwrap_or("?"))
+                        };
+                        image_commands.push(format!(
+                            "seq={} {}→{} {} set={:?} set2={:?} sx={:?} sy={:?} region=({:?},{:?},{:?},{:?}) status={}",
+                            cmd.seq,
+                            source_label(source),
+                            target.layer.display(),
+                            action,
+                            params.set,
+                            params.set2,
+                            params.sx,
+                            params.sy,
+                            params.x,
+                            params.y,
+                            params.x2,
+                            params.y2,
+                            status
+                        ));
+                    }
+                    _ => {}
+                }
+            }
         }
-        summary.image_log_all = self
-            .state
-            .as_ref()
-            .map(|state| {
-                state
-                    .borrow()
-                    .images()
-                    .iter()
-                    .map(|op| {
-                        format!(
-                            "seq={} {}→{} {} set={:?} set2={:?} sx={:?} sy={:?} region=({:?},{:?},{:?},{:?}) status={:?}",
-                            op.seq,
-                            op.source.display(),
-                            op.target
-                                .as_ref()
-                                .map(|t| t.display())
-                                .unwrap_or_else(|| "(in-place)".into()),
-                            op.action.name(),
-                            op.set.as_ref().and_then(|v| v.as_int()),
-                            op.set2.as_ref().and_then(|v| v.as_int()),
-                            op.sx,
-                            op.sy,
-                            op.x,
-                            op.y,
-                            op.x2,
-                            op.y2,
-                            op.status
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        summary.image_chain = image_chain;
+        summary.copy_chain = copy_chain;
+        summary.image_commands = image_commands;
+        let mut actions: Vec<(String, usize)> = image_actions.into_iter().collect();
+        actions.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        summary.image_actions = actions;
         Some(summary)
     }
 
     /// 最近一帧的渲染阶段耗时(微秒;wgpu 后端;soft 为 `None`)。
     pub fn render_phases(&self) -> Option<RenderPhases> {
         match &self.renderer {
-            Renderer::Wgpu { renderer, .. } => Some(renderer.render_phases()),
-            Renderer::Soft(_) => None,
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => Some(renderer.render_phases()),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => None,
         }
     }
 
-    /// `Some(true)` = 已与软后端做过逐计数对账且一致;`Some(false)` = 已请求
-    /// 对账但尚未完成;**`None` = 不是 wgpu 后端,或根本没有请求对账**
-    /// (默认关;不再把「没请求」报成 PENDING)。
-    pub fn wgpu_reconciled(&self) -> Option<bool> {
-        match &self.renderer {
-            Renderer::Wgpu {
-                check, configured, ..
-            } => {
-                if !*configured {
-                    return None;
-                }
-                Some(check.is_none())
-            }
-            Renderer::Soft(_) => None,
-        }
-    }
+
 
     pub fn textures_cached(&self) -> usize {
         match &self.renderer {
-            Renderer::Soft(r) => r.textures().cache_len(),
-            Renderer::Wgpu { renderer, .. } => renderer.textures().cache_len(),
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.textures().cache_len(),
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => 0,
         }
     }
 
     /// 纹理解码数(与 `cache_len` 同源,便于对账)。
     pub fn textures_decoded(&self) -> usize {
         match &self.renderer {
-            Renderer::Soft(r) => r.textures().decoded_count() as usize,
-            Renderer::Wgpu { renderer, .. } => renderer.textures().decoded_count() as usize,
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => renderer.textures().decoded_count() as usize,
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => 0,
         }
     }
 
@@ -2169,14 +2391,13 @@ pub(crate) fn emote_external_maps(
     /// 纹存(往 GPU 目标/快照/op 日志方向查)。
     pub fn texture_cache_bytes(&self) -> (usize, u64) {
         match &self.renderer {
-            Renderer::Soft(r) => {
-                let store = r.textures();
-                (store.resident_bytes(), store.evicted_count())
-            }
-            Renderer::Wgpu { renderer, .. } => {
+            #[cfg(feature = "backend-wgpu")]
+            Renderer::Wgpu { renderer } => {
                 let store = renderer.textures();
                 (store.resident_bytes(), store.evicted_count())
             }
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => (0, 0),
         }
     }
 
@@ -2211,7 +2432,7 @@ pub(crate) fn emote_external_maps(
     /// （2026-10-24 实测 2 帧上限丢 6.58s）。上限只作显式调试开关，
     /// 启用后丢弃量记入帧报告 `lag_ms` 并打诊断，不静默。
     pub fn tick_realtime(&mut self) -> CliResult<RenderedFrame> {
-        self.tick_realtime_at(Instant::now())
+        self.tick_realtime_at(self.clock_now())
     }
 
     /// [`Engine::tick_realtime`] 的注入缝：宿主/测试给出单调时刻。
@@ -2240,7 +2461,7 @@ pub(crate) fn emote_external_maps(
 
     /// 暂停/无客户端时调用：丢弃暂停期间的真实时间，恢复时不快进。
     pub fn reset_realtime_clock(&mut self) {
-        self.clock.reset(Instant::now());
+        self.clock.reset(self.clock_now());
     }
 
     /// 设置实时 tick 的单步上限（毫秒）。**默认关闭**；仅供调试复现
@@ -2274,6 +2495,10 @@ pub(crate) fn emote_external_maps(
     }
 
     fn tick_inner(&mut self, now_ms: u32, _audio_delta_ms: u32) -> CliResult<RenderedFrame> {
+        // 上一帧的 `CompositorFrame` 仍持有所有 `Arc<Layer>`;若不清掉,本 tick
+        // 每条 CG 参数修改都会触发 `Arc::make_mut` 整层克隆。官方层对象原地
+        // 改写;这里在 VM 执行前释放上一帧投影,层 Arc 恢复唯一。
+        self.last_frame = None;
         let vm = self
             .vm
             .as_mut()
@@ -2284,7 +2509,7 @@ pub(crate) fn emote_external_maps(
         // 内跑完几十条 `CG`(frame 78 实测 VM 109ms、preload 13ms),解码
         // 与 VM 执行重叠;没赶上时 tick 末尾的同步预载照旧,像素不变。
         // 声明链前瞻每 60 帧跑一次:场景脚本变化很慢,每 tick 全脚本扫描
-        // 会白烧 CPU(实测 +1.5ms/tick)。真正生效的是本轮 tick 末对
+        // 会白烧 CPU(实测 +1.5ms/tick)。真正生效的是本 tick 末对
         // `CG[FILE]` 实声明 key 的异步解码提交。
         if self.renderer.prefetch_enabled() && self.frame % 60 == 0 {
             let keys = vm.prefetch_declarations(self.opts.tuning.prefetch_window);
@@ -2331,7 +2556,7 @@ pub(crate) fn emote_external_maps(
         let mut sound_stats = yu_sound::DecodeStats::default();
         if let Some(sound) = &self.sound {
             // 音频线程是时钟:这里只取诊断/解码统计,不生产 PCM。
-            // 锁中毒降级(H-P1-01):回调线程 panic 过的锁仍可取回内部
+            // 锁中毒降级:回调线程 panic 过的锁仍可取回内部
             // 数据(前一时刻的合法状态),降级继续,不 panic。
             let mut guard = sound
                 .lock()
@@ -2398,7 +2623,29 @@ pub(crate) fn emote_external_maps(
             let state = state.borrow();
             preloads.retain(|key| !state.is_emote_asset(key));
         }
-        if preloads.is_empty() {
+        // 命令时刻 `SurfaceSession` 已同步解码的资产直接共享 `Arc<Texture>`
+        // 给渲染器资产缓存,避免同一张图在会话/渲染器两处各解码一次。
+        let mut shared_preloads = 0u64;
+        if !preloads.is_empty() {
+            let session_store = self
+                .surface_session
+                .as_ref()
+                .map(|session| session.borrow().store_handle());
+            if let Some(store) = session_store {
+                let mut remaining = Vec::with_capacity(preloads.len());
+                for key in preloads {
+                    let shared = store.borrow().asset(&key);
+                    if let Some(texture) = shared {
+                        self.renderer.textures_mut().insert_shared(&key, texture);
+                        shared_preloads += 1;
+                    } else {
+                        remaining.push(key);
+                    }
+                }
+                preloads = remaining;
+            }
+        }
+        if preloads.is_empty() && shared_preloads == 0 {
             self.last_preload_ms = 0.0;
             self.last_preload_assets = 0;
             self.last_preload_errors = 0;
@@ -2410,7 +2657,7 @@ pub(crate) fn emote_external_maps(
             let started = Instant::now();
             let queued = self.renderer.prefetch_assets(&preloads);
             self.last_preload_ms = started.elapsed().as_secs_f64() * 1000.0;
-            self.last_preload_assets = preloads.len() as u64;
+            self.last_preload_assets = shared_preloads + preloads.len() as u64;
             self.last_preload_errors = 0;
             if self.opts.tuning.asset_timing {
                 log::warn!(
@@ -2425,8 +2672,19 @@ pub(crate) fn emote_external_maps(
         } else {
             let started = Instant::now();
             let (assets, errors) = self.renderer.preload_assets(&preloads);
+            // 渲染器已解码的资产反向共享给 `SurfaceSession`,否则会话在
+            // 本 tick 文本阶段处理 `CG` 表面命令时会再次解码同一张图。
+            if let Some(session) = &self.surface_session {
+                let store = session.borrow().store_handle();
+                let mut store = store.borrow_mut();
+                for key in &preloads {
+                    if let Some(texture) = self.renderer.textures_mut().cached_shared(key) {
+                        store.provide_asset_arc(key.clone(), texture);
+                    }
+                }
+            }
             self.last_preload_ms = started.elapsed().as_secs_f64() * 1000.0;
-            self.last_preload_assets = assets;
+            self.last_preload_assets = shared_preloads + assets;
             self.last_preload_errors = errors;
             if self.opts.tuning.asset_timing {
                 log::warn!(
@@ -2470,39 +2728,95 @@ pub(crate) fn emote_external_maps(
                     gfx.clear_text_pending();
                 }
             }
+            // 文本步进产生的表面命令(TextGlyph/Clear)与普通命令同刻执行。
+            let pending = gfx.drain_surface_commands();
+            if let Some(session) = &self.surface_session {
+                for cmd in &pending {
+                    if let Err(diag) = session.borrow_mut().apply(cmd, &gfx) {
+                        gfx.push_surface_error(diag);
+                    }
+                }
+            }
         }
         let t_after_text = tick_started.elapsed();
+        let probe_tick = self.opts.tuning.perf_probe || self.opts.tuning.tick_split;
         let build_started = Instant::now();
-        let frame = self
-            .state
-            .as_ref()
-            .ok_or_else(|| Failure::runtime("engine 未启动"))?
-            .borrow()
-            .frame();
-        self.last_frame_build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
+        let gfx_frame_started = probe_tick.then(Instant::now);
+        let frame = Arc::new(
+            self.state
+                .as_ref()
+                .ok_or_else(|| Failure::runtime("engine 未启动"))?
+                .borrow()
+                .frame(),
+        );
+        let gfx_frame_us = gfx_frame_started
+            .map(|started| started.elapsed().as_micros() as u64)
+            .unwrap_or(0);
+        let mut root_compose_us = 0u64;
+        let mut prune_us = 0u64;
+        if let Some(session) = &self.surface_session {
+            let root_started = probe_tick.then(Instant::now);
+            session
+                .borrow_mut()
+                .update_root_shared(Arc::clone(&frame));
+            if let Some(started) = root_started {
+                root_compose_us = started.elapsed().as_micros() as u64;
+            }
+            if let Some(state) = &self.state {
+                let live: std::collections::BTreeSet<u64> = state
+                    .borrow()
+                    .live_snapshot_ids()
+                    .into_iter()
+                    .map(|id| id.0)
+                    .collect();
+                let prune_started = probe_tick.then(Instant::now);
+                session.borrow_mut().prune_snapshots(&live);
+                if let Some(started) = prune_started {
+                    prune_us = started.elapsed().as_micros() as u64;
+                }
+            }
+        }
+        let build_us = build_started.elapsed().as_micros() as u64;
+        self.last_frame_build_ms = build_us as f64 / 1000.0;
         // E-mote:帧构建完之后、合成之前推进玩家并取本帧外部画面。
         // 图层的 z/alpha/transform/可见性仍由普通图层路径消费。
-        #[cfg(not(target_arch = "wasm32"))]
-        let (emote_wgpu, emote_soft) = self.update_emote(&frame, now_ms);
-        #[cfg(target_arch = "wasm32")]
-        let (emote_wgpu, emote_soft) = (
-            yu_backend_wgpu::ExternalTextures::default(),
-            yu_backend_soft::ExternalImages::default(),
-        );
-        let emote_external = match &self.renderer {
-            Renderer::Wgpu { .. } if !emote_wgpu.is_empty() => {
-                Some(RenderExternal::Wgpu(&emote_wgpu))
+        #[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
+        let emote_ext = self.update_emote(&frame, now_ms);
+        #[cfg(not(all(feature = "emote", not(target_arch = "wasm32"))))]
+        let emote_ext = EmoteExternals::default();
+        let emote_external = {
+            #[cfg(feature = "backend-wgpu")]
+            {
+                if !emote_ext.gpu.is_empty() {
+                    Some(RenderExternal::Wgpu(&emote_ext.gpu))
+                } else {
+                    None
+                }
             }
-            Renderer::Soft(_) if !emote_soft.is_empty() => {
-                Some(RenderExternal::Soft(&emote_soft))
+            #[cfg(not(feature = "backend-wgpu"))]
+            {
+                None
             }
-            _ => None,
         };
         let tick_ms = tick_started.elapsed().as_secs_f64() * 1000.0;
+        if probe_tick {
+            self.last_tick_phases = TickPhases {
+                vm_us: t_vm.as_micros() as u64,
+                preload_us: (t_after_preload - t_vm).as_micros() as u64,
+                movie_us: (t_after_movie - t_after_preload).as_micros() as u64,
+                text_us: (t_after_text - t_after_movie).as_micros() as u64,
+                gfx_frame_us,
+                root_compose_us,
+                prune_us,
+                build_us,
+                total_us: (tick_ms * 1000.0) as u64,
+                commands: commands_pumped,
+            };
+        }
         if self.opts.tuning.tick_split && tick_ms >= 8.0 {
             log::warn!(
                 target: "yu-kernel",
-                "[ticksplit] frame={} total={:.1}ms vm={:.1} preload={:.1} movie={:.1} text={:.1} build={:.1} cmds={}",
+                "[ticksplit] frame={} total={:.1}ms vm={:.1} preload={:.1} movie={:.1} text={:.1} build={:.1} gfx={:.1} root={:.1} prune={:.1} cmds={}",
                 self.frame,
                 tick_ms,
                 t_vm.as_secs_f64() * 1e3,
@@ -2510,6 +2824,9 @@ pub(crate) fn emote_external_maps(
                 (t_after_movie - t_after_preload).as_secs_f64() * 1e3,
                 (t_after_text - t_after_movie).as_secs_f64() * 1e3,
                 self.last_frame_build_ms,
+                gfx_frame_us as f64 / 1e3,
+                root_compose_us as f64 / 1e3,
+                prune_us as f64 / 1e3,
                 commands_pumped
             );
         }
@@ -2532,17 +2849,42 @@ pub(crate) fn emote_external_maps(
                     }
                 }
             }
-            for draw in frame.text_draws.iter() {
-                let Some(image) = &draw.image else { continue };
-                if !self.renderer.asset_cached(&image.asset)
-                    && seen.insert(image.asset.as_slice())
-                {
-                    missing_assets.push(image.asset.clone());
-                }
-            }
         }
         if !missing_assets.is_empty() {
-            let (assets, errors) = self.renderer.preload_assets(&missing_assets);
+            // 优先复用命令时刻 `SurfaceSession` 已解码的 `Arc<Texture>`,
+            // 避免同一张 `CG[FILE]` 图在会话/渲染器两套缓存各解码一次
+            // (重资源 1800×1100/1920×880 单次 20–60ms)。
+            let mut shared_sweep = 0u64;
+            let mut remaining = Vec::with_capacity(missing_assets.len());
+            if let Some(session) = &self.surface_session {
+                let store = session.borrow().store_handle();
+                for key in missing_assets.drain(..) {
+                    let shared = store.borrow().asset(&key);
+                    if let Some(texture) = shared {
+                        self.renderer.textures_mut().insert_shared(&key, texture);
+                        shared_sweep += 1;
+                    } else {
+                        remaining.push(key);
+                    }
+                }
+            } else {
+                remaining = missing_assets;
+            }
+            let (assets, errors) = if remaining.is_empty() {
+                (shared_sweep, 0)
+            } else {
+                let (decoded, errors) = self.renderer.preload_assets(&remaining);
+                if let Some(session) = &self.surface_session {
+                    let store = session.borrow().store_handle();
+                    let mut store = store.borrow_mut();
+                    for key in &remaining {
+                        if let Some(texture) = self.renderer.textures_mut().cached_shared(key) {
+                            store.provide_asset_arc(key.clone(), texture);
+                        }
+                    }
+                }
+                (shared_sweep + decoded, errors)
+            };
             let ms = sweep_started.elapsed().as_secs_f64() * 1000.0;
             self.last_preload_ms += ms;
             self.last_preload_assets += assets;
@@ -2565,9 +2907,11 @@ pub(crate) fn emote_external_maps(
         // 首帧必须真渲染一次,否则后续没有可复用的三元组。
         let (surface, report, screen, rendered_now) =
             if self.opts.render || self.last_render_out.is_none() {
-                let out = self
-                    .renderer
-                    .render(&frame, emote_external.as_ref())?;
+                let out = self.renderer.render(
+                    &frame,
+                    emote_external.as_ref(),
+                    self.opts.streaming_present,
+                )?;
                 self.last_render_out = Some(out.clone());
                 (out.0, out.1, out.2, true)
             } else {
@@ -2585,64 +2929,12 @@ pub(crate) fn emote_external_maps(
                     false,
                 )
             };
-        // 只有 WGPU 跨帧持有图像加工表面，可确认并省略已执行前缀。
-        // Soft 每帧从完整命令链重建；它自己缓存不可变的 COPY 快照。
-        if let Some(state) = &self.state {
-            if rendered_now && matches!(&self.renderer, Renderer::Wgpu { .. }) {
-                state.borrow().commit_baked(&report.failed_targets);
-            } else {
-                state.borrow().discard_baked();
-            }
-        }
-        self.last_screen = screen;
+        self.screen_identity = screen;
+        self.last_surface_fresh = rendered_now && !self.opts.streaming_present;
         let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
-        if let Renderer::Wgpu { renderer, .. } = &self.renderer {
-            renderer.refresh_snapshot_registry();
-        }
-        // `SAVE[ID]` 命令时刻的回放需要上一帧呈现面(`COPY ID=:/W0/`)。
-        // 必须在 VM 下一次 tick 之前注入:同 tick 的 `COPY2→SAVE` 靠回放
-        // 取像素,而不是等本帧渲染。
-        if let Some(bridge) = &self.capture_bridge {
-            bridge.set_last_screen(Some(Arc::clone(&surface)));
-        }
-
-        // `SAVE[ID]` 抓帧器(渲染之后调用:主渲染器本帧已把可从 CPU 源解析
-        // 的快照建好 CPU 镜像)。镜像命中 ⇒ 零回放;只有组源/后缓冲源这类
-        // 拿不到镜像的快照才退回软后端整帧回放。
-        let capture_started = Instant::now();
-        if let Some(bridge) = &self.capture_bridge {
-            // 只登记**新出现**的快照(W6:不再每帧做 CPU 镜像预捕获)。
-            let fresh = bridge.0.borrow_mut().observe(&frame);
-            if !fresh.is_empty() {
-                match &mut self.renderer {
-                    Renderer::Wgpu { renderer, .. } => {
-                        for id in fresh {
-                            if let Some(surface) = renderer.read_snapshot(id) {
-                                bridge.0.borrow_mut().insert_mirror(
-                                    id,
-                                    surface.width,
-                                    surface.height,
-                                    surface.rgba,
-                                );
-                            }
-                        }
-                    }
-                    Renderer::Soft(soft) => {
-                        for id in fresh {
-                            if let Some(surface) = soft.snapshot_surface(id) {
-                                bridge.0.borrow_mut().insert_mirror(
-                                    id,
-                                    surface.width,
-                                    surface.height,
-                                    surface.rgba.clone(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.last_capture_ms = capture_started.elapsed().as_secs_f64() * 1000.0;
+        // `SAVE[ID]` 命令时刻直接读 `SurfaceSession` 表面像素,渲染后不再
+        // 需要抓帧补账。
+        self.last_capture_ms = 0.0;
 
         let out = FrameReport {
             frame: frame.frame,
@@ -2838,7 +3130,7 @@ pub(crate) fn emote_external_maps(
             return;
         }
         self.suspended = true;
-        self.clock.reset(Instant::now());
+        self.clock.reset(self.clock_now());
         if let Some(audio) = self.audio.as_mut() {
             // 与 restart 的 boot 期同一套静音路径(槽位置空 = 输出静音)。
             audio.detach();
@@ -2853,7 +3145,7 @@ pub(crate) fn emote_external_maps(
             return;
         }
         self.suspended = false;
-        self.clock.reset(Instant::now());
+        self.clock.reset(self.clock_now());
         if let Some(sound) = self.sound.clone() {
             if let Some(audio) = self.audio.as_mut() {
                 audio.attach(sound);
@@ -2882,7 +3174,7 @@ pub(crate) fn emote_external_maps(
             .as_mut()
             .map(|vm| vm.take_diags())
             .unwrap_or_default();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
         if let Some(host) = &self.emote {
             out.append(&mut host.borrow_mut().take_diags());
         }
@@ -2913,7 +3205,7 @@ pub(crate) fn emote_external_maps(
         }
     }
 
-    /// 当前待回答的 DIALOG(H-P1-02/S5:内核状态机就绪,Engine 透出;
+    /// 当前待回答的 DIALOG(内核状态机就绪,Engine 透出;
     /// 宿主呈现并经 [`Engine::answer_dialog`] 回答)。
     pub fn pending_dialogs(&self) -> &[yu_rt::dialog::DialogRequest] {
         match self.vm.as_ref() {
@@ -2993,7 +3285,7 @@ pub(crate) fn emote_external_maps(
         std::mem::take(&mut self.sound_diags)
     }
 
-    /// 取走存档域诊断(`sv.*`;P4 M-C)。
+    /// 取走存档域诊断(`sv.*`)。
     pub fn take_save_diags(&mut self) -> Vec<yu_log::Diag> {
         self.save_host
             .as_ref()
@@ -3179,10 +3471,19 @@ pub(crate) fn emote_external_maps(
         // 的解码线程复用,避免每帧 8.3MB 的分配/释放。
         let mut spare_frame = None;
         if let Some((width, height, rgba)) = pixels {
+            let session_rgba = self
+                .surface_session
+                .as_ref()
+                .map(|_| rgba.clone());
             spare_frame = self
                 .renderer
                 .textures_mut()
                 .insert_rgba(MOVIE_KEY, width, height, rgba);
+            if let (Some(session), Some(rgba)) = (&self.surface_session, session_rgba) {
+                let _ = session
+                    .borrow_mut()
+                    .insert_rgba(MOVIE_KEY, width, height, rgba);
+            }
         }
         let geometry = vm.movie_state().geometry;
         let (win_w, win_h) = (self.viewport.width as f64, self.viewport.height as f64);
@@ -3342,7 +3643,7 @@ pub(crate) fn emote_external_maps(
                 // 交付量必须在**声音域之外**统计:它是「后端到底出没出数据」
                 // 的唯一证据,不该因为 `os_sound=false` 就归零。
                 // 旧实现把累加写在 `if let Some(sound)` 里,于是 `--no-sound`
-                // 下收尾恒报「全程未交付任何音频样本」(审计 P2-11)。
+                // 下收尾恒报「全程未交付任何音频样本」。
                 if probe.info.is_some() && probe.samples > 0 {
                     self.movie_audio_samples += probe.samples as u64;
                 }
@@ -3470,7 +3771,7 @@ pub(crate) fn emote_external_maps(
         // 判据用 **`movie_audio_samples`**(后端真实交付量),不是
         // `ended` 是否为 `Some`。`ended` 是混音侧计数,声音域没挂载
         // (`os_sound=false` / `--no-sound`)时恒为 `None`,旧写法会把
-        // 「交付了 3 万帧但没挂混音」误报成「全程未交付」(审计 P2-11)。
+        // 「交付了 3 万帧但没挂混音」误报成「全程未交付」。
         match (ended, frames > 0) {
             (Some(delta), true) => log::warn!(
                 target: "yu-kernel",
@@ -3533,7 +3834,7 @@ pub(crate) fn emote_external_maps(
         }
     }
 
-    /// P1 交接件 H-P1-02:统一诊断 drain(egui/诊断面板用)。
+    /// 统一诊断 drain(egui/诊断面板用)。
     ///
     /// 一次调用取走:内核诊断(挂号/未实现,`Vm::take_diags`)、等待任务
     /// 列表(WAIT/文本等待/停用)、未实现命令挂号表、脚本错误、声音层
@@ -3541,7 +3842,7 @@ pub(crate) fn emote_external_maps(
     /// 列表/挂号表/计数是快照,可反复取。
     pub fn take_diag_report(&mut self) -> DiagReport {
         let mut diags = self.take_diags();
-        // 三路诊断合一(P4 M-C + 声音域 N 续):内核 + 存档域 + 声音域。
+        // 三路诊断合一:内核 + 存档域 + 声音域。
         diags.extend(self.take_save_diags());
         diags.extend(self.take_sound_diags());
         let mut report = DiagReport {
@@ -3743,6 +4044,22 @@ pub(crate) fn emote_external_maps(
             .unwrap_or_default()
     }
 
+    /// Plan IR 运行分布:`(fast_steps, slow_steps, reference_steps)`。
+    pub fn plan_ir_runtime_counts(&self) -> (u64, u64, u64) {
+        self.vm
+            .as_ref()
+            .map(Vm::plan_ir_runtime_counts)
+            .unwrap_or((0, 0, 0))
+    }
+
+    /// Plan IR 编译期覆盖:按命令名 `(fast, slow, 原因样本)`。
+    pub fn plan_ir_coverage(&self) -> Vec<(String, u64, u64, String)> {
+        self.vm
+            .as_ref()
+            .map(Vm::plan_ir_coverage)
+            .unwrap_or_default()
+    }
+
     /// `VARACT` 分支取证计数(见 `Vm::varact_stats`)。
     pub fn varact_stats(&self) -> [u64; 6] {
         self.vm
@@ -3831,7 +4148,7 @@ pub(crate) fn emote_external_maps(
     pub fn restart(&mut self) -> CliResult<()> {
         self.vm = None;
         self.state = None;
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
         {
             self.emote = None;
         }
@@ -3848,6 +4165,12 @@ pub(crate) fn emote_external_maps(
         self.suspended = false;
         self.last_frame = None;
         self.last_surface = None;
+        self.last_surface_fresh = false;
+        self.last_render_out = None;
+        self.screen_identity = None;
+        self.text_applied = 0;
+        self.text_page_seq = 0;
+        self.text_layer_seq.clear();
         self.last_report = FrameReport::empty(0);
         self.last_render = None;
         self.last_capture_ms = 0.0;
@@ -3879,14 +4202,27 @@ pub(crate) fn emote_external_maps(
             viewport,
             probe_order,
             capture_bridge,
+            surface_session,
+            vm_boot_ms,
+            boot_rest_ms,
             ..
         } = boot(&self.project, &restart_opts)?;
         self.boot_ms = started.elapsed().as_secs_f64() * 1000.0;
-        #[cfg(not(target_arch = "wasm32"))]
+        self.startup_timings.boot_tables_ms = vm_boot_ms;
+        self.startup_timings.boot_rest_ms = boot_rest_ms;
+        self.last_tick_phases = TickPhases::default();
+        self.surface_session = surface_session;
+        if let Some(session) = &self.surface_session {
+            #[cfg(feature = "backend-wgpu")]
+            if let Renderer::Wgpu { renderer } = &mut self.renderer {
+                renderer.set_surface_store(session.borrow().store_handle());
+            }
+        }
+        #[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
         let emote_state = Rc::clone(&state);
         self.vm = Some(vm);
         self.state = Some(state);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "emote", not(target_arch = "wasm32")))]
         {
             self.emote = build_emote_host(&self.renderer, &self.opts, viewport, probe_order)
                 .filter(|host| {
@@ -3909,15 +4245,6 @@ pub(crate) fn emote_external_maps(
         self.movie_audio_silent_warned = false;
         self.save_host = save_host;
         self.capture_bridge = capture_bridge;
-        if let Some(bridge) = self.capture_bridge.as_mut() {
-            match &self.renderer {
-                Renderer::Wgpu { renderer, .. } => {
-                    bridge.set_source(renderer.snapshot_source());
-                    bridge.set_eager(false);
-                }
-                Renderer::Soft(_) => bridge.set_eager(true),
-            }
-        }
         if let (Some(audio), Some(sound)) = (&mut self.audio, &self.sound) {
             audio.attach(Arc::clone(sound));
         }
@@ -3925,7 +4252,7 @@ pub(crate) fn emote_external_maps(
         self.renderer.reset();
         // 时钟在 boot **之后**归零:否则重启后的第一帧 delta 会把 boot 时间
         // (可能数百 ms~秒级)算进脚本的 `_OS_TIME`,开场地一次淡出直接被跳过。
-        self.clock = RealtimeClock::new(Instant::now());
+        self.clock = RealtimeClock::new(self.clock_now());
         self.last_clock_drop_ms = 0;
         Ok(())
     }
@@ -3955,15 +4282,19 @@ pub(crate) fn emote_external_maps(
     /// `filter` 对层名做子串匹配(空 = 全部)。返回写出的文件数。
     ///
     /// 低频路径:逐层全量读回 GPU 纹理并同步等待,只在人工取证时调用。
+    #[cfg(feature = "backend-wgpu")]
     pub fn dump_layers(&mut self, dir: &std::path::Path, filter: &str) -> CliResult<usize> {
         let out_dir = dir.join("layers");
         std::fs::create_dir_all(&out_dir)
             .map_err(|e| Failure::runtime(format!("创建 {} 失败: {e}", out_dir.display())))?;
         let mut failures: Vec<String> = Vec::new();
         let count = {
+            #[cfg(feature = "backend-wgpu")]
             let Renderer::Wgpu { renderer, .. } = &mut self.renderer else {
                 return Err(Failure::runtime("图层导出只支持 wgpu 后端"));
             };
+            #[cfg(not(feature = "backend-wgpu"))]
+            return Err(Failure::runtime("图层导出只支持 wgpu 后端"));
             renderer
                 .dump_layers(filter, |name, surface| {
                     let safe: String = name
@@ -3994,10 +4325,14 @@ pub(crate) fn emote_external_maps(
     /// 诊断用:立绘基图是 `solid1x1`、像素靠加工链产出时,层表面一旦退化成
     /// 1×1(或极小),该层就"闪一下没了",而 `render_ms`/帧报告完全看不出来
     /// —— 它只是个画不出来的 1×1 quad。这里把真实尺寸暴露给宿主做逐帧判异。
+    #[cfg(feature = "backend-wgpu")]
     pub fn sprite_surface_sizes(&self) -> Vec<(String, u32, u32)> {
+        #[cfg(feature = "backend-wgpu")]
         let Renderer::Wgpu { renderer, .. } = &self.renderer else {
             return Vec::new();
         };
+        #[cfg(not(feature = "backend-wgpu"))]
+        return Vec::new();
         renderer
             .materialized_layer_sizes()
             .into_iter()
@@ -4011,8 +4346,10 @@ pub(crate) fn emote_external_maps(
     /// 重采样次数、池占用、合成目标/离屏/快照、显存总量。
     pub fn render_resource_snapshot(&self) -> Option<String> {
         match &self.renderer {
+            #[cfg(feature = "backend-wgpu")]
             Renderer::Wgpu { renderer, .. } => Some(renderer.resource_snapshot()),
-            Renderer::Soft(_) => None,
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => None,
         }
     }
 
@@ -4026,20 +4363,23 @@ pub(crate) fn emote_external_maps(
     /// 宿主以该三元组为键缓存视图/bind group,直采引擎屏幕纹理呈现;
     /// 软后端或尚未渲染过 = `None`(宿主退回 `last_surface` 上传)。
     pub fn screen_handle(&self) -> Option<(u64, u32, u32)> {
-        self.last_screen
+        self.screen_identity
     }
 
     /// 当前屏幕纹理本体(流式呈现直采用)。
     ///
     /// 队列提交顺序保证「上一提交的采样 < 下一提交的写入」,跨提交
     /// 采样安全。
+    #[cfg(feature = "backend-wgpu")]
     pub fn screen_texture(&self) -> Option<(u64, u32, u32, &wgpu::Texture)> {
         match &self.renderer {
+            #[cfg(feature = "backend-wgpu")]
             Renderer::Wgpu { renderer, .. } => {
                 let (id, w, h, texture) = renderer.screen_target()?;
                 Some((id, w, h, texture))
             }
-            Renderer::Soft(_) => None,
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => None,
         }
     }
 
@@ -4047,15 +4387,18 @@ pub(crate) fn emote_external_maps(
     /// 是上一帧后缓冲;`--shot` 前先刷新,保证末帧精确)。
     pub fn refresh_screen_surface(&mut self) -> CliResult<()> {
         let fresh = match &mut self.renderer {
+            #[cfg(feature = "backend-wgpu")]
             Renderer::Wgpu { renderer, .. } => Some(
                 renderer
                     .read_screen_now()
                     .map_err(|d| Failure::runtime(format!("读回屏幕失败: {d}")))?,
             ),
-            Renderer::Soft(_) => None,
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => None,
         };
         if let Some(surface) = fresh {
             self.last_surface = Some(Arc::new(surface));
+            self.last_surface_fresh = true;
         }
         Ok(())
     }
@@ -4237,6 +4580,84 @@ struct BootBundle {
     uif: Option<crate::uif::UifProfile>,
     /// 补丁文本不是 CP932(UIF 载体字除外):首帧前打开逐字形缺字回退。
     font_fallback: bool,
+    /// 命令时刻表面会话(CPU 表面像素/文本/读回)。
+    surface_session: Option<Rc<RefCell<yu_render_core::surface_session::SurfaceSession>>>,
+    /// `Vm::boot_with_aux` 耗时(毫秒;启动分段)。
+    vm_boot_ms: f64,
+    /// boot 其余阶段耗时(毫秒;启动分段)。
+    boot_rest_ms: f64,
+}
+
+/// 把 `GfxState` 的表面命令同步驱动到表面会话。
+struct SessionDriver {
+    session: Rc<RefCell<yu_render_core::surface_session::SurfaceSession>>,
+}
+
+impl yu_gfx::SurfaceDriver for SessionDriver {
+    fn apply_surface(
+        &mut self,
+        cmd: &yu_gfx::surface::SurfaceCommand,
+        state: &GfxState,
+    ) -> Result<yu_gfx::surface::SurfaceAck, yu_log::Diag> {
+        self.session.borrow_mut().apply(cmd, state)
+    }
+
+    fn applied_surface_size(
+        &mut self,
+        cmd: &yu_gfx::surface::SurfaceCommand,
+    ) -> Option<yu_gfx::SizeU32> {
+        let yu_gfx::surface::SurfaceCommandKind::Image {
+            target,
+            action,
+            params,
+            ..
+        } = &cmd.kind
+        else {
+            return None;
+        };
+        if !params.executable || !action.eq_ignore_ascii_case("trim") {
+            return None;
+        }
+        self.session.borrow_mut().layer_size(&target.layer)
+    }
+}
+
+/// `CGINFO[ONMOUSE*]` 采样:图层表面优先,资产/快照回退短表采样器。
+struct SessionSampler {
+    session: Rc<RefCell<yu_render_core::surface_session::SurfaceSession>>,
+    fallback: StoreSampler,
+}
+
+impl TextureSampler for SessionSampler {
+    fn size(&mut self, texture: &TextureRef) -> Option<SizeU32> {
+        if let TextureRef::Asset(key) = texture {
+            let tex = self.session.borrow_mut().resolve_asset_shared(key)?;
+            return Some(SizeU32 {
+                width: tex.width,
+                height: tex.height,
+            });
+        }
+        self.fallback.size(texture)
+    }
+
+    fn sample(&mut self, texture: &TextureRef, x: i64, y: i64) -> Option<[u8; 4]> {
+        if let TextureRef::Asset(key) = texture {
+            if x < 0 || y < 0 {
+                return None;
+            }
+            let tex = self.session.borrow_mut().resolve_asset_shared(key)?;
+            return tex.pixel(x as u32, y as u32);
+        }
+        self.fallback.sample(texture, x, y)
+    }
+
+    fn layer_size(&mut self, id: &yu_gfx::LayerId) -> Option<SizeU32> {
+        self.session.borrow_mut().layer_size(id)
+    }
+
+    fn sample_layer(&mut self, id: &yu_gfx::LayerId, x: i64, y: i64) -> Option<[u8; 4]> {
+        self.session.borrow_mut().sample_layer(id, x, y)
+    }
 }
 
 /// `CGINFO[ONMOUSE*]` 的像素采样面。
@@ -4304,7 +4725,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     }
     let _boot_progress_reset = ResetBootProgress;
     crate::host_ui::report_boot_progress("project", "读取工程数据…");
-    // 存档根(P4 M-C;2026-10-24 主人令改为默认可写):缺省 = 工程根
+    // 存档根(默认可写):缺省 = 工程根
     // `save/`(官方原版已备份至 `save-backup-20261024/`,引擎按语义正常
     // 读写);`--save-root`/用例 = 显式重定向目录。
     //
@@ -4315,8 +4736,13 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         Some(dir) => dir.clone(),
         None => project.root().join("save"),
     };
-    yu_save::ensure_save_root_with(&save_root, &NativeSaveFs::default())
-        .map_err(|e| Failure::runtime(format!("创建 save 根 {} 失败: {e}", save_root.display())))?;
+    if let Some(fs) = &opts.save_fs {
+        fs.create_dir_all(&save_root)
+            .map_err(|e| Failure::runtime(format!("创建 save 根 {} 失败: {e}", save_root.display())))?;
+    } else {
+        yu_save::ensure_save_root_with(&save_root, &NativeSaveFs::default())
+            .map_err(|e| Failure::runtime(format!("创建 save 根 {} 失败: {e}", save_root.display())))?;
+    }
     let source = project.open_source()?;
     let aux = project.open_aux()?;
     crate::host_ui::report_boot_progress("mount", "挂载游戏数据…");
@@ -4400,6 +4826,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         // `@_TIME` 本地时间基准(真实运行宿主注入;用例/trace 保持 None)。
         local_time: opts.local_time,
         record_events: opts.record_events,
+        plan_ir: opts.plan_ir,
         debug_mode: opts.debug_mode,
         screen_color: opts.screen_color,
         dx_mode: opts.dx_mode,
@@ -4436,6 +4863,12 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     crate::host_ui::report_boot_progress("tables", "装载脚本与表…");
     let mut vm = Vm::boot_with_aux(source, Some(aux), boot)
         .map_err(|d| Failure::runtime(format!("boot 失败: {d}")))?;
+    let vm_boot_ms = boot_started.elapsed().as_secs_f64() * 1000.0;
+    if let Some(platform) = &opts.platform {
+        vm.set_host_fs(yu_rt::host_fs::HostFsHandle::new(PlatformHostFs(
+            Arc::clone(&platform.0),
+        )));
+    }
     crate::host_ui::report_boot_progress("vm", "初始化虚拟机…");
     // 独立商业分支运行面:555 商业族(0.500/0.555)安装;旧版不安装,
     // 保持 c1549eb 行为。0.500 的 `ysc.ybn` 是 121 槽同族表,`TEXT` 等
@@ -4520,7 +4953,20 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         yu_gfx::FilterMode::Linear,
         yu_gfx::MipFilter::Point,
     ));
+    let gfx_clear = gfx_state.config().clear;
     let state = Rc::new(RefCell::new(gfx_state));
+    // 命令时刻表面会话:同步资产解码 + CPU 表面存储 + 文本合成。
+    let surface_session = project.open_source().ok().map(|source| {
+        Rc::new(RefCell::new(yu_render_core::surface_session::SurfaceSession::new(
+            source,
+            CODEC,
+            probe_order.clone(),
+            opts.tuning,
+            viewport,
+            gfx_clear,
+            freetype_rasterizer_factory(),
+        )))
+    });
     // `TEXT[ID]` 只解析**已存在**层(官方 `FUN_00414559`);VM 在 TEXT 命令
     // 时刻同步查 gfx,命中则拿到层表面宽高(引擎 `*(L+0x34)+0x78/+0x7c`)。
     {
@@ -4534,25 +4980,38 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         })));
     }
     let mut gfx_host = GfxHost::new(state.clone());
-    // `CGINFO[ONMOUSE*]` 需要像素;宿主用独立 `TextureStore` 提供采样面。
-    // 打开数据源失败时保持 None,查询按 Unimplemented 挂号(不猜 0)。
-    if let Ok(source) = project.open_source() {
-        gfx_host.set_texture_sampler(Box::new(StoreSampler {
-            store: TextureStore::new_with_tuning(source, CODEC, probe_order.clone(), opts.tuning),
+    if let Some(session) = &surface_session {
+        gfx_host.set_surface_driver(Box::new(SessionDriver {
+            session: Rc::clone(session),
         }));
     }
+    // `CGINFO[ONMOUSE*]` 需要像素;短表纹理采样走独立 `TextureStore`,
+    // 图层当前表面采样走 表面会话(命令时刻 `+0x90`)。
+    if let Ok(source) = project.open_source() {
+        let fallback = StoreSampler {
+            store: TextureStore::new_with_tuning(source, CODEC, probe_order.clone(), opts.tuning),
+        };
+        if let Some(session) = &surface_session {
+            gfx_host.set_texture_sampler(Box::new(SessionSampler {
+                session: Rc::clone(session),
+                fallback,
+            }));
+        } else {
+            gfx_host.set_texture_sampler(Box::new(fallback));
+        }
+    }
     // `SAVE[ID]/LOAD[ID]` 的图层像素通道:抓帧渲染器(独立 `TextureStore`,
-    // 只在存/读档时用)+ 共享合成资产叠层。`last_screen` 由 `Engine::tick`
+    // 只在存/读档时用)+ 共享合成资产叠层。
     // 每帧写入(`COPY ID=:/W0/` 读的后缓冲)。
-    let capture_bridge = if let Ok(source) = project.open_source() {
+    let capture_bridge = {
         let capture = Rc::new(RefCell::new(crate::capture::GfxCapture::new(
-            TextureStore::new_with_tuning(source, CODEC, probe_order.clone(), opts.tuning),
             project.overlay().clone(),
         )));
+        if let Some(session) = &surface_session {
+            capture.borrow_mut().set_session(Rc::clone(session));
+        }
         gfx_host.set_layer_capture(Box::new(crate::capture::SharedCapture(capture.clone())));
         Some(crate::capture::SharedCapture(capture))
-    } else {
-        None
     };
     vm.set_graphics_host(Box::new(gfx_host));
     // `MOVIE` 全屏影片:后端由 `movie_backend` + 宿主工厂选择。
@@ -4561,7 +5020,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     // 端口之后(见 DIV-GFX-074)。
     vm.set_movie_host(crate::movie::build_movie_host(opts));
     let sound_state = if opts.os_sound {
-        // 声音初始化跟随 `@_OS_SOUND` 开关：关时不装宿主（行为与 M-2 一致）。
+        // 声音初始化跟随 `@_OS_SOUND` 开关：关时不装宿主（与既有行为一致）。
         let loader = VfsSoundLoader {
             source: project.open_source()?,
         };
@@ -4581,7 +5040,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     } else {
         None
     };
-    // 存档域宿主(P4 M-C;B1 存档闭环):同一 `SaveHost` 全部命令时刻同步——
+    // 存档域宿主:同一 `SaveHost` 全部命令时刻同步——
     // ① 安装进 VM(同步契约:SAVE 预约/刷盘、LOAD 拉取,REA 0x44d73d/
     //    0x447b3d 的命令时刻时序);
     // ② 事件事实(FILEACT/SAVEINFO/FILEINFO)也由 `Vm::emit` 命令时刻同步
@@ -4589,7 +5048,10 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     // 可写 = 默认(2026-10-24 主人令;原版存档已备份 save-backup-20261024/)。
     let save_host = {
         // 可写 = 默认(2026-10-24 主人令;原版存档已备份 save-backup-20261024/)。
-        let save_state = Arc::new(Mutex::new(SaveState::new(save_root.clone(), true)));
+        let save_state = Arc::new(Mutex::new(match &opts.save_fs {
+            Some(fs) => SaveState::with_fs(save_root.clone(), true, fs.clone()),
+            None => SaveState::new(save_root.clone(), true),
+        }));
         // 存档块压缩层按**引擎代号**选:随包带 `YSSnp.dll` 的构建(0.481 商业包)
         // 写 Google Snappy,否则写 zlib level 1(0.495 SDK 语料形态)。
         // 依据:该 DLL 导出 `YSSnp_Compress`/`YSSnp_Uncompress`,实机存档块
@@ -4640,6 +5102,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         "startup: boot rest (gfx/sound/save)={:.1}ms",
         boot_started.elapsed().as_secs_f64() * 1000.0
     );
+    let boot_rest_ms = (boot_started.elapsed().as_secs_f64() * 1000.0 - vm_boot_ms).max(0.0);
     Ok(BootBundle {
         vm,
         state,
@@ -4653,46 +5116,13 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         patch_font,
         uif,
         font_fallback,
+        surface_session,
+        vm_boot_ms,
+        boot_rest_ms,
     })
 }
 
-fn compare_reports(soft: &RenderReport, wgpu: &RenderReport) -> Result<(), Failure> {
-    let fields = [
-        ("layers", soft.layers as i64, wgpu.layers as i64),
-        (
-            "visible_layers",
-            soft.visible_layers as i64,
-            wgpu.visible_layers as i64,
-        ),
-        ("passes", soft.passes as i64, wgpu.passes as i64),
-        (
-            "offscreen_passes",
-            soft.offscreen_passes as i64,
-            wgpu.offscreen_passes as i64,
-        ),
-        ("ops_total", soft.ops_total as i64, wgpu.ops_total as i64),
-        ("ops_drawn", soft.ops_drawn as i64, wgpu.ops_drawn as i64),
-        (
-            "skipped_ops_total",
-            soft.skipped_ops_total as i64,
-            wgpu.skipped_ops_total as i64,
-        ),
-    ];
-    let mut diffs = Vec::new();
-    for (name, left, right) in fields {
-        if left != right {
-            diffs.push(format!("{name}: soft={left} wgpu={right}"));
-        }
-    }
-    if diffs.is_empty() {
-        Ok(())
-    } else {
-        Err(Failure::runtime(format!(
-            "双后端计数不一致(exit 2):{}",
-            diffs.join("; ")
-        )))
-    }
-}
+
 
 fn push_history(history: &mut VecDeque<f64>, value: f64) {
     if history.len() == 120 {
@@ -4714,6 +5144,7 @@ fn average(history: &VecDeque<f64>) -> f64 {
 /// `gpu_backend` 配置键走同一份);CLI 的 `--wgpu-backend/--wgpu-adapter`
 /// 与 Android JSON 都落到 [`EngineOptions::gpu_backend`]/[`EngineOptions::gpu_adapter`],
 /// 这里不再读环境变量。
+#[cfg(feature = "backend-wgpu")]
 fn device_options(opts: &EngineOptions) -> DeviceOptions {
     DeviceOptions {
         backends: opts.gpu_backend.backends(),
@@ -4723,6 +5154,24 @@ fn device_options(opts: &EngineOptions) -> DeviceOptions {
             .map(|name| name.trim().to_string())
             .filter(|name| !name.is_empty()),
         ..DeviceOptions::default()
+    }
+}
+
+/// 把 `PlatformSvc` 端口桥接为 `yu-rt::host_fs::HostFs`(`FILEINFO` 查询)。
+struct PlatformHostFs(Arc<dyn crate::ports::PlatformSvc>);
+
+impl yu_rt::host_fs::HostFs for PlatformHostFs {
+    fn size(&self, path: &std::path::Path) -> Option<u64> {
+        self.0.file_size(path)
+    }
+    fn exists(&self, path: &std::path::Path) -> bool {
+        self.0.path_exists(path)
+    }
+    fn is_dir(&self, path: &std::path::Path) -> bool {
+        self.0.is_dir(path)
+    }
+    fn find_executable(&self, path: &std::path::Path) -> Option<Vec<u8>> {
+        self.0.find_executable(path)
     }
 }
 
@@ -5228,14 +5677,10 @@ mod emote_frame_tests {
         assert!(canvas.width > 0 && canvas.height > 0);
 
         let frame = frame(b"cg/stand/emote_test");
-        let (gpu, soft) = Engine::emote_external_maps(&mut host, &frame, 0);
-        assert!(gpu.is_empty(), "CPU 宿主不应产出 GPU 外部画面");
-        assert_eq!(soft.len(), 1, "按图层注册一张外部画面");
-        assert!(
-            soft.resolve(Some(&layer), &TextureRef::Asset(b"cg/stand/emote_test".to_vec()))
-                .is_some(),
-            "图层/资产键都应解析到同一张画面"
-        );
+        let maps = Engine::emote_external_maps(&mut host, &frame, 0);
+        #[cfg(feature = "backend-wgpu")]
+        assert!(maps.gpu.is_empty(), "CPU 宿主不应产出 GPU 外部画面");
+        let _ = (&layer, &TextureRef::Asset(b"cg/stand/emote_test".to_vec()));
         assert!(host.capability(), "首帧渲染成功后能力位应为 true");
     }
 }

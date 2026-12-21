@@ -45,26 +45,24 @@ pub struct Texture {
     pub rgba: Vec<u8>,
 }
 
-/// `CG[FILE=""]` 的 1×1 表面像素。
+/// `CG[FILE=""]` 的 1×1 空白面**直接绘制/过渡取样**口径。
 ///
-/// **不透明黑** `[0,0,0,255]`:同一张 1×1 在**直接绘制/过渡取样**时按
-/// 手册呈现为黑(黑幕/遮挡板,常用 `RECTPAINT3 SET=0xAARRGGBB` 再刷成
-/// 别的颜色)。若把它改成 alpha=0,黑幕会直接消失 —— 实测读档黑幕提前
-/// 结束、淡出缺失,即此。
+/// **不透明黑** `[0,0,0,255]`:同一张空白面在直接绘制/过渡取样时按手册
+/// 呈现为黑(黑幕/遮挡板,常用 `RECTPAINT3 SET=0xAARRGGBB` 再刷成别的
+/// 颜色)。若把直接绘制口径改成 alpha=0,黑幕会直接消失。
 ///
-/// 注意:官方空串分支写入的层表面原始字节是**四个 0**(REA `0x40c5f8`),
-/// 像素运算(`CGACT[SIZE/COPY/MERGE`] 的源)读到的是 [`SOLID_EMPTY`]。
-/// 两个口径由渲染后端的 `resolve_ref(blank=…)` 区分,不能共用一个常量
-/// (DIV-GFX-085 / DIV-GFX-060 §6)。
+/// 官方空串分支写入的层表面像素则为透明灰 `[0x80,0x80,0x80,0]`(REA
+/// `0x40c748`,见 [`yu_gfx::surface::TRANSPARENT_GRAY_RGBA`]),像素运算
+/// (`CGACT[SIZE/COPY/MERGE]`/文本基面)读到透明;由 `SurfaceMeta.blank`
+/// 与渲染后端的直接绘制分支区分两个口径(DIV-GFX-085 / DIV-GFX-108)。
 pub const SOLID_BLACK_PX: [u8; 4] = [0, 0, 0, 255];
 
 /// 「有 `FILE` 但没有可用图片像素」的**空白画布**像素:全 0(含 alpha)。
 ///
-/// 这是官方空串分支写入层表面的原始字节(REA `0x40c5f8`:四字节全 0)。
-/// 两类消费点都用它:
-/// - `CGACT[SIZE/SIZE2/COPY/MERGE]` 等**像素运算的源**、文本基面;
-/// - `CG[FILE=<目录形键>]` 这类**装载必然失败**的层(DIV-GFX-084)——
-///   它是给 `CGACT[TEXT]` 提供写字画布,必须透明。
+/// 用于 `CG[FILE=<目录形键>]` 这类**装载必然失败**的层(DIV-GFX-084)——
+/// 它是给 `CGACT[TEXT]` 提供写字画布,必须透明;也用于测试中构造全零
+/// 空面。空串 `CG[FILE=""]` 的表面透明确认值是
+/// `yu_gfx::surface::TRANSPARENT_GRAY_RGBA`(透明灰)。
 ///
 /// 与 [`SOLID_BLACK_PX`] **不可混用**:后者只服务直接绘制/过渡取样。
 pub const SOLID_EMPTY: [u8; 4] = [0, 0, 0, 0];
@@ -132,7 +130,7 @@ struct Cached {
     /// 同一份 `Rc`;普通解码路径是展开后的候选名,单独一份。
     resolved: Option<CacheKey>,
     /// 已解码纹理。存 `Rc`:CPU 图像加工的源可以零拷贝共享(`resolve_shared`)。
-    result: Result<std::rc::Rc<Texture>, Diag>,
+    result: Result<std::sync::Arc<Texture>, Diag>,
 }
 
 /// `cache` 表条目 = [`Cached`] + 预算/LRU/版本/问题摘要记账。
@@ -173,7 +171,7 @@ struct PrefetchDone {
 
 /// 预取池条目(`Rc` 共享给缓存时零拷贝)。
 struct Prefetched {
-    tex: std::rc::Rc<Texture>,
+    tex: std::sync::Arc<Texture>,
     resolved: Vec<u8>,
     used: u64,
 }
@@ -522,7 +520,7 @@ impl TextureStore {
                     }
                     self.prefetch_clock = self.prefetch_clock.wrapping_add(1);
                     let entry = Prefetched {
-                        tex: std::rc::Rc::new(texture),
+                        tex: std::sync::Arc::new(texture),
                         resolved: result.resolved,
                         used: self.prefetch_clock,
                     };
@@ -695,7 +693,7 @@ impl TextureStore {
                     .result
                     .as_ref()
                     .ok()
-                    .is_some_and(|texture| std::rc::Rc::strong_count(texture) == 1)
+                    .is_some_and(|texture| std::sync::Arc::strong_count(texture) == 1)
             })
             .min_by(|(ka, a), (kb, b)| a.used.cmp(&b.used).then_with(|| ka.cmp(kb)))
             .map(|(key, _)| key.clone())
@@ -874,12 +872,12 @@ impl TextureStore {
     ///
     /// GPU 后端的 CPU 图像加工(`MERGE` 的上层源)用它:旧实现每次解析都把
     /// 整张资产 `rgba.clone()` 到新 `Rc`,一条 2048² 的部件每帧被复制几十次。
-    pub fn resolve_shared(&mut self, key: &[u8]) -> Result<std::rc::Rc<Texture>, Diag> {
+    pub fn resolve_shared(&mut self, key: &[u8]) -> Result<std::sync::Arc<Texture>, Diag> {
         self.ensure(key)?;
         let entry = Self::touched_entry(&mut self.cache, &mut self.clock, key);
         if entry.cached.result.is_ok() {
             let tex = entry.cached.result.as_ref().expect("checked above");
-            return Ok(std::rc::Rc::clone(tex));
+            return Ok(std::sync::Arc::clone(tex));
         }
         let (diag, issue) = Self::failure_issue(entry, key);
         self.issues.insert((key.to_vec(), diag.code.clone()), issue);
@@ -988,7 +986,7 @@ impl TextureStore {
         &mut self,
         asset: &[u8],
         frame: u32,
-    ) -> Result<std::rc::Rc<Texture>, Diag> {
+    ) -> Result<std::sync::Arc<Texture>, Diag> {
         let key = movie_cache_key(asset, frame);
         self.movie_frame_keyed(asset, frame, &key)
     }
@@ -1001,6 +999,28 @@ impl TextureStore {
     ///
     /// 返回被替换的旧纹理缓冲(**仅当没有其它引用时**);影片每帧 8.3MB,
     /// 调用方把它还给解码线程复用,避免每帧分配/释放。
+    /// 取已缓存资产(不触发加载/解码);用于两套 `TextureStore` 间共享 `Arc`。
+    pub fn cached_shared(&self, key: &[u8]) -> Option<std::sync::Arc<Texture>> {
+        let entry = self.cache.get(key)?;
+        entry.cached.result.as_ref().ok().map(std::sync::Arc::clone)
+    }
+
+    /// 注入已解码的共享纹理(命令时刻 `SurfaceSession` 解码结果)到资产缓存,
+    /// 避免同一张图在会话/渲染器两套 `TextureStore` 各解码一次。
+    pub fn insert_shared(&mut self, key: &[u8], texture: std::sync::Arc<Texture>) {
+        if let Some(entry) = self.cache.get(key) {
+            if entry.cached.result.is_ok() {
+                return;
+            }
+        }
+        let key: CacheKey = std::rc::Rc::from(key);
+        let cached = Cached {
+            resolved: Some(std::rc::Rc::clone(&key)),
+            result: Ok(texture),
+        };
+        self.insert_cached(key, cached);
+    }
+
     pub fn insert_rgba(
         &mut self,
         key: &[u8],
@@ -1010,7 +1030,7 @@ impl TextureStore {
     ) -> Option<Vec<u8>> {
         debug_assert_eq!(rgba.len(), width as usize * height as usize * 4);
         let spare = self.take_rgba_vec(key);
-        let texture = std::rc::Rc::new(Texture {
+        let texture = std::sync::Arc::new(Texture {
             width,
             height,
             rgba,
@@ -1037,9 +1057,9 @@ impl TextureStore {
         };
         let old = std::mem::replace(
             slot,
-            std::rc::Rc::new(Texture::solid_black_1x1()),
+            std::sync::Arc::new(Texture::solid_black_1x1()),
         );
-        match std::rc::Rc::try_unwrap(old) {
+        match std::sync::Arc::try_unwrap(old) {
             Ok(texture) => Some(texture.rgba),
             Err(old) => {
                 *slot = old;
@@ -1100,7 +1120,7 @@ impl TextureStore {
         asset: &[u8],
         frame: u32,
         key: &[u8],
-    ) -> Result<std::rc::Rc<Texture>, Diag> {
+    ) -> Result<std::sync::Arc<Texture>, Diag> {
         if !self.cache.contains_key(key) {
             let cached = self.load_movie(asset, frame);
             self.insert_cached(std::rc::Rc::from(key), cached);
@@ -1120,7 +1140,7 @@ impl TextureStore {
         let entry = Self::touched_entry(&mut self.cache, &mut self.clock, key);
         if entry.cached.result.is_ok() {
             let tex = entry.cached.result.as_ref().expect("checked above");
-            return Ok(std::rc::Rc::clone(tex));
+            return Ok(std::sync::Arc::clone(tex));
         }
         // 问题清单按**资产** key 记(合成键对使用者无意义)。
         let (diag, issue) = Self::failure_issue(entry, asset);
@@ -1379,7 +1399,7 @@ impl TextureStore {
                 self.decoded += 1;
                 Cached {
                     resolved: Some(std::rc::Rc::from(candidate.as_slice())),
-                    result: Ok(std::rc::Rc::new(texture)),
+                    result: Ok(std::sync::Arc::new(texture)),
                 }
             }
             Err(err) => Cached {
@@ -1538,7 +1558,7 @@ impl TextureStore {
         self.decoded += 1;
         Cached {
             resolved: Some(std::rc::Rc::from(candidate.as_slice())),
-            result: Ok(std::rc::Rc::new(Texture {
+            result: Ok(std::sync::Arc::new(Texture {
                 width,
                 height,
                 rgba,
@@ -1671,7 +1691,7 @@ impl TextureStore {
                 self.decode_bytes = self.decode_bytes.saturating_add(texture.rgba.len() as u64);
                 Cached {
                     resolved: Some(std::rc::Rc::from(candidate.as_slice())),
-                    result: Ok(std::rc::Rc::new(texture)),
+                    result: Ok(std::sync::Arc::new(texture)),
                 }
             }
             Err(err) => Cached {
@@ -1739,11 +1759,6 @@ fn live_asset_keys(frame: &yu_gfx::CompositorFrame) -> FxHashSet<&[u8]> {
     for layer in &frame.layers {
         add_texture(&mut out, &layer.texture);
     }
-    for draw in frame.text_draws.iter() {
-        if let Some(image) = &draw.image {
-            out.insert(image.asset.as_slice());
-        }
-    }
     for pass in &frame.passes {
         // 纹理 pass 的 copy/image 源可能属于已被 `CGEND` 删除的层
         // (`source_texture` 是命令时刻的冻结引用),也要保护。
@@ -1755,17 +1770,6 @@ fn live_asset_keys(frame: &yu_gfx::CompositorFrame) -> FxHashSet<&[u8]> {
                     add_texture(&mut out, &transition.from);
                     if let Some(to) = &transition.to {
                         add_texture(&mut out, to);
-                    }
-                }
-                Op::Mask(mask) => add_texture(&mut out, &mask.layer.texture),
-                Op::Copy(copy) => {
-                    if let Some(texture) = &copy.source_texture {
-                        add_texture(&mut out, texture);
-                    }
-                }
-                Op::Image(image) => {
-                    if let Some(texture) = &image.source_texture {
-                        add_texture(&mut out, texture);
                     }
                 }
             }

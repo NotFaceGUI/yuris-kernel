@@ -223,7 +223,7 @@ fn engine_for(builder: &ProjectBuilder, name: &str, samples: usize) -> (Engine, 
         project,
         EngineOptions {
             entry: "SYSTEM_START".to_string(),
-            backend: Backend::Soft,
+            backend: Backend::Wgpu,
             // 必须开声音域:交付链在 `sync_movie_audio` 里,`sound` 为
             // `None` 时连日志都不会走(那正是 issue #5 无法观测的盲区)。
             os_sound: true,

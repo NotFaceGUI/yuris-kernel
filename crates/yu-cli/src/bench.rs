@@ -4,11 +4,12 @@
 //! 1. boot(元数据表 + 入口脚本)与首帧 tick(`record_events` on/off);
 //! 2. 到首个可绘制帧的累计耗时(信息项);
 //! 3. 原生热重启(re-boot 后第 1 个逻辑帧);
-//! 4. 稳态 tick+soft 合成(fps / p95);
+//! 4. 稳态 tick+wgpu 合成(fps / p95);
 //! 5. wgpu device 初始化;
 //! 6. wasm presenter 增量构建 + wasm-bindgen;
 //! 7. 本地服务 WebSocket 帧传输(首帧延迟、fps、输入→下一帧 p95)。
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -16,13 +17,14 @@ use std::time::{Duration, Instant};
 use crate::args::ArgReader;
 use crate::build_info;
 use crate::dev::free_port;
-use crate::engine::{Engine, EngineOptions};
+use crate::engine::{Engine, EngineOptions, StartupTimings, TickPhases};
 use crate::output;
 use crate::project::Project;
 use crate::run::parse_u32;
 use crate::sha::sha256_hex;
 use crate::ws_client::{Message, WsClient};
 use crate::{CliResult, Failure};
+use yu_render_core::{RenderPhases, SurfacePerfSnapshot, SURFACE_KIND_NAMES};
 
 pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     let mut args = ArgReader::new(tokens);
@@ -40,10 +42,21 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         Some(value) => ArgReader::on_off("debug-mode", &value)?,
         None => false,
     };
+    // 渲染开关:`--render=off` 为 VM-only 归因口径(首帧仍渲染一次以产出
+    // 可复用呈现面;稳态跳过渲染)。默认 on,行为与旧基准一致。
+    let render_enabled = match args.toggle("render") {
+        None => true,
+        Some(raw) if raw.trim().is_empty() => true,
+        Some(raw) => ArgReader::on_off("render", &raw)?,
+    };
+    let raw_out = args.flag("raw-out").map(PathBuf::from);
+    let json_out = args.flag("json-out").map(PathBuf::from);
     let tuning = crate::args::HostTuning::from_args(&mut args)?;
     args.finish()?;
 
+    let discover_started = Instant::now();
     let project = Project::discover(Path::new(&root), None)?;
+    let discover_ms = discover_started.elapsed().as_secs_f64() * 1000.0;
     let workspace = workspace_root();
     let mut rows: Vec<Row> = Vec::new();
     let profile = if cfg!(debug_assertions) {
@@ -52,20 +65,37 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         "release"
     };
     output::line(format!(
-        "yu-cli bench · profile={profile} marker={} data={}:{} ({} bytes)",
+        "yu-cli bench · profile={profile} marker={} render={} plan_ir={} perf_probe={} data={}:{} ({} bytes)",
         build_info::ENGINE_MARKER,
+        if render_enabled { "on" } else { "off" },
+        if tuning.plan_ir { "on" } else { "off" },
+        if tuning.render.perf_probe { "on" } else { "off" },
         project.describe().kind,
         project.describe().path.display(),
         project.describe().bytes
     ));
+    rows.push(Row::new(
+        "project_discover_ms",
+        discover_ms,
+        "ms",
+        "Project::discover",
+    ));
+    rows.push(Row::new(
+        "process_to_bench_ms",
+        yu_log::console::process_elapsed_ms(),
+        "ms",
+        "进程启动→bench 入口",
+    ));
 
     // 1/2. boot + 逐帧(off)。
-    let off = measure_boot(&project, false, debug_mode, &tuning)?;
+    let off = measure_boot(&project, false, debug_mode, &tuning, render_enabled)?;
     rows.extend(off.rows("record_events=off"));
+    rows.extend(startup_rows(&off.startup));
     output::line(format!(
         "boot(off): {:.2} ms; first tick {:.2} ms; first drawable at frame {} after {:.2} ms",
         off.boot_ms, off.first_tick_ms, off.visible_frame, off.visible_total_ms
     ));
+    print_startup("off", &off);
     for (frame, tick, render) in &off.per_frame {
         output::line(format!(
             "  frame {frame}: tick {tick:.2} ms render {render:.2} ms"
@@ -73,7 +103,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     }
 
     // 同一条链开事件记录再跑一次(信息项 + 输出守恒检查)。
-    let on = measure_boot(&project, true, debug_mode, &tuning)?;
+    let on = measure_boot(&project, true, debug_mode, &tuning, render_enabled)?;
     rows.extend(on.rows("record_events=on"));
     output::line(format!(
         "boot(on): {:.2} ms; first tick {:.2} ms; first drawable at frame {} after {:.2} ms",
@@ -113,7 +143,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         "reboot_ready_ms",
         reboot_ready_ms,
         "ms",
-        "re-boot 后可 tick(任务书门禁口径)",
+        "re-boot 后可 tick(门禁口径)",
     ));
     output::line(format!(
         "reboot: boot {restart_ms:.2} ms; first tick {:.2} ms; ready in {reboot_ready_ms:.2} ms",
@@ -121,9 +151,14 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     ));
 
     // 4. 稳态(从当前帧继续,不重新 boot)。
-    let mut wall = Vec::new();
-    let mut engine_samples = Vec::new();
+    let mut wall = Vec::with_capacity(steady_frames as usize);
+    let mut engine_samples = Vec::with_capacity(steady_frames as usize);
+    let mut samples: Vec<SteadySample> = Vec::with_capacity(steady_frames as usize);
     let mut slow: Vec<(u64, f64)> = Vec::new();
+    engine.reset_perf_counters();
+    let commands_before = engine.surface_perf().map(|s| s.commands).unwrap_or(0);
+    let misses_before = engine.surface_perf().map(|s| s.asset_misses).unwrap_or(0);
+    let plan_before = engine.plan_ir_runtime_counts();
     let steady_started = Instant::now();
     for _ in 0..steady_frames {
         let started = Instant::now();
@@ -132,11 +167,48 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         wall.push(elapsed);
         engine_samples.push(rendered.report.ms);
         slow.push((rendered.report.frame, elapsed));
+        samples.push(SteadySample {
+            frame: rendered.report.frame,
+            wall_ms: elapsed,
+            engine_ms: rendered.report.ms,
+            tick_ms: rendered.report.tick_ms,
+            render_ms: rendered.report.render_ms,
+            commands: rendered.report.commands,
+            ops: rendered.report.ops,
+            layers: rendered.report.layers,
+            visible: rendered.report.visible,
+            tick: engine.last_tick_phases(),
+            phases: if render_enabled {
+                engine.render_phases()
+            } else {
+                None
+            },
+        });
     }
     let steady_total = steady_started.elapsed().as_secs_f64() * 1000.0;
+    let plan_after = engine.plan_ir_runtime_counts();
+    let surface_after = engine.surface_perf();
     let avg_wall = wall.iter().sum::<f64>() / wall.len() as f64;
     let avg_engine = engine_samples.iter().sum::<f64>() / engine_samples.len() as f64;
+    let p50 = percentile(&mut wall.clone(), 50.0);
     let p95 = percentile(&mut engine_samples, 95.0);
+    let p99 = percentile(&mut wall.clone(), 99.0);
+    let max_wall = wall.iter().copied().fold(0.0_f64, f64::max);
+    let engine_p50 = percentile(&mut engine_samples.clone(), 50.0);
+    let engine_p99 = percentile(&mut engine_samples.clone(), 99.0);
+    let engine_max = engine_samples.iter().copied().fold(0.0_f64, f64::max);
+    let count_gt = |values: &[f64], threshold: f64| -> usize {
+        values.iter().filter(|value| **value > threshold).count()
+    };
+    let gt16_7 = count_gt(&wall, 16.7);
+    let gt20 = count_gt(&wall, 20.0);
+    let gt33 = count_gt(&wall, 33.0);
+    let gt50 = count_gt(&wall, 50.0);
+    let hitch_per_min = if steady_total > 0.0 {
+        gt50 as f64 / (steady_total / 60000.0)
+    } else {
+        0.0
+    };
     let fps = if avg_wall > 0.0 {
         1000.0 / avg_wall
     } else {
@@ -155,11 +227,30 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         "ms",
         "引擎报告 tick+render",
     ));
+    rows.push(Row::new("steady_p50_ms", p50, "ms", "挂钟 p50"));
     rows.push(Row::new("steady_p95_ms", p95, "ms", "引擎报告 p95"));
+    rows.push(Row::new("steady_p99_ms", p99, "ms", "挂钟 p99"));
+    rows.push(Row::new("steady_max_ms", max_wall, "ms", "挂钟 max"));
     rows.push(Row::new("steady_fps", fps, "fps", "1000/平均挂钟"));
+    rows.push(Row::new("steady_gt16_7", gt16_7 as f64, "frames", ">16.7ms"));
+    rows.push(Row::new("steady_gt20", gt20 as f64, "frames", ">20ms"));
+    rows.push(Row::new("steady_gt33", gt33 as f64, "frames", ">33ms"));
+    rows.push(Row::new("steady_gt50", gt50 as f64, "frames", ">50ms"));
+    rows.push(Row::new(
+        "steady_hitch_per_min",
+        hitch_per_min,
+        "hitches/min",
+        ">50ms 帧折合每分钟",
+    ));
     slow.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     output::line(format!(
-        "steady: {steady_frames} frames in {steady_total:.0} ms -> {fps:.1} fps (avg {avg_wall:.2} ms, engine avg {avg_engine:.2} ms, p95 {p95:.2} ms)"
+        "steady: {steady_frames} frames in {steady_total:.0} ms -> {fps:.1} fps (avg {avg_wall:.2} ms, engine avg {avg_engine:.2} ms, p50 {p50:.2} p95 {p95:.2} p99 {p99:.2} max {max_wall:.2} ms)"
+    ));
+    output::line(format!(
+        "steady engine: p50 {engine_p50:.2} p95 {p95:.2} p99 {engine_p99:.2} max {engine_max:.2} ms"
+    ));
+    output::line(format!(
+        "steady long(wall): >16.7ms={gt16_7} >20ms={gt20} >33ms={gt33} >50ms={gt50} hitch/min={hitch_per_min:.2}"
     ));
     let slowest = slow
         .iter()
@@ -168,6 +259,187 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         .collect::<Vec<_>>()
         .join(", ");
     output::line(format!("steady slowest 5: {slowest}"));
+
+    // 稳态分段归因(tick 内部分段 + render phases + 表面/文本探针)。
+    if tuning.render.perf_probe || tuning.render.tick_split {
+        let n = samples.len().max(1) as f64;
+        let avg_tick = |f: fn(&TickPhases) -> u64| -> f64 {
+            samples.iter().map(|s| f(&s.tick)).sum::<u64>() as f64 / n / 1000.0
+        };
+        let vm_ms = avg_tick(|t| t.vm_us);
+        let preload_ms = avg_tick(|t| t.preload_us);
+        let movie_ms = avg_tick(|t| t.movie_us);
+        let text_ms = avg_tick(|t| t.text_us);
+        let gfx_ms = avg_tick(|t| t.gfx_frame_us);
+        let root_ms = avg_tick(|t| t.root_compose_us);
+        let prune_ms = avg_tick(|t| t.prune_us);
+        let build_ms = avg_tick(|t| t.build_us);
+        output::line(format!(
+            "steady tick split: vm={vm_ms:.2} preload={preload_ms:.2} movie={movie_ms:.2} text={text_ms:.2} build={build_ms:.2} (gfx_frame={gfx_ms:.2} root_compose={root_ms:.2} prune={prune_ms:.2}) ms"
+        ));
+        rows.push(Row::new("steady_tick_vm_ms", vm_ms, "ms", "tick split vm"));
+        rows.push(Row::new(
+            "steady_tick_preload_ms",
+            preload_ms,
+            "ms",
+            "tick split preload",
+        ));
+        rows.push(Row::new(
+            "steady_tick_movie_ms",
+            movie_ms,
+            "ms",
+            "tick split movie",
+        ));
+        rows.push(Row::new(
+            "steady_tick_text_ms",
+            text_ms,
+            "ms",
+            "tick split text",
+        ));
+        rows.push(Row::new(
+            "steady_tick_gfx_frame_ms",
+            gfx_ms,
+            "ms",
+            "GfxState::frame()",
+        ));
+        rows.push(Row::new(
+            "steady_tick_root_compose_ms",
+            root_ms,
+            "ms",
+            "SurfaceSession::update_root CPU 合成",
+        ));
+        rows.push(Row::new(
+            "steady_tick_prune_ms",
+            prune_ms,
+            "ms",
+            "prune_snapshots",
+        ));
+        rows.push(Row::new(
+            "steady_tick_build_ms",
+            build_ms,
+            "ms",
+            "tick split build 合计",
+        ));
+    }
+    if render_enabled {
+        let phases: Vec<RenderPhases> = samples.iter().filter_map(|s| s.phases).collect();
+        if !phases.is_empty() {
+            let n = phases.len() as f64;
+            let avg_u = |f: fn(&RenderPhases) -> u64| -> f64 {
+                phases.iter().map(f).sum::<u64>() as f64 / n
+            };
+            let plan_ms = avg_u(|p| p.plan_us) / 1000.0;
+            let encode_ms = avg_u(|p| p.encode_us) / 1000.0;
+            let readback_ms = avg_u(|p| p.readback_us) / 1000.0;
+            let tail_ms = avg_u(|p| p.tail_us) / 1000.0;
+            let uploads = avg_u(|p| p.uploads);
+            let upload_bytes = avg_u(|p| p.upload_bytes);
+            let layer_uploads = avg_u(|p| p.layer_uploads);
+            let layer_upload_bytes = avg_u(|p| p.layer_upload_bytes);
+            let draw_calls = avg_u(|p| p.draw_calls);
+            let readback_bytes = avg_u(|p| p.readback_bytes);
+            let copy_bytes = avg_u(|p| p.copy_bytes);
+            let copy_count = avg_u(|p| p.copy_count);
+            output::line(format!(
+                "steady render: plan={plan_ms:.2} encode={encode_ms:.2} readback={readback_ms:.2} tail={tail_ms:.2} ms; uploads={uploads:.1}/{upload_bytes:.0}B layer={layer_uploads:.1}/{layer_upload_bytes:.0}B draws={draw_calls:.1} readback={readback_bytes:.0}B copy={copy_count:.1}/{copy_bytes:.0}B"
+            ));
+            rows.push(Row::new("steady_render_plan_ms", plan_ms, "ms", "plan_surfaces"));
+            rows.push(Row::new(
+                "steady_render_encode_ms",
+                encode_ms,
+                "ms",
+                "encode + submit",
+            ));
+            rows.push(Row::new(
+                "steady_render_readback_ms",
+                readback_ms,
+                "ms",
+                "screen readback",
+            ));
+            rows.push(Row::new(
+                "steady_render_uploads",
+                uploads,
+                "count/frame",
+                "纹理上传数/帧",
+            ));
+            rows.push(Row::new(
+                "steady_render_upload_bytes",
+                upload_bytes,
+                "bytes/frame",
+                "纹理上传字节/帧",
+            ));
+            rows.push(Row::new(
+                "steady_render_layer_uploads",
+                layer_uploads,
+                "count/frame",
+                "图层表面上传数/帧",
+            ));
+            rows.push(Row::new(
+                "steady_render_layer_upload_bytes",
+                layer_upload_bytes,
+                "bytes/frame",
+                "图层表面上传字节/帧",
+            ));
+            rows.push(Row::new(
+                "steady_render_draw_calls",
+                draw_calls,
+                "count/frame",
+                "draw call/帧",
+            ));
+            rows.push(Row::new(
+                "steady_render_readback_bytes",
+                readback_bytes,
+                "bytes/frame",
+                "读回字节/帧",
+            ));
+            rows.push(Row::new(
+                "steady_render_copy_bytes",
+                copy_bytes,
+                "bytes/frame",
+                "GPU 拷贝字节/帧",
+            ));
+        }
+    }
+    if let Some(snapshot) = surface_after.as_ref() {
+        if tuning.render.perf_probe {
+            print_surface_perf(
+                snapshot,
+                snapshot.commands.saturating_sub(commands_before),
+                snapshot.asset_misses.saturating_sub(misses_before),
+                &mut rows,
+            );
+        }
+    }
+    let fast = plan_after.0.saturating_sub(plan_before.0);
+    let slow_count = plan_after.1.saturating_sub(plan_before.1);
+    let reference = plan_after.2.saturating_sub(plan_before.2);
+    if tuning.plan_ir || fast + slow_count + reference > 0 {
+        output::line(format!(
+            "plan_ir steady: fast={fast} slow={slow_count} reference={reference}"
+        ));
+        rows.push(Row::new("plan_ir_fast", fast as f64, "ops", "稳态 Plan IR FastOp"));
+        rows.push(Row::new(
+            "plan_ir_slow",
+            slow_count as f64,
+            "ops",
+            "稳态 Plan IR Slow",
+        ));
+        rows.push(Row::new(
+            "plan_ir_reference",
+            reference as f64,
+            "ops",
+            "稳态参考解释器命令",
+        ));
+        for (name, fast_ops, slow_ops, reason) in engine.plan_ir_coverage().into_iter().take(12) {
+            output::line(format!(
+                "[planir-cov] {name:<14} fast={fast_ops} slow={slow_ops} {reason}"
+            ));
+        }
+    }
+    if let Some(path) = raw_out.as_deref() {
+        write_steady_csv(path, &samples)?;
+        output::line(format!("raw csv: {}", path.display()));
+    }
 
     // 5. wgpu device 初始化(失败显式记录,不阻断其它项)。
     match measure_wgpu() {
@@ -276,9 +548,15 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     });
 
     let report = report_json(profile, &rows);
-    let out_dir = workspace.join("target").join("tmp");
-    let _ = std::fs::create_dir_all(&out_dir);
-    let out_path = out_dir.join("yu-cli-bench.json");
+    let out_path = match json_out {
+        Some(path) => path,
+        None => workspace.join("target").join("tmp").join("yu-cli-bench.json"),
+    };
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
     std::fs::write(&out_path, report)
         .map_err(|e| Failure::runtime(format!("写 {} 失败: {e}", out_path.display())))?;
     output::line(format!("bench json: {}", out_path.display()));
@@ -309,6 +587,9 @@ struct BootStats {
     first_tick_ms: f64,
     visible_frame: u64,
     visible_total_ms: f64,
+    process_after_new_ms: f64,
+    process_visible_ms: f64,
+    startup: StartupTimings,
     per_frame: Vec<(u64, f64, f64)>,
     display_sha256: String,
 }
@@ -349,6 +630,7 @@ fn measure_boot(
     record_events: bool,
     debug_mode: bool,
     tuning: &crate::args::HostTuning,
+    render: bool,
 ) -> CliResult<BootStats> {
     let created = Instant::now();
     let mut engine = Engine::new(
@@ -356,6 +638,8 @@ fn measure_boot(
         EngineOptions {
             record_events,
             debug_mode,
+            plan_ir: tuning.plan_ir,
+            render,
             tuning: tuning.render,
             gpu_backend: tuning.gpu_backend,
             gpu_adapter: tuning.gpu_adapter.clone(),
@@ -364,6 +648,8 @@ fn measure_boot(
             ..EngineOptions::default()
         },
     )?;
+    let process_after_new_ms = yu_log::console::process_elapsed_ms();
+    let startup = engine.startup_timings();
     let boot_ms = engine.boot_ms();
     let mut per_frame = Vec::new();
     let mut first_tick_ms = 0.0;
@@ -389,16 +675,394 @@ fn measure_boot(
             visible_frame = rendered.report.frame;
         }
     }
+    let process_visible_ms = yu_log::console::process_elapsed_ms();
     let display = engine.display_json().unwrap_or_default();
     Ok(BootStats {
         boot_ms,
         first_tick_ms,
         visible_frame,
         visible_total_ms,
+        process_after_new_ms,
+        process_visible_ms,
+        startup,
         per_frame,
         display_sha256: sha256_hex(display.as_bytes()),
         engine,
     })
+}
+
+struct SteadySample {
+    frame: u64,
+    wall_ms: f64,
+    engine_ms: f64,
+    tick_ms: f64,
+    render_ms: f64,
+    commands: u32,
+    ops: u32,
+    layers: u32,
+    visible: u32,
+    tick: TickPhases,
+    phases: Option<RenderPhases>,
+}
+
+fn startup_rows(startup: &StartupTimings) -> Vec<Row> {
+    vec![
+        Row::new(
+            "startup_boot_tables_ms",
+            startup.boot_tables_ms,
+            "ms",
+            "Vm::boot_with_aux",
+        ),
+        Row::new(
+            "startup_boot_rest_ms",
+            startup.boot_rest_ms,
+            "ms",
+            "gfx/sound/save 装配",
+        ),
+        Row::new(
+            "startup_renderer_create_ms",
+            startup.renderer_create_ms,
+            "ms",
+            "TextureStore + WgpuRenderer 构造",
+        ),
+        Row::new(
+            "startup_gpu_init_ms",
+            startup.gpu_init_ms,
+            "ms",
+            "GpuContext::new",
+        ),
+        Row::new(
+            "startup_pipelines_ms",
+            startup.pipelines_ms,
+            "ms",
+            "PipelineCache::new",
+        ),
+        Row::new(
+            "startup_pipeline_prewarm_ms",
+            startup.pipeline_prewarm_ms,
+            "ms",
+            "PipelineCache::prewarm",
+        ),
+        Row::new(
+            "startup_font_enum_ms",
+            startup.font_enum_ms,
+            "ms",
+            "font_families 系统字体枚举",
+        ),
+        Row::new(
+            "startup_warm_text_ms",
+            startup.warm_text_ms,
+            "ms",
+            "warm_text",
+        ),
+        Row::new(
+            "startup_engine_new_ms",
+            startup.engine_new_ms,
+            "ms",
+            "Engine::new 总耗时",
+        ),
+    ]
+}
+
+fn print_startup(tag: &str, stats: &BootStats) {
+    let s = &stats.startup;
+    output::line(format!(
+        "startup[{tag}]: process→new={:.1}ms process→visible={:.1}ms boot_tables={:.1} boot_rest={:.1} renderer_create={:.1} gpu={:.1} pipelines={:.1} prewarm={:.1} font_enum={:.1} warm_text={:.1} engine_new={:.1} ms",
+        stats.process_after_new_ms,
+        stats.process_visible_ms,
+        s.boot_tables_ms,
+        s.boot_rest_ms,
+        s.renderer_create_ms,
+        s.gpu_init_ms,
+        s.pipelines_ms,
+        s.pipeline_prewarm_ms,
+        s.font_enum_ms,
+        s.warm_text_ms,
+        s.engine_new_ms,
+    ));
+}
+
+fn print_surface_perf(
+    snap: &SurfacePerfSnapshot,
+    commands: u64,
+    asset_misses: u64,
+    rows: &mut Vec<Row>,
+) {
+    let apply_total_us: u64 = snap.apply_us.iter().sum();
+    let apply_total_calls: u64 = snap.apply_calls.iter().sum();
+    output::line(format!(
+        "perf surface: window_commands={commands} apply_calls={apply_total_calls} apply_total={:.2}ms",
+        apply_total_us as f64 / 1000.0
+    ));
+    for (index, name) in SURFACE_KIND_NAMES.iter().enumerate() {
+        let calls = snap.apply_calls[index];
+        let us = snap.apply_us[index];
+        if calls == 0 && us == 0 {
+            continue;
+        }
+        output::line(format!(
+            "  apply[{name}]: n={calls} total={:.2}ms avg={:.2}us",
+            us as f64 / 1000.0,
+            if calls > 0 { us as f64 / calls as f64 } else { 0.0 }
+        ));
+        rows.push(Row::new(
+            &format!("surface_apply_calls[{name}]"),
+            calls as f64,
+            "count",
+            "稳态 SurfaceCommand 次数",
+        ));
+        rows.push(Row::new(
+            &format!("surface_apply_ms[{name}]"),
+            us as f64 / 1000.0,
+            "ms",
+            "稳态 SurfaceCommand 耗时",
+        ));
+    }
+    let cache = snap.text_cache.unwrap_or_default();
+    let cache_hit_rate = if cache.hits + cache.misses > 0 {
+        cache.hits as f64 / (cache.hits + cache.misses) as f64
+    } else {
+        0.0
+    };
+    output::line(format!(
+        "perf text: draws={} glyphs={} missing={} paint_calls={} paint={:.2}ms layout_calls={} layout={:.2}ms cache hits={} misses={} hit_rate={:.3} entries={} bytes={}",
+        snap.text_draws,
+        snap.text_glyphs,
+        snap.text_missing,
+        snap.text_paint_calls,
+        snap.text_paint_us as f64 / 1000.0,
+        snap.text_layout_calls,
+        snap.text_layout_us as f64 / 1000.0,
+        cache.hits,
+        cache.misses,
+        cache_hit_rate,
+        cache.entries,
+        cache.memory_bytes,
+    ));
+    output::line(format!(
+        "perf compose: update_root calls={} total={:.2}ms materialize calls={} total={:.2}ms offscreen={:.2}ms/{}pass/{}B screen={:.2}ms root={}B ops layer={} group={} transition={} time layer={:.2}ms group={:.2}ms transition={:.2}ms fast={} general={}",
+        snap.update_root_calls,
+        snap.update_root_us as f64 / 1000.0,
+        snap.materialize_calls,
+        snap.materialize_us as f64 / 1000.0,
+        snap.compose.offscreen_us as f64 / 1000.0,
+        snap.compose.offscreen_passes,
+        snap.compose.offscreen_bytes,
+        snap.compose.screen_us as f64 / 1000.0,
+        snap.compose.root_bytes,
+        snap.compose.layer_ops,
+        snap.compose.group_ops,
+        snap.compose.transition_ops,
+        snap.compose.layer_us as f64 / 1000.0,
+        snap.compose.group_us as f64 / 1000.0,
+        snap.compose.transition_us as f64 / 1000.0,
+        snap.compose.fast_ops,
+        snap.compose.general_ops,
+    ));
+    let store = &snap.store;
+    output::line(format!(
+        "perf store: installs={} install_bytes={} root_installs={} new_tex={} new_tex_bytes={} rewrite={} cow_clones={} cow_bytes={} asset_provide={} asset_bytes={} asset_base_clone={} asset_base_bytes={} copy={} copy_bytes={} copy_src(root={} group={} layer={} snapshot={} base={}) image={} image_bytes={} retire={}",
+        store.install_calls,
+        store.install_bytes,
+        store.root_installs,
+        store.new_tex_calls,
+        store.new_tex_bytes,
+        store.rewrite_calls,
+        store.rewrite_cow_pixel_clones,
+        store.rewrite_cow_pixel_bytes,
+        store.asset_provide_calls,
+        store.asset_provide_bytes,
+        store.asset_base_clone_calls,
+        store.asset_base_clone_bytes,
+        store.copy_calls,
+        store.copy_bytes,
+        store.copy_source_root,
+        store.copy_source_group,
+        store.copy_source_layer,
+        store.copy_source_snapshot,
+        store.copy_source_base,
+        store.image_calls,
+        store.image_output_bytes,
+        store.retire_pushed,
+    ));
+    output::line(format!(
+        "perf assets: resolve_calls={} resolve={:.2}ms misses={}",
+        snap.asset_resolve_calls,
+        snap.asset_resolve_us as f64 / 1000.0,
+        asset_misses
+    ));
+    rows.push(Row::new(
+        "surface_text_paint_ms",
+        snap.text_paint_us as f64 / 1000.0,
+        "ms",
+        "TextComposer::paint_draws",
+    ));
+    rows.push(Row::new(
+        "surface_text_layout_ms",
+        snap.text_layout_us as f64 / 1000.0,
+        "ms",
+        "TextComposer::paint_layout",
+    ));
+    rows.push(Row::new(
+        "surface_text_glyphs",
+        snap.text_glyphs as f64,
+        "glyphs",
+        "文本绘制字形数",
+    ));
+    rows.push(Row::new(
+        "surface_text_cache_hit_rate",
+        cache_hit_rate,
+        "ratio",
+        "字形缓存命中率",
+    ));
+    rows.push(Row::new(
+        "surface_update_root_ms",
+        snap.update_root_us as f64 / 1000.0,
+        "ms",
+        "SurfaceSession::update_root",
+    ));
+    rows.push(Row::new(
+        "surface_materialize_calls",
+        snap.materialize_calls as f64,
+        "count",
+        "根/组延迟合成物化次数",
+    ));
+    rows.push(Row::new(
+        "surface_materialize_ms",
+        snap.materialize_us as f64 / 1000.0,
+        "ms",
+        "根/组延迟合成物化耗时",
+    ));
+    rows.push(Row::new(
+        "surface_compose_offscreen_ms",
+        snap.compose.offscreen_us as f64 / 1000.0,
+        "ms",
+        "compose 离屏组",
+    ));
+    rows.push(Row::new(
+        "surface_compose_screen_ms",
+        snap.compose.screen_us as f64 / 1000.0,
+        "ms",
+        "compose 屏幕根",
+    ));
+    rows.push(Row::new(
+        "surface_compose_offscreen_bytes",
+        snap.compose.offscreen_bytes as f64,
+        "bytes",
+        "compose 离屏组像素字节",
+    ));
+    rows.push(Row::new(
+        "surface_compose_root_bytes",
+        snap.compose.root_bytes as f64,
+        "bytes",
+        "compose 根画布像素字节",
+    ));
+    rows.push(Row::new(
+        "surface_compose_layer_ms",
+        snap.compose.layer_us as f64 / 1000.0,
+        "ms",
+        "compose Layer op 耗时",
+    ));
+    rows.push(Row::new(
+        "surface_compose_transition_ms",
+        snap.compose.transition_us as f64 / 1000.0,
+        "ms",
+        "compose Transition op 耗时",
+    ));
+    rows.push(Row::new(
+        "surface_compose_fast_ops",
+        snap.compose.fast_ops as f64,
+        "ops",
+        "compose 直绘 Normal 快路径 op",
+    ));
+    rows.push(Row::new(
+        "surface_compose_general_ops",
+        snap.compose.general_ops as f64,
+        "ops",
+        "compose 通用 f64 路径 op",
+    ));
+    rows.push(Row::new(
+        "surface_store_cow_clone_bytes",
+        store.rewrite_cow_pixel_bytes as f64,
+        "bytes",
+        "rewrite_pixels COW 克隆字节",
+    ));
+    rows.push(Row::new(
+        "surface_store_asset_base_clone_bytes",
+        store.asset_base_clone_bytes as f64,
+        "bytes",
+        "CG 资产基面整张克隆字节",
+    ));
+    rows.push(Row::new(
+        "surface_store_asset_provide_bytes",
+        store.asset_provide_bytes as f64,
+        "bytes",
+        "资产注入 SurfaceStore 克隆字节",
+    ));
+    rows.push(Row::new(
+        "surface_store_install_bytes",
+        store.install_bytes as f64,
+        "bytes",
+        "install_surface 字节",
+    ));
+}
+
+fn write_steady_csv(path: &Path, samples: &[SteadySample]) -> CliResult<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| Failure::runtime(format!("创建 {} 失败: {e}", parent.display())))?;
+        }
+    }
+    let file =
+        std::fs::File::create(path).map_err(|e| Failure::runtime(format!("创建 {} 失败: {e}", path.display())))?;
+    let mut writer = std::io::BufWriter::new(file);
+    writeln!(
+        writer,
+        "frame,wall_ms,engine_ms,tick_ms,render_ms,commands,ops,layers,visible,vm_ms,preload_ms,movie_ms,text_ms,gfx_frame_ms,root_ms,prune_ms,plan_us,encode_us,readback_us,tail_us,uploads,upload_bytes,layer_uploads,layer_upload_bytes,draw_calls,readback_bytes,copy_bytes,copy_count,surface_passes"
+    )
+    .map_err(|e| Failure::runtime(format!("写 {} 失败: {e}", path.display())))?;
+    for s in samples {
+        let phases = s.phases.unwrap_or_default();
+        writeln!(
+            writer,
+            "{},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            s.frame,
+            s.wall_ms,
+            s.engine_ms,
+            s.tick_ms,
+            s.render_ms,
+            s.commands,
+            s.ops,
+            s.layers,
+            s.visible,
+            s.tick.vm_us as f64 / 1000.0,
+            s.tick.preload_us as f64 / 1000.0,
+            s.tick.movie_us as f64 / 1000.0,
+            s.tick.text_us as f64 / 1000.0,
+            s.tick.gfx_frame_us as f64 / 1000.0,
+            s.tick.root_compose_us as f64 / 1000.0,
+            s.tick.prune_us as f64 / 1000.0,
+            phases.plan_us,
+            phases.encode_us,
+            phases.readback_us,
+            phases.tail_us,
+            phases.uploads,
+            phases.upload_bytes,
+            phases.layer_uploads,
+            phases.layer_upload_bytes,
+            phases.draw_calls,
+            phases.readback_bytes,
+            phases.copy_bytes,
+            phases.copy_count,
+            phases.surface_passes,
+        )
+        .map_err(|e| Failure::runtime(format!("写 {} 失败: {e}", path.display())))?;
+    }
+    writer
+        .flush()
+        .map_err(|e| Failure::runtime(format!("刷新 {} 失败: {e}", path.display())))?;
+    Ok(())
 }
 
 fn measure_wgpu() -> Result<(f64, String, String), String> {

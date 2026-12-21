@@ -27,3 +27,7 @@ yu-vfs = { path = "../../yu-vfs" }
 # `image`(stb 的 branch-free Paeth,LLVM 在 x86_64 上能向量化)。
 [target.'cfg(target_os = "android")'.dependencies]
 libpng-sys = { version = "1.1", default-features = false, features = ["build", "libz-sys"] }
+
+[dev-dependencies]
+# 仅测试/示例显式选择 FreeType 后端;产品侧由宿主/装配层注入。
+yu-font-freetype = { path = "../../yu-font-freetype" }

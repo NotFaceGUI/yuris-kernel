@@ -1,4 +1,4 @@
-//! Phase 0 evidence scanner (dev tool, not shipped in the library).
+//! Evidence scanner (dev tool, not shipped in the library).
 //!
 //! 1. Lists every entry of the reference `data.ypf` through `yu-vfs::YpfSource`
 //!    and filters font-like extensions (no byte search).

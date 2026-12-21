@@ -140,14 +140,30 @@ impl FontSource {
 - 残余：游戏硬编码的 `$T(36,11)` 标签/默认下标仍由脚本与 GSD 决定
   （`DIV-FONT-012`）。
 
+### 3.1.2 后端显式注入与逐字字体身份
+
+- 后端注入：`TextComposer` 的 `new/with_tuning/with_source/
+  with_source_and_tuning` 及 `SurfaceSession::new` 均要求显式传入
+  `RasterizerFactory`。宿主装配层 `yu-engine` 注入
+  `yu-font-freetype::FreeTypeRasterizer`（绑定 FreeType 2 的独立 crate，
+  全部 FFI/`unsafe` 隔离在该 crate 内）；核心与后端不内置 default、不做
+  运行时 fallback。`yu-render/soft` 作为 tests-only 参考同样显式注入
+  FreeType。原先的 `yu-font-swash` crate 与 `third_party/swash` fork 已删除。
+- 逐字字体身份：自动文本 `TextGlyphDraw`/`TextGlyph` 增加提交时
+  `font_name/font_no` 快照；VM `FONT[NAME/NO]` 同步维护 `TextState` 身份；
+  布局缓存头不再哈希整个 `layout.style`，字形前缀指纹与 `style_cache` 键
+  纳入逐字身份。页内换字体只影响之后提交的字形，不重投影已提交像素
+  （`DIV-FONT-013`）。
+- 残余：VM 字体身份为扁平状态，尚未镜像 gfx 8 槽 `TextStyle` 的逐槽
+  NAME/NO；`ROTATION/STROKE` 仍是页级当前样式。
+
 ### 3.2 栅格化
 
 ```rust
 pub struct RasterParams { sx, sy, bold, italic, aa }
-pub struct Rasterizer { /* swash::ScaleContext */ }
-impl Rasterizer {
-    pub fn rasterize(&mut self, source: &FontSource, face: FaceId, ch: char,
-                     params: RasterParams) -> Result<GlyphBitmap, Diag>;
+pub trait GlyphRasterizer: Send {
+    fn rasterize(&mut self, source: &FontSource, face: FaceId, ch: char,
+                 params: RasterParams) -> Result<GlyphBitmap, Diag>;
 }
 
 pub struct GlyphBitmap {
@@ -159,15 +175,23 @@ pub struct GlyphBitmap {
 坐标：`bearing_x` = 左缘相对 pen（右正）；`bearing_y` = 上缘相对 baseline
 （y-up，正上）。`advance` 为 1/256 px。
 
-算法：`swash` + `skrifa` outline → `zeno` coverage（Alpha）。非等比 SX/SY 用
-`Render::transform { xx: sx/sy, yy: 1 }` 在最终尺寸栅格化，而不是位图拉伸
-（`Likely`，GDI 的 `lfWidth=0` 细节未完全可观测）。
+算法：显式注入的后端（当前产品/测试为独立 crate `yu-font-freetype`，
+捆绑 FreeType 2；`yu-font` 核心不引用具体后端）。后端路径：
+`FT_New_Memory_Face` + Unicode charmap → `FT_Set_Pixel_Sizes(sx, sy)` →
+斜体 `FT_Matrix` shear → `FT_Load_Glyph(FT_LOAD_NO_HINTING |
+FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_NORMAL)` → 合成粗体
+`FT_Outline_Embolden(ppem*64/24)` → `FT_Render_Glyph(FT_RENDER_MODE_NORMAL)`
+→ 逐 pitch 行提取 8-bit coverage（负 pitch 反转行序）→
+`linearHoriAdvance` 16.16 转 1/256 px（合成粗体再加 1 px）。非等比
+SX/SY 在最终像素尺寸栅格化，不是位图拉伸。`AaMode::None` 对同一 coverage
+按 128 阈值二值化；`AaMode::ClearType` 显式 `font.unimplemented`；缺字
+返回 `font.glyph_missing`（带负缓存）。
 
 BOLD：
 
 1. `FontSource::resolve_style` 先在相同 family 内找 weight ≥ 600 的 face；
-2. 找不到时 `Render::embolden((sy*0.04).clamp(0.5, 2.0))`（固定算法，`Likely`；
-   GDI 合成量未取证）。
+2. 找不到时 FreeType `FT_Outline_Embolden(ppem*64/24)` 并给 advance 加 1 px
+   （固定算法，`Likely`；GDI 合成量未取证）。
 
 Italic：
 
@@ -319,14 +343,15 @@ base coverage
 
 ## 6. 跨平台
 
-- 主依赖 `swash`（std+scale+render）与 `skrifa` 可在
-  `wasm32-unknown-unknown` / `aarch64-linux-android` 编译。
-- `fontdb` 是 `cfg(not(target_arch = "wasm32"))` 的 target dependency；
-  wasm 构建不编译它。
+- 产品字体后端是独立 crate `yu-font-freetype`：通过 `third_party/freetype-sys`
+  的 `bundled` feature 离线编译 FreeType 2 与 libpng 源码（`cc`），桌面/
+  Android 不依赖系统 FreeType；`unsafe` 只存在于该 crate 的 FFI 边界。
+- `yu-font` 核心不依赖 swash/FreeType 具体实现，只定义 `GlyphRasterizer`；
+  `fontdb` 是 `cfg(not(target_arch = "wasm32"))` 的 target dependency。
 - `std::fs` 只出现在 `FontSource::from_file` / `load_system_fonts`
   （`cfg(not(wasm32))` 且 fontdb 的 `fs` feature）。
-- wasm 调用方必须用 `from_bytes` 提供字体字节；`load_system_fonts` 返回
-  `font.system_unavailable`。
+- 当前 **wasm 不在支持/验收范围**（主人决定不做）；核心保留 `from_bytes`
+  与 `font.system_unavailable` 接口，但不提供 wasm 光栅后端选择。
 - Windows GDI 参考栅格器未进入默认依赖（`gdi-reference` feature 保留位，
   当前无实现；GDI 事实只在证据文档）。
 
@@ -345,26 +370,25 @@ base coverage
                 entries=1000 pixels=580669 mem=2393 KiB, hits=1000 misses=0
 ```
 
-说明：首栅格成本主要在 swash outline/coverage + 1 px outline 的距离膨胀；
-命中路径只做 key 构造与 LRU 更新（约 0.4 µs/glyph）。字体只解析一次
-（fontdb/bytes 在 `FontSource` 生命周期内常驻）；基准的 `font source`
-枚举成本不计入首栅格。debug 构建同样可通过 `render_reference` 复现，数值约为
-release 的 1.0–1.2 倍（受 CPU/热状态影响）。
+说明：上表是旧 swash 后端的参考数据，**不再代表当前 FreeType 后端**；
+`render_reference`/`raster_bench` 已切到 FreeType，当前阶段只做正确性，
+不在 Phase 6 之前做性能调优或把旧数值当基线。字体只解析一次（fontdb/bytes
+在 `FontSource` 生命周期内常驻）。
 
 ## 8. 已知分歧与未解决项
 
 | 编号 | 分歧/未知 | 处理 |
 |---|---|---|
 | DIV-FONT-001 | `FONT[NO]` 的列表顺序：引擎 = GDI 枚举顺序；本 crate = family 名排序 | `face_by_no` 文档标注；需要 1:1 时用 `NAME` |
-| DIV-FONT-002 | 栅格器：GDI outline/hinting vs swash/skrifa | 不宣称字节级一致；diff 报告归因 |
+| DIV-FONT-002 | 栅格器：GDI outline/hinting vs FreeType（NO_HINTING） | 不宣称字节级一致；diff 报告归因 |
 | DIV-FONT-003 | GRADATION 方向映射（0..8）未取证 | 默认 1=竖直上→下；`Likely`；`Strict` 只允许纯色 |
 | DIV-FONT-004 | ROTATION 的 0..8 语义/是否参与 0.495 文本渲染未观察到 | octant×45°；`Unverified`；`Reference` only |
 | DIV-FONT-005 | outline/shadow/italic/kerning 不是 0.495 FONT 参数 | API 扩展；`Unverified`；`Reference` only |
-| DIV-FONT-006 | 合成粗体强度是固定公式，GDI 实际量未知 | `(sy*0.04).clamp(0.5,2.0)`；`Likely` |
+| DIV-FONT-006 | 合成粗体强度是固定公式，GDI 实际量未知 | FreeType `FT_Outline_Embolden(ppem*64/24)` + 1 px advance；`Likely` |
 | DIV-FONT-007 | BNO 的字体列表语义未解析 | 仅保存值；`font.unverified`/报告 Unknown |
 | DIV-FONT-008 | ClearType、miter join、shadow blur | 显式 `font.unimplemented` |
 | DIV-FONT-009 | `FONT[NAME]` 若同一 family 有多个 localized 名称，匹配使用全部别名 | 与 GDI 的 family 选择可能不同 |
-| DIV-FONT-010 | 引擎的字符宽度/字距使用 GDI 度量；本实现用 swash advance | 行宽可能有亚像素差 |
+| DIV-FONT-010 | 引擎的字符宽度/字距使用 GDI 度量；本实现用 FreeType `linearHoriAdvance` | 行宽可能有亚像素差 |
 | DIV-FONT-011 | 单元顶边→基线的 ascent 取整(GDI `lfHeight` 单元 vs hhea ascent) | `ascent_px`(`Likely`)；官方文本截图对拍(H-P2-03) |
 | DIV-FONT-012 | 游戏内字体选择器列全部系统字体，但未做逐字形缺字回退；游戏硬编码的默认标签/列表下标仍由脚本与 GSD 决定 | 选到缺日文字形的字体仍会缺字；渲染/列表数据按宿主默认字体(见 `DIV-FONT-012` 档案) |
 
@@ -384,8 +408,8 @@ export TEMP="<tmp>"; TMP="$TEMP"
 export YURIS_REQUIRE_SAMPLES=1
 export YURIS_SAMPLE_ERIS_ROOT="<project-eris>"   # 数据入口:官方挂载规则
 export YURIS_SAMPLE_ERIS_YPF="<project-eris>/data.ypf"
-cargo test -p yu-font
-cargo check -p yu-font --target wasm32-unknown-unknown
+cargo test -p yu-font --locked --offline
+cargo test -p yu-font-freetype --locked --offline
 cargo check -p yu-font --target aarch64-linux-android
 cargo clippy -p yu-font --all-targets
 cargo run -p yu-font --example render_reference

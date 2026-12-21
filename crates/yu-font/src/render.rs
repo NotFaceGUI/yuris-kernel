@@ -24,7 +24,7 @@ use crate::cache::{CacheLimits, CacheStats, GlyphCache, GlyphKey};
 use crate::code;
 use crate::color::{Rgb, Rgba};
 use crate::image::{GlyphBitmap, GlyphImage, GlyphRun};
-use crate::raster::{RasterParams, Rasterizer};
+use crate::raster::{GlyphRasterizer, RasterParams};
 use crate::source::{FaceId, FaceOrigin, FontSource};
 use crate::style::{DrawMode, Gradation, GradationScope, Outline, Shadow, StylePolicy, TextStyle};
 
@@ -35,7 +35,7 @@ const FALLBACK_MEMO_CAP: usize = 4096;
 /// Owns a font source, a reusable rasterizer and a bounded cache.
 pub struct FontRenderer {
     source: FontSource,
-    rasterizer: Rasterizer,
+    rasterizer: Box<dyn GlyphRasterizer>,
     cache: GlyphCache,
     /// 逐字形缺字回退开关(宿主参数 `font_fallback`;默认关 = 官方缺字即不画)。
     fallback: bool,
@@ -48,10 +48,14 @@ pub struct FontRenderer {
 
 impl FontRenderer {
     #[must_use]
-    pub fn new(source: FontSource, limits: CacheLimits) -> Self {
+    pub fn new(
+        source: FontSource,
+        limits: CacheLimits,
+        rasterizer: Box<dyn GlyphRasterizer>,
+    ) -> Self {
         Self {
             source,
-            rasterizer: Rasterizer::new(),
+            rasterizer,
             cache: GlyphCache::new(limits),
             fallback: false,
             fallback_memo: std::collections::HashMap::new(),
@@ -749,9 +753,9 @@ pub fn render_glyph_once(
     ch: char,
     style: &TextStyle,
     policy: StylePolicy,
+    rasterizer: &mut dyn GlyphRasterizer,
 ) -> Result<GlyphImage, Diag> {
     style.validate(policy)?;
-    let mut rasterizer = Rasterizer::new();
     let base = rasterizer.rasterize(
         source,
         style.face,

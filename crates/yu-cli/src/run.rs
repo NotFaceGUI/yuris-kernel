@@ -9,7 +9,7 @@ use crate::project::Project;
 use crate::{CliResult, Failure};
 
 pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
-    // 模式先行(2026-10-25 架构 v2,H3):--mode desktop 时整条命令行交给
+    // 模式先行(,H3):--mode desktop 时整条命令行交给
     // 桌面宿主解析。参数按模式解耦:桌面旗标在 headless 下会被
     // `finish()` 显式报「未知参数」,反之亦然 —— 写错边不会静默生效。
     let mut probe = ArgReader::new(tokens.clone());
@@ -45,7 +45,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         .ok_or_else(|| Failure::usage("用法: yu-cli run <project-root> [...]"))?;
     let backend = match args.flag("backend") {
         Some(value) => Backend::parse(&value)?,
-        None => Backend::Soft,
+        None => Backend::Wgpu,
     };
     let entry = args
         .flag("entry")
@@ -70,7 +70,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         Some(value) => ArgReader::on_off("record-events", &value)?,
         None => false,
     };
-    // 存档根重定向(P4/B1):给显式目录 = 可写(存档真落盘);
+    // 存档根重定向:给显式目录 = 可写(存档真落盘);
     // 缺省 = 工程根 save/(只读保护,SAVE 刷盘被拒)。
     let save_root = args.flag("save-root").map(PathBuf::from);
     // debug 语料对拍口径(DIV-L-001):官方 debug 构建 `_DEBUGMODE=1`,
@@ -138,6 +138,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         entry,
         record_events,
         debug_mode,
+        plan_ir: host.plan_ir,
         save_root,
         font,
         font_lock,
@@ -220,7 +221,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     // 末帧像素必须是**本帧**的:实时呈现路径的 `last_surface` 是异步读回
     // 的一份滞后值(wgpu 主帧路径已改为「只在本帧真有 `:/W0/` 兜底需求时
     // 才读回」),所以在取哈希/写 PNG 之前显式同步刷新一次。
-    // soft 后端是 no-op;`--shot` 也依赖这一步。
+    // 仅 wgpu 后端;`--shot` 依赖这一步。
     engine.refresh_screen_surface()?;
     if let Some(surface) = engine.last_surface() {
         output::line(format!(
@@ -259,12 +260,6 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
                 issue.detail
             ));
         }
-    }
-    if let Some(reconciled) = engine.wgpu_reconciled() {
-        output::line(format!(
-            "wgpu reconcile: {} (layers/visible/passes/offscreen/ops/skipped 与 soft 逐项一致)",
-            if reconciled { "OK" } else { "PENDING" }
-        ));
     }
     output::line(format!(
         "textures: decoded={} cache_entries={}",

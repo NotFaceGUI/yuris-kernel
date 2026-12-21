@@ -167,7 +167,7 @@ impl TaskSeed {
 /// (`0x4652f0: MOV EDX, 0x807b00` = "SYSTEM")按该名字建任务,后续
 /// `TASK[ID="SYSTEM" …]`/`TASKINFO[ID="SYSTEM" …]` 都按同一张名字表命中。
 /// 因此内核的链内 ID 直接用 `SYSTEM`——脚本可见标识与内部标识必须是同一个,
-/// 否则两套行为(任务书 E R1)。
+/// 否则两套行为。
 pub const MAIN_TASK_ID: &str = "SYSTEM";
 
 /// 任务节点(引擎任务记录字段:`+0x18` 帧倒计时 / `+0x1c` 时钟期限 /
@@ -261,6 +261,20 @@ pub trait TaskExecutor {
     fn end_logical_frame(&mut self, _frame: u64) {}
     /// 泵一条命令。`task.pc` 由执行器在返回前同步。
     fn step_command(&mut self, task: &mut TaskNode) -> Result<StepOutcome, String>;
+    /// 在最多 `budget` 条命令的预算内泵一条或多条(纯 FastOp 可连跑;
+    /// 默认 = 单条,保持所有测试替身与旧实现的逐条语义)。
+    fn step_command_budget(
+        &mut self,
+        task: &mut TaskNode,
+        _budget: usize,
+    ) -> Result<StepOutcome, String> {
+        self.step_command(task)
+    }
+    /// 取走刚一次 `step_command_budget` 实际推进的命令数(供
+    /// `commands_pumped`/`pump_cap` 计账;默认单条 = 1)。
+    fn take_commands_stepped(&mut self) -> usize {
+        1
+    }
     /// 同步本步可见的任务链投影(`TASKINFO` 的数据源)。
     /// 调用方把**拥有权**交给执行器(直接接管,不再复制一遍)。
     fn sync_task_view(&mut self, _view: Vec<TaskView>) {}
@@ -658,7 +672,12 @@ fn pump_node(
                 index
             }
         };
-        let out = exec.step_command(&mut nodes[cur]);
+        let budget = match cap {
+            Some(cap) => cap.saturating_sub(pumped),
+            None => usize::MAX,
+        };
+        let out = exec.step_command_budget(&mut nodes[cur], budget);
+        let stepped = exec.take_commands_stepped();
         let mut chain_changed = false;
         for effect in exec.drain_effects() {
             match effect {
@@ -739,13 +758,13 @@ fn pump_node(
                 if chain_changed && nodes.iter().position(|n| n.seq == seq).is_none() {
                     break;
                 }
-                pumped += 1;
+                pumped += stepped;
             }
             Ok(StepOutcome::Yield | StepOutcome::TextYield) => {
                 let Some(cur) = node_now(nodes) else {
                     break;
                 };
-                pumped += 1;
+                pumped += stepped;
                 nodes[cur].steps += 1;
                 if matches!(out, Ok(StepOutcome::TextYield)) {
                     nodes[cur].text_rest = true;
@@ -756,7 +775,7 @@ fn pump_node(
                 let Some(cur) = node_now(nodes) else {
                     break;
                 };
-                pumped += 1;
+                pumped += stepped;
                 nodes[cur].finished = true;
                 nodes[cur].steps += 1;
                 // 自然结束也是链变化:同逻辑帧内后续任务的泵入口必须看到
@@ -771,7 +790,7 @@ fn pump_node(
                 // 官方 END 不结束单个任务,而是置全程序退出字节并让主循环
                 // 停泵(REA 0x441334 / 0x403bfc)。执行者这一步的 TaskFinish
                 // 事件已由 Vm::step_command 落;这里立即收束整条链。
-                pumped += 1;
+                pumped += stepped;
                 nodes[cur].finished = true;
                 nodes[cur].steps += 1;
                 ctx.program_exit = Some(ProgramExit { restart });

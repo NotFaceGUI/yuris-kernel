@@ -2,12 +2,12 @@
 //!
 //! # 定位
 //!
-//! 窗口 = winit 0.30;游戏帧仍由 `yu_engine::Engine`(wgpu 30 / soft)产出;
+//! 窗口 = winit 0.30;游戏帧由 `yu_engine::Engine`(wgpu 30)产出;
 //! 本 crate 只做「窗口 + surface 上屏 + 输入转发 + egui 调试面板 + cpal
 //! 音频输出」(`sound_device` 实现 `yu_engine::engine::AudioOut` 端口)。
 //! 渲染语义、VM、音频状态机都不在这里。
 //!
-//! 入口在 `yu-cli --mode desktop`(2026-10-25 架构 v2:H3,独立
+//! 入口在 `yu-cli --mode desktop`(2026-10-25 架构 H3,独立
 //! `yu-desktop` exe 已退役);本 crate 只剩 lib。
 //!
 //! # 上屏路径
@@ -117,7 +117,7 @@ fn severity_rank(severity: yu_log::Severity) -> u8 {
     }
 }
 
-/// Windows 定时器粒度(实测:P1 固定节拍已改为 `next_frame += 1/fps`,
+/// Windows 定时器粒度(实测:固定节拍已改为 `next_frame += 1/fps`,
 /// 但 600 帧仍只有 ~41fps;`--fps 1000` 同样 ~42fps ⇒ 不是 work+睡眠
 /// 串行,而是 `ControlFlow::WaitUntil` 的等待被系统 15.6ms 粒度放大)。
 /// 游戏/图形宿主按惯例升到 1ms;离开作用域恢复进程原设置。
@@ -402,7 +402,7 @@ struct FrameRow {
     tick_ms: f64,
     render_ms: f64,
     draw_ms: f64,
-    /// 渲染子阶段(`None` = soft 后端不提供)。
+    /// 渲染子阶段(wgpu;不可用时为 `None`)。
     phases: Option<yu_render_core::RenderPhases>,
     /// 本帧脚本可见的逻辑时钟毫秒(`@_OS_TIME(1)` 口径)。
     clock_ms: u32,
@@ -1527,7 +1527,7 @@ impl App {
             .as_ref()
             .map(|freeze| (freeze.title(), freeze.body()));
         let attention = self.attention_hint();
-        // DIALOG 模态(S5/H-P1-04):待回答对话框存在时 egui 必须每帧跑,
+        // DIALOG 模态:待回答对话框存在时 egui 必须每帧跑,
         // 呈现窗口并接受点击;官方 MessageBox 是同步模态,挂起的任务在
         // 内核侧等 `answer_dialog`。
         let dialog_views = self.dialog_views();
@@ -1933,7 +1933,7 @@ impl App {
         !self.engine.pending_dialogs().is_empty()
     }
 
-    /// 把内核的 CP932 对话框请求转成统一宿主 UI 视图(H-P1-04)。
+    /// 把内核的 CP932 对话框请求转成统一宿主 UI 视图。
     fn dialog_views(&self) -> Vec<yu_engine::host_ui::HostDialog> {
         self.engine.host_dialogs()
     }
@@ -2032,73 +2032,29 @@ impl App {
             if let Some(p) = self.engine.render_phases() {
                 let _ = write!(
                     line,
-                    " plan={:.1} snap={:.1} image={:.1} text={:.1} copy_text={:.1} \
-                     rest={:.1} encode={:.1} readback={:.1} tail={:.1} \
-                     text_bake={:.1} text_cpu={:.1} tcpu_rb={:.1}/{:.0} tcpu_asset={:.1}/{:.0} tcpu_cache={} tcpu_store={} text_paint={:.1} tgpu={}/{}/{} tgpu_c={} tgpu_fb={} image_paint={:.1} \
-                     image_composite={:.1} decode={:.1} decode_bytes={} \
-                     uploads={} upload_bytes={} draws={} copy_bytes={} copies={} snapshots_alloc={} \
-                     surfaces={} blits={} alias={} reused={} materialized={} cpu_fb={}",
+                    " plan={:.1} rest={:.1} encode={:.1} readback={:.1} tail={:.1} \
+                     uploads={} upload_bytes={} upload_asset_bytes={} draws={} \
+                     readback_bytes={} copy_bytes={} copies={} snapshots_alloc={} \
+                     surfaces={}",
                     p.plan_us as f64 / 1e3,
-                    p.snap_us as f64 / 1e3,
-                    p.image_us as f64 / 1e3,
-                    p.text_us as f64 / 1e3,
-                    p.copy_text_us as f64 / 1e3,
                     p.rest_us as f64 / 1e3,
                     p.encode_us as f64 / 1e3,
                     p.readback_us as f64 / 1e3,
                     p.tail_us as f64 / 1e3,
-                    p.text_bake_us as f64 / 1e3,
-                    p.text_cpu_base_us as f64 / 1e3,
-                    p.text_cpu_readback_us as f64 / 1e3,
-                    p.text_cpu_readbacks as f64,
-                    p.text_cpu_asset_us as f64 / 1e3,
-                    p.text_cpu_asset_bytes as f64,
-                    p.text_cpu_cached,
-                    p.text_cpu_stores,
-                    p.text_paint_us as f64 / 1e3,
-                    p.text_gpu_layers,
-                    p.text_gpu_glyphs,
-                    p.text_gpu_draws,
-                    p.text_gpu_cached,
-                    p.text_gpu_fallback,
-                    p.image_paint_us as f64 / 1e3,
-                    p.image_composite_us as f64 / 1e3,
-                    p.decode_us as f64 / 1e3,
-                    p.decode_bytes,
                     p.uploads,
                     p.upload_bytes,
+                    p.upload_asset_bytes,
                     p.draw_calls,
+                    p.readback_bytes,
                     p.copy_bytes,
                     p.copy_count,
                     p.snapshot_alloc,
                     p.surface_passes,
-                    p.blits,
-                    p.alias_hits,
-                    p.reused_layers,
-                    p.materialized,
-                    p.cpu_fallbacks,
-                );
-                let _ = write!(
-                    line,
-                    " imgactions=merge:{} merge2:{} transition:{} bitwise:{} \
-                     paint:{} pixel:{} sampled:{} memo=chains:{} hits:{}",
-                    p.image_merge_ops,
-                    p.image_merge2_ops,
-                    p.image_transition_ops,
-                    p.image_bitwise_ops,
-                    p.image_paint_ops,
-                    p.image_pixel_ops,
-                    p.image_sampled_ops,
-                    p.memo_chains,
-                    p.memo_hits,
                 );
             }
             let _ = write!(
                 line,
-                " text_draws={} glyphs={} text_missing={} missing_assets={} \n                 skipped_ops={} offscreen_passes={}",
-                render.text_draws,
-                render.text_glyphs,
-                render.text_missing,
+                " missing_assets={} \n                 skipped_ops={} offscreen_passes={}",
                 render.missing_assets.len(),
                 render.skipped_ops_total,
                 render.offscreen_passes,
@@ -2163,8 +2119,8 @@ impl App {
             }
             let _ = write!(
                 line,
-                " logs=image:{} copy:{}",
-                summary.image_log_len, summary.copy_log_len
+                " commands=image:{} copy:{}",
+                summary.image_ops, summary.copy_ops
             );
         }
         use std::io::Write as _;
@@ -2419,22 +2375,15 @@ impl App {
             }
         }
         if let Some(path) = self.opts.frame_stats.clone() {
-            // 渲染子阶段列(微秒→毫秒):`plan/snap/image/text/copy_text/rest/
-            // encode/readback/tail` 是阶段,`text_bake/text_paint/image_paint/
-            // image_composite` 是阶段内部的细项,最后四项是计数。
-            // soft 后端不提供 ⇒ 全部留空(列数不变,分析侧按空值处理)。
+            // 逐帧阶段耗时与计数 CSV;无阶段数据时保留同列数空值。
             let mut text = String::from(
                 "host_frame,engine_frame,interval_ms,work_ms,tick_ms,render_ms,draw_ms,\
-                 plan_ms,snap_ms,image_ms,text_ms,copy_text_ms,rest_ms,encode_ms,\
-                 readback_ms,tail_ms,text_bake_ms,text_paint_ms,text_hash_ms,text_base_ms,\
-                 image_paint_ms,image_pixel_ms,image_composite_ms,\
+                 plan_ms,rest_ms,encode_ms,readback_ms,tail_ms,\
                  uploads,upload_bytes,upload_asset_bytes,draw_calls,readback_bytes,\
-                 merge_ops,merge2_ops,paint_ops,pixel_ops,memo_chains,memo_hits,\
-                 surface_passes,blits,alias_hits,reused_layers,materialized,cpu_fallbacks,\
-                 copy_bytes,copy_count,\
-                 decode_ms,decode_bytes,clock_ms,lag_ms,\
+                 surface_passes,copy_bytes,copy_count,snapshot_alloc,\
+                 clock_ms,lag_ms,\
                  sound_decode_ms,sound_stream_ms,sound_decodes,sound_stream_frames,\
-                 sound_underruns,sound_seeks,sound_slow_seeks,text_gpu_layers,text_gpu_glyphs,text_gpu_draws,text_gpu_cached,text_gpu_fallback\n",
+                 sound_underruns,sound_seeks,sound_slow_seeks\n",
             );
             for row in &self.frame_rows {
                 use std::fmt::Write as _;
@@ -2453,48 +2402,21 @@ impl App {
                     Some(p) => {
                         let _ = writeln!(
                             text,
-                            ",{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},\
-                             {:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},\
-                             {},{},{},{},{},{},\
-                             {},{},{},{},{},{},{},{},\
-                             {:.3},{},{},{},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{}",
+                            ",{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{}",
                             p.plan_us as f64 / 1e3,
-                            p.snap_us as f64 / 1e3,
-                            p.image_us as f64 / 1e3,
-                            p.text_us as f64 / 1e3,
-                            p.copy_text_us as f64 / 1e3,
                             p.rest_us as f64 / 1e3,
                             p.encode_us as f64 / 1e3,
                             p.readback_us as f64 / 1e3,
                             p.tail_us as f64 / 1e3,
-                            p.text_bake_us as f64 / 1e3,
-                            p.text_paint_us as f64 / 1e3,
-                            p.text_hash_us as f64 / 1e3,
-                            p.text_base_us as f64 / 1e3,
-                            p.image_paint_us as f64 / 1e3,
-                            p.image_pixel_us as f64 / 1e3,
-                            p.image_composite_us as f64 / 1e3,
                             p.uploads,
                             p.upload_bytes,
                             p.upload_asset_bytes,
                             p.draw_calls,
                             p.readback_bytes,
-                            p.image_merge_ops,
-                            p.image_merge2_ops,
-                            p.image_paint_ops,
-                            p.image_pixel_ops,
-                            p.memo_chains,
-                            p.memo_hits,
                             p.surface_passes,
-                            p.blits,
-                            p.alias_hits,
-                            p.reused_layers,
-                            p.materialized,
-                            p.cpu_fallbacks,
                             p.copy_bytes,
                             p.copy_count,
-                            p.decode_us as f64 / 1e3,
-                            p.decode_bytes,
+                            p.snapshot_alloc,
                             row.clock_ms,
                             row.lag_ms,
                             row.sound_decode_ms,
@@ -2504,15 +2426,10 @@ impl App {
                             row.sound_underruns,
                             row.sound_seeks,
                             row.sound_slow_seeks,
-                            row.phases.map_or(0, |p| p.text_gpu_layers),
-                            row.phases.map_or(0, |p| p.text_gpu_glyphs),
-                            row.phases.map_or(0, |p| p.text_gpu_draws),
-                            row.phases.map_or(0, |p| p.text_gpu_cached),
-                            row.phases.map_or(0, |p| p.text_gpu_fallback)
                         );
                     }
                     None => {
-                        let _ = writeln!(text, ",{0}", ",".repeat(50));
+                        let _ = writeln!(text, "{}", ",".repeat(23));
                     }
                 }
             }
@@ -2682,7 +2599,7 @@ impl App {
 
     /// 固定节拍推进(目标 60Hz):截止时间按帧长递增,而不是“本帧工作
     /// 结束后再睡满一帧”。后者把每帧耗时与睡眠串行,实测把 60Hz 压到
-    /// ~38fps(P1 §5.7)。
+    /// ~38fps。
     ///
     /// 错过截止时间时**对齐到下一个未来槽位**(保留相位),而不是
     /// `now + frame`——后者等于把本帧工作和一整帧睡眠再次串行。
@@ -2739,7 +2656,7 @@ impl ApplicationHandler for App {
         let presenter = match self.engine.wgpu_renderer() {
             Some(renderer) => Presenter::new(window.clone(), self.opts.pixel, renderer.gpu()),
             None => {
-                Err("桌面宿主需要 --backend wgpu(当前引擎是 soft);请用 --backend wgpu".to_string())
+                Err("桌面宿主仅支持 --backend wgpu(soft 产品后端已移除)".to_string())
             }
         };
         let presenter = match presenter {
@@ -3219,35 +3136,31 @@ impl ApplicationHandler for App {
                     origin,
                 )
             };
-            let (layout_chars, draws, runs, layer_count, layout_target) =
+            let draws = self.engine.gfx_state().map_or(0, |gfx| {
+                gfx.surface_commands()
+                    .iter()
+                    .filter(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Text { .. }))
+                    .count()
+            });
+            let (layout_chars, runs, layer_count, layout_target) =
                 match self.engine.last_frame() {
                     Some(f) => (
                         f.text_layout.as_ref().map(|l| l.chars).unwrap_or(0),
-                        f.text_draws.len(),
                         f.text.len(),
                         f.layers.len(),
-                        f.text_layout
-                            .as_ref()
-                            .map(|l| match &l.target {
-                                Some(t) => t.display(),
-                                None => "<screen>".to_string(),
-                            }),
+                        f.text_layout.as_ref().map(|l| l.target.display()),
                     ),
-                    None => (0, 0, 0, 0, None),
+                    None => (0, 0, 0, None),
                 };
-            // 后端报告:栅格化成功/缺字数与失败原因 —— 判定「字体问题 vs
-            // 层不可见 vs 根本没正文 draw」的第一手依据。
-            let (rep_draws, rep_glyphs, rep_missing, rep_skipped, rep_diags, rep_failed) =
+            // 后端报告:文本跳过/诊断与失败目标。
+            let (rep_skipped, rep_diags, rep_failed) =
                 match self.engine.render_report() {
                     Some(r) => (
-                        r.text_draws,
-                        r.text_glyphs,
-                        r.text_missing,
                         r.skipped_text,
                         r.text_diags.join("|"),
                         r.failed_targets.len(),
                     ),
-                    None => (0, 0, 0, 0, String::new(), 0),
+                    None => (0, String::new(), 0),
                 };
             // 每条 `CGACT[TEXT]` 绘制项的目标层状态:层是否存在/可见/z。
             // 只在有 draw 时逐条展开(演出期 draws 可达数千,避免日志爆量),
@@ -3255,8 +3168,18 @@ impl ApplicationHandler for App {
             let mut draw_detail = String::new();
             if draws > 0 {
                 let gfx = self.engine.gfx_state().expect("gfx state");
-                if let Some(f) = self.engine.last_frame() {
-                    for (i, d) in f.text_draws.iter().enumerate() {
+                {
+                    for (i, d) in gfx
+                        .surface_commands()
+                        .iter()
+                        .filter_map(|c| match &c.kind {
+                            yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => {
+                                Some(&**draw)
+                            }
+                            _ => None,
+                        })
+                        .enumerate()
+                    {
                         if i >= 8 {
                             draw_detail.push_str(&format!(" +{}more", draws - 8));
                             break;
@@ -3333,19 +3256,20 @@ impl ApplicationHandler for App {
                 let mut origin_detail = String::new();
                 if draws > 0 {
                     let gfx = self.engine.gfx_state().expect("gfx state");
-                    if let Some(f) = self.engine.last_frame() {
+                    {
                         let mut seen: Vec<String> = Vec::new();
-                        for d in f.text_draws.iter() {
+                        for d in gfx.surface_commands().iter().filter_map(|c| match &c.kind {
+                            yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => {
+                                Some(&**draw)
+                            }
+                            _ => None,
+                        }) {
                             let id = d.target.display();
                             if seen.iter().any(|s| *s == id) || seen.len() >= 3 {
                                 continue;
                             }
                             seen.push(id.clone());
-                            let copies = gfx
-                                .copies()
-                                .iter()
-                                .filter(|c| c.dest == d.target)
-                                .count();
+                            let copies = gfx.copy_count_to(&d.target);
                             origin_detail.push_str(&format!(
                                 " [origin {} copy_log_dest={copies}]",
                                 id
@@ -3354,7 +3278,7 @@ impl ApplicationHandler for App {
                     }
                 }
                 host_line!(
-                    "[text-trace] host={} engine={} bytes={} flags={} layout={} layout_tgt={:?} draws={} runs={} layers={} rep(draws={} glyphs={} missing={} skipped_text={} failed_tgt={}) diags={:?} font={:?} size={}x{} origin={:?} v1023={:?} v6205={:?} v6240={:?} v6237={:?} v6124={:?} v6125={:?} v1150={:?} v1153={:?} s6120={:?} s6123={:?} s6208={:?} s6209={:?} pos={:?}{}",
+                    "[text-trace] host={} engine={} bytes={} flags={} layout={} layout_tgt={:?} draws={} runs={} layers={} rep(skipped_text={} failed_tgt={}) diags={:?} font={:?} size={}x{} origin={:?} v1023={:?} v6205={:?} v6240={:?} v6237={:?} v6124={:?} v6125={:?} v1150={:?} v1153={:?} s6120={:?} s6123={:?} s6208={:?} s6209={:?} pos={:?}{}",
                     self.frames,
                     self.engine.frame(),
                     bytes_len,
@@ -3364,9 +3288,6 @@ impl ApplicationHandler for App {
                     draws,
                     runs,
                     layer_count,
-                    rep_draws,
-                    rep_glyphs,
-                    rep_missing,
                     rep_skipped,
                     rep_failed,
                     rep_diags,
@@ -3482,8 +3403,9 @@ impl ApplicationHandler for App {
         // 诊断账本:取走引擎/声音诊断、聚合 skipped、更新卡住判定。
         if let Some(surface) = self.last_surface.as_ref() {
             let host_frame = self.frames;
-            self.diagnostics
-                .observe(&mut self.engine, &surface.rgba, host_frame);
+            let fresh = self.engine.last_surface_is_fresh();
+            let rgba = fresh.then_some(surface.rgba.as_slice());
+            self.diagnostics.observe(&mut self.engine, rgba, host_frame);
         }
         let tick_host_ms = tick_started.elapsed().as_secs_f64() * 1000.0;
         let draw_started = Instant::now();

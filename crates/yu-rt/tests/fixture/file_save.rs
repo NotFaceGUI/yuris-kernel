@@ -1096,7 +1096,7 @@ fn int_snap(vals: &[i64], dims: &[u32]) -> VarSnapshot {
 }
 
 /// `SAVE[DNO SET=@a]`:预约 = **整组值快照**(REA `0x44d73d`);事件在 SET
-/// 槽携带变量引用(DIV-RT-042/B1 裁 1-A);`SAVE[FILE]` 名字补 `.sd`
+/// 槽携带变量引用(DIV-RT-042);`SAVE[FILE]` 名字补 `.sd`
 /// (手册拡張子省略可);`SAVEEND` 清预约。
 #[test]
 fn save_load_loop_records_reserve_flush_and_writes_back() {
@@ -1738,7 +1738,7 @@ fn load_group_block_restores_each_var_by_id() {
     );
 }
 
-/// FILEINFO 的「散盘」回退(REA `0x44316c`;B1 桌面实测暴露):路径以注入的
+/// FILEINFO 的「散盘」回退(REA `0x44316c`;桌面实测暴露):路径以注入的
 /// `$_SAVE_PATH` 为前缀 ⇒ save 根文件系统判存在。存档界面的槽存在判定
 /// (`es.SaveDataCheck → \_file.info.exist`)与启动恢复的闸门都走这条。
 #[test]

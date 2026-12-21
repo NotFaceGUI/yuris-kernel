@@ -126,9 +126,6 @@ JSON 键
 | `asset_cache_mb` / `--asset-cache-mb N` | 512(0 = 不限) | `YURIS_ASSET_CACHE_MB` |
 | `asset_name_fallback` / `--asset-name-fallback[=on\|off]` | on | `YURIS_ASSET_NAME_FALLBACK` |
 | `bilinear_scale` / `--bilinear-scale[=on\|off]` | off | —(Android 专属,桌面可开) |
-| `snapshot_defer` / `--snapshot-defer[=on\|off]` | off | `YURIS_SNAPSHOT_DEFER` |
-| `text_base_cache` / `--text-base-cache[=on\|off]` | on | `YURIS_TEXT_BASE_CACHE` |
-| `text_gpu` / `--text-gpu[=on\|off]` | on | `YURIS_TEXT_GPU` |
 | `font_fallback` / `--font-fallback[=on\|off]` | off | `YURIS_FONT_FALLBACK` |
 | `pipeline_prewarm` / `--pipeline-prewarm[=on\|off]` | on | `YURIS_PIPELINE_PREWARM` |
 | `png_backend` / `--png-backend image\|libpng` | image | `YURIS_PNG_BACKEND` |
@@ -138,8 +135,6 @@ JSON 键
 | `tick_split` / `--tick-split[=on\|off]` | off | `YURIS_TICK_SPLIT` |
 | `cg_timing` / `--cg-timing[=on\|off]` | off | `YURIS_CG_TIMING` |
 | `readback_debug` / `--readback-debug[=on\|off]` | off | `YURIS_READBACK_WHY` |
-| `trans_debug` / `--trans-debug[=on\|off]` | off | `YURIS_TRANS_DEBUG` |
-| `text_gpu_debug` / `--text-gpu-debug[=on\|off]` | off | `YURIS_TEXT_GPU_DEBUG` |
 | `render_timing` / `--render-timing[=on\|off]` | off | `YU_RENDER_TIMING` |
 | `render_trace_geometry` / `--render-trace-geometry[=on\|off]` | off | `YU_RENDER_TRACE_GEOMETRY` |
 | `p8_timing` / `--p8-timing[=on\|off]` | off | `YU_P8_TIMING` |

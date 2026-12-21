@@ -1,4 +1,4 @@
-//! `SaveHost`:把 [`SaveState`] 接到帧循环与 VM(B1 存档闭环)。
+//! `SaveHost`:把 [`SaveState`] 接到帧循环与 VM。
 //!
 //! 全部**命令时刻同步**(与 `yu-gfx`/`yu-sound` 同型):
 //! - **事件事实**(FILEACT/SAVEINFO/FILEINFO):`Vm::emit` 在命令点同步喂入
@@ -38,10 +38,10 @@ impl SaveHost {
         Arc::clone(&self.state)
     }
 
-    /// 喂入一条事件(非 Save/File 域直接忽略;B1 起 SAVE/LOAD/SAVEEND
+    /// 喂入一条事件(非 Save/File 域直接忽略;SAVE/LOAD/SAVEEND
     /// 的 DomainCall 被状态机忽略——语义已走同步契约)。
     pub fn apply_event(&self, ev: &VmEvent) {
-        // 锁中毒降级(H-P1-01 同口径): poisoned 锁里的状态仍是合法的
+        // 锁中毒降级: poisoned 锁里的状态仍是合法的
         // 前一时刻快照,继续用,不 panic。
         let mut state = self
             .state

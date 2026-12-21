@@ -412,7 +412,7 @@ fn sample_v255_ypf() -> Option<PathBuf> {
 /// 名字 Adler32 + 负载 Adler32 + `V004` 长度表(`<0x100` 交换表)。
 ///
 /// 这直接否证了既有计划里「<265 无哈希」的假设:官方 0.255 样本 103/103
-/// 条名字哈希都是 Adler32(见 PROGRESS 成果 L-1 的勘误)。
+/// 条名字哈希都是 Adler32。
 #[test]
 fn v255_pack_walks_and_closes() {
     let Some(path) = sample_v255_ypf() else {

@@ -113,7 +113,7 @@ Linux / macOS 桌面与真 wasm（内存数据源 + 浏览器存档）的缺口�
 | 项 | 实现 |
 | --- | --- |
 | 字体来源 | 0.495 及更早走系统字体：启动时按官方回退表 `ＭＳ ゴシック` → `標準ゴシック` → `ＭＳ Ｐゴシック` → `ＭＳ 明朝` → `標準明朝` 枚举（参考工程 `data.ypf` 1,407 条中没有字体文件）；v555 官方中文等版本改用预制字形页，见下一行 |
-| TTF / OTF / TTC 栅格 | sfnt 解析（含 TTC face 索引）→ swash 轮廓栅格为 8-bit coverage，对齐官方 GDI `CreateFontIndirectA` + `TextOutA` 路径；`SX/SY` 0–256 px、灰度/二值抗锯齿、合成粗体、颜色/渐变；旋转/描边/阴影仅在 `Reference` 策略下启用 |
+| TTF / OTF / TTC 栅格 | sfnt 解析（含 TTC face 索引）→ 独立 crate `yu-font-freetype`（捆绑 FreeType 2，`NO_HINTING|NO_BITMAP`）栅格为 8-bit coverage，对齐官方 GDI `CreateFontIndirectA` + `TextOutA` 路径；`SX/SY` 0–256 px、灰度/二值抗锯齿、合成粗体、颜色/渐变；旋转/描边/阴影仅在 `Reference` 策略下启用 |
 | 位图字形（v555 官方中文/多语言） | 正文用预制字形页：`cgsys_cn/font/font_c20/fnt_s20_nNN` → `CGACT[COPY2]` 按 30 px 字格抠格（X/X2、Y/Y2 含端点，纹理 31×31）→ `MEIDO` 着色 → `MERGE2` 盖到正文/人名层；内核逐轮重新抠格并降级为持久文本图像，避免跨帧外字链丢失（8b58feb，`<v555-4>` 取证） |
 | 传统位图字体 `.fnt/.fon` | 参考工程与官方产物都没有这类独立位图字库文件；本内核不实现该文件格式，遇到也不静默回退（显式不支持） |
 | 补丁字体 | `hook.ini` + ttf 的 CP932 载体字重映射补丁由 `yu-engine` 启动时检测并强制注入全部 `FONT` 请求 |
@@ -311,7 +311,7 @@ flowchart TD
     CF["CompositorFrame<br/>passes / layers / text"]
     CORE["yu-render-core<br/>TextureStore / TextComposer"]
     FONT["yu-font<br/>字体栅格"]
-    SOFT["yu-backend-soft<br/>CPU 模式 / 参考"]
+    SOFT["yu-backend-soft<br/>tests-only 参考"]
     WGPU["yu-backend-wgpu<br/>GPU 模式"]
     SURF["RGBA8 Surface"]
     HOST["宿主<br/>headless / 桌面 / Android / 浏览器呈现"]
@@ -490,7 +490,7 @@ cargo test --workspace
 
 <a href="LICENSE"><img src="https://www.gnu.org/graphics/gplv3-127x51.png" alt="GPLv3 Logo" width="127" height="51"></a>
 
-本项目参考的开源项目见 [致谢](#致谢)；第三方 crate 依赖均为 MIT / Apache-2.0 / BSD / Zlib 等与 GPL-3.0 兼容的宽松许可。
+本项目参考的开源项目见 [致谢](#致谢)；第三方 Rust crate 依赖为 MIT / Apache-2.0 / BSD / Zlib 等宽松许可，另随仓库/发行产物包含 FFmpeg（LGPL-2.1-or-later）、`yu-emote` 子模块（含 Serica，GPL-3.0-or-later）等组件，完整清单与许可文本见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) 与 [`third_party/licenses/`](third_party/licenses/)。
 
 除另有说明外，全部源代码以 **[GPL-3.0-or-later](LICENSE)** 发布。完整许可声明见
 [NOTICE](NOTICE)；第三方组件、依赖清单与许可文本见

@@ -147,7 +147,7 @@ FATAL rt.expr.malformed @ data\script\userdefine\確認済.txt pc1:
 
 记录头自声明 18 字节负载(整条 21),窗口记录只覆盖 18 字节总长 ——
 与 §3 的 v555 形态一致。原版 `ysbin.ypf.org` 在同一内核下正常进
-名字输入对话框,官方 `benibana_cn.exe` 也能正常启动汉化包 ⇒ 官方求值器
+名字输入对话框,官方 `<v412-hana>` 也能正常启动汉化包 ⇒ 官方求值器
 同样不以过期窗口 `length` 为硬边界。
 
 **修复口径**:不把该形态升级为所有版本的默认语义;`data_loose` 只在

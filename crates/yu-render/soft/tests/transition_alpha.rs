@@ -26,7 +26,7 @@
 //! `sat((0.5+1/TA - 0.5)*TA)=1` 附近,单块几何边界上的取值就是
 //! `1-TA/512`。
 
-use yu_backend_soft::{SoftRenderer, TextureStore};
+use yu_render_core::surface_session::SurfaceSession;
 use yu_format::yscm::{Arg as FmtArg, Command as FmtCommand, CommandTable};
 use yu_gfx::{Clear, GfxConfig, GfxState, ImageFormat, ParamTable, Viewport};
 use yu_rt::event::{ArgValue, Domain, VmEvent};
@@ -224,17 +224,26 @@ fn render_alpha(ta: i64, t: i64, mask_set: i64) -> f64 {
     events.push(VmEvent::FrameEnd { frame: 1 });
     gfx.consume_events(&events);
 
-    let mut store = TextureStore::new(
+    // 命令时刻表面语义 —— 用核心 SurfaceSession 执行命令,再取 CPU
+    // 参考合成(与官方 kind0 CPU 合成同源;替代旧 soft 回放基线)。
+    let mut session = SurfaceSession::new(
         Box::new(MemSource::new(Codec::Cp932)),
         Codec::Cp932,
         vec![ImageFormat::Png],
+        yu_render_core::RenderTuning::default(),
+        Viewport::new(24, 24),
+        Clear::explicit([0, 0, 0, 255]),
+        Box::new(|| Box::new(yu_font_freetype::FreeTypeRasterizer::new())),
     );
-    let _ = &mut store;
-    let mut renderer = SoftRenderer::new(store);
-    let out = renderer.render_frame(&gfx.frame());
+    let frame = gfx.frame();
+    for cmd in gfx.drain_surface_commands() {
+        session.apply(&cmd, &gfx).expect("surface command");
+    }
+    session.update_root(&frame);
+    let out = session.compose_screen_now(&frame).expect("cpu compose");
     // 采样测试层中心(8+4, 8+4)
-    let i = ((12 * out.surface.width as usize) + 12) * 4;
-    f64::from(out.surface.rgba[i + 1]) / 255.0
+    let i = ((12 * out.width as usize) + 12) * 4;
+    f64::from(out.rgba[i + 1]) / 255.0
 }
 
 /// 官方 `j2-micro-trans6`(TA=128)的 **9 级 mask 扫描**:T∈{64,128,192,256} ×

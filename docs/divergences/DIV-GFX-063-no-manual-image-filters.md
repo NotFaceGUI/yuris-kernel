@@ -1,6 +1,12 @@
 # DIV-GFX-063 · 无手册页滤镜/合成族(`fixed(no-manual)`)
 
-> 状态:`fixed(no-manual)`。按 AGENTS §0 的 2026-10-24 政策,手册缺页
+> **v2 更正(2026-12-20)**:官方 `SIZE/SIZE2/SIZE3..` 是 CPU 重采样并分配/复用目标
+> 缓冲、更新 `+0x78/+0x7c`(`0x43772c`),不是 D3D StretchRect/裸 UV 别名;
+> `TRANSITION/TRANSITION2` 是命令内 CPU 原地混合(`0x43bad0`/`0x43bca0`);
+> `MERGE/MERGE2`/`RECTPAINT*` 原地写目标 `+0x90`;`RESIZE`(`0x43c971`)/`TRIM`
+> (`0x43c539`)为 CPU 拷贝/裁切。旧文“D3D 延迟混合”表述作废。
+>
+> 历史状态:`fixed(no-manual)`。按 AGENTS §0 的 2026-10-24 政策,手册缺页
 > 不等于不实现:凡 `yscm` 参数表存在、且语料有实际调用的动作,一律给出
 > 执行体并标注证据级别。`XOR/AND` 的 alpha 规则仍无一手取证,但语料 0 次,
 > 当前保留 alpha;作为证据任务登记,不阻塞终态。

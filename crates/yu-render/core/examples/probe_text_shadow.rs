@@ -19,7 +19,6 @@ fn draw(color: u32, set: i64) -> TextDraw {
         },
         set,
         bno: None,
-        image: None,
     }
 }
 
@@ -31,7 +30,9 @@ fn main() {
         ("shadow black SET=2 + main", vec![draw(0x00_0000, 2), draw(0x00_FFFF, 0)]),
     ] {
         let mut buf = vec![0u8; (w * h * 4) as usize];
-        let mut tc = TextComposer::new();
+        let mut tc = TextComposer::new(Box::new(|| {
+            Box::new(yu_font_freetype::FreeTypeRasterizer::new())
+        }));
         let stats = tc.paint_draws(&mut buf, w, h, &draws);
         println!(
             "== {label}: draws={} glyphs={} missing={} notes={:?}",

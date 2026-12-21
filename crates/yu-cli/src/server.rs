@@ -27,7 +27,7 @@ use crate::{CliResult, Failure};
 
 static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
 
-/// `/diag` 快照节拍(H-P1-03:有订阅者时 500ms 推送一次)。
+/// `/diag` 快照节拍(有订阅者时 500ms 推送一次)。
 const DIAG_PUSH_MS: u64 = 500;
 /// 无客户端/暂停时的空转睡眠(工程节拍,不影响游戏时钟)。
 const IDLE_SLEEP_MS: u64 = 15;
@@ -48,7 +48,7 @@ pub struct ServeOptions {
     pub supervised: bool,
     /// 到达该逻辑帧后暂停(验收/截图用;重启后重新计)。
     pub pause_at: Option<u64>,
-    /// 开 `/diag` WebSocket 诊断通道(P1 交接件 H-P1-03;www 消费)。
+    /// 开 `/diag` WebSocket 诊断通道(www 消费)。
     pub diag_ws: bool,
     /// `@_DEBUGMODE` 注入(DIV-L-001;debug 语料对拍口径)。
     pub debug_mode: bool,
@@ -74,6 +74,8 @@ pub struct ServeOptions {
     pub tuning: yu_render_core::RenderTuning,
     pub gpu_backend: yu_backend_wgpu::GpuBackend,
     pub gpu_adapter: Option<String>,
+    /// Plan IR 开关(与 CLI `--plan-ir` 同一旗标)。
+    pub plan_ir: bool,
 }
 
 impl ServeOptions {
@@ -85,7 +87,7 @@ impl ServeOptions {
         let data = args.flag("data").map(PathBuf::from);
         let backend = match args.flag("backend") {
             Some(value) => Backend::parse(&value)?,
-            None => Backend::Soft,
+            None => Backend::Wgpu,
         };
         let port = match args.flag("port") {
             Some(value) => value
@@ -164,6 +166,7 @@ impl ServeOptions {
             tuning: host.render,
             gpu_backend: host.gpu_backend,
             gpu_adapter: host.gpu_adapter,
+            plan_ir: host.plan_ir,
         })
     }
 }
@@ -201,6 +204,7 @@ pub fn run(opts: ServeOptions) -> CliResult<()> {
         record_events: opts.record_events,
         fps: opts.fps,
         debug_mode: opts.debug_mode,
+        plan_ir: opts.plan_ir,
         // 长跑宿主:首帧前预热字体表,避免第一次文本场景的 ~130ms 停顿。
         warm_text: true,
         font,
@@ -219,7 +223,7 @@ pub fn run(opts: ServeOptions) -> CliResult<()> {
     };
     let mut engine = Engine::new(project, engine_opts)?;
     // 实时路径**不设**单步上限:脚本淡出/补间按 `@_OS_TIME(1)` 的墙钟差推进,
-    // 截断(旧 H-P1-05 的 2 帧/500ms)会把超出时间永久丢弃,让动画落后于真实
+    // 截断(旧 2 帧/500ms)会把超出时间永久丢弃,让动画落后于真实
     // 时间。长帧的代价改为“时钟照走、帧数变少”,与官方墙钟语义一致。
     // 需要复现旧症状时才用 `--max-step-ms` 显式打开(默认关)。
     if let Some(ms) = opts.max_step_ms {
@@ -398,7 +402,7 @@ struct Shared {
     /// 最近一帧已编码的二进制(新连接/重连立刻补发,暂停时也不空白)。
     last_frame: Mutex<Option<Arc<Vec<u8>>>>,
     control: Sender<Control>,
-    /// `/diag` 诊断通道开关与最近一次诊断快照(H-P1-03;engine_loop 刷新)。
+    /// `/diag` 诊断通道开关与最近一次诊断快照(engine_loop 刷新)。
     diag_ws: bool,
     diag_json: Mutex<String>,
     /// 当前 `/diag` 订阅者数。无人订阅时引擎只排空诊断,不构造 JSON。
@@ -591,7 +595,7 @@ fn engine_loop(
         ));
         broadcast_frame(&shared, payload);
         update_status(&shared, &engine, paused);
-        // H-P1-03:/diag 快照。只有**确实有订阅者**且距上次刷新 ≥500ms
+        // /diag 快照。只有**确实有订阅者**且距上次刷新 ≥500ms
         // 时才构造 DiagReport/JSON;无人订阅时只低成本排空内核缓冲
         // (否则每帧 format! 一遍全量诊断纯属浪费)。
         if shared.diag_clients.load(Ordering::Relaxed) > 0 {
@@ -617,7 +621,7 @@ fn engine_loop(
     }
 }
 
-/// H-P1-03:`/diag` WebSocket —— 每 500ms 推一次 [`diag_report_json`]
+/// `/diag` WebSocket —— 每 500ms 推一次 [`diag_report_json`]
 /// 快照,直到客户端断开。www/egui 面板只读,不接受控制消息。
 fn handle_diag_ws(
     stream: TcpStream,

@@ -16,7 +16,6 @@
 //!
 //! 字形栅格化、字体回退全部留给 `yu-font`;本模块只给后端一个稳定的输入契约。
 
-use yu_format::Codec;
 
 use crate::layer::LayerId;
 
@@ -251,19 +250,20 @@ pub struct TextGlyph {
     pub draw_mode: u8,
     /// 绘制时刻的状态级 `BNO`(引擎 `+0x34`)。
     pub bno: u8,
+    /// 绘制时刻的字体名快照(`FONT[NAME]`;`None` = 默认/未指定)。
+    pub font_name: Option<Vec<u8>>,
+    /// 绘制时刻的字体序号快照(`FONT[NO]`;NAME 非空时 NAME 优先)。
+    pub font_no: Option<i64>,
 }
 
 /// 自动文本层的**已提交表面**(官方 `FUN_00404914` 逐字写进 `TEXT[ID]` 层)。
 ///
 /// 语义:每个 glyph 是已经画进层表面的一次绘制;`'P'` 换页会清空列表
-/// (`PageClear`),行完成/`TEXT[CLEAR]` **不会**清空。`target` 保留
-/// `Option` 仅为兼容旧结构;当前实现只产出 `Some`(官方无目标层不绘制)。
+/// (`PageClear`),行完成/`TEXT[CLEAR]` **不会**清空。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextLayoutFrame {
-    /// 目标文本层(`TEXT[ID]` 命中);`None` = 不绘制(不再有屏幕叠加)。
-    pub target: Option<LayerId>,
-    /// 文本层局部原点(自动布局恒为 `(0,0)`;保留字段兼容)。
-    pub origin: (i64, i64),
+    /// 目标文本层(`TEXT[ID]` 命中)。
+    pub target: LayerId,
     /// 最近一次 `FONT` 快照(字体身份/名称来源;逐字颜色在 `glyphs[].style`)。
     pub style: TextStyle,
     /// 已提交字形(按绘制顺序)。
@@ -307,32 +307,6 @@ pub struct TextDraw {
     pub set: i64,
     /// `CGACT[BNO]`(调试字体槽;原值保留,语义未取证 DIV-FONT-007)。
     pub bno: Option<i64>,
-    /// `Some` = **图像字形**:脚本用 `CG[图]→SIZE2→MEIDO→MERGE2` 把一张
-    /// 小图当字符画进文本层(外字)。渲染层把这条链降级为本项;文本合成器
-    /// 在层末把它和字一起画一次,不经过层表面的命令序加工(DIV-GFX-076)。
-    pub image: Option<TextImage>,
-}
-
-/// 外字链降级后的图像字形(asset 由后端在合成前解析成像素)。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TextImage {
-    /// `CG[FILE]` 的资产键(脚本给出的原始字节)。
-    pub asset: Vec<u8>,
-    /// 字形页上的采样子矩形 `(x, y, w, h)`(像素)。
-    ///
-    /// - `None` = 整图(0.495 外字链 `SIZE2` 形态:单字小图直接缩放);
-    /// - `Some` = v555 多语言预制字形页形态(<v555-4> 正文,
-    ///   `CG[FILE=fnt_s20_nN]` 整页字形图,`CGACT[COPY2]` 按源区抠
-    ///   30×30 单元;`EVID-T-11/T-12`:区域是源纹理坐标含端点、
-    ///   裁剪块写到目标 `(0,0)`)。合成时只采样该单元。
-    pub cell: Option<(u32, u32, u32, u32)>,
-    /// `SIZE2` 的目标尺寸(字形单元,像素);cell 形态下 = 单元尺寸。
-    pub width: u32,
-    pub height: u32,
-    /// `MEIDO SET` 的颜色(0xRRGGBB;`None` = 未着色)。
-    ///
-    /// 引擎 `MEIDO` 每通道 `×(byte/128)`(0x80=100%,0xFF≈200%)。
-    pub tint: Option<u32>,
 }
 
 impl TextDraw {
@@ -379,79 +353,7 @@ impl TextDraw {
         self.composite_offsets().1 as u32
     }
 
-    /// 去重指纹(#21):只用于分桶,桶内仍用 [`TextDrawKey::matches_draw`]
-    /// 精确确认。不克隆 bytes/style/image。
-    #[must_use]
-    pub fn fingerprint(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = rustc_hash::FxHasher::default();
-        self.bytes.hash(&mut h);
-        self.codec.hash(&mut h);
-        self.x.hash(&mut h);
-        self.y.hash(&mut h);
-        self.set.hash(&mut h);
-        self.bno.hash(&mut h);
-        self.style.hash(&mut h);
-        self.image.hash(&mut h);
-        h.finish()
-    }
-
-    /// 命令时刻去重键(不含 `target`:键控按目标层分桶)。
-    ///
-    /// 官方 `CGACT[TEXT]` 即时写层表面;同层同参的重复命令在像素上**不是**
-    /// 幂等的(`FONT[DRAWMODE=1]` 下重复合成会加深),因此跨帧持久的绘制项
-    /// 必须按本键精确去重(DIV-GFX-055 预登记;P8 取证 es_Text.yst 每帧
-    /// 重发同集合,去重后逐像素等价)。
-    pub fn dedup_key(&self) -> TextDrawKey {
-        TextDrawKey {
-            bytes: self.bytes.clone(),
-            codec: self.codec,
-            x: self.x,
-            y: self.y,
-            set: self.set,
-            bno: self.bno,
-            style: self.style.clone(),
-            image: self.image.clone(),
-        }
-    }
 }
-
-/// [`TextDraw::dedup_key`] 的键型(精确相等 = 同层同参重复命令)。
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TextDrawKey {
-    bytes: Vec<u8>,
-    codec: Codec,
-    x: i64,
-    y: i64,
-    set: i64,
-    bno: Option<i64>,
-    style: TextStyle,
-    image: Option<TextImage>,
-}
-
-impl TextDrawKey {
-    /// 与一条绘制项逐字段比对(等价于 `draw.dedup_key() == *self`,免分配)。
-    ///
-    /// 增量烘焙的前缀校验按此逐项确认;`dedup_key()` 每次构造都要克隆
-    /// bytes/style,逐帧逐项调用会白耗分配。
-    #[must_use]
-    pub fn matches_draw(&self, draw: &TextDraw) -> bool {
-        self.bytes == draw.bytes
-            && self.codec == draw.codec
-            && self.x == draw.x
-            && self.y == draw.y
-            && self.set == draw.set
-            && self.bno == draw.bno
-            && self.style == draw.style
-            && self.image == draw.image
-    }
-}
-
-/// 单层持久文本绘制项的硬上限(DIV-GFX-055 预登记“加去重/上限”)。
-///
-/// 语料规模参考:对话一页 ~ 数千(逐字 + 影/轮廓/填色),存读档 8 板 ×
-/// 16 行 × ≤6 条 ≈ 768。超限丢最旧并在诊断里显式计数,不静默无界。
-pub const MAX_TEXT_DRAWS_PER_LAYER: usize = 16_384;
 
 #[cfg(test)]
 mod tests {
@@ -476,7 +378,6 @@ mod tests {
             style: style(),
             set: 0,
             bno: None,
-            image: None,
         };
         // SET=0 → 1 次,偏移 (0,0)
         assert_eq!(d.composite_passes(), 1);

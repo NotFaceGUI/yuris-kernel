@@ -290,12 +290,12 @@ M-2 的通用域路径，诊断文案保持 `域命令未接线:语义属宿主�
 
 | 项 | 原因 | 档案 |
 |---|---|---|
-| 设备输出（cpal） | 默认 `device` feature：主线程 `render` → 环形缓冲 → cpal 回调（f32/i16/u16）；设备旁路不进 golden，`--no-default-features` 可关 | 任务书 N5 |
+| 设备输出（cpal） | 由宿主 `host-desktop` 实现 `yu-engine::AudioOut`（主线程 `render` → 环形缓冲 → cpal 回调）；headless/用例不注入端口即静音，`--no-sound` 可关；设备旁路不进 golden（旧 `device` feature 已删除） | 任务书 N5 |
 
 > **浏览器/`www` 声音（2026-10-22 决定）**：本仓库当前不是真正的 wasm 目标，
 > `www` 只是胶水层；用户明确不需要浏览器出声。设备输出的终点是
-> `yu-cli`（默认 `device` feature），`www` 侧不新增 AudioContext/AudioWorklet，
-> 留到真 wasm 任务。
+> `host-desktop`（`AudioOut` 端口）与 Android 宿主，`www` 侧不新增
+> AudioContext/AudioWorklet，留到真 wasm 任务。
 
 ### 7.1 B6 验收记录（2026-10-24）
 

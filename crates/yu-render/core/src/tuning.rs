@@ -48,7 +48,7 @@ impl Default for PngBackend {
 /// 渲染/诊断运行参数。
 ///
 /// 字段分两组:
-/// - **性能/资源**:预取、缓存预算、文本 GPU 等,影响时序不影响像素;
+/// - **性能/资源**:预取、缓存预算等,影响时序不影响像素;
 /// - **诊断**:timing/profiling 开关,只在排查时打开。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderTuning {
@@ -65,12 +65,6 @@ pub struct RenderTuning {
     pub asset_name_fallback: bool,
     /// 手机画质:`SIZE` 也按双线性采样(默认关 = 官方最近邻)。
     pub bilinear_scale: bool,
-    /// COPY2 快照延迟物化(默认关)。
-    pub snapshot_defer: bool,
-    /// 文本基面 CPU 缓存(默认开)。
-    pub text_base_cache: bool,
-    /// GPU 文本 pass(默认开;能力不足时后端自行回退 CPU)。
-    pub text_gpu: bool,
     /// 逐字形缺字回退(默认关):主字体缺字时,按「宿主注入字体 →
     /// 系统字体」的确定序找一个含该字的 face 补字形。
     ///
@@ -91,15 +85,11 @@ pub struct RenderTuning {
     pub cg_timing: bool,
     /// GPU 读回原因。默认关。
     pub readback_debug: bool,
-    /// 过渡合成取证。默认关。
-    pub trans_debug: bool,
-    /// GPU 文本失败/回退原因。默认关。
-    pub text_gpu_debug: bool,
     /// 渲染阶段 timing。默认关。
     pub render_timing: bool,
     /// 渲染几何 trace。默认关。
     pub render_trace_geometry: bool,
-    /// 文本 P8 阶段 timing。默认关。
+    /// 文本排版阶段 timing。默认关。
     pub p8_timing: bool,
     /// 字体栅格 trace。默认关。
     pub font_trace: bool,
@@ -107,6 +97,8 @@ pub struct RenderTuning {
     pub png_cmp: bool,
     /// VM opcode 逐条耗时归因。默认关。
     pub vm_profile: bool,
+    /// 性能探针(表面/文本/合成/启动分段计数与耗时)。默认关。
+    pub perf_probe: bool,
 }
 
 impl Default for RenderTuning {
@@ -118,9 +110,6 @@ impl Default for RenderTuning {
             asset_cache_mb: 512,
             asset_name_fallback: true,
             bilinear_scale: false,
-            snapshot_defer: false,
-            text_base_cache: true,
-            text_gpu: true,
             font_fallback: false,
             pipeline_prewarm: true,
             png_backend: PngBackend::Image,
@@ -128,14 +117,13 @@ impl Default for RenderTuning {
             tick_split: false,
             cg_timing: false,
             readback_debug: false,
-            trans_debug: false,
-            text_gpu_debug: false,
             render_timing: false,
             render_trace_geometry: false,
             p8_timing: false,
             font_trace: false,
             png_cmp: false,
             vm_profile: false,
+            perf_probe: false,
         }
     }
 }

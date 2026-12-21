@@ -9,6 +9,10 @@ crate 发行包或第三方组件源码包内的许可文件，未做实质修�
 - `Unlicense` 与 `LicenseRef-NSL-1.0` 未单独收录：依赖中它们均为 `OR` 选项，
   本项目按 MIT / GPL-3.0-or-later 选项使用。
 - `Apache-2.0-WITH-LLVM-exception.txt` 同时包含 Apache-2.0 正文与 LLVM 例外条款。
+- `third_party/freetype-sys/` 捆绑的 FreeType 2 采用 FTL-1.1 / GPL-2.0-or-later
+  双许可，本项目按 FTL-1.1 选项使用；`FTL.txt`、`FreeType-LICENSE.TXT` 取自
+  其 `freetype2/docs/FTL.TXT` 与 `freetype2/LICENSE.TXT`。同目录捆绑的 libpng
+  许可全文见 `Libpng.txt`；`freetype-sys` 包装层为 MIT。
 - `LGPL-2.1.txt` 与 `FFmpeg-LICENSE.md` 取自 FFmpeg 7.1.1 源码包
   （`COPYING.LGPLv2.1`、`LICENSE.md`），用于 Android 产物静态链接的 FFmpeg
   组件（LGPL-2.1-or-later，未启用 GPL 组件）。

@@ -34,8 +34,7 @@ impl Vm {
                 None => value,
             };
             arg_ord += 1;
-            frame.args[idx] = Some(ty.coerce(value));
-            frame.arg_flags[idx] = true;
+            frame.set_arg(idx, ty.coerce(value));
         }
         // `YU_SP_TRACE=1`:定点记录 0.500 精灵动画宏的入口参数。
         // 只覆盖 `SP.SETADD.SET`/`SP.GO.SET`/`SP.SET.SET` 三个调用点,
@@ -95,8 +94,8 @@ impl Vm {
             // 基帧 RETURN = 任务结束(手册 `basic/task.html`)。
             return Ok(StepOutcome::Finish);
         }
-        let mut ret: [Option<Value>; 16] = Default::default();
-        let mut flags = [false; 16];
+        let mut ret: crate::vm::FrameValues = Default::default();
+        let mut ret_flags = 0u16;
         for w in &cmd.windows {
             if w.rec.length == 0 {
                 continue;
@@ -105,9 +104,14 @@ impl Vm {
             // `RINT17+` 会越界 panic**(DIV-RT-034「panic 收口」)。
             let (n, ty) = self.param_plan(cmd.opcode, w.rec.kind);
             let idx = checked_param_index(n, cmd.opcode, w.rec.kind, self, "RETURN")?;
-            let value = self.eval_window(st, w)?;
-            ret[idx] = Some(ty.coerce(value));
-            flags[idx] = true;
+            let value = ty.coerce(self.eval_window(st, w)?);
+            let idx8 = idx as u8;
+            if let Some((_, slot)) = ret.iter_mut().find(|(i, _)| *i == idx8) {
+                *slot = value;
+            } else {
+                ret.push((idx8, value));
+            }
+            ret_flags |= 1u16 << idx;
         }
         let frame = st.frames.pop().expect("帧数 > 1");
         // 被调层未闭合的 IF/LOOP 不得泄漏给调用方(块结构按调用层独立)。
@@ -116,7 +120,7 @@ impl Vm {
         // 返回值写进**调用方**那一层(弹出后 `last_mut()`)。
         if let Some(caller) = st.frames.last_mut() {
             caller.ret = ret;
-            caller.ret_flags = flags;
+            caller.ret_flags = ret_flags;
         }
         let from_pc = cmd.pc;
         self.jump_to(
@@ -363,7 +367,7 @@ impl Vm {
         cont: bool,
     ) -> Result<StepOutcome, VmError> {
         // LV=0:无层可退(与 `LOOPBREAK[LV=0]` 同口径;修复越界 panic,
-        // 任务书 E R7)。
+        // 防御上限)。
         if lv == 0 {
             return Ok(StepOutcome::Continue);
         }
@@ -386,7 +390,7 @@ impl Vm {
             // IFCONTINUE(REA 0x446490):引擎把深度设为 `depth-LV`,pc = 目标层
             // `+4`(入口 pc);目标 IF 会在入口处**重新压帧**。所以这里必须
             // **丢弃**目标层本身,否则 IF 再压一次会让块帧永久累积
-            // (任务书 E R9)。
+            // (有界)。
             st.if_stack.truncate(keep);
         } else {
             // IFBREAK(REA 0x446408):引擎把深度设为 `depth-LV+1` 并跳目标层

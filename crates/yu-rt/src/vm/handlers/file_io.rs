@@ -457,9 +457,7 @@ impl Vm {
             };
             let len = self
                 .resolve_file_path(&bytes)
-                .and_then(|path| std::fs::metadata(&path).ok())
-                .filter(|m| m.is_file())
-                .map(|m| m.len())
+                .and_then(|path| self.host_fs.0.size(&path))
                 .unwrap_or(0);
             if let Some(target) = target {
                 self.write_target(st, &target, &Value::Int(len as i64))?;
@@ -488,7 +486,7 @@ impl Vm {
         // `es.SaveDataCheck`/`es.GSD.INIT` 实测:`FILE=$es.SAVEPATH+名`):
         // 路径以注入的 `$_SAVE_PATH` 为前缀 ⇒ save 根文件系统判存在。
         // 缺它则存档界面的槽存在判定(`\_file.info.exist`)与启动恢复
-        // (gsd/seld/kidoku)的 FILEINFO 闸恒 0 —— B1 桌面实测暴露。
+        // (gsd/seld/kidoku)的 FILEINFO 闸恒 0 —— 桌面实测暴露。
         if !present {
             present = self.save_root_fs_exists(&bytes);
         }
@@ -647,7 +645,8 @@ impl Vm {
     /// `$_SAVE_PATH` 为前缀时,剥出相对名做越界检查后查文件系统。
     /// 注入值 = save 根的 CP932 投影(正斜杠、尾 `/`,`yu-engine::host_paths`)。
     pub(super) fn save_root_fs_exists(&self, path: &[u8]) -> bool {
-        self.save_root_path(path).is_some_and(|p| p.exists())
+        self.save_root_path(path)
+            .is_some_and(|p| self.host_fs.0.exists(&p))
     }
 
     /// 把 `FILE=` 的脚本路径解析成宿主文件系统路径(`SIZE`/`RELATION` 用)。
@@ -677,7 +676,7 @@ impl Vm {
         }
         let candidate = std::path::Path::new(&text);
         if candidate.is_absolute() {
-            return candidate.is_dir();
+            return self.host_fs.0.is_dir(candidate);
         }
         // 相对路径 = 相对工程根(CWD)。`$_SYSTEM_PATH` 是 CP932 投影,
         // 真实根由宿主注入;未注入时才退回「投影按脚本编码解码」
@@ -694,21 +693,21 @@ impl Vm {
                 std::path::PathBuf::from(decoded)
             }
         };
-        root.join(text.trim_start_matches('/')).is_dir()
+        self.host_fs.0.is_dir(&root.join(text.trim_start_matches('/')))
     }
 
     /// 文件关联 exe 全名(`FILEINFO[RELATION]`;REA `0x442a48`
     /// `FindExecutableA(NULL, file, buf)`)。
     ///
     /// 内核不做 OS 关联查询(纯内核,无 win32 依赖):语料仅 `es_Debug.yst`
-    /// 1 处(调试用),B7(宿主能力面)接入真实 `FindExecutableW` 后由宿主
+    /// 1 处(调试用),宿主能力面接入真实 `FindExecutableW` 后由宿主
     /// 覆写。当前恒空串 —— 与 `FindExecutableA` 失败时引擎缓冲首字节为 0
     /// 的结果一致,脚本判空走「无关联」分支,行为安全。
-    pub(super) fn file_association(&self, _path: &std::path::Path) -> Option<Vec<u8>> {
-        Some(Vec::new())
+    pub(super) fn file_association(&self, path: &std::path::Path) -> Option<Vec<u8>> {
+        Some(self.host_fs.0.find_executable(path).unwrap_or_default())
     }
 
-    // ---------------------------------------------------------- 存档域(B1)
+    // ---------------------------------------------------------- 存档域
 
     /// 一个变量的整组快照(SAVE 预约 / LOAD 对拍用)。
     ///
@@ -767,7 +766,7 @@ impl Vm {
     }
 
     /// `SAVE`:手册 `file/save.html`;REA 0.495 处理体 `0x44c45c`(opcode 84,
-    /// 分发表 `0x7ace20[84]`;任务书旧锚 `0x44e1c8` 实为 SAVEINFO,勘误)。
+    /// 分发表 `0x7ace20[84]`;旧锚 `0x44e1c8` 实为 SAVEINFO,勘误)。
     ///
     /// 参数序(官方 ycd):FILE(0)/DNO(1)/SET(2)/ID(3)/IDNO(4)/
     /// G_INT(5)..G_STR4(16)。取证要点:
@@ -784,7 +783,7 @@ impl Vm {
     /// - `G_<族><组>=1`:按首个在场旗标(官方级联序 G_INT→G_INT2→G_INT3→
     ///   G_INT4→G_FLT→…)定 (类型,组),枚举全局变量表逐变量子块化
     ///   (块类型 2;`0x44ca8a..0x44cc57`);
-    /// - `ID=` 图层快照 = H-P4-02(挂账,不阻塞变量保存);
+    /// - `ID=` 图层快照(挂账,不阻塞变量保存);
     /// - FILE 缺 `.sd` 补上、含 `.sd` 超 32 字节报错(手册 + REA `0x44c663`)。
     pub(super) fn op_save(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
         // 参数名表随调用点缓存一次(`fill_cmd` 已存进 `cmd.param_names`);
@@ -931,7 +930,7 @@ impl Vm {
                 // 直接读图层表面(REA `0x4477c0` 读取端);`IDNO` 在场时先把
                 // 层名拼成 `ID.N`(REA `0x44c4aa`:追加 `.`(`0x808354`)+
                 // `_ltoa` 十进制),与 CG 的 `ID[.IDNO]` 同构。
-                // 本内核由图形宿主用渲染器回放当前帧的 COPY/加工命令取像素。
+                // 本内核由图形宿主读取命令时刻的图层表面版本取像素。
                 let composed = layer_id_bytes
                     .as_deref()
                     .map(|id| Self::compose_layer_id(id, layer_idno));
@@ -957,7 +956,7 @@ impl Vm {
                     }
                     None => self.report_unimplemented(
                         "SAVE",
-                        "SAVE[ID] 图层快照:图形宿主未提供图层像素(H-P4-02)",
+                        "SAVE[ID] 图层快照:图形宿主未提供图层像素",
                     ),
                 }
             } else if let Some((ty, group)) = group_slot {
@@ -1071,7 +1070,7 @@ impl Vm {
     /// 取证要点:偏移表寻址 = `0xC + DNO*4`(`0x44735a`);块类型 2 逐子块
     /// **按块内 var_id 直接恢复**(`0x447460..0x4474de`,不读 `LET`/`G_*`
     /// 在场位——语料 `LOAD[... G_INT3=1]` 的组旗标被求值但不消费);
-    /// 块类型 0 写 `LET` 目标整组(`0x447b3d`);`ID=` 图层恢复 = H-P4-02。
+    /// 块类型 0 写 `LET` 目标整组(`0x447b3d`);`ID=` 图层恢复(图形宿主像素通道)。
     /// 类型/维数不符官方报错(手册:「サイズが違う場合は、エラー」)。
     pub(super) fn op_load(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
         // 参数名表随调用点缓存一次(`fill_cmd` 已存进 `cmd.param_names`);
@@ -1257,7 +1256,7 @@ impl Vm {
                         Ok(true) => {}
                         Ok(false) => self.report_unimplemented(
                             "LOAD",
-                            "LOAD[ID] 图层恢复:图形宿主未接受图层像素(H-P4-02)",
+                            "LOAD[ID] 图层恢复:图形宿主未接受图层像素",
                         ),
                         Err(d) => self.report(d),
                     }

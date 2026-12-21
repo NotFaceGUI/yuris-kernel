@@ -113,7 +113,7 @@ Gaps for Linux / macOS desktop and true wasm (in-memory data source + browser sa
 | Item | Implementation |
 | --- | --- |
 | Font source | 0.495 and earlier use system fonts: at boot, enumerated by the official fallback chain `ＭＳ ゴシック` → `標準ゴシック` → `ＭＳ Ｐゴシック` → `ＭＳ 明朝` → `標準明朝` (the reference `data.ypf` has no font files); v555 official Chinese and similar builds use prebuilt glyph pages, see the next row |
-| TTF / OTF / TTC rasterization | sfnt parsing (including TTC face index) → swash outline rasterization into 8-bit coverage, matching the official GDI `CreateFontIndirectA` + `TextOutA` path; `SX/SY` 0–256 px, grayscale/binary antialiasing, synthetic bold, color/gradient; rotation/outline/shadow only under the `Reference` policy |
+| TTF / OTF / TTC rasterization | sfnt parsing (including TTC face index) → independent `yu-font-freetype` crate (bundled FreeType 2, `NO_HINTING|NO_BITMAP`) rasterization into 8-bit coverage, matching the official GDI `CreateFontIndirectA` + `TextOutA` path; `SX/SY` 0–256 px, grayscale/binary antialiasing, synthetic bold, color/gradient; rotation/outline/shadow only under the `Reference` policy |
 | Bitmap glyphs (v555 official Chinese / multilingual) | Body text uses prebuilt glyph pages: `cgsys_cn/font/font_c20/fnt_s20_nNN` → `CGACT[COPY2]` crops a 30 px cell (X/X2 and Y/Y2 inclusive, 31×31 texels) → `MEIDO` tint → `MERGE2` onto the body/name layer; the kernel re-crops every round and lowers the chain to a persistent text image, so cross-frame glyph chains are not lost (8b58feb, `<v555-4>` evidence) |
 | Legacy bitmap fonts `.fnt/.fon` | Neither the reference project nor official artifacts contain such standalone bitmap font files; this kernel does not implement that file format and never falls back silently (explicitly unsupported) |
 | Patch fonts | `hook.ini` + ttf CP932-carrier remap patches are detected at boot and force-injected into every `FONT` request |
@@ -241,7 +241,7 @@ flowchart TD
     CF["CompositorFrame<br/>passes / layers / text"]
     CORE["yu-render-core<br/>TextureStore / TextComposer"]
     FONT["yu-font<br/>font rasterization"]
-    SOFT["yu-backend-soft<br/>CPU mode / reference"]
+    SOFT["yu-backend-soft<br/>tests-only reference"]
     WGPU["yu-backend-wgpu<br/>GPU mode"]
     SURF["RGBA8 Surface"]
     HOST["Host<br/>headless / desktop / Android / browser presentation"]
@@ -379,7 +379,7 @@ This disclaimer does not modify the terms of the project's open-source license (
 
 <a href="LICENSE"><img src="https://www.gnu.org/graphics/gplv3-127x51.png" alt="GPLv3 Logo" width="127" height="51"></a>
 
-Open-source projects referenced by this project are listed in [Acknowledgements](#acknowledgements); third-party crate dependencies are all MIT / Apache-2.0 / BSD / Zlib or other permissive licenses compatible with GPL-3.0.
+Open-source projects referenced by this project are listed in [Acknowledgements](#acknowledgements); third-party Rust crate dependencies use permissive licenses (MIT / Apache-2.0 / BSD / Zlib), while FFmpeg (LGPL-2.1-or-later) and the `yu-emote` submodule with its vendored Serica runtime (GPL-3.0-or-later) are also shipped in the repository/release artifacts. See [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) and [`third_party/licenses/`](third_party/licenses/) for the full inventory and license texts.
 
 Unless otherwise stated, all source code is released under **[GPL-3.0-or-later](LICENSE)**. See
 [NOTICE](NOTICE) for the full licensing statement; third-party components, dependency lists, and license texts are in

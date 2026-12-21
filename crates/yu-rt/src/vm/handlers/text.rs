@@ -39,6 +39,30 @@ impl Vm {
             let Some(name) = names.get(usize::from(a.slot)).map(String::as_str) else {
                 continue;
             };
+            // 字体身份(NAME/NO)不在 `+0x20..+0x34` 文本子集里,但自动文本
+            // 逐字绘制时需要它的快照(页内换字体不重画旧字)。与 gfx
+            // `apply_font` 同口径:空 NAME 清 NAME+NO;非空 NAME 置 NAME;
+            // NO 写序号(NAME 非空时仍由 NAME 优先)。
+            match name {
+                "NAME" => {
+                    if let crate::value::Value::Str(bytes) = &a.value {
+                        if bytes.is_empty() {
+                            self.text.font_name = None;
+                            self.text.font_no = None;
+                        } else {
+                            self.text.font_name = Some(bytes.clone());
+                        }
+                    }
+                    continue;
+                }
+                "NO" => {
+                    if let Some(n) = a.value.as_int() {
+                        self.text.font_no = Some(n);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             let mut v = a.value.as_int().unwrap_or(0); // silent-ok: FONT 值槽非整数按 0(官方 checker 已拒绝)
             // `FONT[SX+=…]`/`[COLOR-=…]`:官方参数算子对当前状态做
             // `current + v`(`-=` 的值已在 compose_window_arg 取负)。
@@ -362,7 +386,7 @@ impl Vm {
     /// 窗口 kind 不可能是参数序号,只能是行号语义)。运行核记录事实,
     /// 换行渲染归宿主域。
     ///
-    /// **让出点**(任务书 E R3;REA 0.495 `0x44c390`):
+    /// **让出点**(REA 0.495 `0x44c390`):
     /// - `0x44c451: MOV byte ptr [ESI+9], 1` —— 置 `task+9`(让出标志);
     /// - `0x44c455: MOV EAX, 0xffffffff` —— 处理体返回非 0;
     /// - 泵侧 `0x40442e: MOVSX ECX, byte ptr [ESI+0x9]; TEST; JNZ next_task`

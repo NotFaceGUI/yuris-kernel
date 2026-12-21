@@ -361,6 +361,215 @@ pub fn frame_end(frame: u64) -> VmEvent {
     VmEvent::FrameEnd { frame }
 }
 
+/// 测试投影助手:把 `GfxState` 命令时刻 `SurfaceCommand` 投影成测试断言
+/// 方便读取的 `ProjOp` 视图(像素动作由 `SurfaceCommand`/`SurfaceStore` 执行)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjCopySource {
+    Layer(LayerId),
+    Group(LayerId),
+    Screen(LayerId),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjCopy {
+    pub source: ProjCopySource,
+    pub dest: LayerId,
+    pub region: yu_gfx::CopyRegion,
+    pub kind: yu_gfx::CopyKind,
+    pub status: yu_gfx::OpStatus,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjImage {
+    pub source: LayerId,
+    pub source2: Option<LayerId>,
+    pub source3: Option<LayerId>,
+    pub target: Option<LayerId>,
+    pub action: yu_gfx::ImageAction,
+    pub set: Option<yu_gfx::EngineValue>,
+    pub set2: Option<yu_gfx::EngineValue>,
+    pub sx: Option<f64>,
+    pub sy: Option<f64>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub x2: Option<f64>,
+    pub y2: Option<f64>,
+    pub status: yu_gfx::OpStatus,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProjOp {
+    Layer(std::sync::Arc<yu_gfx::Layer>),
+    Group(yu_gfx::GroupDraw),
+    Transition(yu_gfx::TransitionDraw),
+    Copy(ProjCopy),
+    Image(ProjImage),
+}
+
+impl ProjOp {
+    pub fn status(&self) -> yu_gfx::OpStatus {
+        match self {
+            ProjOp::Layer(layer) => match layer.status {
+                yu_gfx::LayerStatus::Executable => yu_gfx::OpStatus::Executable,
+                yu_gfx::LayerStatus::Unimplemented(why) => yu_gfx::OpStatus::Unimplemented(why),
+            },
+            ProjOp::Group(group) => match group.layer.status {
+                yu_gfx::LayerStatus::Executable => yu_gfx::OpStatus::Executable,
+                yu_gfx::LayerStatus::Unimplemented(why) => yu_gfx::OpStatus::Unimplemented(why),
+            },
+            ProjOp::Transition(transition) => match transition.layer.status {
+                yu_gfx::LayerStatus::Executable => yu_gfx::OpStatus::Executable,
+                yu_gfx::LayerStatus::Unimplemented(why) => yu_gfx::OpStatus::Unimplemented(why),
+            },
+            ProjOp::Copy(copy) => copy.status,
+            ProjOp::Image(image) => image.status,
+        }
+    }
+}
+
+fn parse_action(name: &str) -> yu_gfx::ImageAction {
+    use yu_gfx::ImageAction as A;
+    match name {
+        "rectpaint" => A::RectPaint,
+        "rectpaint2" => A::RectPaint2,
+        "rectpaint3" => A::RectPaint3,
+        "text" => A::Text,
+        "size" => A::SizeNearest,
+        "size2" => A::SizeBilinear,
+        "rotation" => A::Rotation,
+        "resize" => A::Resize,
+        "trim" => A::Trim,
+        "merge" => A::Merge,
+        "merge2" => A::Merge2,
+        "reverse" => A::Reverse,
+        "horizontal" => A::Horizontal,
+        "vertical" => A::Vertical,
+        "size3" => A::Other("size3"),
+        "size4" => A::Other("size4"),
+        "size5" => A::Other("size5"),
+        "rotation2" => A::Other("rotation2"),
+        "transition" => A::Other("transition"),
+        "transition2" => A::Other("transition2"),
+        "xor" => A::Other("xor"),
+        "and" => A::Other("and"),
+        "mask_alpha" => A::Other("mask_alpha"),
+        "saido" => A::Other("saido"),
+        "meido" => A::Other("meido"),
+        "sepia" => A::Other("sepia"),
+        "akarusa" => A::Other("akarusa"),
+        "mono" => A::Other("mono"),
+        "mosaic" => A::Other("mosaic"),
+        "blur" => A::Other("blur"),
+        "blur2" => A::Other("blur2"),
+        "blur3" => A::Other("blur3"),
+        "blur4" => A::Other("blur4"),
+        "blur5" => A::Other("blur5"),
+        "blur6" => A::Other("blur6"),
+        "diffusion" => A::Other("diffusion"),
+        "whirlpool" => A::Other("whirlpool"),
+        "raster" => A::Other("raster"),
+        "raster2" => A::Other("raster2"),
+        "raster3" => A::Other("raster3"),
+        _ => A::Other("unknown"),
+    }
+}
+
+pub fn all_ops(gfx: &yu_gfx::GfxState) -> Vec<ProjOp> {
+    use yu_gfx::surface::{SurfaceCommandKind as K, SurfaceSource};
+    let mut ops: Vec<ProjOp> = Vec::new();
+    for cmd in gfx.surface_commands() {
+        match &cmd.kind {
+            K::Copy {
+                id: _,
+                dest,
+                source,
+                region,
+                kind,
+                ..
+            } => {
+                let source = match source {
+                    SurfaceSource::Layer(k) => ProjCopySource::Layer(k.layer.clone()),
+                    SurfaceSource::Group(v) | SurfaceSource::Screen(v) => {
+                        ProjCopySource::Group(v.key.layer.clone())
+                    }
+                    SurfaceSource::Root => {
+                        ProjCopySource::Screen(yu_gfx::LayerId::new(b":/W0".to_vec()))
+                    }
+                    _ => ProjCopySource::Layer(yu_gfx::LayerId::new(Vec::new())),
+                };
+                ops.push(ProjOp::Copy(ProjCopy {
+                    source,
+                    dest: dest.layer.clone(),
+                    region: region.clone(),
+                    kind: *kind,
+                    status: yu_gfx::OpStatus::Executable,
+                }));
+            }
+            K::Image {
+                target,
+                source,
+                source2,
+                source3,
+                action,
+                params,
+            } => {
+                let src_id = match source {
+                    SurfaceSource::Layer(k) => k.layer.clone(),
+                    _ => yu_gfx::LayerId::new(Vec::new()),
+                };
+                let layer_of = |s: &SurfaceSource| match s {
+                    SurfaceSource::Layer(k) => Some(k.layer.clone()),
+                    _ => None,
+                };
+                let status = if params.executable {
+                    yu_gfx::OpStatus::Executable
+                } else {
+                    yu_gfx::OpStatus::Unimplemented(
+                        params.reject_reason.unwrap_or("gfx.imageop.unsupported"),
+                    )
+                };
+                ops.push(ProjOp::Image(ProjImage {
+                    source: src_id,
+                    source2: source2.as_ref().and_then(layer_of),
+                    source3: source3.as_ref().and_then(layer_of),
+                    target: Some(target.layer.clone()),
+                    action: parse_action(action),
+                    set: params.set.map(yu_gfx::EngineValue::Int),
+                    set2: params.set2.map(yu_gfx::EngineValue::Int),
+                    sx: params.sx,
+                    sy: params.sy,
+                    x: params.x,
+                    y: params.y,
+                    x2: params.x2,
+                    y2: params.y2,
+                    status,
+                }));
+            }
+            _ => {}
+        }
+    }
+    // 呈现投影只含 Layer/Group/Transition。
+    for pass in &gfx.frame().passes {
+        ops.extend(pass.ops.iter().cloned().map(|op| match op {
+            yu_gfx::Op::Layer(layer) => ProjOp::Layer(layer),
+            yu_gfx::Op::Group(group) => ProjOp::Group(group),
+            yu_gfx::Op::Transition(transition) => ProjOp::Transition(transition),
+        }));
+    }
+    ops
+}
+
+/// 测试视图:把当前 `SurfaceCommand` 历史中的 `Text` 命令投影回绘制项。
+pub fn text_draws(gfx: &yu_gfx::GfxState) -> Vec<yu_gfx::TextDraw> {
+    gfx.surface_commands()
+        .iter()
+        .filter_map(|cmd| match &cmd.kind {
+            yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => Some((**draw).clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn id(v: &str) -> LayerId {
     LayerId::new(v.as_bytes().to_vec())
 }

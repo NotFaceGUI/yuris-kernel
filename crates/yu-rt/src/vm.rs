@@ -45,9 +45,10 @@ use crate::task::{
 use crate::value::{ElemType, Value, VarRef, VarSpace, VariableStore};
 
 pub(crate) mod handlers;
+mod plan_exec;
 pub use handlers::HandlerKind;
 
-/// 事件队列默认容量(任务书 E R10)。按每帧数千事件的量级留足余量,
+/// 事件队列默认容量。按每帧数千事件的量级留足余量,
 /// 同时保证长跑有界;需要完整全量事件流的调用方用 [`Vm::take_events`]/
 /// [`Vm::drain_events`] 在帧间取走。
 pub const DEFAULT_EVENT_CAPACITY: usize = 1 << 20;
@@ -121,6 +122,10 @@ impl HostLocalTime {
 pub struct BootConfig {
     /// 入口标签名(默认 `SYSTEM_START`)。
     pub entry_label: String,
+    /// Plan IR 开关(默认关闭 = 旧参考解释器 oracle;opt-in)。
+    ///
+    /// `record_events=true` / 命令采样 / `debug_mode` 仍强制走旧参考解释器。
+    pub plan_ir: bool,
     /// 帧率初值(脚本 `FPS[SET=…]` 可覆盖;手册 `system/fps.html`)。
     pub fps: u32,
     /// 注入时钟起点(毫秒)。
@@ -253,6 +258,7 @@ impl Default for BootConfig {
     fn default() -> Self {
         Self {
             entry_label: "SYSTEM_START".to_string(),
+            plan_ir: false,
             fps: 60,
             start_ms: 0,
             local_time: None,
@@ -343,29 +349,127 @@ impl Default for MovieState {
     }
 }
 
+/// v555 商业运行面的参数/返回值表:按类型分开(官方 `_PINT/_PFLT/_PSTR`
+/// 各自独立数组),稀疏只存实际出现的槽 `(序号 0..15, 类型 0=Int/Raw 1=Float 2=Str, 值)`。
+/// 旧实现 `[Option<Value>; 16] × 6` 每帧 ~3KB,热循环 GOSUB 每次 Box 分配/清零;
+/// 稀疏表按需分配,无参调用为 `None`。
+#[derive(Clone, Debug, Default)]
+pub struct V555Frame {
+    pub args: smallvec::SmallVec<[(u8, u8, Value); 4]>,
+    pub arg_flags: u16,
+    pub ret: smallvec::SmallVec<[(u8, u8, Value); 4]>,
+    pub ret_flags: u16,
+}
+
+impl V555Frame {
+    pub fn clear(&mut self) {
+        self.args.clear();
+        self.arg_flags = 0;
+        self.ret.clear();
+        self.ret_flags = 0;
+    }
+
+    pub fn arg(&self, index: usize, kind: u8) -> Option<&Value> {
+        if index >= 16 {
+            return None;
+        }
+        let index = index as u8;
+        self.args
+            .iter()
+            .find(|(i, k, _)| *i == index && *k == kind)
+            .map(|(_, _, v)| v)
+    }
+
+    pub fn ret(&self, index: usize, kind: u8) -> Option<&Value> {
+        if index >= 16 {
+            return None;
+        }
+        let index = index as u8;
+        self.ret
+            .iter()
+            .find(|(i, k, _)| *i == index && *k == kind)
+            .map(|(_, _, v)| v)
+    }
+
+    pub fn set_arg(&mut self, index: usize, kind: u8, value: Value) {
+        if self.set_arg_value(index, kind, value) {
+            self.arg_flags |= 1u16 << (index as u8);
+        }
+    }
+
+    /// 只写值、不改 `_PFLG` 位(`_PINT` 写入路径用)。
+    pub fn set_arg_value(&mut self, index: usize, kind: u8, value: Value) -> bool {
+        if index >= 16 {
+            return false;
+        }
+        let index = index as u8;
+        if let Some((_, _, slot)) = self
+            .args
+            .iter_mut()
+            .find(|(i, k, _)| *i == index && *k == kind)
+        {
+            *slot = value;
+        } else {
+            self.args.push((index, kind, value));
+        }
+        true
+    }
+
+    pub fn set_ret(&mut self, index: usize, kind: u8, value: Value) {
+        if index >= 16 {
+            return;
+        }
+        let index = index as u8;
+        if let Some((_, _, slot)) = self
+            .ret
+            .iter_mut()
+            .find(|(i, k, _)| *i == index && *k == kind)
+        {
+            *slot = value;
+        } else {
+            self.ret.push((index, kind, value));
+        }
+        self.ret_flags |= 1u16 << index;
+    }
+
+    pub fn arg_flag(&self, index: usize) -> bool {
+        index < 16 && (self.arg_flags & (1u16 << index)) != 0
+    }
+
+    pub fn ret_flag(&self, index: usize) -> bool {
+        index < 16 && (self.ret_flags & (1u16 << index)) != 0
+    }
+}
+
 /// `GOSUB` 一层(引擎命令对象 §3.12 的可执行投影)。
+/// 参数/返回值用稀疏表(只存实际传入/返回的槽),避免每次调用零初始化 ~1KB。
+pub type FrameValues = smallvec::SmallVec<[(u8, Value); 4]>;
+
 #[derive(Clone, Debug, Default)]
 pub struct GosubFrame {
     pub return_script: u32,
     pub return_pc: u32,
     /// 进入时变量域基址 A(引擎 `task+0x3e`)。
     pub base_a: u8,
-    /// `PINT/PFLT/PSTR`(编号 1..16;`None` = 未传)。
-    pub args: [Option<Value>; 16],
-    pub arg_flags: [bool; 16],
+    /// `PINT/PFLT/PSTR`(编号 1..16;稀疏存放,缺省 = 未传)。
+    pub args: FrameValues,
+    pub arg_flags: u16,
     /// `RETURN` 填回的 `RINT/RFLT/RSTR`。
-    pub ret: [Option<Value>; 16],
-    pub ret_flags: [bool; 16],
+    pub ret: FrameValues,
+    pub ret_flags: u16,
     /// `GOSUB` 进入时的块/循环栈深度;`RETURN` 截断回该深度。
     ///
     /// 证据:引擎 RETURN 处理器 `0x44b418` 用帧里记录的深度 truncate
-    /// IF/循环栈(旧线逆向成果 51.5);块结构按调用层独立,被调脚本里
+    /// IF/循环栈(逆向依据 51.5);块结构按调用层独立,被调脚本里
     /// 未闭合的 `IF`/`LOOP` 不得留在栈上被调用方的 `IFEND`/`LOOPEND`
     /// 弹出。ERIS 启动链实测:被调脚本遗留的 `LOOP` 帧让调用方
     /// `LOOPEND` 跳到被调脚本的 `body_pc`(953),而调用方脚本只有 554 组
     /// ⇒ 主任务 Fatal。
     pub if_depth: usize,
     pub loop_depth: usize,
+    /// v555 商业运行面的三组参数/返回值(统一并存于同一调用帧栈;
+    /// 共享旧版为 `None`)。
+    pub v555: Option<Box<V555Frame>>,
 }
 
 impl GosubFrame {
@@ -376,6 +480,62 @@ impl GosubFrame {
             base_a,
             ..Default::default()
         }
+    }
+
+    pub fn arg(&self, index: usize) -> Option<&Value> {
+        if index >= 16 {
+            return None;
+        }
+        let index = index as u8;
+        self.args
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, v)| v)
+    }
+
+    pub fn ret_value(&self, index: usize) -> Option<&Value> {
+        if index >= 16 {
+            return None;
+        }
+        let index = index as u8;
+        self.ret
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, v)| v)
+    }
+
+    pub fn set_arg(&mut self, index: usize, value: Value) {
+        if index >= 16 {
+            return;
+        }
+        let index = index as u8;
+        if let Some((_, slot)) = self.args.iter_mut().find(|(i, _)| *i == index) {
+            *slot = value;
+        } else {
+            self.args.push((index, value));
+        }
+        self.arg_flags |= 1u16 << index;
+    }
+
+    pub fn set_ret(&mut self, index: usize, value: Value) {
+        if index >= 16 {
+            return;
+        }
+        let index = index as u8;
+        if let Some((_, slot)) = self.ret.iter_mut().find(|(i, _)| *i == index) {
+            *slot = value;
+        } else {
+            self.ret.push((index, value));
+        }
+        self.ret_flags |= 1u16 << index;
+    }
+
+    pub fn arg_flag(&self, index: usize) -> bool {
+        index < 16 && (self.arg_flags & (1u16 << index)) != 0
+    }
+
+    pub fn ret_flag(&self, index: usize) -> bool {
+        index < 16 && (self.ret_flags & (1u16 << index)) != 0
     }
 }
 
@@ -584,6 +744,25 @@ pub struct Vm {
     /// 窗口 18 字节、首记录 `4d 12 00` 自声明 18 字节负载,结束引号在窗口
     /// 之外;官方 exe 正常启动,严格按窗口切片会误报 `rt.expr.malformed`。
     data_loose: bool,
+    plan_ir: bool,
+    /// 惰性 Plan IR 缓存(脚本 id → CompiledScript;纯 owned,`Rc` 共享读取)。
+    plan_cache: rustc_hash::FxHashMap<u32, std::rc::Rc<crate::plan::CompiledScript>>,
+    /// 最近使用脚本的 `Rc` 缓存:同一任务连续执行时避免逐命令哈希查找。
+    plan_last: Option<(u32, std::rc::Rc<crate::plan::CompiledScript>)>,
+    /// 脚本无关的指纹模板(语义/表/翻译版本一次计算;失效时清空)。
+    plan_fp_base: Option<crate::plan::ScriptFingerprint>,
+    /// 翻译表版本:每次 `set_translation` 递增(进入指纹)。
+    translation_rev: u64,
+    /// 编译失败脚本(回退参考解释器,避免逐条重试)。
+    plan_failed: rustc_hash::FxHashSet<u32>,
+    /// v555 GOSUB 参数/返回帧池:热循环 5000+ 次/帧的 Box 分配改为复用。
+    v555_frame_pool: Vec<Box<V555Frame>>,
+    /// Plan IR 运行分布诊断:FastOp / Slow 回退 / 完全参考路径步数。
+    plan_fast_steps: u64,
+    plan_slow_steps: u64,
+    plan_ref_steps: u64,
+    /// 最近一次 `step_command_budget` 实际推进的命令数(调度器计账)。
+    batch_stepped: u64,
     /// `GOSUB`/`GO` 常量标签按调用点缓存(`(script_id, pc)` → 目标)。
     /// 标签表在启动装载后不变,窗口内无变量引用 ⇒ 每次结果相同。
     pub(crate) label_cache: rustc_hash::FxHashMap<(u32, u32), LabelTarget>,
@@ -610,7 +789,7 @@ pub struct Vm {
     sound_host: Option<Box<dyn crate::event::SoundHost>>,
     /// E-mote 域同步宿主(可选;EMOTE 消费 + EMOTEINFO 查询)。
     emote_host: Option<Box<dyn crate::event::EmoteHost>>,
-    /// 存档域同步宿主(可选;SAVE 预约/刷盘 + LOAD 拉取,B1 裁 1-A/2-A)。
+    /// 存档域同步宿主(可选;SAVE 预约/刷盘 + LOAD 拉取)。
     save_host: Option<Box<dyn crate::event::SaveHost>>,
     /// `TASKINFO[SCRIPTPOS]` 的线上格式(按目标存档容器版本由宿主注入;
     /// 版本→格式的**唯一表**在 `yu_save::profile`)。缺省 = 0.480+ 形态。
@@ -649,6 +828,8 @@ pub struct Vm {
     /// 存档根 / 工程根的真实宿主路径(`paths` 是它们的脚本投影)。
     save_root: Option<std::path::PathBuf>,
     system_root: Option<std::path::PathBuf>,
+    /// `FILEINFO` 宿主文件系统端口(默认原生实现;宿主可注入)。
+    host_fs: crate::host_fs::HostFsHandle,
     media_readonly: bool,
     os_sound: bool,
     dx_mode: u32,
@@ -718,11 +899,11 @@ pub struct Vm {
     window_exec_min: i64,
     window_exec_close: i64,
     /// `@_WINDOW_EXEC_CAPTION`:窗口尺寸再初始化的一次性宿主事件标志
-    /// (DIV-RT-007 的宿主 setter 形态;P3 收口)。
+    /// (DIV-RT-007 的宿主 setter 形态)。
     window_exec_caption: i64,
     executed: u64,
     /// 每条命令(opcode)的执行次数。**不受 `record_events` 影响**:
-    /// 覆盖普查要在关闭事件流的热路径上拿到逐命令频度(任务书 M-1)。
+    /// 覆盖普查要在关闭事件流的热路径上拿到逐命令频度。
     /// 下标 = 工程 `ysc.ybn` 的命令序号;长度在启动期固定。
     command_hits: Vec<u64>,
     /// `command_hits` 的增量基线(宿主逐帧取「本帧各命令执行次数」的
@@ -800,11 +981,11 @@ pub struct Vm {
     /// v555 自定界补读的分歧记录「只报一次」去重集
     /// (`(script_id, pc, 参数槽)`;见 `SemanticProfile::window_payload`)。
     window_payload_reported: std::collections::BTreeSet<(u32, u32, u16)>,
-    /// 事件队列容量上限(任务书 E R10:长跑不得无界增长)。
+    /// 事件队列容量上限(有界:长跑不得无界增长)。
     event_capacity: usize,
     /// 因容量上限被丢弃的最旧事件数(可观测,不静默)。
     events_dropped: u64,
-    /// 当前正在执行的命令位置(诊断定位用;任务书 E R11)。
+    /// 当前正在执行的命令位置(诊断定位用)。
     /// `report()` 在 `Diag.where_ == Loc::None` 时补进 `Loc::Script`。
     /// 命令名按 `(cur_script, cur_pc)` 从取指缓存惰性取,不逐条克隆 Rc。
     cur_script: u32,
@@ -860,6 +1041,85 @@ fn window_hash(bytes: &[u8]) -> u64 {
 }
 
 impl Vm {
+    /// 注入宿主文件系统端口(`FILEINFO[EXIST/SIZE/FOLDER/RELATION]`)。
+    pub fn set_host_fs(&mut self, fs: crate::host_fs::HostFsHandle) {
+        self.host_fs = fs;
+    }
+
+    pub fn set_plan_ir(&mut self, on: bool) {
+        self.plan_ir = on;
+    }
+
+    /// 取一个清零的 v555 参数/返回帧(优先复用池,避免每次 GOSUB 分配 Box)。
+    #[inline]
+    pub(crate) fn take_v555_frame(&mut self) -> Box<V555Frame> {
+        if let Some(mut frame) = self.v555_frame_pool.pop() {
+            frame.clear();
+            frame
+        } else {
+            Box::new(V555Frame::default())
+        }
+    }
+
+    /// 归还 v555 帧到池(上限 64,避免无界驻留)。
+    #[inline]
+    pub(crate) fn recycle_v555_frame(&mut self, mut frame: Box<V555Frame>) {
+        frame.clear();
+        if self.v555_frame_pool.len() < 64 {
+            self.v555_frame_pool.push(frame);
+        }
+    }
+
+    /// Plan IR 指纹/缓存失效(表、翻译、宽松模式变化时)。
+    pub(crate) fn invalidate_plan_cache(&mut self) {
+        self.plan_cache.clear();
+        self.plan_last = None;
+        self.plan_fp_base = None;
+    }
+
+    pub fn plan_ir_enabled(&self) -> bool {
+        self.plan_ir
+    }
+
+    /// Plan IR 运行分布:`(fast_steps, slow_steps, reference_steps)`。
+    pub fn plan_ir_runtime_counts(&self) -> (u64, u64, u64) {
+        (self.plan_fast_steps, self.plan_slow_steps, self.plan_ref_steps)
+    }
+
+    /// 编译期 Plan 覆盖诊断:按命令名汇总 `(fast_ops, slow_ops, 原因样本)`。
+    pub fn plan_ir_coverage(&self) -> Vec<(String, u64, u64, String)> {
+        let mut map: BTreeMap<String, (u64, u64, BTreeMap<String, u64>)> = BTreeMap::new();
+        for plan in self.plan_cache.values() {
+            for (index, op) in plan.ops.iter().enumerate() {
+                let name = plan
+                    .debug
+                    .get(index)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| format!("#{index}"));
+                let slot = map.entry(name).or_default();
+                match op {
+                    crate::plan::FastOp::Slow { reason, .. } => {
+                        slot.1 += 1;
+                        *slot.2.entry(reason.clone()).or_insert(0) += 1;
+                    }
+                    _ => slot.0 += 1,
+                }
+            }
+        }
+        let mut rows: Vec<(String, u64, u64, String)> = map
+            .into_iter()
+            .map(|(name, (fast, slow, reasons))| {
+                let top = reasons
+                    .into_iter()
+                    .max_by_key(|(_, count)| *count)
+                    .map(|(reason, count)| format!("{reason} x{count}"))
+                    .unwrap_or_default();
+                (name, fast, slow, top)
+            })
+            .collect();
+        rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        rows
+    }
     /// 启动链(表装载 + 入口标签 + 主线任务 + 入口脚本)。
     ///
     /// 单根:`ysbin/*` 与 `system/YSCom/YSCom.ycd` 在同一挂载根下。
@@ -961,6 +1221,17 @@ impl Vm {
             tables,
             semantics,
             data_loose: false,
+            plan_ir: cfg.plan_ir,
+            plan_cache: rustc_hash::FxHashMap::default(),
+            plan_last: None,
+            plan_fp_base: None,
+            translation_rev: 0,
+            plan_failed: rustc_hash::FxHashSet::default(),
+            v555_frame_pool: Vec::new(),
+            plan_fast_steps: 0,
+            plan_slow_steps: 0,
+            plan_ref_steps: 0,
+            batch_stepped: 1,
             label_cache: rustc_hash::FxHashMap::default(),
             scheduler: Scheduler::new(),
             store: {
@@ -1000,6 +1271,7 @@ impl Vm {
             paths: cfg.paths,
             save_root: cfg.save_root,
             system_root: cfg.system_root,
+            host_fs: crate::host_fs::HostFsHandle::default(),
             media_readonly: cfg.media_readonly,
             os_sound: cfg.os_sound,
             dx_mode: cfg.dx_mode,
@@ -1270,7 +1542,10 @@ impl Vm {
     /// 影响 `fill_cmd` 的 `0x4d` 窗口自定界补读(见 [`Vm::data_loose`])。
     /// 严格/原始数据保持 `false`,遇坏窗口仍按 `rt.expr.malformed` 报错。
     pub fn set_data_loose(&mut self, loose: bool) {
-        self.data_loose = loose;
+        if self.data_loose != loose {
+            self.data_loose = loose;
+            self.invalidate_plan_cache();
+        }
     }
 
     /// 当前是否按宽松数据模式运行。
@@ -1283,6 +1558,8 @@ impl Vm {
     /// **不要替换 `boot.yscm`**:`semantics()` 是 boot 时按 `yscm` 头版本
     /// 派生的快照,替换命令表会让门控与表事实脱节。需要换表请重新 boot。
     pub fn tables_mut(&mut self) -> &mut TableSet {
+        // 表可被调用方修改:Plan IR 的指纹/编译结果全部作废。
+        self.invalidate_plan_cache();
         &mut self.tables
     }
 
@@ -1295,7 +1572,7 @@ impl Vm {
         std::mem::take(&mut self.events)
     }
 
-    /// 取走已排队事件并追加到调用方缓冲(避免每次分配;任务书 E R10)。
+    /// 取走已排队事件并追加到调用方缓冲(避免每次分配)。
     pub fn drain_events(&mut self, out: &mut Vec<VmEvent>) {
         out.append(&mut self.events);
     }
@@ -1389,7 +1666,7 @@ impl Vm {
         self.emote_host.take()
     }
 
-    /// 安装存档域同步宿主(B1)。安装后 `SAVE`/`LOAD`/`SAVEEND` 在**命令
+    /// 安装存档域同步宿主。安装后 `SAVE`/`LOAD`/`SAVEEND` 在**命令
     /// 时刻**走 [`crate::event::SaveHost`] 的预约/刷盘/拉取契约;
     /// `FILEACT`/`FILEINFO`/`SAVEINFO` 的 DomainCall 也在 [`Vm::emit`] 里
     /// **同步**喂给宿主(与 Graphics/Sound 同口径,官方处理体就是命令时刻
@@ -1574,6 +1851,7 @@ impl Vm {
     }
 
     /// 当前正在执行的任务 id(独立运行面按任务分栈用)。
+    #[allow(dead_code)]
     pub(crate) fn current_task(&self) -> &str {
         &self.cur_task
     }
@@ -1845,8 +2123,10 @@ impl Vm {
     /// 进入 `$_TEXT` 的字节不回溯改写。
     pub fn set_translation(&mut self, translation: Option<crate::translation::TranslationTable>) {
         self.translation = translation;
+        self.translation_rev = self.translation_rev.wrapping_add(1);
         // 文本常量在 fill_cmd 构建缓存时重写;换表后必须让缓存重建。
         self.cmd_cache.clear();
+        self.invalidate_plan_cache();
     }
 
     /// 当前翻译表统计(`None` = 未装载翻译)。
@@ -1922,7 +2202,7 @@ impl Vm {
     ///
     /// REA `0x446b98..0x446bb5`(id 0x7b):把 RHS 字符串**逐字节拷进**
     /// `[state+0x3c]` 已有的标志缓冲;不改文本缓冲(`+0x38`)、不重建文本、
-    /// 不按字符重算标志。P3 收口 DIV-RT-032 的写入路径。
+    /// 不按字符重算标志。按 DIV-RT-032 的写入路径。
     pub(crate) fn set_text_flags(&mut self, bytes: Vec<u8>) {
         // 官方同族写入(0x446b98..)：只拷字节;逐字符表/游标保持原样。
         self.text.flags = bytes;
@@ -2112,7 +2392,7 @@ impl Vm {
 
     /// 每条命令(opcode 下标)的**执行次数**。与 [`Vm::executed_commands`]
     /// 不同,本计数不依赖 `record_events`,可在 `record_events=false` 的
-    /// 热路径上用于覆盖普查(任务书 M-1)。下标对应工程 `ysc.ybn` 序号。
+    /// 热路径上用于覆盖普查。下标对应工程 `ysc.ybn` 序号。
     pub fn command_hits(&self) -> &[u64] {
         &self.command_hits
     }
@@ -2355,9 +2635,9 @@ impl Vm {
 
     // ---------------------------------------------------------- 诊断
 
-    /// 事件入队。事件流是**有界**的(任务书 E R10):超过容量时丢最旧事件并
+    /// 事件入队。事件流是**有界**的:超过容量时丢最旧事件并
     /// 记账,长跑不会无界增长。容量可通过 [`Vm::with_event_capacity`] 调整。
-    /// 发域事件,并附当前命令的脚本坐标(P4:`DomainCall.script/pc` 可选)。
+    /// 发域事件,并附当前命令的脚本坐标(`DomainCall.script/pc` 可选)。
     pub(crate) fn emit_domain(
         &mut self,
         domain: crate::event::Domain,
@@ -2512,7 +2792,7 @@ impl Vm {
     }
 
     pub(crate) fn report(&mut self, d: Diag) {
-        // 脚本定位(任务书 E R11):调用点没给位置时补当前命令的 script/pc/命令名。
+        // 脚本定位:调用点没给位置时补当前命令的 script/pc/命令名。
         let d = self.locate(d);
         let code = d.code.to_string();
         let detail = d.detail.clone();
@@ -2597,7 +2877,7 @@ impl Vm {
         }
     }
 
-    /// 处理器内部产生的 `Unimplemented` 也计入命令挂号表(任务书 E R11):
+    /// 处理器内部产生的 `Unimplemented` 也计入命令挂号表:
     /// 这类诊断在 `step_command` 的错误路径里发出,不经过
     /// [`Vm::report_unimplemented`],所以单独记账。
     pub(crate) fn note_unimplemented(&mut self, name: &str) {
@@ -2885,7 +3165,10 @@ impl Vm {
     }
 
     /// 变量的形状(系统变量取工程 ABI 表声明;普通变量取变量域)。
-    pub(crate) fn var_shape(&self, var: VarRef) -> Option<(crate::value::ElemType, Vec<usize>)> {
+    pub(crate) fn var_shape(
+        &self,
+        var: VarRef,
+    ) -> Option<(crate::value::ElemType, smallvec::SmallVec<[usize; 4]>)> {
         if var.id < self.sys_count {
             let d = self.sysvars().get(var.id)?;
             let ty = match d.value_type {
@@ -2896,12 +3179,15 @@ impl Vm {
             return Some((ty, d.dims.iter().map(|&x| x as usize).collect()));
         }
         if !var.space.is_legacy() {
-            return self.store.shape(var).map(|(ty, dims)| (ty, dims.to_vec()));
+            return self
+                .store
+                .shape(var)
+                .map(|(ty, dims)| (ty, dims.iter().copied().collect()));
         }
         let canonical = self.canonical_var(var);
         self.store
             .shape(canonical)
-            .map(|(ty, dims)| (ty, dims.to_vec()))
+            .map(|(ty, dims)| (ty, dims.iter().copied().collect()))
     }
 
     /// 解码一个命令窗口;同一窗口字节只解码一次。
@@ -3289,7 +3575,7 @@ impl Vm {
         args: Vec<crate::event::ArgValue>,
     ) {
         // 频度计数先行(与 `record_events` 无关):覆盖普查必须能在关闭
-        // 事件流时拿到逐命令触发次数(任务书 M-1)。
+        // 事件流时拿到逐命令触发次数。
         if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
             *hit += 1;
         }
@@ -3413,6 +3699,15 @@ impl TaskExecutor for Vm {
     }
 
     fn step_command(&mut self, task: &mut TaskNode) -> Result<StepOutcome, String> {
+        self.step_command_budget(task, 1)
+    }
+
+    fn step_command_budget(
+        &mut self,
+        task: &mut TaskNode,
+        budget: usize,
+    ) -> Result<StepOutcome, String> {
+        self.batch_stepped = 1;
         // 同一任务连续推进时执行位留在 `exec_slot`;首次/换任务才查表。
         // 按调度器创建序号(`u64`)比较,不再逐命令比较 ID 字符串(#47)。
         let cached = self.exec_slot.is_some() && self.exec_slot_seq == task.seq;
@@ -3427,7 +3722,16 @@ impl TaskExecutor for Vm {
         // 执行位必须临时移出 `self`,才能同时借 `&mut self` 跑脚本。
         // 装箱后这次移动只有指针 + 键,不再是 700B 整块。
         let (id, mut st) = self.exec_slot.take().expect("刚刚填过");
-        let res = self.step_one(&mut st, task);
+        let use_batch = self.plan_ir
+            && !self.record_events
+            && !self.debug_mode
+            && budget > 1;
+        let res = if use_batch {
+            self.batch_stepped = 0;
+            self.step_plan_batch(&mut st, task, budget)
+        } else {
+            self.step_one(&mut st, task)
+        };
         // 同步任务记录(pc/脚本号;引擎 `task+0x20/+0x3c`)。
         task.pc = st.pc;
         task.script_id = st.script_id;
@@ -3494,6 +3798,11 @@ impl TaskExecutor for Vm {
         std::mem::take(&mut self.pending_effects)
     }
 
+    fn take_commands_stepped(&mut self) -> usize {
+        let stepped = std::mem::replace(&mut self.batch_stepped, 1);
+        usize::try_from(stepped).unwrap_or(usize::MAX)
+    }
+
     fn task_removed(&mut self, id: &str) {
         // `TASKEND[ID=其他任务]`:摘链由调度器完成,这里回收执行位并落事件。
         let cached_hit = matches!(&self.exec_slot, Some((slot_id, _)) if slot_id == id);
@@ -3554,6 +3863,14 @@ impl TaskExecutor for Vm {
 
 impl Vm {
     fn step_one(
+        &mut self,
+        st: &mut ExecState,
+        task: &mut TaskNode,
+    ) -> Result<StepOutcome, VmError> {
+        self.step_one_plan_or_reference(st, task)
+    }
+
+    fn step_one_reference(
         &mut self,
         st: &mut ExecState,
         task: &mut TaskNode,

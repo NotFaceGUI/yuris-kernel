@@ -4,7 +4,7 @@
 // ERIS 样板预留的可选扩展点——`ES.*.VoicePlay.N` 音声再生钩子(游戏按需
 // 定义)与 `ES.ST2.DEFINE` 等更新钩子。YSCom 不校验 GO/GOSUB 目标存在性;
 // 官方引擎以 ERROR[COM_GOSUB=n] 错误等级容忍缺失标签(实测启动到标题画面)。
-// 根因档案:docs/divergences/DIV-006。生成方式见 PROGRESS 成果 B2。
+// 根因档案:docs/divergences/DIV-006。
 pub(crate) const PINNED_UNRESOLVED: &[(u32, &str)] = &[
     (10, "ES.EMOTE.VAR.DEFINE"),
     (10, "ES.ST2.DEFINE"),

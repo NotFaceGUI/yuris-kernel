@@ -1,4 +1,4 @@
-//! 覆盖普查(任务书 M-1):boot ERIS → 固定时钟 tick N 帧 → 逐命令频度、
+//! 覆盖普查:boot ERIS → 固定时钟 tick N 帧 → 逐命令频度、
 //! 未实现挂号、域事件参数组合、诊断码分布。
 //!
 //! 用法:
@@ -205,7 +205,7 @@ fn main() {
         screen_color: 32,
         // 频度用 command_hits;关事件流的 Command/Jump 预求值(热路径)。
         record_events: false,
-        // 官方 debug 构建口径对拍(B4/DIV-L-001):`YURIS_DEBUG_MODE=1`
+        // 官方 debug 构建口径对拍(DIV-L-001):`YURIS_DEBUG_MODE=1`
         // 注入 @_DEBUGMODE=1;缺省 false(与 §0 基线同口径)。
         debug_mode: std::env::var("YURIS_DEBUG_MODE").map(|v| v == "1").unwrap_or(false),
         ..BootConfig::default()
@@ -310,7 +310,7 @@ fn main() {
     let dropped = vm.events_dropped();
 
     // ---- 输出 ----
-    println!("# yu-rt 覆盖普查(M-1)");
+    println!("# yu-rt 覆盖普查");
     println!();
     println!("- 语料: `{}`,FNV-1a64 = `{corpus_hash:016x}`", corpus_desc);
     println!(

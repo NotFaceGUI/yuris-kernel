@@ -2,7 +2,7 @@
 //! 这里不持有 [`crate::App`],所以可以脱离窗口做无头 UI 测试
 //! (`egui::Context::run_pass` 不需要 GPU)。
 //!
-//! 面板分四段(对应任务书 §3.2):
+//! 面板分四段:
 //!
 //! 1. **为什么卡** —— `StuckReport::hint()`,四路证据(无可绘制输出 /
 //!    逻辑帧不推进 / Fatal / 画面不变)+ 已知 API 缺口;
@@ -524,10 +524,10 @@ fn why_stuck(ui: &mut egui::Ui, snap: &UiSnapshot<'_>) {
             ui.monospace(snap.main_finished.to_string());
             ui.end_row();
             ui.label("waiting task");
-            ui.monospace("n/a · H-P1-02");
+            ui.monospace("n/a · 未提供");
             ui.end_row();
             ui.label("DomainCall pc");
-            ui.monospace("n/a · P3");
+            ui.monospace("n/a · 未提供");
             ui.end_row();
         });
     if let Some(error) = &stuck.last_script_error {
@@ -757,7 +757,7 @@ fn inputs(ui: &mut egui::Ui, snap: &UiSnapshot<'_>) {
                 }
             }
             ui.separator();
-            ui.small("内核 `_KEYLAST/_MOUSELAST` 未公开 → 此处为宿主等价物 (H-P1-02)");
+            ui.small("内核 `_KEYLAST/_MOUSELAST` 未公开 → 此处为宿主等价物");
         });
 }
 
@@ -816,7 +816,7 @@ pub fn attention_banner(ctx: &egui::Context, hint: &str) {
     });
 }
 
-// ------------------------------------------------------------- DIALOG 模态(H-P1-04)
+// ------------------------------------------------------------- DIALOG 模态
 
 /// DIALOG 模态框(对齐官方 `MessageBoxA` 的呈现面:标题/正文/图标/
 /// 按钮组/默认按钮;Esc = 含 Cancel 组合的取消)。
@@ -1120,7 +1120,7 @@ mod tests {
         );
         assert!(joined.contains("es_select.yst"), "{joined}");
         assert!(
-            joined.contains("n/a · H-P1-02"),
+            joined.contains("n/a · 未提供"),
             "缺 API 必须显式标注: {joined}"
         );
     }
@@ -1193,7 +1193,7 @@ mod tests {
         assert!(!all.contains("LIVE"), "暂停时不该还报 LIVE: {all}");
     }
 
-    // -------------------------------------------------- DIALOG 模态(H-P1-04)
+    // -------------------------------------------------- DIALOG 模态
 
     fn yes_no_view() -> HostDialog {
         HostDialog {

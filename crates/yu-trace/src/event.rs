@@ -113,7 +113,7 @@ pub fn input_summary(timeline: &yu_rt::InputTimeline, frames: u64) -> InputSumma
     input_summary_range(timeline, 1, frames)
 }
 
-/// 宿主/任务书里的 `TraceRecorder` 别名(本 crate 的实现类型是
+/// 宿主兼容的 `TraceRecorder` 别名(本 crate 的实现类型是
 /// [`EventRecorder`];功能相同,不另造类型)。
 pub type TraceRecorder = EventRecorder;
 

@@ -34,7 +34,7 @@
 //! | `MATH` | 21 | ✅部分 | 手册 `math/math.html`;引擎 §3.20 |
 //! | `TEXT`/`_`/`TEXTINFO` | 2/33/0 | ✅ | 手册 `text/text.html`+`basic/basic.html ●テキスト表示`+`text/textinfo.html`;REA `0x453448/0x4567c0/0x4538cc` |
 //!
-//! ⛔ = 按任务书军规「无手册页不实现 / 无引擎证据不猜」显式挂号。
+//! ⛔ = 按「无手册页不实现 / 无引擎证据不猜」显式挂号。
 
 use yu_log::Boundary;
 
@@ -50,7 +50,7 @@ use crate::vm::{
 
 /// 引擎嵌套上限(手册 `control/if.html` 64 / `control/loop.html` 64 /
 /// `control/gosub.html`「GOSUBのネストは64回まで可能です」)。
-const NEST_LIMIT: usize = 64;
+pub(crate) const NEST_LIMIT: usize = 64;
 
 /// GOSUB 嵌套上限的引擎判据(REA 0.495 `FUN_004459c4` @0x4459e6..0x4459f3):
 /// `MOVSX ESI, byte [task+0x140]`(当前深度)→ `LEA EAX,[ESI+1]`
@@ -450,11 +450,11 @@ use helpers::{compose_window_arg, domain_of};
 pub(crate) use helpers::build_varact_plan;
 
 impl Vm {
-    /// 引用型参数槽白名单(DIV-RT-042,B1 裁 1-A):该命令的哪些槽在引擎里
+    /// 引用型参数槽白名单(DIV-RT-042):该命令的哪些槽在引擎里
     /// 传**变量地址**(REA SAVE `0x44c45c`:身份经 `0x683a60/0x683c00/
     /// 0x683da0[slot]` 三表;LOAD `0x44708c` 的 LET 同型;FILEINFO
     /// `0x4432dc`/SOUNDINFO `0x44f4bc` 的 LET 同族)。事件在求值结果之外
-    /// 保留归一化 `VarRef`;其余命令/槽维持只传值(M-2 形态,普查不变)。
+    /// 保留归一化 `VarRef`;其余命令/槽维持只传值(既有形态,普查不变)。
     pub(super) fn reference_slot_names(cmd: &str) -> Option<&'static str> {
         match cmd {
             "SAVE" => Some("SET"),
@@ -704,7 +704,7 @@ impl Vm {
                     }
                 }
                 // 只在宿主已安装时走新的 LET 写回路径；未安装时保持
-                // M-2 的既有行为（通用域事件 + rt.cmd.unimplemented），
+                // 既有行为（通用域事件 + rt.cmd.unimplemented），
                 // 保证 600 帧普查逐位不变。
                 if domain == Domain::Sound && cmd.name == "SOUNDINFO" && self.sound_host.is_some() {
                     return self.op_soundinfo(st, cmd);
@@ -718,7 +718,7 @@ impl Vm {
                         _ => {}
                     }
                 }
-                // 存档域同步宿主(B1):SAVE/LOAD/SAVEEND 在命令时刻走
+                // 存档域同步宿主:SAVE/LOAD/SAVEEND 在命令时刻走
                 // 预约/刷盘/拉取契约(REA:预约即快照 0x44d73d,LOAD 写回
                 // 0x447b3d);SAVEINFO 无同步路径,落通用域事件。
                 if domain == Domain::Save && self.save_host.is_some() {
@@ -813,20 +813,18 @@ impl Vm {
                              计时器),无脚本可见返回;内核只发域事件(域事件契约 §9)",
                         );
                     } else if domain == Domain::Emote {
-                        // E-mote 家族:主人明令暂缓(`deferred(master)`,B9)。
+                        // E-mote 家族:主人明令暂缓(`deferred(master)`)。
                         // 仍走 Unimplemented 而不是静默,避免下游把「没做」
                         // 误当「做了但没效果」;但文案标明这是**已决定暂缓**,
                         // 不是待查项。
                         self.report_unimplemented(
                             &cmd.name,
-                             "E-mote 域:deferred(master)(路线图 B9,主人明令暂缓);\
+                             "E-mote 域:deferred(master)(主人明令暂缓);\
                              语义属 E-mote 运行时,内核边界外",
                         );
                     } else {
                         // 挂号文案给**可执行的**锚点:域事件契约 §9 是域边界的
-                        // 正式定义处(`docs/domain-event-contracts.md`);旧文案
-                        // 引「任务书 A」,该文档只覆盖 workspace/yu-log/yu-vfs,
-                        // 从来没有域边界章节(2026-10-24 核对)。
+                        // 正式定义处(`docs/domain-event-contracts.md`)。
                         self.report_unimplemented(
                             &cmd.name,
                             "域命令未接线:语义属宿主域状态机(域边界见 \

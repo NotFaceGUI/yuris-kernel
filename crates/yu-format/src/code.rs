@@ -34,7 +34,7 @@ pub const YSTL_FIELD: &str = "fmt.ystl.field";
 pub const CODEC_INVALID: &str = "fmt.codec.invalid";
 /// 请求的编解码器不存在。
 pub const CODEC_NAME: &str = "fmt.codec.name";
-/// YSSD 存档载荷压缩层失败(非 zlib 流/解压不闭合;P4)。
+/// YSSD 存档载荷压缩层失败(非 zlib 流/解压不闭合)。
 pub const YSSD_CODEC: &str = "fmt.yssd.codec";
 /// YCG 容器(method 1 的两段 zlib)解压/长度失败。
 pub const YCG_CODEC: &str = "fmt.ycg.codec";

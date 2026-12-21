@@ -63,22 +63,26 @@ pub fn read(vm: &Vm, st: &ExecState, var: VarRef, indices: &[i64]) -> Result<Val
                 )
             })?;
             match name {
-                "_PINT" => Ok(frame.args[n].clone().unwrap_or(Value::Int(0))),
+                "_PINT" => Ok(frame
+                    .arg(n)
+                    .cloned()
+                    .unwrap_or(Value::Int(0))),
                 "_PFLT" => Ok(Value::Float(
-                    frame.args[n]
-                        .as_ref()
+                    frame
+                        .arg(n)
                         .and_then(|v| v.as_f64())
                         .unwrap_or(0.0),
                 )),
-                _ => Ok(frame.args[n]
-                    .clone()
+                _ => Ok(frame
+                    .arg(n)
+                    .cloned()
                     .unwrap_or_else(|| Value::Str(Vec::new()))),
             }
         }
         "_PFLG" => {
             let n = param_index(indices)?;
             Ok(Value::Int(
-                st.frames.last().map(|f| f.arg_flags[n] as i64).unwrap_or(0),
+                st.frames.last().map(|f| f.arg_flag(n) as i64).unwrap_or(0),
             ))
         }
         "_RINT" | "_RFLT" | "_RSTR" => {
@@ -91,22 +95,23 @@ pub fn read(vm: &Vm, st: &ExecState, var: VarRef, indices: &[i64]) -> Result<Val
                 )
             })?;
             match name {
-                "_RINT" => Ok(frame.ret[n].clone().unwrap_or(Value::Int(0))),
+                "_RINT" => Ok(frame.ret_value(n).cloned().unwrap_or(Value::Int(0))),
                 "_RFLT" => Ok(Value::Float(
-                    frame.ret[n]
-                        .as_ref()
+                    frame
+                        .ret_value(n)
                         .and_then(|v| v.as_f64())
                         .unwrap_or(0.0),
                 )),
-                _ => Ok(frame.ret[n]
-                    .clone()
+                _ => Ok(frame
+                    .ret_value(n)
+                    .cloned()
                     .unwrap_or_else(|| Value::Str(Vec::new()))),
             }
         }
         "_RFLG" => {
             let n = param_index(indices)?;
             Ok(Value::Int(
-                st.frames.last().map(|f| f.ret_flags[n] as i64).unwrap_or(0),
+                st.frames.last().map(|f| f.ret_flag(n) as i64).unwrap_or(0),
             ))
         }
 
@@ -554,7 +559,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// 系统变量在工程 ycd 里存在但**手册无页** ⇒ 按任务书军规不实现。
+/// 系统变量在工程 ycd 里存在但**手册无页** ⇒ 按「无手册页不实现/无引擎证据不猜」显式挂号。
 fn undoc(name: &str) -> yu_log::Diag {
     diag::unimplemented(
         code::rt::SYSVAR_UNIMPLEMENTED,

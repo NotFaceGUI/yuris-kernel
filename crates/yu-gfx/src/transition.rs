@@ -28,11 +28,7 @@
 //! 逐帧运行痕迹:pieces 正向 `pair Reverse=1 + src Reverse=2`、反向
 //! `pair=0 + src=1`;`<v481-x>` 恒 `pair=0 + src=1`。只归约配对层与两端
 //! 实机同时吻合;早期实现把源层也算进去,导致 `<v481-x>` 眨眼反向。
-//! 彻底解是分离「显示状态」与「像素加工」并按官方取样点取表面,见
-//! `GfxState::transition_mask_transform` 的 TODO。
-
-
-// TODO: 这个肯定要重构：及时写表面和帧回放的机制 冲突 计划中
+//! 显示状态与像素加工已按官方取样点分离(见 `DIV-GFX-065`)。
 
 pub use crate::layer::Transition;
 
@@ -64,14 +60,6 @@ pub struct TransitionDraw {
     /// 配对纹理(引擎 `YS_Texture2`;`TID` 解析结果,`None` = 无配对)。
     /// 后端按 **R 通道**作为 mask 取样。
     pub to: Option<TextureRef>,
-    /// 配对层的**基图**(引擎 `YS_Texture2 = 层+0x21c`)。
-    ///
-    /// 官方转场取样的是层基图,不是 `CGACT` 加工表面(`+0x90`)。
-    /// 配对层本身是 `FILE=""` 的 1×1 空层、图案由
-    /// `CGACT[ID=$TRBUF ID2=$TR1 SIZE=1]` 做进表面时,基图取自该
-    /// 加工命令的 `source_texture`(图案资产本体);没有基图时后端
-    /// 回退 `to` + `to_layer` 的加工表面。
-    pub to_base: Option<TextureRef>,
     /// `YS_FadeVal` 原式计算结果(不 clamp)。
     pub fade: f64,
     /// `T` 原值;`>= 256` 时覆盖度为满(`is_complete`)。
@@ -88,11 +76,6 @@ pub struct TransitionDraw {
     pub from_layer: Option<LayerId>,
     /// `to`(mask)实际所属的图层,同上。
     pub to_layer: Option<LayerId>,
-    /// mask 在采样前的显示变换(REVERSE/镜像链的奇偶归约)。
-    ///
-    /// 由 gfx 从 `image_log` 沿 `tid` 与其 `SIZE` 源层收集;没有变换时
-    /// 为 `MaskTransform::default()`,行为与旧版一致。
-    pub mask_transform: MaskTransform,
 }
 
 impl TransitionDraw {

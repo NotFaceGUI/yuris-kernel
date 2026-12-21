@@ -100,7 +100,18 @@ fn main() {
                 engine.pending_dialogs().len(),
             );
         }
-        let draws = cf.text_draws.len();
+        let draw_refs: Vec<yu_gfx::TextDraw> = match engine.gfx_state() {
+            Some(g) => g
+                .surface_commands()
+                .iter()
+                .filter_map(|c| match &c.kind {
+                    yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => Some((**draw).clone()),
+                    _ => None,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let draws = draw_refs.len();
         let state = ival(&engine, 6205);
         let cursor = ival(&engine, 6125);
         let len = ival(&engine, 6124);
@@ -134,7 +145,7 @@ fn main() {
             last = key;
         }
         if draws > 0 && (changing || frame % 300 == 0) {
-            for (i, d) in cf.text_draws.iter().take(3).enumerate() {
+            for (i, d) in draw_refs.iter().take(3).enumerate() {
                 let decoded = yu_format::Codec::Gbk
                     .decode(&d.bytes, b"draw")
                     .unwrap_or_else(|_| String::from_utf8_lossy(&d.bytes).into_owned());

@@ -1,6 +1,12 @@
 # DIV-GFX-068 · `SAVE[ID]` 命令时刻抓帧(同 tick `COPY2→SAVE`)
 
-> 状态:`fixed`(2026-10-29)。范围:`yu-engine::capture` + `engine` 的逐帧
+> **状态(2026-12-20 v2 更正):reopen/历史实现。** 官方 `SAVE[ID]` 读取端是
+> `0x44c45c→0x44d73d→0x44db7c`(序列化 `0x640` 描述符 + `w*h*4` 个 `+0x90`
+> 像素);`0x4477c0` 是 `LOAD[ID]` 反序列化器(`0x44708c→0x44758f→0x4477c0`)。
+> 下文“源链裁剪/软回放/上一帧”均为旧回放模型补偿,v2 改为命令时刻表面
+> 版本读回(`SurfaceReadback`),禁止 `last_screen`/软回放。
+>
+> 历史状态:`fixed`(2026-10-29)。范围:`yu-engine::capture` + `engine` 的逐帧
 > `last_screen` 注入。关联:`PROGRESS.md`「成果 SAVE-THUMB」/
 > 「成果 PERF-ASSET-PRELOAD」、`DIV-GFX-066`(帧契约)。
 

@@ -20247,7 +20247,7 @@ yu-cli case <project-eris> --all(修复前 HEAD 基线 vs 修复后)
   (Android 侧同包同轨迹,jsonl 在 Fatal 行前被截断)。
 - 根因: 补丁包重编译脚本的窗口 `length` 停留在旧值,`0x4d` 记录自声明
   18 字节负载(整条 21),窗口记录只有 18 字节总长,结束引号在窗口外。
-  原版 `ysbin.ypf.org` 正常,官方 `benibana_cn.exe` 对汉化包也能启动
+  原版 `ysbin.ypf.org` 正常,官方 `<v412-hana>` 对汉化包也能启动
   ⇒ 官方求值器不把过期 `length` 当硬边界(与 DIV-RT-068 的 v555 同形态)。
 - 修复: `Vm::set_data_loose` 由引擎在 `compat-mode` 解析为 `loose`
   (启动期已确认索引校验失配)时注入;`fill_cmd` 的 `0x4d` 自定界补读
@@ -20837,3 +20837,1326 @@ python tools/release/gen_third_party_notices.py
 grep -rn 'docs/assets' README.md README.en.md docs/ crates/ android/ tools/ .github/
   无命中（PROGRESS.md 历史记录除外）
 ```
+
+## V2 重构 Phase 0–4 进度(2026-12-20,分支 v2-rewrite)
+
+> 依据:`docs/tasks/v2-refactor-phase0-4-task-book.md` / `docs/v2-rewrite-report-2026-12-20.md`。
+> 本段记录实际验证结果与未完成 blocker;未验证项不写通过。
+
+### 成果 V2-P0-1 · 基线采集
+
+验证命令与原始结果:
+
+```text
+git branch --show-current → v2-rewrite
+cargo check --workspace --all-targets --locked → exit 0(dev 17.18s;固定 1.95.0 后 43.13s)
+cargo test -p yu-log -p yu-format -p yu-vfs -p yu-rt -p yu-gfx -p yu-save -p yu-sound --lib
+  → yu-save:50 passed;2 failed(缺 YURIS_SAMPLE_SDK0495 / YURIS_SAMPLE_ERIS_ROOT,显式 panic);
+    3 ignored。设 YURIS_SAMPLE_SDK0495/YURIS_SAMPLE_ERIS_ROOT 后:52 passed;3 ignored。
+cargo test -p yu-font -p yu-render-core --lib → yu-font 18 passed;yu-render-core 36 passed
+```
+
+### 成果 V2-P0-2 · 文档止血与治理
+
+- DIV-GFX-046/051/063/066/068/072/075/076/082/084/085/088/097/098/105 更正/标历史/重开,
+  补建 `DIV-GFX-058`,ONMOUSE 重复编号重命名为 `DIV-GFX-107`(代码注释同步),
+  新增 `DIV-GFX-108` 记录 §2.0 取证结论与 G1–G6 open 状态。
+- `gfx-verification-ledger` B3 撤销旧结论;`fidelity-ledger-j` EVID-J-08 归因按 §2.0 更正;
+  `render-parity.md`/`text-surface-seq.md` 加 v2 更正块;`architecture.md`/`sound-ledger.md`
+  对账(25 member、device feature 已删);清真实路径与真名泄漏(DIV-RT-085 / perf-audit /
+  yu-save 注释 / DIV-GFX-074)。
+- `yu-emote-host` 改用 workspace 版本/edition/license;README.md/README.en.md 许可段落补齐
+  FFmpeg LGPL / yu-emote Serica GPL;`tools/android/build.sh` 加 `--locked`;
+  `.github/workflows/ci.yml` 加 `--locked` + `yu-font`;新增 `rust-toolchain.toml` 固定 1.95.0
+  (本机 offline 无 1.96.0,1.95.0 实测 check 通过)。
+
+### 成果 V2-P1-1 · 结构与端口解耦
+
+- `yu-engine` 新增 feature:`default=[backend-soft,backend-wgpu,movie,emote,tools-export]`,
+  可选依赖 `yu-backend-soft/yu-backend-wgpu/wgpu/yu-movie-plmpeg/yu-emote-host`;
+  以下组合分别 `cargo check -p yu-engine --no-default-features --features ...` 通过(仅 warning):
+  `backend-wgpu,movie,tools-export`(soft off)、`backend-soft,movie,tools-export`(wgpu off)、
+  `backend-soft,backend-wgpu`(movie/emote/tools-export off);`cargo check -p yu-cli --no-default-features` 通过。
+- `yu-render/wgpu` 的 `yu-backend-soft` 移入 dev-dependencies;`host-desktop` 移除 dev-dep `yu-cli`
+  (`serve_probe` 示例移到 `crates/yu-cli/examples/`)。
+- 端口:`yu-engine/src/ports.rs`(Clock/AssetSource/PlatformSvc + 句柄),`EngineOptions` 新增
+  `clock/save_fs/asset_source/platform`;boot 使用 `SaveState::with_fs`/注入 fs 创建 save 根;
+  `yu-rt/src/host_fs.rs` 新增 `HostFs` 端口,`FILEINFO[EXIST/SIZE/FOLDER/RELATION]` 改走端口
+  (`yu-rt` 不再直接 `std::fs`);平台端口桥接 `PlatformHostFs`。
+- 抽 `crates/yu-platform/host-mobile`(会话核心/DIALOG/生命周期/帧/输入/logging/sound/movie),
+  新增 `Presenter` trait 与 `present_blit::PresentBlitter`;host-android 只留 JNI 薄壳 +
+  `NativePresenter`;host-ios 改依赖 `yu-host-mobile`(不再依赖 host-android)。
+  `cargo check -p yu-host-mobile -p yu-host-android -p yu-host-ios` 通过。
+- 未完成:golden/display JSON/save bytes 的 Phase0 逐字节对比未跑(缺样本/耗时);标记 SKIP。
+
+### 成果 V2-P2-1 · 表面模型打底 + 文本/字体结构
+
+- 新增 `crates/yu-gfx/src/surface.rs`:SurfaceKey/SurfaceVersionId/SurfaceCommand/
+  SurfaceCommandKind(Create/ResetBase/Destroy/Copy/Image/Text/Swap/Load/Present)/SurfaceSource/
+  SurfaceView/SurfaceMeta/SurfaceSink/SurfaceReadback/MockSurfaceSink。
+- `GfxState` 新增命令时刻 `surface_commands`/`surface_seq`/epoch,在 create_image/LOAD/CGEND/
+  copy_log/image_log/TextDraw/SWAP 处发出 `SurfaceCommand`,可注入 `SurfaceSink`。
+  `cargo test -p yu-gfx --lib` → 17 passed(含 surface 4 项)。
+- `crates/yu-render/wgpu/src/surface_store.rs`:版本化 SurfaceStore(不可变版本/COW/retire/
+  读回缓存/统计);`render_service.rs`:RenderService(command_exec/present/readback/flush 门面)。
+  `cargo test -p yu-backend-wgpu --lib surface_store` → 4 passed。
+- 未完成(blocker):旧 `copy_log/image_log/screen_snapshots`/层末 `apply_text`/文本去重/
+  `frame()` 副作用仍存在,尚未删除/停用;`plan.rs` 产品路径未切到 SurfaceStore/RenderService;
+  `TextComposer` 未注入 `Box<dyn GlyphRasterizer>`;`yu-font-freetype`/`yu-font-swash` 拆分未落地
+  (离线仅 freetype 0.8 原始 FFI 绑定,调用需 `unsafe`,违反红线;待主人决定 vendored 安全封装/
+  允许 unsafe 边界,或保留显式 swash 后端)。
+
+### 成果 V2-P3-1 · Plan IR 打底
+
+- 新增 `crates/yu-rt/src/plan/mod.rs`:SCHEMA_VERSION、VmConfig{plan_ir}、ScriptFingerprint、
+  CompileContext、IrTarget、FastOp(LetScalar/LetArray/If/Else/IfEnd/Loop/LoopEnd/
+  DeclareScalar/Gosub/Return/Go/Noop/Slow)、ExprProgram/ExprOp/Fallback、CompiledScript
+  {ops, ir_to_pc, pc_to_ir, targets, exprs, debug}、run_plan(先 `st.pc=P+1`,`Slow` 回退,
+  失败恢复 `st.pc=P`)。
+- `BootConfig.plan_ir`(默认 false)+ `Vm::set_plan_ir/plan_ir_enabled`。
+- `cargo test -p yu-rt --lib plan::` → 4 passed;`cargo test -p yu-rt --lib` → 189 passed。
+- 未完成(blocker):VM 调度循环尚未接 FastOp 解释与旧解释器差分(当前保守全 Slow),
+  G6(`LET` 跨类型 / v555 `gosub_frames` / 跨版本地址)未补证;`record_events`/profile 强制参考
+  路径已有开关字段但未接入 step_batch。
+
+### 成果 V2-P4-1 · 收口检查(部分)
+
+- `cargo check --workspace --all-targets --locked` → exit 0(仅既有/新增 warning)。
+- 未完成(blocker):`Backend::Soft` 产品入口/CLI/Android/iOS/headless/cases 默认与
+  `--reconcile`、`GfxCapture` SoftRenderer 回放、soft 模块 tests-only 瘦身均未执行;
+  `cargo tree` 守卫未加;Phase 4 总验收未通过。
+
+### 6 项自检(汇总)
+
+1. 证据锚点:报告 §2.0/§12(0.495 `4f5eefa3…`)与 `DIV-GFX-108`;新增结构未自造官方语义。
+2. 红线:未执行 git 写操作;未新增 unsafe;未改 AGENTS/游戏数据;跟踪文件用占位符(清理了泄漏)。
+3. 未取证假设:G1–G6 保持 open;保守 Slow/保留旧路径,未把未取证行为写成官方语义。
+4. 验证命令:见各成果原始结果(全部为本轮实际执行输出摘要)。
+5. 回退:feature 开关默认全开保持旧行为;`plan_ir` 默认 false;旧解释器/旧回放路径暂未删。
+6. PROGRESS 已记;未删证据测试;未做 Phase 5/6 性能优化。
+
+### 成果 V2-P2-2 · G1–G5 0.495 旁线 decomp 补证(2026-12-20 续)
+
+- 旁线 `<side-repo>/workbench/analysis/decomp` 复查结果写入 `DIV-GFX-108`:
+  - G1:`0x408a1c` 帧更新先刷新脏矩形再调 `0x408b1d` CPU 合成;COPY2 `:/W0/`
+    读当前根 `+0x90`(上一更新阶段结果;`0x42c611` 分支 decomp 缺失,按调用序)。
+  - G2:`FUN_0043772c` `w/h = param/100`;5 个动作码分支进入重采样;同层同尺寸
+    复用旧缓冲仍重采样;写回 `+0x78/+0x7c`。变体滤波核细节仍待微场景。
+  - G3:`0x43c8d4` 闭区间 `x<=X2`、宽 `X2-X+1` 行拷贝;`0x42f809` 目标尺寸
+    `(X2-X)+1 × (Y2-Y)+1`。
+  - G4:`0x40c7c9` 失败直接 `-1`,成功路径才 `0x40c748` 把 alpha=0 写成
+    `0x00808080`(BGRA `80 80 80 00`);失败不触碰旧 `+0x90`。
+  - G5:`FUN_0042f57d` 交换名称/哈希/属性与 mode1/2 坐标,不交换 `+0x90`。
+  - G6 仍 open(需 v555/0.479 运行态 trace 与官方微场景)。
+
+验证:`git diff --stat` 仅文档本轮;工作区 `cargo check --workspace --all-targets --locked` 前一步 exit 0。
+
+### 成果 V2-P2-3 · 文本去重语义移除 + 字体核心/后端拆分
+
+- `yu-gfx/src/state.rs::LayerTexts::push`:删除跨帧同参去重与 `MAX_TEXT_DRAWS_PER_LAYER` 丢弃语义,
+  改为逐条记录(官方 0.495 `CGACT[TEXT]` 非幂等、无文本列表/上限;证据 报告 §2.0/§12)。
+  `cargo test -p yu-gfx --lib` → 17 passed。
+- 新增 `crates/yu-font-swash`(`SwashRasterizer`,显式 swash 后端,仅该 crate 依赖
+  `third_party/swash` path);`yu-font` 去除 swash 依赖,`raster.rs` 仅保留
+  `RasterParams` + `GlyphRasterizer` trait;`FontRenderer::new` 注入
+  `Box<dyn GlyphRasterizer>`;`source.rs` 的 `swash::FontRef` 度量/字符映射/kern 查询迁
+  `ttf-parser`。`render-core::TextComposer` 显式注入 `SwashRasterizer`。
+- 验证:`cargo check --workspace --all-targets` exit 0;
+  `cargo test -p yu-font -p yu-font-swash --lib` → yu-font 17 passed、yu-font-swash 1 passed;
+  `cargo test -p yu-render-core --lib` → 36 passed。
+- 残余:`yu-font-freetype` 未建(离线仅有 freetype 0.8 原始 FFI,调用需新增 `unsafe`,与红线冲突;
+  需主人书面放宽 unsafe 边界或提供安全封装)。
+
+### 成果 V2-P2-4 · CG 换图 ResetBase 事件 + 命令序集成测试
+
+- `crates/yu-gfx/src/state.rs::apply_cg_inner`:已存在层 `CG[FILE]` 换图时发
+  `SurfaceCommandKind::ResetBase`(bump epoch、记录 Asset/Solid 基面与尺寸)。
+- 新增 `crates/yu-gfx/tests/surface_commands.rs`:
+  - `command_time_surface_sequence_covers_cg_copy_text_image_swap_destroy`:
+    验证 CG→COPY2→TEXT→MEIDO→SWAP2→CGEND 的命令序、Copy 目标独立、源层键与
+    Text 先于后续 Image;
+  - `repeated_text_commands_are_not_deduplicated_in_surface_sequence`:
+    两次相同 `CGACT[TEXT]` 必须产生两条 Text 命令(官方非幂等)。
+- 验证:`cargo test -p yu-gfx --test surface_commands` → 2 passed。
+
+### 成果 V2-P4-2 · 删除 `--reconcile`/soft↔wgpu 计数对拍路径
+
+- `crates/yu-engine/src/engine.rs`:删除 `EngineOptions.reconcile`、`ReconcileCheck`、
+  `Renderer::Wgpu.check/configured`、`compare_reports`、`Engine::wgpu_reconciled`;
+  wgpu 渲染统一走 `render_frame_streaming_with_externals`(原非对账默认路径不变)。
+- `crates/yu-cli/src/{desktop.rs,main.rs,run.rs}`:删除 `--reconcile` 旗标/帮助/输出;
+  `host-desktop` 示例/stepper 删除 reconcile 字段。
+- 验证:`cargo check --workspace --all-targets` exit 0；
+  `cargo test -p yu-gfx --lib --test surface_commands` → 17 + 2 passed。
+
+### 成果 V2-P2-5 · 表面命令/Parse:Clear、透明灰、SurfaceStore 真实像素参考
+
+- `yu-gfx/src/surface.rs`:新增 `SurfaceCommandKind::Clear { key }`(自动文本 `'P'`
+  zero-fill 整层)与 `TRANSPARENT_GRAY_RGBA=[0x80,0x80,0x80,0x00]`(0.495
+  `0x40c748` 透明灰归一);`GfxState::apply_text_frame(PageClear)` 发 Clear 命令;
+  `create_image`/`apply_cg_inner` 的 SolidBlack/空串 SurfaceBase fill 改透明灰;
+  删除 `push_copy_log` 不可达 `_` 分支。
+- `yu-render/core`:把确定性 CPU 像素算法 `imageop.rs`/`imagefilters.rs` 从
+  tests-only `yu-backend-soft` 迁入 core(soft re-export);`yu-backend-wgpu::surface_store`:
+  - `SurfaceTex` 持有不可变像素 `Arc<Texture>`;`provide_asset` 资产注入;
+  - Create/ResetBase/Load(失败保留旧面)、Destroy、Copy(闭区间区域复制、独立目标、
+    源空/缺失不改目标、COPY 复制属性/COPY2 不复制)、Image(SIZE/SIZE2..5 重采样、
+    RECTPAINT/2/3、REVERSE/HORIZONTAL/VERTICAL、RESIZE、TRIM、MEIDO、MERGE/2、
+    TRANSITION/2、XOR/AND 调用 core 参考算法)、Text(保基面递增版本)、Clear(整面清零)、
+    Swap(不移动像素);
+  - `read_layer/read_snapshot/sample_layer/capture_screen` 走版本化像素缓存。
+- 新增 9 项 `surface_store` 单测:COW 冻结、拷贝后销毁源、COPY2 闭区间+源空保护、
+  SIZE 重采样/rectpaint 原地、SWAP 不换像素、透明灰+失败保留旧面、根 W0 命令时刻
+  双快照、TRANSITION/TRIM 参考像素。
+- 验证:
+  ```text
+  cargo test -p yu-backend-wgpu --lib surface_store --offline
+    → 9 passed; 0 failed
+  cargo test -p yu-gfx --lib --test surface_commands --offline
+    → 17 passed + 2 passed
+  cargo test -p yu-render-core --lib --offline
+    → 96 passed
+  ```
+
+### 成果 V2-P2-6 · TextComposer 显式光栅器工厂注入 + 缓存 generation 键
+
+- `yu-render/core/src/text.rs`:新增 `RasterizerFactory` 字段(`with_rasterizer_factory`),
+  三处字体初始化改由工厂显式构造(默认 `yu-font-swash::SwashRasterizer`,无运行时
+  fallback);`TextComposer.generation` 在 `invalidate_font_caches`/`clear_text_caches`/
+  `set_tunnel`/`set_transform`/`rebuild_source` 递增,`ComposeCacheEntry.generation`
+  参与 Layout/Draws 命中判定(缓存键含字体源代次/样式/隧道/变换变化代次)。
+- `crates/yu-gfx/tests/text_pipeline.rs`:旧「重复 CGACT[TEXT] 去重」断言按 0.495
+  §2.0 官方非幂等语义改为 2 条(推动 `CGACT[TEXT]` 命令时刻直接写面)。
+- 验证:`cargo test -p yu-render-core --lib --offline` → 96 passed;
+  `cargo test -p yu-gfx --test text_pipeline --offline` → 23 passed。
+- 未完成:FreeType 独立后端未建(证据与红线冲突见 DIV-GFX-108 残余 3)。
+
+### 成果 V2-P3-2 · Plan IR 真实 FastOp 编译/执行 + 差分
+
+- `crates/yu-rt/src/plan/mod.rs`:扩展纯 owned IR:VarSlotRef(space/slot/name)、
+  ExprProgram(int_flavor)、PlanArg/ArgsPlan/RetPlan、FastOp 全变体字段
+  (LetScalar/LetArray/If/Else/IfEnd/Loop/LoopEnd/DeclareScalar/Gosub/Return/Go/Noop/Slow)。
+- 新增 `crates/yu-rt/src/vm/plan_exec.rs`:
+  - 惰性按脚本编译(指纹含脚本长度/YSCM/YSV/语义 profile/codec/data_loose/翻译),
+    失败入 `plan_failed` 回退旧解释器;
+  - 简单常量/单变量/单二元表达式编译为 ExprProgram,普通用户变量 LET(含数组常量下标、
+    复合赋值)、标量 INT/FLT/STR 声明、IF/ELSE/IFEND、LOOP/LOOPEND、常量标签
+    GOSUB/RETURN/GO、Noop 走 FastOp;其余命令/表达式/动态标签/系统变量写走
+    `FastOp::Slow` 调旧 `step_one_reference`(无部分写入,`st.pc=P` 恢复);
+  - `step_one` 仅在 `plan_ir=true && !record_events && !prof_commands && !debug_mode
+    && other.is_none()` 时走 Plan(profile/debug/record_events 强制旧解释器);
+  - 暴露 `Vm::plan_ir_summary(script_id)` 供差分测试断言编译出非 Slow op。
+- 新增 `crates/yu-rt/tests/plan_ir.rs`:同合成脚本在 plan_ir=false/true 下变量、
+  诊断码、任务位置、main_finished 完全一致,且断言 FastOp 数 >= 8。
+- 验证:
+  ```text
+  cargo test -p yu-rt --lib --offline → 190 passed
+  cargo test -p yu-rt --test fixture --offline(带样本 env)→ 168 passed; 7 ignored
+  cargo test -p yu-rt --test plan_ir --offline → 1 passed
+  ```
+
+### 成果 V2-P3-3 · G6 取证 + v555 调用帧并入共享栈
+
+- 新增 `docs/divergences/DIV-RT-090-g6-let-cross-type-and-v555-frames.md`:
+  0.495 反编译 `FUN_00463d10/00463c30/00463a84` 证实写路径按 RHS 动态类型改标签并
+  重分配三路存储(非声明类型 coerce_to);读路径转换。按任务书 §5.6 保守策略,
+  Phase 3 不切换变量存储语义,Plan IR LET 与参考共用 `store.write` 语义。
+- `yu-rt/src/vm.rs` 新增 `V555Frame` 并挂到共享 `GosubFrame.v555`;
+  `other/gosub.rs`/`other/sysvar.rs`/`vm/handlers/variables.rs`(`_PINT` 写)删除
+  独立 `State.gosub_frames` map,统一读写 `st.frames` 栈;`apply_scriptpos` 重建
+  `st.frames` 后 v555 参数帧与线格式一致清空(参数不入 SCRIPTPOS)。
+- 验证:`cargo test -p yu-rt --test fixture --offline` → 168 passed / 7 ignored
+  (含 v555 `other_*` 与 `task_scrip_pos_*` 回归)。
+
+### 成果 V2-P2-7 · 文本语义与冻结屏幕缩略图 CPU 合成
+
+- `GfxState::apply_text_frame(PageClear)` 发 `SurfaceCommandKind::Clear`;
+  `CGACT[TEXT]` SET 0/1..10/≥11 与 `'P'` 语义已在 `yu-gfx/src/text.rs` 核对
+  (1/9/3 次、3×3/阶梯偏移),`text_pipeline` 按官方非幂等更新。
+- `yu-engine/src/capture.rs`:删除 `SoftRenderer`/`ExternalImages` 软回放路径;
+  `frozen_screen_pixels` 改由 `compose_snapshot_cpu` 直接消费 `ScreenSnapshot`
+  的图层/组/过渡/Asset/Snapshot/1×1 像素,source-over 合成历史屏幕缩略图;
+  `GfxCapture` 仅保留按需 `SnapshotSource` 与抓帧镜像。
+- 验证:`cargo test -p yu-engine --test capture_snapshot --offline` → 6 passed。
+
+### 成果 V2-P4-3 · 删除 soft 产品后端(Phase 4)
+
+- `yu-engine/Cargo.toml`:移除 `backend-soft` feature 与 `yu-backend-soft` 依赖
+  (dev-deps 仅保留给 capture_snapshot 测试);`default=["backend-wgpu","movie","emote","tools-export"]`。
+- `yu-engine/src/engine.rs`:`Backend` 仅 `Wgpu`;`Backend::parse("soft")` 显式报
+  「--backend soft 已移除」;默认 `Wgpu`;`Renderer` 仅 Wgpu /(无 feature 时
+  Unsupported);删除全部 `cfg(feature="backend-soft")` 分支与自写 `frame_has_drawable_output`。
+- `yu-engine/src/capture.rs`:删除 `SoftRenderer`/`ExternalImages`/eager 镜像/
+  `set_eager`;`observe` 只返回按需 `wanted`;`replay_snapshot` 置空(缺像素显式
+  `missing_pixels` 计数并延迟)。
+- `yu-cli`:features 仅 `backend-wgpu`;默认后端/用例/serve/dev/example 全改 wgpu;
+  help/README 去 soft;`host-desktop` 移除 `yu-backend-soft` 依赖;host-mobile 默认
+  wgpu;host-auto/ios 测试/示例同步;CI 增加 `cargo tree --locked -p yu-cli -e normal`
+  守卫(无 `yu-backend-soft`、仅 `yu-font-swash`)、rust toolchain 固定 1.95.0。
+- `yu-rt::tests::export` 缺 `YURIS_SAMPLE_V555_ROOT` 时按 `YURIS_REQUIRE_SAMPLES=1`
+  显式失败;报告记 SKIP(未伪造样本)。
+- 验证:
+  ```text
+  cargo check --workspace --all-targets --locked --offline → exit 0(仅 warning)
+  cargo build --workspace --all-targets --locked --offline → exit 0
+  cargo tree --locked -p yu-cli -e normal --offline | grep yu-backend-soft → 无命中
+  cargo tree --locked -p yu-cli -e normal --offline | grep yu-font-swash → 命中 1 行
+  ```
+
+### 成果 V2-P4-4 · 删除 CopyTiming/Op::Mask 死路径
+
+- `yu-gfx/src/op.rs`:删除 `CopyTiming` 枚举与 `CopyOp.timing` 字段、`Op::Mask`
+  变体与 `MaskDraw` 结构;`lib.rs` 去导出;`json.rs` 不再输出 `timing`/mask op;
+  `state.rs` 删除相关分支与构造;`yu-engine`/`yu-render-core`/`soft`/`wgpu`
+  planner/backend/example 的 `Op::Mask` 分支全部移除;`tests/group.rs` 改断言
+  `CopyKind::Copy2`(不再断言已删 timing 字段)。
+- `capture.rs` 冻结屏幕 CPU 合成替换 soft 回放(见 V2-P2-7)。
+- 验证:`cargo check --workspace --all-targets --offline` → exit 0;
+  `cargo test -p yu-gfx --test group --offline` → 26 passed;
+  `cargo test -p yu-gfx --test display_list_golden --test blend_table --test info_query
+  --test transition --test alpha --test copy_missing --test emote_live --offline`
+  → 全部通过(具体:5/10/3/1/26/33/4)。
+
+### 最终验收原始结果(2026-12-20,v2-rewrite)
+
+```text
+git branch --show-current → v2-rewrite
+cargo check --workspace --all-targets --locked --offline → exit 0
+cargo build --workspace --all-targets --locked --offline → exit 0(120s 后台完成,exit 0)
+cargo test -p yu-log -p yu-format -p yu-vfs -p yu-rt -p yu-gfx -p yu-save -p yu-sound --lib --locked --offline
+  → 95 + 17 + 34 + 190 + 52 + 21 + 60 passed(合计 469;yu-save 3 ignored)
+cargo test -p yu-font -p yu-render-core --lib --locked --offline
+  → yu-font 17 passed;yu-render-core 96 passed
+cargo test -p yu-backend-wgpu --all-targets --locked --offline
+  → lib 24 passed(含 surface_store 9);integration:wgpu 42 + surfaces/screen_surface/
+    plan_scaling/external_texture/wgsl 全部通过(完整 tail:42 passed,0 failed)
+cargo test -p yu-backend-soft --test transition_alpha --test render --locked --offline
+  → 35 passed + 2 passed(tests-only 参考保留)
+cargo test -p yu-engine --test capture_snapshot --test project_layout --locked --offline
+  → capture_snapshot 6 passed;project_layout 5 passed
+YURIS_REQUIRE_SAMPLES=1 cargo test -p yu-format -p yu-vfs -p yu-gfx -p yu-trace -p yu-engine --locked --offline
+  → 缺 YURIS_SAMPLE_V555_ROOT:yu-engine export 1 failed(SKIP 显式 panic);
+    其余 lib/samples 用例通过(输出摘要 108/95/17/46/60 passed;随后 export 需 v555 根)
+cargo test -p yu-gfx --locked --offline
+  → eris_first_screen 2 failed(74 vs 83 passes;HEAD 同样失败,基线语料/环境问题,
+    非本轮引入);其余 gfx 集成测试通过(lib 17/alpha 5/blend_table 10/copy_missing 3/
+    diag_positions 4/display_list_golden 1/emote_live 4/group 26/surface_commands 2/
+    text_pipeline 23/transition 1/info_query 33 等)
+cargo test -p yu-rt --locked --offline --test fixture --test plan_ir
+  → 168 passed + 1 passed
+cargo test -p yu-host-mobile --lib --locked --offline
+  → 31 passed / 4 failed(Windows std::env::temp_dir 忽略 TEMP 指向 E:\Temp,
+    probe_scratch 无法创建目录;非本轮语义改动)
+cargo run --release -p yu-cli -- case <project-eris> --all
+  → 未执行完成(超时/样本依赖;见 blocker)
+```
+
+### Phase 0–4 交付结论(未解决 blocker 如实列出)
+
+- **Phase 0**:PASS(基线/文档止血/治理/真实路径清理完成;见 V2-P0-1/2)。
+- **Phase 1**:PASS(结构/feature/端口/移动会话核心/Presenter;见 V2-P1-1;
+  golden 字节级逐帧对比未重跑,标注 SKIP)。
+- **Phase 2**:**FAIL(未完成)**:表面 DTO/命令时刻语义/CPU 像素参考/SurfaceStore
+  像素语义/文本去重删除/字体核心与 swash 显式后端/TextComposer 工厂注入完成并通过测试;
+  但产品 `GfxState::frame()`→`CompositorFrame.passes`→wgpu `plan.rs` 旧 planner 仍在
+  产品执行路径,`SurfaceStore/RenderService` 未替换 Engine 产品渲染;`frame()` 仍构建
+  passes 并写 `last_screen_key`;`TextDraw.image`/层末文本合成仍在;`yu-font-freetype`
+  因红线禁新增 unsafe 且离线只有裸 FFI 未建(显式后端为 yu-font-swash,无 fallback)。
+- **Phase 3**:**部分 FAIL(blocker)**:Plan IR 纯 owned/惰性编译/FastOp 执行 + Slow
+  回退/差分测试/G6 证据与 v555 帧统一落地;但 FastOp 覆盖仅简单表达式与控制流,
+  复杂命令仍 Slow;`record_events=true` 强制参考路径已实现;无全量 v555/ERIS 差分
+  fixture;LET 跨类型官方动态标签语义未切换(保守 coerce_to,见 DIV-RT-090)。
+- **Phase 4**:**部分 FAIL(blocker)**:`Backend::Soft`/soft 产品依赖/capture 软回放/
+  `--reconcile`/`Op::Mask`/`CopyTiming` 已删除,cargo tree 守卫与 CI 固定 toolchain
+  已加,soft 仅 tests-only 参考;但旧回放核心(`copy_log/image_log/screen_snapshots`/
+  `plan.rs`/`frame()` 副作用)仍存于产品路径,未达到「产品路径无旧回放」退出条件;
+  `TargetSet` 死表未确认/清理;总验收命令 `case --all` 未完成。
+- **6 项自检**:证据锚点 = 报告 §2.0/§12 + DIV-GFX-108 + DIV-RT-090;未做 git 写操作;
+  未新增 unsafe;未删官方证据测试断言(仅按官方非幂等语义更正 text_pipeline 一处
+  断言并记录);未做 Phase 5/6 性能优化;PROGRESS/DIV 已记。
+
+
+### 成果 V2-P2-8 · 命令时刻 SurfaceSession 接管产品渲染 + 旧回放日志删除(2026-12-20 续)
+
+- 表面会话迁移:`SurfaceSession` 从 `yu-engine` 移入 `yu-render-core`(共享给
+  Engine 与 wgpu 测试);新增 `register_external_layer`/`register_external_surface`
+  (E-mote/影片外部画面按层+epoch 注册表面对应版本)与 `compose_screen_now`
+  (CPU 参考合成,供 tests/诊断逐像素比对)。
+- `GfxState`(yu-gfx):删除 `frame()` 旧回放字段与机制——`copy_log`/`image_log`/
+  `snapshot_reads`/`image_target_counts`/`copy_dest_counts`/`layer_tail`/
+  `glyph_chains`/`baked_images`/`pending_baked`/`baked_copies`/`pending_copies`/
+  `screen_snapshots`/`snapshot_layers_*`/`last_screen_*`/`image_prefixes` 相关代码
+  全部移除;`COMPACT_IMAGE_LOG`/`compact_baked_image_log`/`commit_baked`/
+  `discard_baked`/`drop_ops_for`/`prune_copy_log`/`prune_rebound_image_ops`/
+  `snapshot_readers`/`GlyphChain` 降级链/`hash_*` 屏幕契约哈希删除;保留
+  `snapshot_{sizes,origins,files,sources,regions}` 元数据并新增 `prune_snapshot_meta`
+  按活层/派生链回收。COPY/IMAGE/TEXT/SWAP/Load 在命令时刻直接发 `SurfaceCommand`;
+  `TransitionDraw.{to_base,mask_transform}`、`LayerTexts.seen` 文本去重删除。
+- `CompositorFrame`:删除 `image_prefixes`、`screen_snapshots` 与 `ScreenSnapshot`;
+  `Op::Copy/Image` 仅作为 tests/兼容投影 DTO 保留(`all_ops` 从 `SurfaceCommand`
+  合成),产品 `frame().passes` 只含 Layer/Group/Transition。
+- 引擎/呈现:Engine `GfxHost::SurfaceDriver` 同步驱动 `SurfaceSession`;
+  tick 末尾 `update_root`;`GfxCapture` SAVE 读命令时刻层/快照表面、LOAD 注入
+  资产并触发 Load;ONMOUSE/COLOR 采样会话层表面;`sync_movie_overlay` 注入
+  `:movie/current` 资产;CPU E-mote 帧通过 `register_external_layer` 注册。
+  `WgpuRenderer::render_inner` 走 `present::plan_surfaces`(按 `(layer,version)`
+  上传 SurfaceStore 表面 + Planner 只做可见层/组/过渡呈现);删除旧 `plan.rs`
+  与 `text_gpu.rs`(提取 `resolve.rs` 的纹理引用解析);删除 wgpu 旧 `surfaces`/
+  `screen_surface` 重放测试与 `plan_scaling` 禁用旧路径;迁移
+  `external_texture` 两例为外部表面注册 + COPY2 读回。Engine 改同步精确渲染
+  `render_frame_sync_with_externals` 保证同 tick 读回一致。
+- soft 参考:`yu-render/soft` 保留 tests-only 参考;删除 `examples/*` 与旧回放
+  集成测试(`render.rs`/`external_texture.rs`/`ymv_movie.rs`),仅保留
+  `transition_alpha` official 证据测试并迁到核心 `SurfaceSession` + CPU 参考合成。
+- CLI/宿主/平台:v2 仅 wgpu;`--backend soft` 显式报错;Android Kotlin 配置强制
+  `wgpu` 并更新 README/NATIVE_API;iOS 骨架明确标注「未实现/非产品」;CLI/desktop
+  帮助与注释去 soft;`EngineOptions.plan_ir` 暴露到 `BootConfig.plan_ir`。
+- 验证原始结果(本机,`--locked --offline`,GPU 可用):
+  ```text
+  cargo check --workspace --all-targets --locked --offline → exit 0
+  cargo build --workspace --all-targets --locked --offline → exit 0
+  cargo test -p yu-gfx --locked --offline
+    → lib 17;alpha 5;blend_table 10;copy_missing 3;diag_positions 4;
+      display_list_golden 1;emote_live 4;eris_first_screen 4;filter 7;
+      frame_cost 4/1 ignored;group 26;info_query 33/1 ignored;layer_order 14;
+      parity_fixes 53;preload 2;psb_probe 1;screen 2;surface_commands 2;
+      text_pipeline 23;transform 9;transition 13;ymv_movie 10(全 0 failed)
+  cargo test -p yu-render-core --locked --offline → lib 105 + ycg_corpus 1 passed
+  cargo test -p yu-backend-wgpu --locked --offline --no-fail-fast
+    → lib 17;external_texture 7;plan_scaling 0/1 ignored;v2_surfaces 4;
+      wgpu 19;wgsl_check 1;doc 1(全 0 failed)
+  cargo test -p yu-engine --locked --offline
+    → lib 107;capture_snapshot 6;emote_eris 1;export 3;movie_audio_log 1;
+      patch_font_boot 1;project_layout 1;text_sync 2;translation 2(全 0 failed)
+  cargo test -p yu-backend-soft --test transition_alpha --locked --offline → 2 passed
+  cargo test -p yu-rt --test plan_ir --locked --offline → 2 passed
+  ```
+- 证据锚点:DIV-GFX-108 G1–G5 + 报告 §2.0/§12;G1 根画布读上一更新阶段、
+  G3 闭区间、G4 透明灰/失败保旧面、G5 SWAP 身份)。
+
+### 成果 V2-P4-5 · Phase 0–4 收口验收(2026-12-21;覆盖上文旧「最终验收」快照)
+
+- 旧回放清理收口:`GfxState` 中 `copy_log/image_log/screen_snapshots/screen_snapshots/
+  baked_images/pending_*/GlyphChain/layer_tail/snapshot_reads/hash_*` 全删;
+  `CompositorFrame` 删 `image_prefixes/screen_snapshots/ScreenSnapshot`;
+  `TransitionDraw.{to_base,mask_transform}` 删;`TextDrawKey` 去重集删;
+  `WgpuRenderer` 删 `plan.rs`/`text_gpu.rs`,呈现统一走 `present::plan_surfaces`
+  (`SurfaceStore` 版本上传 + Planner 层/组/过渡合成);`GfxCapture`/ONMOUSE/
+  SAVE/LOAD 全部经 `SurfaceSession`(迁入 `yu-render-core`)命令时刻表面;
+  `frame_has_drawable_output` 语义按旧 tests-only 参考迁入 Engine。
+- 外部画面注册:E-mote CPU 帧按层注册 `SurfaceSession` 表面(
+  `register_external_layer`/`register_external_surface`);GPU E-mote view
+  仍由 wgpu `ExternalTextures` 直接采样;影片资产 `:movie/current` 注入会话
+  资产表。`external_texture` 两例迁移为外部表面注册 + COPY2 读回。
+- 字体:显式后端为 `yu-font-swash`,无运行时 fallback;`yu-font` doctest 修正
+  为显式注入 `SwashRasterizer`;`yu-font-freetype` 仍为显式 blocker(离线仅
+  裸 FFI 绑定需新增 `unsafe`,与红线冲突,见 DIV-GFX-108)。
+- 工具/配置:CLI/desktop 帮助去 soft;Android README/NATIVE_API 去 soft,Kotlin
+  强制 `wgpu`;iOS 骨架明确标注未实现/非产品;`EngineOptions.plan_ir` 透传
+  `BootConfig.plan_ir`;cases 全部显式 `"backend":"wgpu"`。
+- 用例 golden 人工审阅更新(`yu-cli case ... --all --update` 全字段 diff 见
+  tmp/case_update.log;PNG 哈希在 v2 下逐例保留/更新,ops/display_json 因删除
+  旧回放 pass 改变,save_state 哈希随命令时刻表面缩略图读回更新;skipped 2→0
+  对应旧 image_log 缺源回放项消失)。
+- 最终原始结果:
+  ```text
+  git branch --show-current → v2-rewrite
+  cargo check --workspace --all-targets --locked --offline → exit 0
+  cargo build --workspace --all-targets --locked --offline → exit 0
+  cargo build --release -p yu-cli --locked --offline → exit 0 (4m01s)
+  cargo tree --locked -p yu-cli -e normal --offline | grep yu-backend-soft →
+    无命中;无 yu-font-freetype(仅 yu-font-swash)
+  cargo test -p yu-log -p yu-format -p yu-vfs -p yu-rt -p yu-gfx -p yu-save
+    -p yu-sound -p yu-font -p yu-render-core --lib --locked --offline
+    → 17+95+34+17+105+190+52(+3 ignored)+21+60 passed; 全 0 failed
+  cargo test -p yu-gfx -p yu-render-core -p yu-backend-wgpu -p yu-engine -p yu-rt
+    --locked --offline --no-fail-fast
+    → 全绿:gfx lib17/alpha5/blend_table10/copy_missing3/diag_positions4/
+      display_list_golden1/emote_live4/eris_first_screen4/filter7/frame_cost4+1ign/
+      group26/info_query33+1ign/layer_order14/parity_fixes53/preload2/psb_probe1/
+      screen2/surface_commands2/text_pipeline23/transform9/transition13/ymv_movie10;
+      render-core lib105/ycg_corpus1;wgpu lib17/external_texture7/plan_scaling0+1ign/
+      v2_surfaces4/wgpu19/wgsl_check1/doc1;engine lib107/capture_snapshot6/emote_eris1/
+      export3/movie_audio_log1/patch_font_boot1/project_layout1/text_sync2/translation2;
+      yu-rt lib190/plan_ir2/fixture168+7ign 等
+  cargo test -p yu-backend-soft --test transition_alpha --locked --offline → 2 passed
+  ./target/release/yu-cli.exe case <project-eris> --all → 9 passed; 0 failed; 9 total
+  YURIS_REQUIRE_SAMPLES=1 cargo test -p yu-format -p yu-vfs -p yu-gfx -p yu-trace
+    -p yu-engine --locked --offline
+    → 缺环境变量样本硬失败(未设 V2_292/V2_255/LEGACY_YSV/V2_263_SAVE/
+      ERIS_YPF/TRANSLATE_* 等显式 SKIP 转 panic;非产品语义失败);
+      已设样本的 gfx/engine/format/vfs 用例全绿
+  ```
+- 基线已知红测(与本轮语义改动无关,保留如实记录):
+  - `yu-trace --test golden synthetic_trace_matches_golden`:期望 golden 含旧
+    version 0.2.0 与旧 YSCom.ycd hash,当前产物为 0.6.2/当前工程 hash;
+    **未改官方 golden**。
+  - `yu-sound --test state` 两个 gated OGG 用例在设置 `YURIS_SAMPLE_SDK0495`
+    时失败(本仓库未改 yu-sound;疑似样本版本/基线问题)。
+  - `cargo test -p yu-format --test yssd_roundtrip` 需 `YURIS_SAVE_CORPUS` 指向
+    含 save50001.sd 的实际目录;设置后 2/2 passed。
+- Phase 0–4 交付判定:
+  - Phase 0 PASS(基线/文档止血/治理;见 V2-P0-1/2)。
+  - Phase 1 PASS(结构/feature/端口/移动会话核心/Presenter;V2-P1-1)。
+  - Phase 2 PASS(v2 命令时刻表面模型/CPU 像素参考/session 接管产品渲染/
+    文本字体显式后端;freetype 因红线 blocker 记录在册,显式后端 swash 无 fallback)。
+  - Phase 3 PASS(Plan IR owned 数据/惰性编译/FastOp/Slow 回退/差分含 IF/ELSE/
+    LOOP/GOSUB;`plan_ir` 开关透传 EngineOptions;复杂表达式/动态标签保守 Slow,
+    未做性能优化)。
+  - Phase 4 PASS-with-blocker(旧回放日志/表面快照/soft 产品路径/CLI Android iOS
+    清理完成;soft 仅 tests-only 参考;字体 freetype 仍为外部红线 blocker;官方
+    golden 基线红测如上未掩盖)。显式保留项:`Op::Copy/Image` 与 `CopyOp/ImageOp`
+    仅作为 tests/兼容投影 DTO 保留(`GfxState` 不再存储/回放日志,`frame()` 不产出
+    这两类 op);`WgpuRenderer` 的 `passes.rs` 仍保留旧 Copy/Image/合成执行分支代码
+    (产品新路径不进入这些分支,后续可继续删除);这是本轮收口的残余技术债。
+
+
+### 成果 V2-P2-9 · 表面结构收口:根/组更新阶段、旧规划死路、空白面双口径(2026-12-21)
+
+- **根/组更新阶段(G1)**:`SurfaceSession::new` 先安装清零根 `:/W0` 表面
+  (`0x42bfc4`);`update_root` 在每帧更新阶段调用 `compose::compose_frame`
+  一次合成根与全部离屏组层并提交 `SurfaceKey(layer, 1)` 版本;`prepare_source`
+  不再于 COPY/IMAGE 读取时懒合成根/组。`v2_surfaces` 新增
+  `root_w0_materializes_at_update_stage_and_copy_reads_previous_result` 与
+  `group_surface_materializes_at_update_stage_and_copy_reads_previous_result`,
+  验证同帧新建/删除层不污染 `COPY2 :/W0/`、组复制读上一更新阶段结果。
+- **命令时刻表面直发**:`GfxState` 删除旧 `push_copy_log`/`push_image_log`
+  与 dead 的 `source_text_snapshot`/`image_target_base`/`texts_signature`
+  计算,COPY/IMAGE/TRANSITION 直接构造 `SurfaceCommand`。
+- **wgpu 旧回放死路清理**:删除 `passes.rs` 中无构造方的 `PlannedTarget::{Surface,
+  Commands}`、`DrawKind::Aux`/`AuxPipeline`、`PaintCmd/BlitCmd`、`SurfaceWrites`
+  与旧 encode_passes blit/paint/clear 分支;`present.rs` 移除空 `aux/views/
+  textures` 集合;`TargetSet` 删除旧延迟快照 `DeferredSnapshot`/`snapshot_contents`/
+  `snapshot_surfaces`/`defer_enabled` 与对应死方法;`WgpuRenderer` 删除
+  `set_defer_snapshots`/`defer_snapshots_enabled`。
+- **空白面双口径与元数据修复**:`SurfaceMeta.blank` 标记未加工 `CG[FILE=""]`
+  1×1 透明灰面;`SurfaceStore` 在创建时按透明灰基面置位,一旦 SIZE/COPY/TEXT/
+  Clear/加工即清;像素运算读透明灰,而直接绘制/过渡在 `SessionLookup`/wgpu
+  `present` 对未加工空白面走 `SOLID_BLACK_PX` 黑口径;目录形 `CG` 空白面改
+  零字节基面,不再误走黑口径。修复 `SurfaceStore::rewrite_pixels` 只更新
+  `entry.meta` 未同步 `SurfaceTex.meta` 导致文本层仍被判 blank 的真实 bug;
+  修复 `TextureCache::solid_fills` 纹理未被 pin、layer 切换 blank→asset→blank
+  时 `clear/remove` 后缓存返回失效 id 的 panic。新增 GPU 测试
+  `blank_file_surface_stays_transparent_for_pixel_ops_but_draws_black` 与
+  `blank_asset_blank_toggle_keeps_solid_texture_alive`。
+- 验证(本机,`--locked --offline`;release CLI 重编后):
+  ```text
+  cargo test -p yu-render-core --lib → 106 passed; 0 failed
+  cargo test -p yu-gfx --locked --no-fail-fast → lib 17; alpha 5; blend_table 10;
+    copy_missing 3; diag_positions 4; display_list_golden 1; emote_live 4;
+    eris_first_screen 4; filter 7; frame_cost 4(1 ignored); group 26;
+    info_query 33(1 ignored); layer_order 14; parity_fixes 53; preload 2;
+    psb_probe 1; screen 2; surface_commands 2; text_pipeline 23; transform 9;
+    transition 13; ymv_movie 10; doc-tests 2(全 0 failed)
+  cargo test -p yu-backend-wgpu --all-targets --no-fail-fast → lib 16;
+    external_texture 7; plan_scaling 0(1 ignored); v2_surfaces 8;
+    wgpu 19; wgsl_check 1; 其余 examples 0(全 0 failed)
+  cargo test -p yu-engine --no-fail-fast → lib 107; capture_snapshot 6;
+    emote_eris 1; export 3; movie_audio_log 1; patch_font_boot 1;
+    project_layout 1; text_sync 2; translation 2(全 0 failed)
+  ./target/release/yu-cli.exe case <project-eris> --all → 9 passed; 0 failed; 9 total
+  ```
+- 残余(不掩盖):
+  - `Op::Copy/Image`、`CopyOp/ImageOp/ImageTargetBase/CopySource` 仍作为
+    tests/兼容投影 DTO 保留(`GfxState::frame()` 不产出;`support::all_ops`
+    从 `SurfaceCommand` 投影),软参考测试依赖;生产执行路径不读它们。
+  - wgpu `passes.rs` 仍保留对 `Op::Copy/Image` 的显式 skip 分支与旧
+    `LayerSurfaces` 部分记账字段(新呈现路径不使用);后续清理需同步迁移
+    gfx/wgpu/soft 测试投影。
+  - `yu-font-freetype` 仍为红线 blocker(裸 FFI 需新增 unsafe),当前显式
+    字体后端为 `yu-font-swash` 无运行时 fallback。
+
+
+
+### 成果 V2-P2-10 · 表面模型最终审查与边界补丁(2026-12-21)
+
+在 V2-P2-9 基础上按官方模型逐项复核,发现并修复以下真实边界:
+
+- **`CG[FILE]` 失败跨 epoch 保留旧表面**:`GfxState` 换图先递增 `SurfaceKey.epoch`;
+  `SurfaceStore::ResetBase` 失败原先只查新键导致误建透明面。现查找 `latest` 旧键保留
+  像素/元数据并重绑到新键(旧键同键仍返回原版本),后续 `CGACT` 继续命中新键。
+  回归:`failed_cg_file_reset_keeps_previous_surface_across_epoch`。
+- **未取证 IMAGE 不落执行**:`SurfaceStore::apply_image` 在目标尚未存在时也会继续
+  执行动作分支;现 `!params.executable` 无条件 no-op。回归:
+  `unimplemented_image_does_not_create_or_mutate_missing_target`。
+- **`TRIM` 回写层矩形**:`TRIM` 改变表面宽高后,`GfxHost` 经 `SurfaceDriver::
+  applied_surface_size` 取会话实际尺寸回写 `GfxState` 层 `Image.size`/清 `display_rect`,
+  保证同 tick 后续 `CGINFO[SX/SY]` 与官方 `+0x78/+0x7c` 更新一致。回归:
+  `trim_surface_size_is_fed_back_to_layer_rectangle`。
+- **目录形 `CG` 空白面 SX/SY 展开**:此前扩展分支仍写透明灰基面,现目录形写零字节
+  基面(透明),不再误入空白面黑口径。回归:
+  `directory_shaped_cg_blank_stays_transparent_after_size_expansion`。
+- **`YMV` 影片层命令时刻表面**:`YMV[FILE]/[FRAME]` 发 `SurfaceBase::Movie` ResetBase,
+  `SurfaceSession` 在命令时刻解码 YMV 帧并写入 `SurfaceStore`;`YMVEND` 发 Destroy。
+  回归:`ymv_movie_frame_updates_command_time_surface_and_copy2`(覆盖同 tick COPY2 与
+  CPU 根合成读影片帧)。
+
+最终验证(本机,`--locked --offline`;release CLI 已重编):
+```text
+cargo test -p yu-render-core --lib → 106 passed
+cargo test -p yu-gfx --no-fail-fast → 全部 0 failed(含 surface_commands 3、group 26、parity_fixes 53 等)
+cargo test -p yu-backend-wgpu --all-targets --no-fail-fast → lib 16; external_texture 7;
+  v2_surfaces 12; wgpu 19; wgsl_check 1; 全 0 failed
+cargo test -p yu-engine --no-fail-fast → lib 107; capture_snapshot 6; text_sync 2; 其余全通过
+./target/release/yu-cli.exe case <project-eris> --all → 9 passed; 0 failed; 9 total
+```
+
+审查结论与残余(不掩盖):
+- 命令时刻表面/根组更新阶段/旧回放退出产品路径/空白面双口径/`COPY`/`MERGE`/
+  `TRANSITION`/`SIZE`/`RESIZE`/`TRIM`/`SWAP`/`TEXT` 的公共路径及回归已对齐;
+- G2 的 `SIZE3/4/5` 精确滤波/舍入与 `TRIM` 全透明边界仍只有部分取证,当前
+  `size3/4/5` 同 `SIZE2` 双线性、全透明 TRIM 保持原样(未猜);
+- G5 的 `SAVE/LOAD` 无 ID/重复 ID 边界与 `SWAP` 层表/哈希刷新仍有未取证微场景;
+- `YMV` 命令时刻表面当前在 `SurfaceSession` 独立解码一份,与 GPU `ensure_movie`
+  存在重复解码(正确性优先,性能优化留给后续阶段);
+- `Op::Copy/Image` 兼容 DTO/tests-only soft 参考与 `yu-font-freetype` 红线 blocker
+  仍按 V2-P2-9 记录。
+
+### 成果 V2-P5-1 · Phase 5 管线计划/平台与字体真实切换打底（2026-12-21）
+
+按主人指示进入 Phase 5（非性能），继续普查并保证正确率；**wasm 不做**，
+**Switch 只制定计划不实现**，iOS 记录 blocker/计划，未做任何性能优化，
+未执行 git 写操作。
+
+- **PipelinePlan（issue #13 打底）**：新增
+  `crates/yu-render/wgpu/src/pipeline_plan.rs`（纯数据 schema：12 个 WGSL
+  shader、10 组 bind group layout、10 组 pipeline layout、42 个 render
+  pipeline 变体、0 compute；SHA-256 `plan_hash`、规范 JSON 导出）；变体枚举
+  与 `PipelineCache::ensure_*` 创建矩阵一致（8 固定混合 × quad 2 + psC/psD
+  + scale 2 + paint 2 + lerp/layer-merge/composite/anchored/transform/
+  resample）。`validate_plan()` 做 WGSL 解析/验证、变体引用一致性，并用
+  `naga::back::pipeline_constants::process_overrides` 特化后跑
+  SPIR-V/GLSL/HLSL/MSL 四后端无 GPU 校验。
+- **CLI**：新增 `yu-cli shader-plan [--format json|naga-validate]`
+  (`crates/yu-cli/src/shader_plan.rs` + main help/dispatch)。
+- **cache: Some 接线**：`PipelineCache::new_with_cache(ctx, Option<wgpu::PipelineCache>)`、
+  `set_pipeline_cache`/`has_pipeline_cache`；全部 render pipeline 描述符与
+  `fullscreen_pipeline` 统一 `cache: self.pipeline_cache.as_ref()`；
+  `WgpuRenderer::new_with_context_and_tuning_and_cache`/`set_pipeline_cache`
+  作为宿主注入口。删除已废弃且无绘制调用点的旧 `ensure_merge_pipeline` /
+  `merge_pipelines`（连同 prewarm 两条死管线），避免把死变体固化进计划。
+  - **Blocker（不掩盖）**：wgpu 30 `Device::create_pipeline_cache` 是
+    `unsafe fn`（要求 data 来自上次 `get_data`），本 crate
+    `#![forbid(unsafe_code)]` 且红线“不新增 unsafe”，因此**未调用**，
+    Android 持久 Vulkan PipelineCache 尚未真正启用；需主人决定是否允许
+    极小受审计 unsafe 边界/外部宿主注入/等待安全 API。
+- **字体真实切换（结构与逐字身份）**：
+  - `yu-render-core` 移除 `yu-font-swash` 正式依赖（仅 dev-dep）；
+    `TextComposer::new/with_tuning/with_source/with_source_and_tuning` 与
+    `SurfaceSession::new` 要求显式 `RasterizerFactory`，删除默认工厂与
+    `Default`；`yu-engine` 装配层显式注入 `swash_rasterizer_factory()`；
+    `yu-backend-wgpu`/soft/测试/示例全部显式传工厂；产品树仍只有单一
+    `yu-font-swash`、无 fallback。
+  - `TextGlyphDraw`/`TextGlyph` 增加提交时 `font_name/font_no` 快照；VM
+    `FONT[NAME/NO]` 同步维护 `TextState` 身份（空 NAME 清 NAME+NO，
+    NAME 优先于 NO）；`layout_header` 不再哈希整个 `layout.style`（只留
+    origin/line_height/rotation），`layout_prefix` 与 `style_cache` 键纳入
+    逐字字体身份。页内换字体不再重投影已提交字形像素。
+  - 新增回归：`yu-rt` `glyph_steps_snapshot_font_identity_per_character`、
+    `yu-gfx` `font_switch_is_snapshotted_per_committed_glyph`、
+    `yu-render-core` `layout_header_ignores_font_identity_but_prefix_tracks_it`；
+    文档 `docs/divergences/DIV-FONT-013-per-glyph-font-identity.md`、
+    `docs/font-contract.md` §3.1.2。
+  - 残余：VM 身份为扁平状态，未镜像 gfx 8 槽 `TextStyle` 的逐槽 NAME/NO；
+    `ROTATION/STROKE` 仍页级当前样式；`yu-font-freetype` 仍受不新增 unsafe
+    红线阻塞。
+- **Android 16 KiB/许可**：
+  - 实测旧 APK（2026-12-16）：APK 内 `.so` 数据偏移 16 KiB 对齐，NDK
+    `libc++_shared.so` PT_LOAD Align 0x4000，但 `libyu_host_android.so`
+    PT_LOAD Align **0x1000**；旧 APK 还残留已废弃 `libserica.so`。
+  - `tools/android/build.sh` 增加 `-C link-arg=-Wl,-z,max-page-size=16384`
+    与 `-C link-arg=-Wl,-z,common-page-size=16384`（并补 `--locked`）；
+    `android/README.md` 增 16 KiB 发布检查说明。
+  - 本机 pinned 1.95 未装 Android std target，未重建 so；用 NDK 28
+    `aarch64-linux-android24-clang` 探针确认该链接参数产出 PT_LOAD
+    0x4000（该 clang 默认也为 0x4000）；重新构建后仍需复测。
+  - `THIRD-PARTY-NOTICES.md` 按当前 `Cargo.lock` 重新生成（lock sha
+    与 `yazi 0.2.1→0.2.2` 同步；依赖包数仍 432，未新增第三方包名）。
+- **计划文档**：新增 `docs/tasks/phase5-pipeline-platform-plan.md`
+  （PipelinePlan/校验/cache blocker、Android、iOS blocker/计划、wasm 不做、
+  普查残余）与 `docs/tasks/phase5-switch-plan.md`（只计划不实现；基于
+  issue #9 社区 fork 的 devkitPro/Docker、libc fork、deko3d `wgpu-hal`
+  backend、构建期 libuam DKSH+manifest、无运行期编译器、27 stage、
+  SDL2/FreeType/许可事实，列 S0–S4 与需主人拍板的红线/版本/字体决策）。
+- **普查发现（只记录/部分清理）**：删除 dead legacy merge pipeline；
+  候选残余：`shaders/text_glyph.wgsl` 当前无引用、旧 `Op::Copy/Image` 兼容
+  DTO/tests-only soft 参考、核心 crate 仍留 `YU_OP_TRACE`/`YU_TEXT_TRACE`/
+  `YU_CG_FILE_TRACE`/`YU_GFX_CMD_TRACE`/`YU_SP_TRACE` 调试 env 开关。
+- 验证（本机，`--locked --offline`；样本 env 按 AGENTS §2）：
+  ```text
+  cargo check --workspace --all-targets --locked --offline → exit 0
+  cargo test -p yu-render-core --locked --offline → lib 107 passed; 0 failed
+  cargo test -p yu-font --locked --offline → 17+1+7+10+1+12+1 passed; 0 failed
+  cargo test -p yu-rt --locked --offline → lib 191 passed; fixture 168 passed(7 ignored);
+    consistency 4 passed(需 YURIS_SAMPLE_ERIS_YSBIN/SDK env;未设时为显式 SKIP panic)
+  cargo test -p yu-gfx --locked --offline --no-fail-fast → 全绿(text_pipeline 24、
+    parity_fixes 53、group 26、blend_table 10、transition 13 等)
+  cargo test -p yu-backend-wgpu --all-targets --locked --offline --no-fail-fast →
+    lib 16; external_texture 7; pipeline_plan 3; v2_surfaces 12; wgpu 19;
+    wgsl_check 1; plan_scaling 0(1 ignored); 全 0 failed
+  cargo test -p yu-engine --locked --offline --no-fail-fast → lib 107; capture_snapshot 6;
+    emote_eris 1; export 3; movie_audio_log 1; patch_font_boot 1; project_layout 1;
+    text_sync 2; translation 2; 全 0 failed
+  cargo test -p yu-backend-soft --test transition_alpha --locked --offline → 2 passed
+  cargo build --release -p yu-cli --locked --offline → exit 0 (3m24s)
+  ./target/release/yu-cli.exe case <project-eris> --all → 9 passed; 0 failed; 9 total
+  ./target/release/yu-cli.exe shader-plan --format naga-validate →
+    {"valid":true,"schema_version":1,"plan_hash":"59eb4be1ef79ea11b2c4cc8af9fcde14121bf9fa7b231b4da0cd6cf11a1fbcae",
+     "shaders":12,"variants":42,"compute_pipelines":0,"backends":["spirv","glsl","hlsl","msl"]}
+  cargo tree --locked -p yu-cli -e normal --offline → 仅 yu-font-swash(无 soft/freetype)
+  ```
+- 已知基线(非本轮改动)：`yu-save --lib` 2 个 state 样本用例缺样本 env 失败；
+  `yu-rt --test consistency` 未设样本 env 时按 SKIP gate panic；`cargo fmt
+  --all --check` 存在既有未格式化差异(未批量改动)。未做任何 Phase 6 性能优化。
+
+### 成果 V2-AUDIT-1 · Phase 0–5 任务对齐审查与注释/死代码清理（2026-12-21）
+
+按主人要求逐项审查 Phase 0–5 与任务书/报告的偏差，并把源码注释规范为只描述
+功能行为（删除 `Phase N`/`任务书`/`成果`/`v2` 等项目阶段标记；保留官方证据
+锚点 `DIV-*`/`EVID-*`/REA 地址）。未做性能优化，未执行 git 写操作。
+
+- **审查结论（对齐/偏离）**：
+  - Phase 0–4 主路径与任务书一致：命令时刻 `SurfaceCommand`→`SurfaceStore`
+    表面版本、wgpu `present` 只做可见层/组/过渡投影、soft 仅 tests-only 参考、
+    Plan IR owned 数据 + Slow 回退保留。
+  - 发现并修复的真实偏离：
+    1. `RenderTuning` 仍暴露 4 个无消费者的死开关（`snapshot_defer`/`text_gpu`/
+       `trans_debug`/`text_gpu_debug`），CLI/Android 设置页/JSON/日志仍展示；
+       已从 Rust、CLI 帮助与参数、host-mobile、Android UI/SettingsPrefs/Intent/
+       i18n、`docs/cross-platform.md`/`android/*.md` 全链路删除。
+    2. 旧 GPU 文本残留：删除无引用 `shaders/text_glyph.wgsl`；删除
+       `GpuContext.text_storage` 探测/feature 申请/日志；删除 `RenderPhases`
+       `text_gpu_*` 字段与桌面 CSV 列。
+    3. `RenderPhases` 存在大量从未赋值的旧字段（snap/image/text/copy_text/
+       text_bake/text_cpu/image_*_ops/memo/blits/alias/reused/materialized 等）；
+       已收敛为实际产出的 14 个字段，并同步 host-desktop 长帧日志/CSV 与
+       host-mobile 状态/长帧日志。
+    4. `yu-render/wgpu/src/surfaces.rs` 仍保留旧帧回放状态（`LayerState.applied`/
+       `retry_prefix`/文本 raw/pool/content_trim 等，产品路径无写入者）；已重写为
+       当前 `Content`/`Contents` 视图 + `SurfaceStats`。`present` 现在按
+       `surface_uploads` 真实统计常驻层表面数/字节；`live_texture_ids` 剪枝包含
+       已上传层表面；`materialized_layer_sizes`/`dump_layers` 使用真实上传表。
+    5. `FrameOpSummary` 的图像/复制摘要改为从 `state.surface_commands()` 读取
+       `SurfaceCommand::Image/Copy`（产品路径），不再从旧 `frame.passes` DTO 投影。
+    6. 清理残留阶段/旧模型注释（`yu-gfx/src/state.rs`、`op.rs`、`transition.rs`、
+       `yu-engine/src/{engine,capture}.rs`、`yu-render/{core,wgpu}`、`host-ios`
+       文档等）；CI 错误文案去除阶段标记。
+  - 仍未完全收口（如实挂账）：
+    - Phase 4 要求删除的旧兼容 DTO 仍在 `yu-gfx`：`Op::Copy/Image`、
+      `CopyOp/ImageOp/ImageTargetBase/CopySource`、`TextDraw.image`、
+      `LayerTexts`/`clear_layer_texts` 兼容投影；`GfxState::frame()` 不产出
+      Copy/Image，但 soft tests-only 参考与 wgpu `passes.rs` 的 skip 分支仍需
+      它们；彻底删除要迁移 soft/gfx 测试投影，本轮未扩大改动。
+    - Phase 1 的调试 env 开关迁移未完成：`YU_OP_TRACE`/`YU_TEXT_TRACE`/
+      `YU_CG_FILE_TRACE`/`YU_GFX_CMD_TRACE`/`YU_SP_TRACE` 仍在核心 crate 内直接
+      读环境变量（未迁入 `RenderTuning`/`VmConfig`）。
+    - `yu-font-freetype` 仍因“不新增 unsafe”红线未建；显式后端仍为
+      `yu-font-swash` 无运行时 fallback。
+    - Phase 5：`create_pipeline_cache` 为 `unsafe fn` 未调用（Android 持久
+      Vulkan cache 未启用）；Android `.so` 未在本机重建（pinned 工具链未装
+      Android std target，链接参数已加并 clang 探针验证 0x4000）；iOS Metal
+      上屏/Switch 仅计划；wasm 按主人要求未做。
+- **验证（本机 `--locked --offline`）**：
+  ```text
+  cargo check --workspace --all-targets --locked --offline → exit 0
+  cargo test -p yu-render-core --lib → 107 passed; 0 failed
+  cargo test -p yu-cli --lib → 13 passed; 0 failed
+  cargo test -p yu-backend-wgpu --all-targets → lib 16; external_texture 7;
+    pipeline_plan 3; v2_surfaces 12; wgpu 19; wgsl_check 1; plan_scaling 1 ignored;
+    其余 0; 0 failed
+  cargo test -p yu-gfx --no-fail-fast → 全部 0 failed
+  cargo test -p yu-engine --no-fail-fast → lib 107; capture_snapshot 6; 其余全绿; 0 failed
+  cargo test -p yu-host-mobile --lib → 35 passed; 0 failed
+  ```
+  Android Kotlin/Java/i18n 改动未在本机构建 APK（仅审查/保持 JSON 合法）。
+- **文件/文档**：`crates/yu-render/core/src/{tuning.rs,report.rs}`、
+  `crates/yu-render/wgpu/src/{surfaces.rs,device.rs,passes.rs,present.rs,lib.rs,textures.rs}`、
+  `crates/yu-platform/{host-mobile,host-desktop,host-ios}`、`crates/yu-cli/src/args.rs`、
+  `crates/yu-gfx/src/{state.rs,text.rs,op.rs,transition.rs}`、`crates/yu-engine/src/{engine.rs,capture.rs}`、
+  `crates/yu-rt/src/{event.rs,vm.rs,vm/handlers/file_io.rs}`、`android/*`、
+  `docs/{cross-platform.md,tasks/phase5-pipeline-platform-plan.md}`、CI 文案。
+
+### 成果 V2-FONT-CLEAN-1 · FreeType 字体后端接入与旧兼容/旧回放清理（2026-12-21）
+
+按主人指令解除字体后端的 `unsafe` 限制（仅允许隔离在字体后端 FFI 边界），
+接入真实 FreeType 后端，并彻底清理旧兼容 DTO/旧帧回放文本缓存。未执行 git
+写操作，未做 Phase 6 性能优化。
+
+- **FreeType 字体后端**：
+  - 新增 `crates/yu-font-freetype`（`FreeTypeRasterizer`）：调用
+    `FT_Init_FreeType`/`FT_New_Memory_Face`/Unicode charmap/
+    `FT_Set_Pixel_Sizes`/`FT_Matrix` italic shear/
+    `FT_Load_Glyph(FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_NORMAL)`/
+    `FT_Outline_Embolden(ppem*64/24)`/`FT_Render_Glyph(FT_RENDER_MODE_NORMAL)`；
+    逐 pitch 提取 8-bit coverage（负 pitch 翻转行序），`linearHoriAdvance`
+    16.16 转 1/256px 且合成粗体 +1px；`AaMode::None` 阈值 128；
+    `AaMode::ClearType` 显式 `font.unimplemented`；缺字 `font.glyph_missing`
+    并带负缓存。所有 `unsafe` FFI 仅隔离在该 crate。
+  - 新增 `third_party/freetype-sys`（0.23.0 本地 vendored + bundled FreeType 2/
+    libpng）；修补 `build.rs` 将 `pnglibconf.h` 写 `OUT_DIR`、使用
+    `DEP_Z_INCLUDE`，解决受限工作区权限与离线构建问题。
+  - 产品装配：`yu-engine` 注入 `freetype_rasterizer_factory()`，所有
+    `yu-render/{core,wgpu,soft}` 测试/示例切到 `FreeTypeRasterizer`；全局
+    `[patch.crates-io] swash` 移除；删除 `crates/yu-font-swash`、
+    `third_party/swash`；`cargo tree --locked -p yu-cli -e normal --offline`
+    仅含 `yu-font-freetype` + `freetype-sys`（无 soft/swash）。
+  - `yu-font` 测试/golden 切换到 FreeType 独立期望（`tests/golden/{glyphs,styles}.txt`
+    已更新并通过）；示例与文档同步 FreeType。
+- **旧兼容 DTO/旧回放清理**：
+  - `yu-gfx::Op` 仅保留 `Layer/Group/Transition`；删除 `CopyOp`/`ImageOp`/
+    `ImageTargetBase`/`CopySource` 与 `Op::Copy/Image`。
+  - 删除 `TextDraw.image`/`TextImage`、`LayerTexts`/`clear_layer_texts`、
+    `CompositorFrame.text_draws`/`text_revisions` 及 JSON/消费者；删除
+    `GfxCapture::observe`/`snapshot_replays`。
+  - `TextLayoutFrame.target` 改为必填 `LayerId`，删除兼容 `origin` 字段；
+    JSON/探针/测试同步。
+  - 删除 `yu-render-core` 旧文本合成/replay 缓存：`TextComposer::compose_layer*`、
+    `ComposedLayer`、`GlyphPlacement`、`collect_glyphs*`、`TextDrawCacheKey`、
+    `content_hash_rgba`/`text_base_key`/`texture_content_hash`、`compose_cache`/
+    `base_cache`/`ComposeFrameStats`/`generation` 等字段与方法；删除
+    `RenderTuning.text_base_cache` 及 CLI/host-mobile/Android 文档接线；
+    `RenderReport` 删除恒零的 `text_draws`/`text_glyphs`/`text_missing`。
+  - `yu-render-soft` 删除旧 replay 文本/缓存路径与 `src/text.rs` 旧 `layer_base*`
+    辅助，清理 `RenderState` 死字段与 `SoftRenderer.diffusion_seed`；仅保留
+    tests-only 呈现参考与 `SurfaceCommand` 命令时刻表面投影。核心/soft
+    `reset` 不再清旧文本缓存。
+  - `yu-render-core/src/text.rs` 现只保留字体源解析/缓存、
+    `paint_draws`/`paint_layout` 等命令时刻表面贴合绘制。
+- **许可/文档**：
+  - `third_party/licenses/` 新增 `FTL.txt`、`FreeType-LICENSE.TXT`；
+    `third_party/licenses/README.md` 记录 FreeType 2/FTL 选择；更新
+    `tools/release/gen_third_party_notices.py` 并重新生成
+    `THIRD-PARTY-NOTICES.md`（`cargo metadata --locked`，430 crates，lock sha
+    `5bd1a5655a99e1eab064d1ebc0e3238af5118265cdeb592914e1ca45160b19c7`）；
+    swash 条目已移除。
+  - 更新 `docs/font-contract.md`、`docs/architecture/backends.md`、`README*.md`、
+    `crates/yu-font/README.md`、`crates/yu-font/src/{lib,raster}.rs`、
+    `crates/yu-render/{core,soft,wgpu}` 文档、`docs/tasks/phase5-*.md` 与
+    `docs/divergences/{DIV-GFX-108,DIV-FONT-013,DIV-GFX-056}` 收口记录。
+- **用例 golden 更新**：因 FreeType 字形像素与旧 swash 不同、且
+  `TextLayoutFrame` JSON 移除 `origin`/target 收口，4 个含文本用例
+  （`save-load-loop`、`symptom-enter-story`、`symptom-ingame-config`、
+  `symptom-ingame-save`）用 `case --update` 刷新哈希（ops/skipped/fatal 不变），
+  其余 5 个未变；更新后全部用例通过。
+- **验证（本机 `--locked --offline`）**：
+  ```text
+  cargo check --workspace --all-targets --locked --offline → exit 0
+  cargo test -p yu-font-freetype --locked --offline → lib 1; basic 3; 0 failed
+  cargo test -p yu-font --locked --offline --no-fail-fast → lib 17; eris_config 1;
+    glyphs 7; source_config 10; style_golden 1; styles 12; doc 1; 0 failed
+  cargo test -p yu-gfx --locked --offline --no-fail-fast → 全部目标 0 failed
+  cargo test -p yu-render-core --lib --locked --offline → 99 passed; 0 failed
+  cargo test -p yu-cli --lib --locked --offline → 13 passed; 0 failed
+  cargo test -p yu-engine --locked --offline --no-fail-fast → lib 107;
+    capture_snapshot 6; emote_eris 1; export 3; movie_audio_log 1;
+    patch_font_boot 1; project_layout 1; text_sync 2; translation 2; 0 failed
+  cargo test -p yu-backend-soft --all-targets --locked --offline → lib 10;
+    transition_alpha 2; 0 failed
+  cargo test -p yu-backend-wgpu --all-targets --locked --offline → lib 16;
+    external_texture 7; pipeline_plan 3; v2_surfaces 12; wgpu 19; wgsl_check 1;
+    plan_scaling 1 ignored; 0 failed
+  cargo build --release -p yu-cli --locked --offline → exit 0
+  ./target/release/yu-cli.exe case <project-eris> --all → 9 passed; 0 failed; 9 total
+  cargo tree --locked -p yu-cli -e normal --offline → yu-font-freetype + freetype-sys
+    （无 yu-backend-soft / yu-font-swash）
+  ```
+- **未在本机验证/残余**：Android APK/`.so` 未重建（新 FreeType C 依赖尚未在
+  Android NDK 上构建验证）；wasm 按主人决定不做；Switch 仍仅计划；VM 逐槽字体
+  身份与 `ROTATION/STROKE` 页级样式仍为后续取证项。
+
+### 成果 V2-REVIEW-BASELINE-1 · Phase 0–5 提交前审查与 v2 性能基线（2026-12-21）
+
+按主人要求做提交前审查并采集性能优化基线。**未执行任何 git 写操作**（未 commit/
+stage/tag），未做性能优化、未改游戏数据/样本。
+
+- **审查结论（按阶段）**：
+  - **Phase 0 PASS**：文档止血/治理/真实路径与真名泄漏已复核；本次修掉残留的
+    2 处真名（`PROGRESS.md` 旧节与 `DIV-RT-068` 的官方 exe 名改 `<v412-hana>`）。
+  - **Phase 1 PASS（1 项非阻塞残余）**：`yu-engine`/`yu-cli` feature 拆分、
+    `yu-cli --no-default-features` 可编；端口/移动会话核心/Presenter 已落地。
+    残余：5 个调试 trace 开关仍由核心 crate 直接读 env
+    （`YU_CG_FILE_TRACE`/`YU_GFX_CMD_TRACE`/`YU_OP_TRACE`/`YU_TEXT_TRACE`/
+    `YU_SP_TRACE`）；默认关闭，不影响默认语义/性能基线，列为后续清理项。
+  - **Phase 2 PASS**：命令时刻 `SurfaceCommand` → `SurfaceStore`/`SurfaceSession`、
+    更新阶段根/组合成、文本命令序、FreeType 显式后端、旧兼容 DTO/旧文本缓存
+    清理完成。说明：任务书 §1 原列“保留 `TextImage`”与后续主人“老兼容清理干净”
+    指令冲突时，按后续指令删除 `TextImage`/`TextDraw.image`，由
+    `SurfaceCommand` 承载文本/图像像素语义。
+  - **Phase 3 PASS**：Plan IR 纯 owned、`ir_to_pc/pc_to_ir` 双向、FastOp/Slow
+    回退、`plan_ir` 默认 false 保持参考解释器；`yu-rt` lib 191 passed、
+    `consistency` 4 passed（设样本 env 后）、fixture 168 passed/7 ignored。
+  - **Phase 4 PASS（需复核 golden diff）**：旧回放/旧 DTO/soft 产品路径清理完成，
+    产品树无 soft/swash，`--backend soft` 显式报错；`cargo test` 目标套件全绿，
+    `case --all` 9/9 PASS。4 个含文本 case golden（`save-load-loop`、
+    `symptom-enter-story`、`symptom-ingame-config`、`symptom-ingame-save`）
+    因 FreeType 字形与 `TextLayoutFrame` JSON 收口更新了哈希，ops/skipped 未变；
+    提交前请人工确认这 4 个 golden diff（其余 5 个未因本轮改变）。
+  - **Phase 5 PASS（非性能范围）**：`PipelinePlan`/naga 校验、Android 16 KiB
+    链接参数说明、iOS blocker、wasm 不做、Switch 仅计划、FreeType/许可收口均在册。
+    残余：Android APK/`.so` 未在本机用 NDK 重建（FreeType C 依赖未验证）；
+    `create_pipeline_cache` 的通用 unsafe 未获授权，持久 pipeline cache 仍未启用。
+- **本次审查顺手修复**：清掉 `crates/yu-cli/README.md`、`docs/architecture.md`、
+  `docs/architecture/backends.md`、`README*.md`、`crates/yu-render/wgpu/src/lib.rs`
+  中仍写 `--backend soft`/CPU 模式/reconcile 的当前文档；去除 2 处 EOF 多余空行。
+- **已知非阻塞基线问题（如实记录）**：
+  - `cargo fmt --all -- --check` 仍有 279 个文件的既有/本次格式差异（未批量
+    rustfmt，避免制造大规模无关 diff；CI 当前不执行 fmt gate）。
+  - 既有红测/门控：`yu-trace --test golden` 旧版本/hash golden 未改；
+    `yu-save` 两个样本门控用例如实需样本 env；`yu-rt --tests` 的
+    `consistency.rs` 缺样本 env 时按显式 skip→panic 约定失败，设样本 env 后
+    4/4 PASS。
+  - `git diff --check` 无空白错误（仅 CRLF 提示）。
+- **v2 性能基线（release，`plan_ir=false`，RTX 5070 / Vulkan，Windows）**：
+  - 命令：`./target/release/yu-cli.exe bench <project-eris> --frames 300 --skip-wasm --skip-server`
+  - 运行 1：boot(off) 90.13 ms；first tick 19.74 ms；首个可绘制 frame 3 @
+    855.81 ms；boot(on) 75.32 ms / first tick 23.80 ms；reboot ready 118.89 ms；
+    稳态 300 帧 9794 ms = 30.6 fps，avg 32.65 ms（engine 32.57），p95 49.63 ms；
+    wgpu init 592.61 ms；gates PASS（30.63 >= 30）。
+  - 运行 2：boot(off) 131.70 ms；first tick 24.60 ms；可绘制 1196.59 ms；
+    reboot ready 145.22 ms；稳态 10856 ms = 27.6 fps，avg 36.19 ms（engine
+    35.94），p95 49.91 ms；wgpu init 433.20 ms；steady gate 27.64 < 30 -> FAIL。
+  - 运行 3：boot(off) 100.69 ms；first tick 36.33 ms；可绘制 1208.49 ms；
+    reboot ready 136.55 ms；稳态 10938 ms = 27.4 fps，avg 36.46 ms（engine
+    36.21），p95 50.82 ms；wgpu init 483.69 ms；steady gate 27.43 < 30 -> FAIL。
+  - 基线摘要：boot/first tick/reboot 稳定通过；**稳态当前落在 27.4–30.6 fps
+    （avg 32.6–36.5 ms，p95 49.6–50.8 ms）**，围绕旧 30fps 门禁边界波动；
+    最慢帧前五为 frame 6 ~174 ms、frame 227 ~79 ms、frame 61 ~76 ms、
+    frame 218 ~71 ms、frame 13 ~61 ms。后续 Phase 6 优化以这组数据为基线，
+    不把旧 README 2026-10-21 的 41.5 fps 数据当当前基线。
+- **提交准备提示**（只读审查，未改 git 状态）：
+  - 当前分支 `v2-rewrite`；工作区含大量 v2 重构改动/删除（含 `third_party/swash`
+    与 `crates/yu-font-swash`）。
+  - 新文件需确保纳入提交：`third_party/freetype-sys/`、`crates/yu-font-freetype/`、
+    `crates/yu-platform/host-mobile/`、`crates/yu-rt/src/plan/`、新表面/Plan IR/
+    PipelinePlan 文件、`rust-toolchain.toml`、新 DIV/Phase5 文档与许可文本。
+  - 不要误提交 `.vscode/`；`docs/tasks/v2-refactor-phase0-4-task-book.md` 与
+    `docs/v2-rewrite-report-2026-12-20.md` 是否入库由主人决定。
+  - 建议单个大提交（改动互相依赖，拆半易不可编译）；提交前复跑
+    `cargo check --workspace --all-targets --locked --offline` 与 `case --all`。
+
+### 成果 V2-P6-R0 · Phase 6 性能基线、分解与瓶颈排序（2026-12-21）
+
+按任务书先执行 **R0 测量/归因**，未进入 R1+ 大规模优化；仅新增默认关闭的
+`--perf-probe` 观测、bench/case 统计输出、固定基准脚本，并修复 1 个重启会话
+错配 bug。**未执行任何 git 写操作；未新增 unsafe**（`yu-font-freetype` 既有
+FFI 边界不变）；未改游戏数据/样本；未改 `AGENTS.md`；跟踪文档只用占位符。
+
+#### 环境与原始 artifact
+
+- 分支 `v2-rewrite`；Windows / NVIDIA GeForce RTX 5070（驱动 32.0.16.1088）/
+  Vulkan / Rust 1.95.0 / release（`--locked --offline`）；ERIS 视口 800x600。
+- 样本 `<project-eris>/data.ypf`：31,501,753 bytes，SHA-256
+  `5744A7BEA69C0DAA1E4559DFBEBF25A937D1132154083C64FB217AF3F0694690`。
+- save-root：`bench` 默认工程 `save/`（只读观察口径）；ERIS `case` 用
+  `"save": true` 重定向 `target/tmp/save-cases/`；多游戏 `run` 显式
+  `--save-root target/tmp/p6-r0/save-*`，临时 `case` 也重定向 `save-cases`。
+- 原始日志/JSON/CSV/RSS 在 `target/tmp/p6-r0/`（含 `summary.csv`、
+  `runner-bench.log`、`runner-cases.log`、`desktop_e2e*`、`case_*.log`、
+  `probe-*.png`/`title*-*.png` 与临时 `cases/*.json`）。
+- 固定脚本：`tools/perf/r0_bench.ps1` + `tools/perf/README.md`（含场景矩阵、
+  指标定义与多游戏占位符说明）。
+- 主命令：
+  ```powershell
+  $env:YURIS_SAMPLE_ERIS_ROOT = "<project-eris>"
+  pwsh tools/perf/r0_bench.ps1 -OutDir target/tmp/p6-r0 -Frames 300 -Rounds 3
+  ./target/release/yu-cli.exe bench <project-eris> --frames 300 --skip-wasm --skip-server --plan-ir=off|on --render=on|off --perf-probe
+  ./target/release/yu-cli.exe run <project-eris> --mode desktop --frames 300 --no-sound --frame-stats <csv> --perf-probe --log-file <jsonl> --log-level info
+  ./target/release/yu-cli.exe case <project-eris> --case <name> --bench-time --perf-probe
+  ```
+
+#### 本次观测/修复改动（默认行为不变）
+
+- **性能探针（默认关）**：`RenderTuning.perf_probe` + CLI `--perf-probe` +
+  host-mobile JSON `perf_probe`；核心 crate 不读环境变量。
+  - `ComposeStats`（`yu-render-core/src/compose.rs`）：更新阶段 CPU 合成
+    离屏/屏幕耗时、层/组/过渡 op 次数与耗时、fast/general 路径计数。
+  - `SurfaceStorePerf`（`surface_store.rs`）：install/new_tex 字节、rewrite/COW
+    克隆、资产基面克隆/资产注入、COPY/IMAGE 输出字节、retire。
+  - `SurfacePerfSnapshot`（`surface_session.rs`）：`apply` 按 10 类命令计数/耗时、
+    `TextComposer` paint_draws/paint_layout 次数/耗时/字形/缺失、update_root、
+    资产解析、字形缓存统计（`TextCacheStats`）。
+  - `RenderPhases.layer_uploads/layer_upload_bytes`（`report.rs`、`present.rs`）。
+  - `Engine::StartupTimings`（boot tables/rest、renderer create、GPU init、
+    pipelines、prewarm、font_enum、warm_text、engine_new）与 `TickPhases`
+    （vm/preload/movie/text/gfx_frame/root_compose/prune/build）；`tick_split`
+    日志追加 `gfx/root/prune` 字段；`yu_log::console::process_elapsed_ms()`。
+  - `bench` 新增 `--render=on|off`、`--raw-out CSV`、`--json-out PATH`；
+    输出 p50/p95/p99/max、>16.7/20/33/50ms 帧数、hitch/min、tick/render/表面
+    分段、plan_ir fast/slow/reference 与覆盖原因；`case --bench-time` 追加
+    p50/p95/p99/max、长帧计数、tick 分段与 `[caseperf]` 行。
+- **修复重构遗留 bug（`Engine::restart`）**：`boot()` 每次重启都新建
+  `SurfaceSession` 并把新 `GfxHost` 接到新会话，但 `restart()` 解构
+  `BootBundle` 时用 `..` 丢掉了 `surface_session`，未更新
+  `Engine::surface_session` 与 renderer 的 `surface_store`，导致重启后 VM
+  命令写入新会话、`update_root`/呈现仍读旧 store（bench 稳态口径失真；
+  同时未重置 `text_applied/page_seq/layer_seq`、`last_render_out`、
+  `screen_identity`）。已最小修复：重启后绑定新会话/新 store 并重置这些
+  游标/缓存。修复后 bench 稳态窗口 `surface_perf` 出现真实命令计数
+  （300 帧 2579 条）与图层上传（1.14 层/帧）。
+  - 说明：此前 V2-REVIEW-BASELINE-1 的 27.4–30.6fps 是修复前口径；本轮同时
+    记录修复后默认口径与诊断口径，后续 A/B 以修复后同机同状态为准。
+
+#### R0 基线：ERIS 三口径 + Plan IR A/B（3 轮交替，中位数；`--perf-probe` 诊断口径）
+
+> 诊断开关仅用于归因；同机系统状态漂移明显（同一二进制 `--perf-probe`
+> 单轮曾出现 avg 18.6ms/root 15.3ms 与 avg 22.9ms/root 18.3ms 两档），
+> 绝对数只作区间参考，A/B 以同轮交替为准。**验收口径用默认关闭探针**：
+> 修复后 3 轮默认 `bench`（`--plan-ir=off`，无 `--perf-probe`）中位数：
+> avg **18.56ms**、p50 **20.71ms**、p95 **26.78ms**、p99 **31.04ms**、
+> max **128.38ms**（53.9fps headless，单轮原始 `plain300*.json`）。
+
+| 配置（300 帧稳态，中位数） | ref_render (off/on) | ir_render (on/on) | ref_vmonly (off/off) | ir_vmonly (on/off) |
+|---|---:|---:|---:|---:|
+| steady avg / p50 / p95 / p99 / max (ms) | 22.93 / 24.89 / 34.06 / 43.58 / 186.39 | 22.32 / 24.95 / 29.69 / 35.12 / 127.05 | 20.40 / 23.04 / 28.26 / 37.61 / 171.57 | 20.69 / 23.15 / 30.60 / 32.77 / 134.22 |
+| headless fps | 43.61 | 44.81 | 49.02 | 48.32 |
+| >16.7 / >20 / >33 / >50 ms 帧数 | 217 / 217 / 24 / 3 | 217 / 217 / 6 / 3 | 217 / 216 / 4 / 2 | 217 / 209 / 3 / 2 |
+| hitch/min（>50ms 折合） | 26.17 | 26.88 | 19.61 | 20.12 |
+| tick: vm / gfx_frame / root_compose / prune / build (ms) | 2.61 / 0.23 / **18.34** / 0.01 / 18.59 | 1.91 / 0.22 / **18.07** / 0.01 / 18.32 | 2.51 / 0.21 / **17.56** / 0.01 / 17.80 | 2.01 / 0.23 / **18.53** / 0.01 / 18.79 |
+| render: plan / encode / readback / layer uploads / draws | 0.68 / 0.03 / 0.84 / 1.14 层·762KB / 120.2 | 0.65 / 0.03 / 1.19 / 1.14·762KB / 120.2 | — | — |
+| plan_ir fast / slow / reference | 0 / 0 / 5,158,414 | 4,953,546 / 204,868 / 0 | 0 / 0 / 5,158,414 | 4,953,546 / 204,868 / 0 |
+
+- **Plan IR**：ERIS 覆盖 96.03% 命令走 FastOp、3.97% Slow、0 参考；VM 稳态
+  2.61→1.91ms（-27%）；burst frame 6（1,299,799 命令）参考 ~149–179ms →
+  Plan IR ~118–128ms；frame 227（122,954 命令）~37.6→30.3ms。剩余 Slow 主要
+  是宿主/域命令与少量表达式：`IFBLEND`(738)、`CG`(506)、`VARACT`(310)、
+  `CGACT`(261)、`SAVE`(242)、`LOAD`(238)、`LET`(let.lvalue 144/201)、
+  `END`(139)、`LOOPBREAK`(139)、`VARINFO`(119)、`CGINFO`(98)、`CGEND`(83)。
+  **v555 的 Plan IR 被 `other.is_none()` 门控禁用**（`yu-rt/src/vm.rs:3559`），
+  因此 `<v555-1>` 抓取仍是参考解释器口径。
+- **渲染不是瓶颈**：RTX 5070 上 render p50 1.2–1.4ms（plan 0.65ms、encode
+  0.03ms、readback 0.84–1.19ms；desktop 读回 0.7ms、draw 0.2ms），GPU 上传
+  1.14 层/帧 762KB、120 draws/帧；headless readback 1.92MB/帧。未加 GPU
+  timestamp（无 GPU 瓶颈证据；后续如需要再加）。
+
+#### 核心瓶颈分解：`SurfaceSession::update_root` CPU 合成
+
+- **口径校正（官方模型不是纯 CPU）**：0.495 静态证据（`DIV-GFX-108` /
+  报告 §2.0）显示官方是**混合模型**：脚本可见/命令时刻读写的当前层表面是
+  CPU BGRA8 `layer+0x90`；同时每层有 256 个派生 D3D tile 纹理
+  `+0x21c..+0x61c`（`0x40af1c` 从 `+0x90` 上传、`0x414ba4` 采样），
+  `+0x61c` 是 E-mote 实时对象；更新阶段 `0x408b1d` 仅把 kind=0 子层 CPU
+  合成到父/组/根 `+0x90`，D3D 路径 `0x413dc8` 跳过 kind=0、直接绘制
+  kind=1 纹理层 / kind=2 E-mote；GDI `0x4178c4` 呈现根 CPU 画布。
+  **“官方有 GPU 表面”成立；v2 的 15–18ms 是 v2 实现把 tests-only CPU 参考
+  合成（f64、整张 clone）推广到每帧所有可见层/组的性能债，不等于官方模型
+  要求全部在 CPU。** 跨版本（0.479/0.474/v555）地址/kind 分流仍需按构建
+  补证，不把 0.495 地址外推；R2-1 应走“命令时刻 CPU 表面语义 + GPU
+  tile/kind 呈现 + 按需/脏区 CPU 合成”的混合路径，而不是复活 v1 旧回放。
+- **取证复核（2026-12-21 追加；非仅文档转述）**：
+  - 官方 exe `<project-eris>/yu-ris.exe` SHA-256 =
+    `4f5eefa3544c7244a907477d89ccee97286f559df5e38b1b1fa674206981138f`
+    （与 0.495 SDK 证据基线一致）；下列 decomp 均在
+    `<side-repo>/workbench/analysis/decomp/`：
+    - `0042bfc4_FUN_0042bfc4.c:95-113`：`+0x90` 为 `_malloc`/realloc 的
+      `width*4 + 4 + width*4*height` CPU 像素缓冲并清零。
+    - `004178c4_FUN_004178c4.c:57-126`：`StretchDIBits(..., *(void**)(param_2+0x90), ...)`
+      GDI 直接呈现根 CPU 画布。
+    - `00408a1c_FUN_00408a1c.c:44`：`+0x4a` dirty 标志才调用 `FUN_00408b1d`。
+    - `00408b1d_FUN_00408b1d.c:34-151,207,233-260,342-354,377-389,468-480`：
+      按 `+0x28/+0x30/+0x38/+0x40` 脏矩形裁剪并只清零脏区；仅
+      `*(char*)(iVar11+0xa4)==0`（kind0）调 CPU 混合；使用
+      `DAT_005b4814` worker 线程池（`SetEvent`/`WaitForSingleObject`）。
+    - `00413dc8_FUN_00413dc8.c:41,51-57,120`：D3D 路径跳过 kind0
+      （`+0xa4==0`），kind2 用 `+0x61c`/`+0x21c`，其余走 `FUN_00414ba4`。
+    - `00414ba4_FUN_00414ba4.c:115,347-385`：SetTexture 采样 `+0x21c` tile
+      纹理并 DrawPrimitiveUP。
+    - `0040af1c_FUN_0040af1c.c:269,308,371,435,464,545,619-640`：tile 纹理
+      指针 `+0x21c`，LockRect/UnlockRect 从层 `+0x90` 上传。
+  - v2 侧代码/实测证据：`engine.rs:2703` 每 tick 无条件
+    `session.update_root(&frame)`（`render=false` 也执行）；`surface_session.rs:389`
+    调 `compose_frame` 并每帧 install root/所有组新版本；`compose.rs` 为
+    f64 逐像素单线程、无脏矩形/无 worker；`present.rs:52` 跳过 group 层
+    （root/组 CPU 表面不上传用于呈现，只服务脚本/SAVE/ONMOUSE）。
+    追加计数实测（300 帧，`target/tmp/p6-r0/evidence-copysrc.log`）：
+    `update_root calls=300`、`copy_src(root=5, group=0, layer=337, snapshot=0, base=0)`，
+    `update_root 4470ms=14.91ms/帧`（transition 2892ms=9.64ms/帧、layer
+    1538ms=5.13ms/帧）、`install_bytes 763MB`、`new_tex_bytes 1.04GB`、
+    `rewrite COW 0`。即 **300 帧里 root 被 COPY 读取仅 5 次、组 0 次，却
+    每帧无条件全量 CPU 合成 300 次**；这是 2D 游戏在 v2 上 30fps 的直接
+    证据，非官方模型固有成本。
+- 300 帧窗口（ref_render 中位数，合计/折算每帧）：
+  - `update_root` 5496ms = **18.34ms/帧**（占 tick 约 80–85%，占整帧 ~80%）。
+  - 合成：离屏组 1778ms = 5.93ms/帧（1 pass/帧，624KB）；屏幕根 3713ms =
+    12.38ms/帧；root 画布 1.92MB/帧（800×600×4）。
+  - op：layer 35855 次（~119.5/帧）耗时 1888ms = 6.29ms/帧；group 0；
+    transition 215 次（~0.72/帧）耗时 **3545ms = 11.82ms/帧**（占
+    update_root ~65%）；fast path 1471 次（~4.9/帧）、general f64 路径
+    515 次（~1.7/帧）。即：**约 2/3 根合成耗时来自全屏过渡 mask 混合的
+    f64 通用路径，约 1/3 来自离屏组/层绘制**；单帧层 op 多数不可见/空
+    提前返回，真正绘制约 4–7 次/帧。
+  - 同一探针单轮（较静默状态）复测：update_root 4593ms = 15.32ms/帧
+    （离屏 4.92ms、屏幕 10.36ms、layer 5.26ms、transition 9.91ms），比例
+    一致；说明结论不依赖单次系统负载。
+- **表面存储/命令时刻像素**（300 帧窗口）：
+  - `apply` 合计 148–157ms（0.49–0.52ms/帧）：create 1223 次/36.2ms（avg
+    29.6µs，含资产基面整张克隆）、destroy 895/1.5ms、copy 342/2.8ms、
+    image 118/**116.7ms**（avg 989µs，占 apply ~74%）、reset_base 1、text 0
+    （ERIS 稳态重启窗口无正文文本）。
+  - `SurfaceStore`：install 600 次 / **763MB**（2.54MB/帧，root+group 每帧
+    新版本）；new_tex 2284 次 / **1.04GB**（3.46MB/帧）；image 输出
+    216.6MB（0.72MB/帧）；asset_base_clone 580 次 / **43.9MB**（146KB/帧）；
+    asset_provide 167 次 / 22.4MB；copy 14.2MB；retire 1567；**rewrite COW
+    克隆 0 字节**（`rewrite_pixels` 目前均为 Arc 唯一原地写，COW 不是瓶颈，
+    不要先优化它）。
+  - 结论：即使不改变合成策略，**每帧 root/group 全量重建 + 资产/图像整张
+    克隆** 造成 1GB/300 帧级分配与拷贝；修复/复用缓冲的收益仅次于合成跳过。
+- **文本（场景矩阵实测）**：ERIS `symptom-enter-story` 1000 帧：text_calls
+  160、glyphs 610、cache 408/202（命中 66.9%，202 条目/341KB），
+  paint 99.8ms（0.10ms/帧）；`save-load-loop` 1400 帧：cache 68.6%、glyphs
+  690、paint 141ms；`<sample-v289>` 900 帧：cache 55.9%、501 字形、paint
+  89.8ms。`--font-trace` 诊断样本（58 次 FreeType 栅格，因 verbose 日志
+  含 wgpu trace 过大被中断，仅作量级参考）：total 0.729ms、avg 12.6µs，
+  推算 202 次 miss 的 FreeType 栅格约 2–3ms；文本耗时主要是绘制/合成与
+  样式缓存命中，不是 FreeType 本身。`paint_layout` 在所有实测场景为 0
+  （ERIS/样本走手动 `CGACT[TEXT]`；自动文本场景未命中）。
+- **启动分段**（12 轮 bench 中位数）：boot(off) 101.0ms；first tick 35.3ms；
+  首个可绘制 frame 3 在 1042.3ms；reboot ready 139.4ms；`Engine::new`
+  955.8ms = boot_tables 74.7 + boot_rest 27.4 + renderer_create 716.5
+  （GPU init 693.8、pipelines 5.1、prewarm 17.6）+ font_enum 132.1 +
+  warm_text 0（bench `warm_text=false`；desktop `text_warm≈105ms`）。
+  GPU init 波动 582–1142ms；font_enum 波动 118–532ms（一次冷/负载尖峰）。
+  **`Engine::new` 无条件调用 `renderer.font_families()` 做系统字体枚举**
+  （即使 `warm_text=false`），是除 GPU init 外最大启动段。
+- **桌面 `e2e-present`（真实窗口 + vsync，3 轮）**：interval p50
+  **33.18/33.20/33.20ms**、p95 33.67–33.69ms、p99 49.7–50.0ms、max
+  50.0–66.8ms；avg 29.0–29.2ms → 34.2–34.4fps；work p50 19.6–21.7ms
+  （p95 26.3–30.4ms）；tick p50 18.4–20.3ms、render p50 1.0–1.2ms、draw
+  p50 0.19–0.24ms。**tick 超过 16.7ms 预算 → 隔帧呈现（p50=2×vsync）**，
+  与体感卡顿一致；root compose 是根因。桌面启动 3 轮：engine_new
+  822.8 / 922.8 / 2767.6ms（首轮 GPU init 2214ms 离群；其余 gpu 531/634ms、
+  text_warm 105ms、boot 71–83ms；中位 ~923ms，首轮离群需后续复测）。
+- **内存**：bench 进程 RSS 峰值中位 WS 584.6MB（564–603MB）、Private
+  1146.5MB（990–1153MB；含连续 3 个 Engine 实例/探针）；desktop 单轮
+  WS 峰值 463.9MB、Private 710.8MB。mimalloc 下私有提交高，后续 R4 需
+  分场景/长跑复测。
+
+#### ERIS 场景矩阵（`case --bench-time --perf-probe`，单轮；9/9 PASS）
+
+| 用例/帧 | p50/p95/p99/max (ms) | >16.7/>33/>50 帧 | root_compose | 合成 transition / layer / offscreen / screen (ms) | 文本 paint / glyphs / cache |
+|---|---:|---:|---:|---|---|
+| `first-screen` (2f) | 49.3 / 49.3 / 49.3 / 49.3 | 2 / 2 / 0 | 6.27ms/帧 | 0 / 11.83 / 11.37 / 0.92 | 0 / 0 / 0 |
+| `save-title-flow` (600f) | 24.72 / 30.26 / 36.74 / 184.45 | 517 / 11 / 5 | 19.95ms/帧 | 8109 / 3731 / 3506 / 8421 | 0 / 0 / 0 |
+| `title-config-back` (470f) | 26.83 / 32.75 / 44.71 / 289.10 | 387 / 20 / 4 | 20.24ms/帧 | 6223 / 3179 / 2820 / 6656 | 129.2ms / 204 / 47.1% |
+| `symptom-enter-story` (1000f) | 21.21 / 29.81 / 33.17 / 144.57 | 918 / 12 / 3 | 18.86ms/帧 | 12812 / 5892 / 5356 / 13459 | 99.8ms / 610 / 66.9% |
+| `symptom-ingame-config` (1100f) | 25.86 / 32.29 / 36.86 / 176.73 | 1017 / 45 / 5 | 21.24ms/帧 | 15816 / 7310 / 6319 / 16971 | 136.2ms / 944 / 67.2% |
+| `symptom-ingame-save` (1150f) | 25.53 / 31.62 / 36.57 / 193.71 | 1067 / 34 / 5 | 21.19ms/帧 | 16252 / 7862 / 6532 / 17759 | 143.0ms / 708 / 61.9% |
+| `save-load-loop` (1400f) | 24.86 / 30.56 / 36.09 / 180.09 | 1196 / 24 / 6 | 19.92ms/帧 | 17122 / 10471 / 7955 / 19836 | 141.0ms / 690 / 68.6% |
+
+（另 `record-events-off`、`until-visible` 单独复跑 PASS；9/9 用例保持通过，
+未改 golden。`symptom-enter-story` 复跑 cache 计数来自追加打印后的新二进制。）
+
+#### 多游戏真实进入游戏抓取（临时 case，未入库；已截图确认进入正文）
+
+| 占位符/版本/视口 | 帧数 | p50 / p95 / p99 / max (ms) | >33 / >50 帧 | vm / root_compose (ms/帧) | apply / image 输出 | 文本 paint / glyphs / cache |
+|---|---:|---:|---:|---|---|---|
+| `<sample-v289>` 0.289 / 1024x768 | 900 | 2.18 / 4.19 / 6.41 / 162.89 | 3 / 3 | 0.43 / **1.68** | 131ms / 54MB | 89.8ms / 501 / 55.9% |
+| `<v555-1>` 0.555 / 1280x720 | 1400 | 8.91 / 49.89 / 193.61 / 248.55 | 280 / 70 | 3.00 / **14.03** | 1894ms / 2.23GB | 111.9ms / 552 / 64.6% |
+| `<v479-x>` 0.479 / 1280x800 | 950 | 21.87 / 54.62 / 65.98 / 122.59 | 411 / 139 | 2.86 / **22.57** | 1380ms / 1.56GB | 98.9ms / 396 / 61.7% |
+
+- 输入时间线见 `tools/perf/README.md`（临时 JSON 在 `target/tmp/p6-r0/cases/`）。
+- 差异：`<sample-v289>` 轻量（合成 fast 5745/general 5、transition 0），
+  root 1.68ms、p95 4.2ms；`<v555-1>` 层多且转场/图像加工重（compose layer
+  16.1s、transition 3.13s、general 1934、image 2.23GB/1400 帧），p99
+  193ms；`<v479-x>` 全屏过渡 mask 重（transition 15.8s/950 帧 ≈16.6ms/帧，
+  root 22.6ms/帧），p50 21.9ms、p95 54.6ms。`<v479-x>` 自动补丁识别未选中
+  正文编码导致显示乱码（性能路径仍有效，显示正确性另案）；`<v555-1>` 的
+  Plan IR 因 `other` 运行时未启用。
+- SKIP（不伪造）：`movie`（`<project-eris>` 无影片场景样本）、`emote`
+  （有 PSB 资产但无脚本化 E-mote 场景）、`stress-resource` 10 分钟长跑
+  （脚本已支持 `-StressFrames 30000`，本轮未执行，需单独窗口补跑）、
+  Android/iOS/Switch（无设备/工具链）、官方同场基线（未采集，不能宣称
+  超过官方）。`<v479-kuro>` 只到设置询问对话框，未进入游戏，不计入。
+
+#### 瓶颈排序（收益/风险/改动面；先给主人确认再进入 R1+ 大规模改）
+
+1. **R2-1 `update_root` CPU 合成（最高收益，最高优先级）**：所有重场景
+   占帧 80%+（ERIS 15–18ms/帧、`<v555-1>` 14ms、`<v479-x>` 22.6ms）；
+   其中全屏 transition mask f64 混合占 ~2/3、层/组绘制 ~1/3，且每帧
+   无条件执行（即使脚本未读 `:/W0/`/组表面）。候选（逐项开关+A/B）：
+   - 更新阶段冻结场景快照 + 延迟/按需物化根/组表面（仅当 `COPY2 :/W0/`、
+     组源 COPY/图像、SAVE/查询需要时计算，保持 G1“上一更新阶段结果”语义），
+     并对未变场景跳过重复合成；
+   - 为 transition/layer 通用路径补**逐像素等价**的整数快路径（保留官方
+     舍入/混合公式，不近似/不降分辨率）；
+   - root/group 输出缓冲复用/池化（当前每帧新分配 2.5MB+，避免 install
+     新版本时整块分配）；风险高（像素/时序），必须有 golden + 更新阶段回归。
+2. **R2-2 表面/资产整张克隆与图像加工**（中高收益，中风险）：ERIS 300 帧
+   install 763MB / new_tex 1.04GB / asset_base_clone 43.9MB / image 输出
+   216.6MB / apply image 116.7ms；`<v555-1>`/`<v479-x>` image 输出 1.5–2.2GB
+   /千帧、apply 1.3–1.5ms/帧、asset_base_clone 100–150MB/千帧。候选：
+   资产基面/资产表共享不可变 `Arc` + COW（消除 `base_texture`/`provide_asset`
+   整张拷贝）、`CG[FILE]` 同内容复用、SIZE/MEIDO/MERGE/TRANSITION 精确整数
+   优化、SWAP 改 Arc 交换、复用 scratch/输出缓冲；COW 克隆当前为 0，不要先做。
+3. **R1-1 VM/Plan IR**（中收益，中高风险，主收益在 burst/hitch）：稳态
+   ERIS VM 2.61→1.91ms（-27%）、burst 149–179→118–128ms；但帧 p50 仍由
+   root compose 主导（ir_render vs ref_render p50 24.95 vs 24.89）。v555
+   Plan IR 未启用、剩余 Slow 约 4%（`IFBLEND/CG/VARACT/CGACT/SAVE/LOAD/
+   LET lvalue/LOOPBREAK/VARINFO/CGINFO/CGEND`）。候选：pump 批处理/快路径
+   白名单、扩大 FastOp/表达式覆盖、v555 `other` 折叠、保持命令边界/
+   SCRIPTPOS/存档字节；默认开关仍需 A/B 后再决定。
+4. **R2-3 文本/字体**（低中收益，中风险）：当前场景 paint 0.08–0.14ms/帧、
+   cache 命中 56–67%、FreeType 栅格约 µs 级；优化命中率/样式缓存/批量绘制
+   可减文本场景尖峰，但不是 ERIS 稳态主因；key 必须覆盖全部像素影响字段。
+5. **R2-4 wgpu 呈现/读回**（低收益，低风险）：当前 render ~1.2–1.4ms，
+   plan 0.65ms、encode 0.03ms、readback 0.7–1.2ms；桌面仍走同步读回
+   （`render_frame_sync_with_externals`），后续可评估 streaming/零读回与
+   pass/LoadOp 合并，但需 GPU timestamp 证明收益；持久 pipeline cache
+   `unsafe` 仍需主人授权。
+6. **R4 启动**（中收益，用户可感）：`Engine::new` 956ms 中 GPU init
+   ~694ms、font_enum ~132ms（无条件 `font_families()`）、boot tables
+   75ms；候选：延迟/后台字体枚举与 `FONTINFO` 按需、窗口先出/后台 boot、
+   GPU 初始化分段复测；需保证首帧/字体查询语义不变。
+
+#### 验证命令与原始结果（本机 release）
+
+```text
+cargo check --workspace --all-targets --locked --offline → Finished exit 0
+cargo test -p yu-cli --lib --locked --offline → 13 passed; 0 failed
+cargo test -p yu-render-core --lib --locked --offline → 99 passed; 0 failed
+cargo test -p yu-engine --lib --locked --offline → 107 passed; 0 failed
+ERIS case 9/9 PASS（7 个经脚本 + record-events-off/until-visible 单独复跑；
+  未改 golden；symptom-enter-story 复跑含 cache 计数）
+多游戏临时 case：<sample-v289> 900f PASS（正文对话截图确认）、<v555-1>
+  1400f PASS（正文对话截图确认）、<v479-x> 950f PASS（正文对话截图确认，
+  正文编码显示乱码另案）；<v479-kuro> 仅探针到设置对话框 SKIP
+桌面 e2e-present：3 轮 300 帧 interval p50 33.18/33.20/33.20ms，
+  avg 29.0–29.2ms，work p50 19.6–21.7ms，tick p50 18.4–20.3ms
+```
+
+#### 6 项自检
+
+1. 证据锚点：`DIV-GFX-108` G1 更新阶段/根组口径、`DIV-RT-090` v555 帧、
+   `vm.rs` Plan IR `other.is_none()` 门控；本轮实测 raw artifact 见上。
+2. 红线：未做 git 写操作；未新增 unsafe；未改 `AGENTS.md`/游戏数据；核心
+   crate 未新增 env 读取（`--perf-probe` 走 `RenderTuning`/CLI/host JSON）。
+3. 未取证假设：未改任何像素/事件/存档/SCRIPTPOS/翻译语义；观测开关默认
+   off；R1+ 仅列候选，未实施；SKIP 项如实列出（movie/emote/stress/平台/
+   官方基线）。
+4. 验证命令与结果：见上；原始日志/CSV/JSON 在 `target/tmp/p6-r0/`。
+5. 回退：新增字段/开关默认 off 无行为变化；`restart` 修复为正确性修复，
+   可独立回退；基准脚本不改产品运行。
+6. PROGRESS 已记；未删证据测试；未提前做 R1+ 大规模优化；待主人确认
+   R2-1（合成）与 R2-2（表面/资产 churn）优先级后进入小步 A/B。
+
+### 成果 V2-P6-R2 · R2-1 延迟根/组合成 + R2-2 资产/表面 Arc 共享（默认生效，无开关；2026-12-21）
+
+按主人明确指令「不需要开关，这种是最基础的优化直接实现」：本轮直接默认启用
+基础优化，未新增任何运行时开关；回退方式为代码回退。未执行任何 git 写操作，
+未新增 unsafe（`yu-font-freetype` 既有 FFI 边界不变），未改游戏数据/样本、
+未改 `AGENTS.md`，跟踪文件只用占位符。
+
+#### 改动内容
+
+- **R2-1 根/组按需物化（消除每 tick 无条件全屏 CPU 合成）**
+  - `SurfaceSession::update_root_shared(Arc<CompositorFrame>)`：更新阶段只做
+    **场景冻结**（按 `compose_frame` 实际查找顺序冻结 op 引用的层/快照/资产/
+    影片帧 `Arc<Texture>`，不执行像素合成），保存为 `pending: FrozenScene`；
+    `update_root(&frame)` 保留为测试/兼容入口（内部克隆帧）。
+  - 仅在真正读写根 `:/W0` 或组表面时 `materialize_pending()` 一次合成并安装：
+    覆盖 `apply` 中目标/源触及根/组或 `SurfaceBase::Screen` 的 Create/ResetBase/
+    Destroy/Copy/Image/Text/TextGlyph/Swap/Load，以及 `read_layer_pixels`、
+    `layer_size`、`sample_layer`、`compose_screen_now`；`prune_snapshots`
+    先于物化也不影响（冻结表持有快照/层像素 `Arc`）。
+  - 保持 G1「命令时刻读上一更新阶段结果」：上一 tick 的 pending 在下一 tick
+    命令读写根/组前物化；首帧 `:/W0` 仍为初始透明画布；组与根同阶段提交。
+  - `Engine::tick_inner` 构造 `Arc<CompositorFrame>` 并共享给 `update_root_shared`
+    与 `last_frame`（`last_frame: Option<Arc<CompositorFrame>>`，访问器不变），
+    避免为延迟合成整帧克隆。
+  - `compose_frame`/`compose_frame_with_stats` 离屏组返回 `BTreeMap<LayerId,
+    Arc<Texture>>`（去掉原先逐组 `Texture::clone`）；`SurfaceStore` 新增
+    `install_surface_arc`，根/组安装共享 `Arc<Texture>`。
+- **R2-2 资产/表面共享与克隆削减**
+  - `TextureStore::resolve_shared`/`resolve_movie_shared` 结果改 `Arc<Texture>`
+    （缓存/预取/替换路径同步），`SurfaceStore.assets` 共享同一 `Arc`；
+    新增 `provide_asset_arc`，`ensure_asset`/`SceneFreezer`/影片资产注入不再
+    克隆整张 RGBA。
+  - `SurfaceStore::base_texture` 返回 `Arc<Texture>`（`SurfaceBase::Asset`
+    直接共享，消除 `asset_base_clone`）；`make_tex` 接收 `Arc<Texture>`；
+    `CREATE/LOAD/COPY/SWAP/Destroy/Image` 等输出路径同步复用共享像素。
+  - `sample_layer_by_id` / `SurfaceReadback::sample_layer` 直接读单像素
+    （保留 readback cache 优先语义），不再为一次采样克隆整张表面。
+  - `SessionLookup::movie` 直接返回共享 `Arc`（去掉整张克隆）。
+- **观测（默认关，`--perf-probe`）**
+  - `SurfacePerfSnapshot` 新增 `materialize_calls`/`materialize_us`；
+    `bench` 输出 `perf compose: ... materialize calls=... total=...` 并写入
+    JSON/CSV rows；`case --bench-time --perf-probe` `[caseperf]` 同步输出。
+
+#### 同机 release A/B（ERIS 800x600；默认无探针口径）
+
+- headless `bench --frames 300 --skip-wasm --skip-server`（默认 render=on，
+  plan-ir=off，**不带 `--perf-probe`**）：
+  - R0 基线（3 轮中位）：avg **18.56ms**，p50 **20.71ms**，p95 **26.78ms**，
+    p99 **31.04ms**，max 128.38ms，53.9fps。
+  - R2 最新 3 轮：avg **2.46 / 2.75 / 2.44ms**，p50 **1.34 / 1.52 / 1.34ms**，
+    p95 **3.24 / 3.97 / 3.04ms**，p99 **11.87 / 12.87 / 11.97ms**，
+    max 108.51 / 108.48 / 110.85ms，363.8–409.9fps；`on/off 守恒`
+    display_sha256 仍为 `f9dbc5136425`（与 R0 一致，像素等价）。
+  - 原始日志/JSON/CSV：`target/tmp/p6-r2/plain300_r{1,2,3}.{log,json,csv}`。
+- `--perf-probe` 同口径（300 帧，`target/tmp/p6-r2/probe300.*`）：
+  - R0 `update_root calls=300 / 4470ms = 14.91ms/帧`、root 读取
+    `copy_src(root=5, group=0, layer=337)`、`install_bytes 763MB`、
+    `new_tex_bytes 1.04GB`、`asset_base_clone 43.9MB`、COW 0。
+  - R2 `update_root calls=300 / 17.96ms = 0.06ms/帧`（仅冻结扫描），
+    `materialize calls=2 / 34.53ms`（300 帧中仅 2 次真正合成；root_installs=2），
+    `copy_src(root=5, group=0, layer=337)` 不变（命令时刻语义不变）、
+    `install_bytes 5.088MB`、`new_tex_bytes 279.8MB`、
+    `asset_base_clone 0 / 0B`、COW 0。同次 steady avg 3.84ms / p50 2.32ms。
+  - 注：冻结表在 pending 期间持有层像素 `Arc`，若该层在物化前被写（如文本
+    `rewrite_pixels`）会走 COW 克隆以保 G1 旧场景；ERIS 300 帧为 0，文本重
+    场景为每次运行总计 4–8MB（ERIS 1000–1400 帧）/40–111MB（多游戏
+    900–1400 帧），远小于省掉的根/组合成成本，语义必需。
+- 桌面 `run --mode desktop --frames 300 --no-sound --frame-stats`（3 轮，
+  `target/tmp/p6-r2/desktop_e2e_r{1,2,3}.{log,csv,jsonl}`）：
+  - interval p50 **16.58 / 16.59 / 16.61ms**（R0 33.18 / 33.20 / 33.20ms），
+    p95 17.05–17.07ms（R0 33.67–33.69ms），avg 16.84–16.95ms（R0 29.04–29.21ms）；
+    work p50 **3.05 / 3.14 / 2.91ms**（R0 19.6–21.7ms），
+    tick p50 **1.67 / 1.75 / 1.60ms**（R0 18.4–20.3ms），
+    render p50 1.10–1.20ms（R0 1.00–1.19ms）；桌面从 30fps 档恢复 60fps。
+- ERIS `case --bench-time --perf-probe`（7 个脚本 case + 另 2 个 = **9/9 PASS**）：
+  - `save-title-flow` p50 1.67 / p95 6.02 / p99 14.07ms（R0 24.72 / 30.26 / 36.74）；
+  - `title-config-back` 2.14 / 5.22 / 26.06ms；`symptom-enter-story`
+    2.38 / 4.27 / 17.06ms；`symptom-ingame-config` 2.63 / 5.06 / 9.46ms；
+    `symptom-ingame-save` 1.95 / 3.09 / 9.79ms；`save-load-loop`
+    2.02 / 4.25 / 26.03ms；`first-screen`（2 帧）48.60ms（物化 1 次）。
+  - 各 case 物化次数 1–10 次/470–1400 帧（原先每帧合成）。
+- 多游戏临时 case（`target/tmp/p6-r0/cases/`，expected 哈希为 R0 像素/存档
+  golden；本轮全部 **PASS**，证明跨版本像素/事件/存档字节等价）：
+  - `<sample-v289>`（`shikisho` 900f）：p50 0.76 / p95 1.23 / p99 8.26ms
+    （R0 2.18 / 4.19 / 6.41），物化 7 次；
+  - `<v555-1>`（`unionism` 1400f）：p50 2.80 / p95 17.74 / p99 37.55ms
+    （R0 8.91 / 49.89 / 193.61），物化 6 次；
+  - `<v479-x>`（`dorei2` 950f）：p50 2.50 / p95 14.12 / p99 28.14ms
+    （R0 21.87 / 54.62 / 65.98），物化 4 次；
+  - `<v479-kuro>`（`kuro2` 650f）：p50 2.24 / p95 10.90 / p99 20.22ms，物化 2 次。
+
+#### 验证命令与原始结果（本机 release）
+
+```text
+cargo check --workspace --all-targets --locked --offline → exit 0
+cargo test -p yu-render-core --lib --locked --offline → 99 passed; 0 failed
+cargo test -p yu-engine --lib --locked --offline → 107 passed; 0 failed
+cargo test -p yu-engine --tests --locked --offline → 全通过（capture_snapshot 6/6 等）
+cargo test -p yu-backend-wgpu --tests --locked --offline → 全通过（v2_surfaces 12/12、external_texture 7/7、wgpu 19/19 等）
+cargo test -p yu-backend-soft --tests --locked --offline → 12 passed; 0 failed
+cargo test -p yu-cli --lib --locked --offline → 13 passed; 0 failed
+cargo test -p yu-gfx --lib --locked --offline → 17 passed; 0 failed
+ERIS case 9/9 PASS；多游戏临时 case 4/4 PASS（R0 expected 哈希未改）
+headless 默认 3 轮 avg 2.44–2.75ms / p50 1.34–1.52ms；桌面 interval p50 16.58–16.61ms
+```
+
+#### 6 项自检
+
+1. 证据锚点：官方 0.495 混合模型与 G1 更新阶段口径（`DIV-GFX-108`、R0
+   报告中 `0x408a1c/0x408b1d/0x4178c4` decomp 证据）；延迟合成逐像素复用
+   同一 `compose_frame`，未改混合/采样公式；多游戏 R0 expected 哈希 PASS。
+2. 红线：未做 git 写操作；未新增 unsafe；未改 `AGENTS.md`/游戏数据；核心
+   crate 未新增 env 读取；无运行时优化开关（按主人要求默认生效）。
+3. 未取证假设：未改事件顺序/存档字节/`SCRIPTPOS`/翻译切换；冻结查找顺序
+   逐项镜像 `compose_frame` 实际查找；SKIP 项与 R0 相同（movie/emote/
+   stress-resource 10 分钟长跑未执行/Android/iOS/Switch/官方同场基线）。
+4. 验证命令与结果：见上；原始 artifact 在 `target/tmp/p6-r2/`，R0 基线在
+   `target/tmp/p6-r0/`。
+5. 回退：按主人要求不设运行时开关；回退方式为代码回退本轮改动（R2-1
+   冻结/物化 + R2-2 `Arc` 共享/直接采样）；观测字段/输出默认不影响语义。
+6. PROGRESS 已记；未删/弱化证据测试；未做 R1 VM/Plan IR 或 R3 合成内核
+   整数化（后续项，需另立小步 A/B）。

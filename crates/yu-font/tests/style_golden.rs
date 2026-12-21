@@ -1,4 +1,4 @@
-//! Style golden hashes.
+//! Style golden hashes (FreeType backend).
 
 mod support;
 
@@ -81,7 +81,7 @@ fn style_golden_hashes_are_stable() {
         return;
     };
     let face = font.face;
-    let mut r = FontRenderer::new(font.source, CacheLimits::default());
+    let mut r = FontRenderer::new(font.source, CacheLimits::default(), Box::new(yu_font_freetype::FreeTypeRasterizer::new()));
     let mut lines = Vec::new();
     for case in cases() {
         let mut style = yu_font::TextStyle::engine_default(face);

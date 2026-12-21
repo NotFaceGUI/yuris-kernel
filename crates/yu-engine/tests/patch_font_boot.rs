@@ -100,7 +100,7 @@ fn boot_with(root: &Path, font: FontChoice, font_lock: bool) -> Engine {
         project,
         EngineOptions {
             entry: "SYSTEM_START".to_string(),
-            backend: Backend::Soft,
+            backend: Backend::Wgpu,
             os_sound: false,
             save_root: Some(root.join("save")),
             font,

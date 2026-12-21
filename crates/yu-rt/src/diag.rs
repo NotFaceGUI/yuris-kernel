@@ -34,7 +34,7 @@ pub fn at_script(mut diag: Diag, file: impl Into<String>, pc: u32, cmd: Option<S
     diag
 }
 
-/// 带任务标识的脚本位置(任务书 E R11:`Diag` 要能定位到 task/script/pc)。
+/// 带任务标识的脚本位置(`Diag` 要能定位到 task/script/pc)。
 pub fn at_script_task(
     mut diag: Diag,
     file: impl Into<String>,

@@ -5,8 +5,7 @@
 //! 现在这个 wasm 只服务于 dev 热重启调试:页面刷新即重新加载,它只把
 //! native 引擎(`yu-cli serve`)推来的 RGBA 帧画上 canvas,全部读取与
 //! 渲染语义都跑在 native。**后期的 wasm 包才是真正的编译产物**——把
-//! `yu-rt` + `yu-gfx` + `yu-backend-soft` 整个编进 wasm32,浏览器脱离
-//! 本地服务自跑(PROGRESS 路线表"wasm 宿主");届时本 crate 的
+//! 引擎编进 wasm32,浏览器脱离本地服务自跑("wasm 宿主"目标);届时本 crate 的
 //! `present()` 就是帧生产端从 WS 换成页面内的接入缝。
 //!
 //! 读取与执行都在 native 本地服务(`yu-cli serve`);本 crate 只接收 RGBA 帧

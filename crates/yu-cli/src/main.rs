@@ -15,7 +15,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() {
     // 统一控制台(Q1):启动时刻戳先行,日志行才有 `[  +s]` 前缀。
     yu_log::console::init_process_start();
-    // log 门面桥(P4 M-E):先于任何引擎/依赖初始化;级别见 YU_LOG。
+    // log 门面桥:先于任何引擎/依赖初始化;级别见 YU_LOG。
     // `--log-level X` 是全局参数,先摘出来再交给子命令(子命令不认它);
     // `--color on|off|auto` 同为全局参数(auto 时按 NO_COLOR/CLICOLOR_FORCE/
     // stderr 终端检测解析)。
@@ -141,7 +141,14 @@ fn dispatch(tokens: Vec<String>) -> CliResult<()> {
         "dev" => yu_cli::dev::from_args(rest),
         "case" => yu_cli::case::from_args(rest),
         "bench" => yu_cli::bench::from_args(rest),
+        "shader-plan" => yu_cli::shader_plan::from_args(rest),
+        #[cfg(feature = "tools-export")]
         "export" => yu_cli::export::from_args(rest),
+        #[cfg(not(feature = "tools-export"))]
+        "export" => Err(Failure::new(
+            EXIT_FAIL,
+            "本构建未启用 tools-export feature(请使用默认 feature 构建)".to_string(),
+        )),
         "unpack" => yu_cli::unpack::from_args(rest),
         "version" | "-V" | "--version" => {
             output::line(format!(
@@ -154,7 +161,7 @@ fn dispatch(tokens: Vec<String>) -> CliResult<()> {
         other => Err(Failure::new(
             EXIT_FAIL,
             format!(
-                "未知子命令 `{other}`;可用: run | serve | dev | case | bench | export | unpack | help \
+                "未知子命令 `{other}`;可用: run | serve | dev | case | bench | shader-plan | export | unpack | help \
                  (逐命令细节: yu-cli help run)"
             ),
         )),
@@ -164,7 +171,7 @@ fn dispatch(tokens: Vec<String>) -> CliResult<()> {
 fn is_known_command(command: &str) -> bool {
     matches!(
         command,
-        "run" | "serve" | "dev" | "case" | "bench" | "export" | "unpack"
+        "run" | "serve" | "dev" | "case" | "bench" | "shader-plan" | "export" | "unpack"
     )
 }
 
@@ -175,13 +182,14 @@ fn print_command_help(command: &str) -> CliResult<()> {
         "dev" => DEV_HELP,
         "case" => CASE_HELP,
         "bench" => BENCH_HELP,
+        "shader-plan" => SHADER_PLAN_HELP,
         "export" => EXPORT_HELP,
         "unpack" => UNPACK_HELP,
         other => {
             return Err(Failure::new(
                 EXIT_FAIL,
                 format!(
-                    "`{other}` 没有单独的 help;可用: run | serve | dev | case | bench | export | unpack"
+                    "`{other}` 没有单独的 help;可用: run | serve | dev | case | bench | shader-plan | export | unpack"
                 ),
             ))
         }
@@ -189,7 +197,11 @@ fn print_command_help(command: &str) -> CliResult<()> {
     output::raw(text);
     // 运行参数段与 `HostTuning::from_args` 共用同一批旗标(所有跑引擎的
     // 子命令都接受;dev 只透传给 yu-serve)。
-    if is_known_command(command) && command != "export" && command != "unpack" {
+    if is_known_command(command)
+        && command != "export"
+        && command != "unpack"
+        && command != "shader-plan"
+    {
         output::raw(yu_cli::args::HOST_TUNING_HELP);
     }
     Ok(())
@@ -206,16 +218,18 @@ yu-cli · 桌面唯一入口(headless + --mode desktop)+ 本地服务 + 用例�
   yu-cli dev <project-root>      # HMR 监督(改码重启,改 www 刷新)
   yu-cli case <project-root> --all | --case NAME [--update]
   yu-cli bench <project-root> [--frames N]
+  yu-cli shader-plan [--format json|naga-validate]
   yu-cli export <project-root> [out-dir]  # 导出文本/角色表(翻译用的稳定坐标表)
   yu-cli unpack <project-root> [out-dir]  # 拆包/列目录(只读;给人和 AI 看真实数据)
 
 命令:
-  run     跑工程。缺省 headless(soft 后端,跑完即退,出报告/PNG/JSON);
+  run     跑工程。缺省 headless(wgpu 后端,跑完即退,出报告/PNG/JSON);
           --mode desktop 开原生窗口(wgpu 优先,默认 feature,不单独编译)
   serve   本地 HTTP/WS 服务:服务端读数据并执行内核,浏览器只做呈现(架构 B)
   dev     监督 yu-serve 子进程:改 crates/**/*.rs → 重建重启;改 www/** → 刷新
   case    golden 用例执行器
   bench   帧耗时基准
+  shader-plan  导出设备无关管线计划 JSON / naga 离线校验
   export  导出文本 / 角色表(CSV,UTF-8 BOM;不跑引擎)
   unpack  拆包/列目录(只读,不执行脚本;支持 --path 子树与 --list)
   help    本总览,或逐命令 help
@@ -257,8 +271,8 @@ yu-cli run · 跑工程(缺省 headless;--mode desktop 开原生窗口)
   --data PATH          数据入口覆盖(文件 = 显式基础包,目录 = 数据根)
   --script-key HEX     换钥作品显式指定脚本密钥(8 位十六进制,允许 0x
                        前缀与分隔符;缺省 = 启动时自动探测)
-  --backend soft|wgpu  渲染后端(headless 缺省 soft;desktop 缺省 wgpu,
-                       wgpu 失败自动回退 soft)
+  --backend wgpu       渲染后端(仅 wgpu;`soft` 明确报错,
+                       软件参考实现仅保留为 tests-only)
   --frames N           跑 N 帧停(desktop = 验收模式,到帧关窗)
   --shot PATH          最后一帧写 PNG
   --save-root DIR      存档根重定向(缺省工程根 save/)
@@ -299,7 +313,6 @@ desktop 专有(--mode desktop;需默认 feature 构建):
   --debug-ui                       启动即开 egui 调试面板(F1 切换)
   --no-sound                       不出声(@_OS_SOUND 注入口径不变)
   --script case.json               定时输入剧本(自动点击等)
-  --reconcile                      wgpu 首帧与 soft 计数对账
   --log-file PATH                  宿主 JSONL 日志(缺省 %TEMP%/yu-cli-desktop.jsonl)
   --frame-stats CSV                逐帧耗时 CSV
   --profile-frames 1,4,340         指定帧打印 VM 命令耗时 top-10
@@ -344,7 +357,7 @@ const SERVE_HELP: &str = "\
 yu-cli serve · 本地服务:服务端读数据并执行内核,浏览器只做呈现(架构 B)
 
 用法:
-  yu-cli serve <project-root> [--backend soft|wgpu] [--port 4173] [--no-open]
+  yu-cli serve <project-root> [--backend wgpu] [--port 4173] [--no-open]
                [--entry LABEL] [--fps 60] [--record-events on|off]
                [--debug-mode on|off] [--data PATH] [--www DIR] [--diag-ws]
                [--font FAMILY|PATH] [--font-lock] [--log-file PATH] [--max-step-ms N]
@@ -365,7 +378,7 @@ const DEV_HELP: &str = "\
 yu-cli dev · HMR 监督
 
 用法:
-  yu-cli dev <project-root> [--port 4173] [--no-open] [--backend soft|wgpu]
+  yu-cli dev <project-root> [--port 4173] [--no-open] [--backend wgpu]
               [--debug-mode on|off]
 
 说明:
@@ -382,6 +395,7 @@ yu-cli case · golden 用例执行器
 
 诊断(原 YURIS_CASE_* 环境变量):
   --bench              逐帧 tick 耗时 + 命令成本汇总
+  --bench-time         只测逐帧墙钟与引擎 tick/render 分段(不开命令采样)
   --profile-all        VM 命令计时全量采样(默认 1/32 抽样;配合 --bench)
   --trace-frames A..B  逐帧画面签名(诊断「只闪一帧」)
   --shot-frames CSV    指定帧写 PNG 到 target/tmp
@@ -392,6 +406,21 @@ yu-cli bench · 帧耗时基准
 
 用法:
   yu-cli bench <project-root> [--frames N] [--debug-mode on|off]
+";
+
+const SHADER_PLAN_HELP: &str = "\
+yu-cli shader-plan · 设备无关管线计划
+
+用法:
+  yu-cli shader-plan [--format json|naga-validate]
+
+  --format json           导出完整 PipelinePlan JSON(缺省;含 shader 源、
+                          布局、变体矩阵、override 常量与 plan_hash)
+  --format naga-validate  只用 naga 做无 GPU 校验:WGSL 解析/验证、变体
+                          引用一致性,以及 SPIR-V/GLSL/HLSL/MSL 输出
+                          (不创建设备、不读样本)
+
+退出码:校验失败返回非零;错误逐条打印。
 ";
 
 const EXPORT_HELP: &str = "\

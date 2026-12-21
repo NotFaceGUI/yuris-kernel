@@ -53,7 +53,7 @@ pub const FAULT_MANIFEST_SCHEMA: u32 = 1;
 
 /// ring buffer 容量与内存口径。
 ///
-/// 默认值来自任务书 P5 §5:单 tick 摘要 ≤ 8 MiB,总预算 64 MiB。
+/// 默认值:单 tick 摘要 ≤ 8 MiB,总预算 64 MiB。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RingConfig {
     /// 保留最近多少个 tick。

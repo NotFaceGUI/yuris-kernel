@@ -80,7 +80,7 @@
 //!
 //! **指令序号 = ysc 命令表记录下标**(实证:GO=43、GOSUB=44、TEXT=96、
 //! FILEACT=21、S_STR/S_INT=82/81、END=14 与源码逐条对拍一致,见
-//! PROGRESS 成果 B2)。
+//!)。
 
 use std::borrow::Cow;
 

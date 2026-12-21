@@ -316,7 +316,7 @@ fn main_task_id_is_system_and_script_visible() {
     // 手册 `basic/task.html`:「起動時に生成されるタスクをシステムタスクと呼び、
     // 「SYSTEM」というIDが名づけられています」;引擎启动链
     // `FUN_00465384` @0x4652f0 以字符串 "SYSTEM"(0x807b00)建任务。
-    // 脚本可见 ID 与链内 ID 必须是同一个(任务书 E R1)。
+    // 脚本可见 ID 与链内 ID 必须是同一个。
     assert_eq!(MAIN_TASK_ID, "SYSTEM");
 }
 
@@ -1962,7 +1962,7 @@ fn dimsize_huge_is_fatal_not_an_abort() {
     assert!(r.errors[0].contains("防御上限"), "{:?}", r.errors);
 }
 
-// ---------------------------------------------------------------- 任务修复回归(任务书 E2)
+// ---------------------------------------------------------------- 回归
 
 /// **端到端证明**:`TASK[TINTn=x]` 写入的槽必须等于 `@_TINT(n)` 读的槽。
 ///

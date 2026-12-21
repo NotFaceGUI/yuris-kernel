@@ -17,7 +17,7 @@ mod support;
 use std::time::Instant;
 
 use support::*;
-use yu_gfx::{PassTarget, TextureRef};
+use yu_gfx::{PassTarget, TextureRef, Op};
 
 /// 建一棵 `groups` 个同层组的树,每组一个可见图像子层。
 fn build(groups: usize) -> yu_gfx::GfxState {
@@ -143,18 +143,32 @@ fn every_screen_snapshot_has_its_producer_in_copy_log() {
         ),
         frame_end(2),
     ]);
+    // 屏幕复制在命令时刻发 `Copy`(`SurfaceSource::Root`),每个快照 ID
+    // 仍由一条且仅一条 producer 产生;不再冻结旧 `ScreenSnapshot` 日志。
     let frame = gfx.frame();
-    assert!(
-        !frame.screen_snapshots.is_empty(),
-        "本用例应至少产生一个屏幕快照(否则没测到目标路径)"
-    );
-    for id in frame.screen_snapshots.keys() {
-        let producers = gfx.copies().iter().filter(|c| c.id == *id).count();
-        assert_eq!(
-            producers, 1,
-            "屏幕快照 {} 在 copy_log 中应有恰好一条生产者,实际 {producers}",
-            id.0
-        );
+    let ids: Vec<u64> = gfx
+        .surface_commands()
+        .iter()
+        .filter_map(|c| match &c.kind {
+            yu_gfx::surface::SurfaceCommandKind::Copy {
+                id,
+                source: yu_gfx::surface::SurfaceSource::Root,
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids.len(), 2, "两次 COPY2 :/W0/ 各一条 Root Copy");
+    for id in &ids {
+        let producers = gfx
+            .surface_commands()
+            .iter()
+            .filter(|c| matches!(
+                &c.kind,
+                yu_gfx::surface::SurfaceCommandKind::Copy { id: cid, .. } if cid == id
+            ))
+            .count();
+        assert_eq!(producers, 1, "快照 {id} 应恰好一条生产者,实际 {producers}");
     }
     let _ = TextureRef::None;
 }
@@ -172,7 +186,7 @@ fn op_layers_share_the_frame_snapshot_handle() {
     let mut op_layers = 0usize;
     for pass in &frame.passes {
         for op in &pass.ops {
-            if let yu_gfx::Op::Layer(layer) = op {
+            if let Op::Layer(layer) = op {
                 assert!(
                     frame
                         .layers
@@ -313,13 +327,14 @@ fn measure(groups: usize, log_ops: usize, log_layers: usize, rounds: usize) -> (
     }
     events.push(frame_end(1));
     gfx.consume_events(&events);
-    let image_log = gfx.images().len();
-    // 同层重复加工会被 `supersede_*` 折叠(RECTPAINT 保留最新一条),
-    // 所以日志长度 ≈ 不同层的数量级。这里只要求"确实建起来了",
-    // 精确条数打进输出供人读,不做等比断言。
+    let image_commands = gfx
+        .surface_commands()
+        .iter()
+        .filter(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Image { .. }))
+        .count();
     assert!(
-        log_ops == 0 || image_log > 0,
-        "测量前提不成立:log_ops={log_ops} 但 image_log 为空 —— 加工项没被记入"
+        log_ops == 0 || image_commands > 0,
+        "测量前提不成立:log_ops={log_ops} 但命令时刻 Image 命令为空"
     );
     let _ = gfx.frame(); // 预热
     let mut best = u128::MAX;
@@ -332,7 +347,7 @@ fn measure(groups: usize, log_ops: usize, log_layers: usize, rounds: usize) -> (
         assert!(!frame.passes.is_empty());
         best = best.min(us);
     }
-    (best, groups, image_log)
+    (best, groups, image_commands)
 }
 
 /// 人工量化入口(`--ignored`)。输出两维扫描,用于确认「组数」与

@@ -25,7 +25,9 @@ use yu_backend_soft::TextureStore;
 use yu_backend_wgpu::WgpuRenderer;
 
 let store = TextureStore::new(Box::new(mount), Codec::Cp932, frame.image_probe_order.clone());
-let mut backend = WgpuRenderer::new(store)?;          // 默认 DeviceOptions
+// 字体后端显式注入(核心无默认后端/无 fallback)。
+let factory = Box::new(|| Box::new(yu_font_freetype::FreeTypeRasterizer::new()));
+let mut backend = WgpuRenderer::new(store, factory)?; // 默认 DeviceOptions
 let out = backend.render_frame(&frame)?;               // Surface + RenderReport + GpuStats
 ```
 
@@ -39,7 +41,7 @@ let options = DeviceOptions {
     adapter_name: Some("5070".into()),                 // ASCII 大小写不敏感子串
     ..DeviceOptions::default()
 };
-let mut backend = WgpuRenderer::new_with_options(store, &options)?;
+let mut backend = WgpuRenderer::new_with_options(store, &options, factory)?;
 ```
 
 ### 环境变量覆盖(示例)

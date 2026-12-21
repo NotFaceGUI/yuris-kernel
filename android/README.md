@@ -44,12 +44,9 @@ DIALOG 共用同一份 `nativePendingDialogs()` 快照和 `DialogPresenter`。
 
 壳固定以 `wgpu` 启动:Java 侧把 `TextureView` 的 Surface 交给 so,wgpu 在
 同一 device 上直接采样上屏(零拷贝,省掉 GPU→CPU 读回与重上传)。单次启动
-不会静默降级:GPU 初始化失败即显式报错并回配置界面;壳随后把重试参数切到
-`soft`,由用户手动重试(避免自动降级让「GPU 模式画错」永远对不上号)。
-
-`soft` 仍是 so 的缺省后端(不传 `backend` 时)与开发机会话测试的参考路径:
-确定性、零 GPU 依赖,帧以 RGBA 交 Java 画 Bitmap,与桌面
-`yu-cli run --backend soft` 同构。壳内的 CPU 按钮已停用,仅占位。
+不会静默降级:GPU 初始化失败即显式报错并回配置界面。已删除
+`soft` 产品后端:so 的 `backend` 缺省与唯一值为 `wgpu`,传 `soft` 显式报错;
+CPU 软件参考仅保留为 crates 内 tests-only 回归。
 
 ## 构建
 
@@ -144,6 +141,15 @@ Windows 下 NDK 的 sh 版 `*-clang` 无法被 Rust exec,`build.sh` 会自动改
 同理,若出现 `modules-2.lock ... 拒绝访问`,说明有 IDE 正在使用同一份缓存;
 独立 home 可绕开。
 
+## 16 KiB page size（Android 15+ 部分设备）
+
+- 未压缩 `.so` 的 ELF `PT_LOAD` 必须按 16384 对齐；`tools/android/build.sh`
+  在交叉链接时显式传 `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384`。
+- 发布前检查 APK 内 `libyu_host_android.so` 的 `PT_LOAD` Align 为 `0x4000`
+  （旧 2026-12-16 产物为 `0x1000`，不能用于 16 KiB 设备）；APK 内未压缩
+  `.so` 的数据偏移也应 `mod 16384 == 0`。
+- 旧产物里曾残留已废弃的 `libserica.so`；当前构建脚本会在打包前删除。
+
 ## 界面语言
 
 壳的菜单/设置/帮助支持多语言,**与游戏正文无关**(正文翻译走
@@ -181,7 +187,6 @@ Português (Brasil)、Русский。
 | 帧率上限 | **60** | 30 / 60 / 120;壳侧帧节拍与内核 `fps` 参数同值 |
 | 调试日志 | 关 | 开:每帧状态行写 logcat + `<游戏目录>/debug/yu-kernel.jsonl`,并启用混音抓取 |
 | 资产预取 | 关 | 等价桌面 `--prefetch`:`CG[FILE]` 声明即交后台解码,首用命中池/同步兜底 |
-| 快照延迟 | 关 | 等价桌面 `--snapshot-defer`:无读者的 COPY2 只登记,后续被引用再物化 |
 | 缺字补全 | 关 | 等价桌面 `--font-fallback`:主字体缺字时按「宿主注入字体→系统字体」补字形;默认关保持官方缺字不画 |
 | SIZE 双线性 | **开** | 官方 `SIZE` 是最近邻;手机高 DPI 下 CG/差分缩放锯齿,开启后按双线性采样(像素与官方有差异,见 `DIV-GFX-083`) |
 | PNG 解码 | **开** | 开:Android 走 libpng(NEON 反滤波;画面逐字节一致);关:回 `image` crate。角色首帧解码尖峰可在此 A/B |
@@ -309,7 +314,7 @@ YURIS_APK_CHANNEL=tyranor BUILD_TYPE=release YURIS_APK_VARIANTS=arm64-v8a \
 
 当前暴露的单游戏设置(完整声明以 JSON 为准):`fps`、`mouse_mode`、
 `gpu_backend`、`movie_backend`、`patch`、`save_codec`、`font`、`translate`、
-`bilinear_scale`、`font_fallback`、`prefetch`、`snapshot_defer`、`debug_log`、
+`bilinear_scale`、`font_fallback`、`prefetch`、`debug_log`、
 `show_hud`、`version_badge`、`vm_profile`、`asset_timing`、`tick_split`、`cg_timing`。
 Tyranor 在游戏抽屉的「引擎设置」里按声明渲染;声明只能控制
 title/description/type/default,卡片间距与样式由宿主决定。
@@ -387,7 +392,7 @@ mixer 停止取数并清空环形缓冲),不依赖渲染线程的下一帧 tick 
 | Extra | 键 | 取值 | 缺省 |
 |---|---|---|---|
 | `game_dir` / `save_dir` | 同名 | 游戏根 / 存档根 | `files/game` / `<game>/save` |
-| `backend` / `gpu_backend` | 同名 | `soft\|wgpu` / `auto\|gles\|vulkan` | 壳固定 `wgpu`；so 缺省 `soft` / auto |
+| `backend` / `gpu_backend` | 同名 | `wgpu` / `auto\|gles\|vulkan` | 壳固定 `wgpu`；so 缺省 wgpu / auto |
 | `entry` | 同名 | 入口标签 | SYSTEM_START |
 | `font_path` / `font_family` | `font_file` / `font` | 字体文件 / family | 空 |
 | `patch` | 同名 | `auto\|original\|gbk\|big5\|cp949\|cp1252\|utf8\|tunnel` | auto |
@@ -399,7 +404,6 @@ mixer 停止取数并清空环形缓冲),不依赖渲染线程的下一帧 tick 
 | `screen_color` | 同名 | `@_SCREEN_COLOR` 代号 | 32 |
 | `audio` / `tone` | `audio` / `audio_tone` | 布尔(诊断) | true / false |
 | `prefetch` | `prefetch` | 布尔(资产异步预取) | false |
-| `snapshot_defer` | `snapshot_defer` | 布尔(COPY2 延迟物化) | false |
 | `font_fallback` | `font_fallback` | 布尔(逐字形缺字回退) | false |
 | `bilinear_scale` | `bilinear_scale` | 布尔(`SIZE` 双线性;手机画质) | 壳默认 true / 内核默认 false |
 | `png_fast` | `png_backend` | 布尔(开=`libpng`,关=`image`) | 壳默认 true |

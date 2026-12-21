@@ -8,8 +8,6 @@ description = "YU-RIS font loading, glyph rasterization and text style compositi
 [dependencies]
 log = "0.4"
 yu-log = { path = "../yu-log" }
-# Pure-Rust outline/coverage rasterizer (wasm32 + Android clean).
-swash = { version = "0.2.10", default-features = false, features = ["std", "scale", "render"] }
 # Face table + bytes. `std` only on wasm (no filesystem enumeration).
 fontdb = { version = "0.24", default-features = false, features = ["std"] }
 # CP932 (Shift_JIS) bytes -> chars for text drawing. Pure Rust, wasm clean.
@@ -22,6 +20,7 @@ ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
 fontdb = { version = "0.24", default-features = false, features = ["std", "fs"] }
 
 [dev-dependencies]
+yu-font-freetype = { path = "../yu-font-freetype" }
 yu-format = { path = "../yu-format" }
 yu-vfs = { path = "../yu-vfs" }
 png = "0.17"

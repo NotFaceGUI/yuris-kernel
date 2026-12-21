@@ -10,7 +10,7 @@
 |---|---|---|
 | 逐字宽度 | ERIS `es_Text.yst::es.TX.BUFSET.SIZE`:读 `$_TEXT_FLAG` 的 `'1'/'2'` ⇒ `SX/2`/`SX` | **Confirmed**,与 COV-M-03 同源 |
 | 字体/字号/颜色 | `FONT` 参数与 REA `0x444428..0x444b1c` 的存储/clamp | **Confirmed** |
-| 字形覆盖 | GDI `TextOutA` 8-bit mask(REA `0x4450c0`) | **Confirmed**,本实现用 swash(不宣称字节一致) |
+| 字形覆盖 | GDI `TextOutA` 8-bit mask(REA `0x4450c0`) | **Confirmed**,本实现用 FreeType（`NO_HINTING`，不宣称字节一致） |
 | 字距 | 引擎逐字符 `TextOutA`,无 `kern` 消费 | **Confirmed** |
 
 ## 未确证、P2 采用的可替换解释

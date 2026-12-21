@@ -515,7 +515,7 @@ fn manual_outputmode_returncode_resumes_without_input() {
 
 #[test]
 fn text_reveal_advances_by_wait_and_full_half_delay() {
-    // H-P2-02 合成样本:WAIT=15;半角 A + 全角 あ。
+    // 合成样本:WAIT=15;半角 A + 全角 あ。
     // REA `FUN_00404c0c`(0x404c0c):行首字符立即显示(+0x68==0 门),
     // 之后 `now-last < +0x48[+0x6c]` 则停;`last += delay`(u32 回绕)。
     // `WORD 0x458e78`:全角 WAIT,半角 WAIT/2 ⇒ A=7ms、あ=15ms。
@@ -574,7 +574,7 @@ fn text_reveal_advances_by_wait_and_full_half_delay() {
 
 #[test]
 fn text_reveal_autoclick_off_resumes_without_input() {
-    // H-P2-02:自动模式但 `AUTOCLICK=0` 时行尾没有 'C';官方
+    // 自动模式但 `AUTOCLICK=0` 时行尾没有 'C';官方
     // `FUN_004046fc` 在 +0x6c 消费完 +0x64 后直接恢复(0x404818),
     // 不需要输入。内核 gate 用 `text_reveal_complete` 复刻。
     let mut b = ProjectBuilder::new();

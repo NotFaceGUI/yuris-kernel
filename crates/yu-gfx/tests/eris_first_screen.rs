@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use yu_gfx::{json, GfxConfig, GfxState, Viewport};
+use yu_gfx::{json, GfxConfig, GfxState, Viewport, Op};
 use yu_rt::input::InputTimeline;
 use yu_rt::{BootConfig, Vm};
 use yu_vfs::{Codec, DirSource, YpfSource};
@@ -70,7 +70,7 @@ fn eris_first_screen_display_list() {
     };
     let aux = DirSource::open(&root, Codec::Cp932).expect("project");
     // 标题锚点(golden)= @_DEBUGMODE=0;`YURIS_DEBUG_MODE=1` 切 debug 分支。
-    // B4 复核(DIV-L-001):debug_mode=true 的旧「黑帧不进 title」根因 =
+    // 复核(DIV-L-001):debug_mode=true 的旧「黑帧不进 title」根因 =
     // 调试 UI 读 `_MOUSE_X2` 被误判为未声明按钮而 Fatal(REA 0.495
     // `FUN_00427350` case 0x85..0x8e = 窗口槽坐标族,已按官方语义实现);
     // 现双模式都能进 title(ES.TITLE.LOOP 两模式都在 frame 126)。
@@ -112,7 +112,7 @@ fn eris_first_screen_display_list() {
     }
     let f = gfx.frame();
     if debug_mode {
-        // debug 分支首屏(独立口径;不入 golden 文件;B4 复跑实测 2026-10-24;
+        // debug 分支首屏(独立口径;不入 golden 文件;已复跑确认;
         // 9aca9fa/DIV-GFX-016 后与 false 模式同减 73 个无源空壳层):
         // 调试任务在 f1 建立调试窗(:/W2/* 13 层)⇒ 层/可见/pass/op 都多于
         // false 模式;screen pass 仍 4 op(主组直绘,与 false 模式同)。
@@ -122,15 +122,31 @@ fn eris_first_screen_display_list() {
             17,
             "debug visible"
         );
-        assert_eq!(f.passes.len(), 93, "debug passes");
+        // COPY/IMAGE 在命令时刻执行,`passes` 只含组离屏 + 屏幕投影;
+        // 原 90 条纹理回放 pass 改为命令时刻 SurfaceCommand(下方单独断言)。
+        assert_eq!(f.passes.len(), 3, "debug presentation passes");
         let ops: usize = f.passes.iter().map(|p| p.ops.len()).sum();
-        assert_eq!(ops, 104, "debug total ops");
+        assert_eq!(ops, 14, "debug presentation ops");
         let texture_passes = f
             .passes
             .iter()
             .filter(|p| matches!(p.target, yu_gfx::PassTarget::Texture(_)))
             .count();
-        assert_eq!(texture_passes, 90, "debug texture passes");
+        assert_eq!(texture_passes, 0, "debug no replay texture passes");
+        let commands = gfx.surface_commands();
+        let copy_cmds = commands
+            .iter()
+            .filter(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Copy { .. }))
+            .count();
+        let image_cmds = commands
+            .iter()
+            .filter(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Image { .. }))
+            .count();
+        assert_eq!(
+            copy_cmds + image_cmds,
+            90,
+            "debug 命令时刻 Copy/Image 覆盖原 90 texture passes (copy={copy_cmds}, image={image_cmds})"
+        );
         let screen = f
             .passes
             .iter()
@@ -157,16 +173,16 @@ fn eris_first_screen_display_list() {
     }
     // 精确 census(会话 F;与 docs/render-parity.md §2 同步)。
     //
-    // J3 复核:旧值(visible 34 / ops 44 / W0 30 / invisible 238)来自
+    // 旧值(visible 34 / ops 44 / W0 30 / invisible 238)来自
     // `771cf79`,早于 `1365918` 的 YSVR 初值/GOSUB 块栈修正;现在的启动
     // 路径生成的可见集更小。该 census 与 title 稳定帧对官方的像素对照
-    // 同时成立(见任务 J3 台账 §9),因此按当前实现更新 golden,而不是
+    // 同时成立(见 DIV-GFX-008/041 台账),因此按当前实现更新 golden,而不是
     // 用 UPDATE_GFX_GOLDEN 掩盖回归。
     //
-    // J3 追加(DIV-GFX-008/041,主组直绘):主窗口组不再产出离屏 pass,
+    // 主组直绘(DIV-GFX-008/041):主窗口组不再产出离屏 pass,
     // 子层直接进屏幕 pass(passes 15 → 14,total ops 18 → 17)。
     //
-    // AU1 追加(DIV-GFX-053):按钮状态快照的源层 `BT.OFF.TMP` 在同一帧末尾
+    // DIV-GFX-053 修复:按钮状态快照的源层 `BT.OFF.TMP` 在同一帧末尾
     // 被 `CGEND` 删除;命令时刻捕获源纹理后,68 条 `COPY2` 不再被丢弃。
     // 因此 texture passes 12 → 80(69 copy + 11 image)、total ops 17 → 85。
     //
@@ -183,15 +199,31 @@ fn eris_first_screen_display_list() {
     // 两条拷贝源同为 `:/W0`,像素路径不变。
     assert_eq!(f.layers.len(), 199, "layers");
     assert_eq!(f.layers.iter().filter(|l| l.visible).count(), 7, "visible");
-    assert_eq!(f.passes.len(), 83, "passes");
+    // 81 条旧纹理回放 pass 全部改为命令时刻 `SurfaceCommand::Copy/Image`;
+    // 呈现投影只剩 W1 组离屏 + 屏幕 pass(2 passes / 5 ops)。
+    assert_eq!(f.passes.len(), 2, "passes");
     let total_ops: usize = f.passes.iter().map(|p| p.ops.len()).sum();
-    assert_eq!(total_ops, 86, "total ops");
+    assert_eq!(total_ops, 5, "total ops");
     let texture_passes = f
         .passes
         .iter()
         .filter(|p| matches!(p.target, yu_gfx::PassTarget::Texture(_)))
         .count();
-    assert_eq!(texture_passes, 81, "texture passes");
+    assert_eq!(texture_passes, 0, "no replay texture passes");
+    let commands = gfx.surface_commands();
+    let copy_cmds = commands
+        .iter()
+        .filter(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Copy { .. }))
+        .count();
+    let image_cmds = commands
+        .iter()
+        .filter(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Image { .. }))
+        .count();
+    assert_eq!(
+        (copy_cmds, image_cmds),
+        (340, 13),
+        "命令时刻全部 Copy/Image 命令(旧 frame 只重放可达子集 70+11)"
+    );
     let ops_of = |target: &str| {
         f.passes
             .iter()
@@ -214,7 +246,7 @@ fn eris_first_screen_display_list() {
         screen
             .ops
             .iter()
-            .all(|op| !matches!(op, yu_gfx::Op::Group(_))),
+            .all(|op| !matches!(op, Op::Group(_))),
         "main group must not be composed through an offscreen RT"
     );
     assert!(
@@ -367,14 +399,14 @@ fn eris_first_screen_with_synchronous_info_queries() {
         vm.drain_events(&mut events);
     }
     let f = state.borrow().frame();
-    // census 双模式口径(golden 测试同源;B4 复跑实测;9aca9fa 后 false
+    // census 双模式口径(golden 测试同源;已复跑确认;9aca9fa 后 false
     // 模式 272/8 → 199/7、debug 299/18 → 226/17,见
     // `eris_first_screen_display_list` 注释)。
     let (layers, visible, passes, tex_passes, total_ops) = if debug_mode {
-        (226, 17, 93, 90, 104)
+        (226, 17, 3, 0, 14)
     } else {
-        // bb784df DIV-GFX-098:`CGS100` 多一条命令时刻组拷贝(见 golden 注释)。
-        (199, 7, 83, 81, 86)
+        // 纹理回放 pass 改为命令时刻 SurfaceCommand;呈现投影仅组离屏+屏幕。
+        (199, 7, 2, 0, 5)
     };
     assert_eq!(f.layers.len(), layers, "layers");
     assert_eq!(
@@ -386,7 +418,7 @@ fn eris_first_screen_with_synchronous_info_queries() {
     //
     // false 模式 70 条 copy = 2 条主组 `CGS100`(copy1/copy3 两个命令时刻,
     // DIV-GFX-098)+ 68 条按钮状态快照;后者的源 `BT.OFF.TMP` 在同一帧末尾
-    // 被 `CGEND` 删除,靠 `CopyOp.source_texture` 在命令时刻捕获(DIV-GFX-053)。
+    // 源层被 `CGEND` 删除后仍读命令时刻快照(`SurfaceCommand::Copy`;DIV-GFX-053)。
     // 旧实现在这里丢掉了 68 条。
     assert_eq!(f.passes.len(), passes, "passes");
     let texture_passes = f
@@ -413,7 +445,7 @@ fn eris_first_screen_with_synchronous_info_queries() {
     assert!(screen
         .ops
         .iter()
-        .all(|op| !matches!(op, yu_gfx::Op::Group(_))));
+        .all(|op| !matches!(op, Op::Group(_))));
 
     let q = queries.borrow();
     assert!(q.iter().any(|c| c == "CGINFO"), "ERIS must query CGINFO");
@@ -482,7 +514,7 @@ fn empty_image_ext_order_is_rejected_not_defaulted() {
     assert_eq!(state.frame().image_probe_order.len(), 1);
 }
 
-/// B4 验收(DIV-L-001 复核):`debug_mode=true` 出帧且主任务存活进 title。
+/// 验收(DIV-L-001 复核):`debug_mode=true` 出帧且主任务存活进 title。
 ///
 /// 旧黑帧:调试 UI(ERIS s66)读 `_MOUSE_X2` 被误判为未声明按钮 →
 /// `rt.sysvar.unimplemented` **Fatal** → SYSTEM 主任务在 frame 3 被摘链,

@@ -302,10 +302,6 @@ fun SetupScreen(activity: SetupActivity) {
                         SettingsDivider()
                         SwitchRow(t("资产预取"), t("后台解码"), state.prefetch) { state.prefetch = it }
                         SettingsDivider()
-                        SwitchRow(t("快照延迟"), t("菜单少拷贝"), state.snapshotDefer) {
-                            state.snapshotDefer = it
-                        }
-                        SettingsDivider()
                         SwitchRow(t("SIZE 双线性"), t("手机关闭时按官方最近邻"), state.bilinearScale) {
                             state.bilinearScale = it
                         }
@@ -534,10 +530,9 @@ fun SetupScreen(activity: SetupActivity) {
             title = t("渲染后端"),
             options = listOf(
                 "wgpu" to "GPU",
-                "soft" to "CPU",
             ),
-            selected = state.backend,
-            disabled = setOf("soft"),
+            selected = "wgpu",
+            disabled = emptySet(),
             onDismiss = { showBackend = false },
             onSelect = { state.backend = it },
         )
@@ -761,7 +756,7 @@ private fun hasFont(state: SettingsState): Boolean =
     state.fontPath != null || state.fontFamily.isNotEmpty()
 
 private fun backendLabel(value: String): String = when (value) {
-    "soft" -> "CPU"
+    "soft" -> "CPU(已移除)"
     else -> "GPU"
 }
 

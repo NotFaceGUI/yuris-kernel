@@ -6,10 +6,7 @@
 mod support;
 
 use support::*;
-use yu_gfx::{
-    probe_order_from_codes, FilterMode, FilterSource, GfxConfig, GfxState, ImageFormat, MipFilter,
-    TextureFilter, Viewport,
-};
+use yu_gfx::{probe_order_from_codes, FilterMode, FilterSource, GfxConfig, GfxState, ImageFormat, MipFilter, TextureFilter, Viewport};
 
 #[test]
 fn default_filter_is_not_linear_and_is_marked_placeholder() {

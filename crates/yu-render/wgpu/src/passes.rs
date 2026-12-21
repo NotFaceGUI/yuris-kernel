@@ -3,29 +3,24 @@
 //! 规划阶段只做“读契约 + 解析纹理 + 建管线/bind group + 生成顶点”,
 //! 不提交 GPU 命令;执行阶段严格按本模块输出的 pass 顺序录制。
 //!
-//! 计数与跳过原因逐项复刻 `yu-backend-soft::render`(字段直接用它的
-//! [`RenderReport`])。与 J2 之前的差别:
+//! 该规划器只呈现命令时刻表面:`Layer`/`Group`/`Transition` 三类
+//! 可见层绘制;COPY/IMAGE/TEXT 像素动作已由 `SurfaceStore` 在命令时刻完成,
+//! 这里不再规划快照/复制/加工 pass。
 //!
-//! - `Op::Transition`:双纹理 pipeline(配对纹理 G 通道为 mask,
-//!   `clamp((30+70*fade)*(mask-(1-2*fade)), 0, 1)`,`T>=256` 为满;EVID-T-05);
-//! - `Op::Copy` / 快照上的 `Op::Image`:在组离屏 pass 之后、屏幕 pass 之前
-//!   执行(GPU `copy_texture_to_texture` + 快照 RECTPAINT 渲染)。快照按
-//!   `CopyId` 冻结(EVID-T-12),`CopyId` 只捕获一次。
-//!
-//! 执行顺序上的重排是契约允许的“不改变可见结果”的缓存/pass 合并:复制读的是
-//! 组/图层当前内容,图像加工写的是快照纹理,都与屏幕绘制顺序无关。
+//! 计数与跳过原因保留 `yu-backend-soft::render` 的 [`RenderReport`] 字段
+//! (tests-only 参考对照);`Op::Transition` 走双纹理 psC pipeline。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 // 共享契约与平台设施(两个后端同源)。
 use yu_gfx::{
-    fixed_pipeline_alpha, shader_alpha, BlendMode, Clear, CompositorFrame, CopyId, Layer, LayerId,
+    fixed_pipeline_alpha, shader_alpha, BlendMode, Clear, CompositorFrame, Layer, LayerId,
     Op, OpStatus, TextureRef,
 };
 use yu_log::Diag;
 use yu_render_core::{
-    AssetIssue, RenderReport, SkippedOp, TextPaintStats, TextureStore, SOLID_BLACK_PX,
+    AssetIssue, RenderReport, SkippedOp, TextureStore, SOLID_BLACK_PX,
 };
 
 use crate::device::{code, GpuContext};
@@ -47,10 +42,6 @@ fn op_trace() -> bool {
 pub(crate) enum PlannedTarget {
     Screen,
     Offscreen(LayerId),
-    /// 常驻层表面的写入目标(按纹理 id;`FramePlan::views` 解析 view)。
-    Surface(u64),
-    /// 复制/填充命令段(无 draw,不改变渲染目标)。
-    Commands,
 }
 
 /// 一次 draw:6 个顶点 + 管线/bind group 选择。
@@ -72,28 +63,6 @@ pub(crate) enum DrawKind {
     TransitionPsd {
         bind_index: u32,
     },
-    /// 表面写入用全屏三角形(合成/滤镜/重采样):`aux_bind_groups[bind_index]`。
-    Aux {
-        bind_index: u32,
-        pipeline: AuxPipeline,
-    },
-}
-
-/// 表面写入的附加管线变体(编码期映射到 `PipelineCache` 的管线)。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AuxPipeline {
-    /// `CGACT[MERGE]`(逐位一致专用 shader)。
-    LayerMerge,
-    /// `CGACT[MERGE2/XOR/AND]`。
-    Composite,
-    /// `CGACT[TRANSITION]` 双源整数 lerp。
-    Lerp,
-    /// 带落点的 `TRANSITION` / `TRANSITION2`(base + 两/三源)。
-    Transition,
-    /// 逐层原地滤镜(REVERSE/镜像/MEIDO/SAIDO/AKARUSA/MONO/SEPIA/MOSAIC/ROTATION)。
-    Transform,
-    /// 区域重采样(物化 `SIZE` 的采样窗)。
-    Resample,
 }
 
 #[derive(Clone, Debug)]
@@ -104,18 +73,6 @@ pub(crate) struct Draw {
     pub kind: DrawKind,
 }
 
-/// 常驻表面上的一次矩形填充(RECTPAINT 族)。
-#[derive(Clone, Debug)]
-pub(crate) struct PaintCmd {
-    pub target_id: u64,
-    /// 只写 alpha(`RECTPAINT2`)。
-    pub alpha_only: bool,
-    /// `f32::to_bits`(与 `PipelineCache::paint_groups` 的键一致)。
-    pub color: [u32; 4],
-    /// 该绘制使用的 6 个顶点在 `FramePlan.vertices` 里的起点。
-    pub first_vertex: u32,
-}
-
 /// 一个已规划 pass。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PlannedPass {
@@ -123,35 +80,6 @@ pub(crate) struct PlannedPass {
     pub clear: wgpu::Color,
     pub first_vertex: u32,
     pub draws: Vec<Draw>,
-    /// 纹理 → 纹理区域复制(COPY 快照/RESIZE/TRIM/保留下层的填充)。
-    pub blits: Vec<BlitCmd>,
-    /// 表面上的矩形填充(RECTPAINT 族)。
-    pub paints: Vec<PaintCmd>,
-    /// 需要先清成透明的表面 id(`TargetSet`/`FramePlan::views` 解析)。
-    pub clear_targets: Vec<u64>,
-    /// 需要**清成指定实色**的表面(`id`, RGBA)。
-    ///
-    /// `RECTPAINT{RectPaint,RectPaint3}` 在「全图 + 替换写入」时语义就是
-    /// 「把整层填成 SET 颜色」——用 `LoadOp::Clear(color)` 与画一个全屏
-    /// quad 逐像素等价,但 clear 走硬件快速路径。立绘过渡链每帧要清 4 张
-    /// 1332×3351(每张 17.8MB),全屏 quad 写法在这里是纯带宽浪费:实测
-    /// `queue.submit` 被 GPU 背压拖到 0.6~1.1ms,正是 `render` 抖动的来源。
-    pub clear_colors: Vec<(u64, [f32; 4])>,
-    /// `true` = 保留目标现有内容(表面写入);`false` = 按 `clear` 清屏。
-    pub load: bool,
-}
-
-/// 一次纹理区域复制(源/目标都是已存在的纹理 id)。
-#[derive(Clone, Debug)]
-pub(crate) struct BlitCmd {
-    /// 产生这条复制的路径(`copy`/`resize`/`trim`/`paint`),诊断用。
-    pub label: &'static str,
-    pub source_id: u64,
-    pub dest_id: u64,
-    pub src_origin: (u32, u32),
-    pub dst_origin: (u32, u32),
-    pub width: u32,
-    pub height: u32,
 }
 
 /// 一帧的 GPU 执行计划。
@@ -164,14 +92,6 @@ pub(crate) struct FramePlan {
     /// 过渡 uniform buffer(保活,执行期由 bind group 引用)。
     #[allow(dead_code)]
     pub transition_buffers: Vec<wgpu::Buffer>,
-    /// 表面写入的附加 bind group(合成/滤镜/重采样/lerp)。
-    pub aux_bind_groups: Vec<wgpu::BindGroup>,
-    /// 表面纹理 id → view(编码期解析 `PlannedTarget::Surface` 与清屏目标)。
-    pub views: std::collections::BTreeMap<u64, wgpu::TextureView>,
-    /// 表面纹理 id → 纹理(编码期做区域复制)。
-    pub textures: std::collections::BTreeMap<u64, wgpu::Texture>,
-    /// GPU 文本任务(基面拷贝 + 字形 compute;编码期在所有 render pass 前执行)。
-    pub text_jobs: Vec<crate::text_gpu::TextGpuJob>,
 }
 
 impl FramePlan {
@@ -201,8 +121,6 @@ pub(crate) struct Planner<'a> {
     pub(crate) contents: &'a Contents,
     /// 基面解析缓存(资产上传/快照/离屏)。
     pub(crate) bases: &'a mut BTreeMap<(LayerId, u64), Rc<TexRef>>,
-    /// 表面纹理 id → view(过渡/合成取样时解析)。
-    pub(crate) views: &'a BTreeMap<u64, wgpu::TextureView>,
     pub(crate) transition_bind_groups: &'a mut Vec<wgpu::BindGroup>,
     pub(crate) transition_buffers: &'a mut Vec<wgpu::Buffer>,
     pub(crate) dst_width: u32,
@@ -272,9 +190,6 @@ impl Planner<'_> {
                 t.ta,
                 t.to.is_some()
             ),
-            Op::Copy(c) => format!("CP {}", c.dest.display()),
-            Op::Image(i) => format!("IM {}", i.target.as_ref().map(|t| t.display()).unwrap_or_else(|| i.source.display())),
-            Op::Mask(m) => format!("MK {} mask={}", m.layer.id.display(), m.mask.display()),
         };
         eprintln!(
             "[op] f={} dw={} h={} {}",
@@ -346,21 +261,6 @@ impl Planner<'_> {
                 )
             }
             Op::Transition(transition) => self.plan_transition(op, transition, out),
-            Op::Mask(_) => {
-                let reason = status_reason(op).unwrap_or("mask.unsupported");
-                self.skip(op, reason);
-                Ok(())
-            }
-            Op::Copy(_) => {
-                let reason = status_reason(op).unwrap_or("copy.unsupported");
-                self.skip(op, reason);
-                Ok(())
-            }
-            Op::Image(_) => {
-                let reason = status_reason(op).unwrap_or("imageop.unsupported");
-                self.skip(op, reason);
-                Ok(())
-            }
         }
     }
 
@@ -394,14 +294,10 @@ impl Planner<'_> {
         };
         let mask = match &transition.to {
             Some(to) => {
-                // 官方 `YS_Texture2` 取配对层**基图**(层 `+0x21c`),
-                // 不是 `CGACT` 加工表面(`+0x90`)。
-                let resolved = match transition.to_base.as_ref() {
-                    Some(base) => self.transition_source(None, base),
-                    None => match transition.to_layer.as_ref() {
-                        Some(id) => self.transition_source(Some(id), to),
-                        None => self.transition_source(None, to),
-                    },
+                // 配对层直接读命令时刻表面;不再从旧 image_log 推导基图。
+                let resolved = match transition.to_layer.as_ref() {
+                    Some(id) => self.transition_source(Some(id), to),
+                    None => self.transition_source(None, to),
                 };
                 match resolved {
                     Ok(value) => value,
@@ -450,9 +346,8 @@ impl Planner<'_> {
         // 普通层 SPL201 UV=1.000868/1.001389,过渡层 `from` 1152x720 原先
         // 被钳成 [0,0,1,1];钳制导致过渡期间整幅背景被拉伸 1px。
         let (draw_uv, mask_uv) = (from.3, mask.3);
-        let mask_flags = i32::from(transition.mask_transform.reverse)
-            | (i32::from(transition.mask_transform.flip_h) << 1)
-            | (i32::from(transition.mask_transform.flip_v) << 2);
+        // 加工已写进表面,采样变换恒等(REVERSE/镜像已进像素)。
+        let mask_flags = 0i32;
         let uniform_values: Vec<f32> = vec![
             transition.fade as f32,
             f32::from(transition.ta),
@@ -788,27 +683,6 @@ impl Planner<'_> {
                 )
             }
             TextureRef::Snapshot(copy_id) => {
-                // 零拷贝区域切片:直接用采样窗绘制(快照合成时 `contents`
-                // 未必含该层,例如同帧稍后会被 `BT.END` 删除的菜单按钮)。
-                if let Some(content) = self.targets.snapshot_content(*copy_id).cloned() {
-                    let (draw_w, draw_h) = match explicit_size {
-                        Some(size) => (f64::from(size.width), f64::from(size.height)),
-                        None => (f64::from(content.width), f64::from(content.height)),
-                    };
-                    let view = content.tex.view.clone();
-                    return self.draw_uv(
-                        out,
-                        blend,
-                        content.tex.id,
-                        &view,
-                        FilterKind::Point,
-                        (x, y),
-                        (draw_w * scale_x, draw_h * scale_y),
-                        alpha,
-                        DrawKind::Quad,
-                        content.uv,
-                    );
-                }
                 let Some(target) = self.targets.snapshot(*copy_id) else {
                     self.skip(op, "snapshot.unsupported");
                     return Ok(());
@@ -841,11 +715,9 @@ impl Planner<'_> {
         }
     }
 
-    /// 纹理 id → view(表面先在 `FramePlan::views` 里找)。
+    /// 纹理 id → view(GPU 资产或当前离屏/屏幕目标)。
     fn view_of(&self, id: u64) -> Option<&wgpu::TextureView> {
-        self.views
-            .get(&id)
-            .or_else(|| view_by_id(self.gpu, self.targets, id))
+        view_by_id(self.gpu, self.targets, id)
     }
 
     /// 过渡源:常驻内容优先(返回纹理 + 采样窗 + 视图),否则按纹理引用解析。
@@ -907,7 +779,7 @@ impl Planner<'_> {
     /// 层在本帧命令时刻的基图(源层被删后仍可解析像素)。
     /// 图层源的当前图像。
     ///
-    /// 源层可能已被 `CGEND` 删除(`DIV-GFX-053`):此时回退到 `CopyOp` 在命令
+    /// 源层可能已被 `CGEND` 删除(`DIV-GFX-053`):此时回退到命令时刻记录在
     /// 时刻记录的 `source_texture` 重放。
     fn layer_image(
         &mut self,
@@ -934,7 +806,7 @@ impl Planner<'_> {
         if matches!(texture, TextureRef::None) {
             return Err("gfx.copy.source.texture_none".to_string());
         }
-        let tex = crate::plan::resolve_ref(
+        let tex = crate::resolve::resolve_ref(
             self.ctx,
             self.textures,
             self.gpu,
@@ -1093,23 +965,6 @@ impl Planner<'_> {
 /// `CGACT[SIZE]` 的源区域是**闭区间像素范围** `(x0,y0)-(x1,y1)`,与 CPU
 /// `scale_region` 的 `cw = x1-x0+1` 同口径,所以右下 UV 落在
 /// `(x1+1)/w`;采样器中心对齐后等价于 `sx = x0 + dx*cw/dw`。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn note_text_diag(acc: &mut Accum, why: String) {
-    if !acc.text_diags.contains(&why) {
-        acc.text_diags.push(why);
-        acc.text_diags.sort();
-    }
-}
-
-pub(crate) fn merge_text_stats(acc: &mut Accum, stats: TextPaintStats) {
-    acc.text_draws += stats.draws;
-    acc.text_glyphs += stats.glyphs;
-    acc.text_missing += stats.missing;
-    for why in stats.diags {
-        note_text_diag(acc, why);
-    }
-}
-
 pub(crate) fn group_surface_size(frame: &CompositorFrame, id: &LayerId) -> (u32, u32) {
     frame
         .layers
@@ -1155,9 +1010,6 @@ fn op_kind(op: &Op) -> &'static str {
         Op::Layer(_) => "layer",
         Op::Group(_) => "group",
         Op::Transition(_) => "transition",
-        Op::Mask(_) => "mask",
-        Op::Copy(_) => "copy",
-        Op::Image(_) => "image",
     }
 }
 
@@ -1166,23 +1018,11 @@ fn op_target(op: &Op) -> String {
         Op::Layer(layer) => layer.id.display(),
         Op::Group(group) => group.layer.id.display(),
         Op::Transition(transition) => transition.layer.id.display(),
-        Op::Mask(mask) => mask.layer.id.display(),
-        Op::Copy(copy) => copy.dest.display(),
-        Op::Image(image) => image.target.as_ref().unwrap_or(&image.source).display(),
-    }
-}
-
-/// 只有图像/复制会写层表面;失败时把目标原始字节回传 gfx,撤回烘焙。
-fn texture_target_bytes(op: &Op) -> Option<&[u8]> {
-    match op {
-        Op::Copy(copy) => Some(copy.dest.as_bytes()),
-        Op::Image(image) => Some(image.target.as_ref().unwrap_or(&image.source).as_bytes()),
-        _ => None,
     }
 }
 
 pub(crate) struct Accum {
-    // 计数由 plan.rs 直接推进(与 soft 的 RenderReport 逐字段对齐)。
+    // 计数由本模块直接推进(与 `RenderReport` 字段对齐)。
     pub(crate) frame: u64,
     pub(crate) viewport_width: u32,
     pub(crate) viewport_height: u32,
@@ -1198,9 +1038,6 @@ pub(crate) struct Accum {
     /// 失败图像/复制目标原始字节(回传 gfx 撤回烘焙;见 `RenderReport`).
     pub(crate) failed_targets: BTreeSet<Vec<u8>>,
     pub(crate) skipped_text: usize,
-    pub(crate) text_draws: usize,
-    pub(crate) text_glyphs: usize,
-    pub(crate) text_missing: usize,
     pub(crate) text_diags: Vec<String>,
     pub(crate) filter_mag: &'static str,
     pub(crate) filter_min: &'static str,
@@ -1229,9 +1066,6 @@ impl Accum {
             skipped: BTreeMap::new(),
             failed_targets: BTreeSet::new(),
             skipped_text: frame.text.iter().filter(|t| t.flags.is_none()).count(),
-            text_draws: 0,
-            text_glyphs: 0,
-            text_missing: 0,
             text_diags: Vec::new(),
             filter_mag: frame.filter.mag.as_str(),
             filter_min: frame.filter.min.as_str(),
@@ -1243,9 +1077,6 @@ impl Accum {
 
     pub(crate) fn skip(&mut self, op: &Op, reason: impl Into<String>) {
         self.skipped_ops_total += 1;
-        if let Some(target) = texture_target_bytes(op) {
-            self.failed_targets.insert(target.to_vec());
-        }
         let key = (op_kind(op), reason.into(), op_target(op));
         *self.skipped.entry(key).or_insert(0) += 1;
     }
@@ -1281,9 +1112,6 @@ impl Accum {
             failed_targets: self.failed_targets.into_iter().collect(),
             missing_assets,
             skipped_text: self.skipped_text,
-            text_draws: self.text_draws,
-            text_glyphs: self.text_glyphs,
-            text_missing: self.text_missing,
             text_diags: self.text_diags,
             filter_mag: self.filter_mag,
             filter_min: self.filter_min,
@@ -1294,73 +1122,6 @@ impl Accum {
     }
 }
 
-
-/// 像素内容指纹(FNV-1a over 尺寸 + RGBA)。
-pub(crate) fn hash_rgba(width: u32, height: u32, rgba: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for value in [u64::from(width), u64::from(height)] {
-        hash ^= value;
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    for byte in rgba {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    hash
-}
-
-/// 表面写入的产物收集器(计划期把 pass/顶点/bind group 就地登记)。
-pub(crate) struct SurfaceWrites<'a> {
-    pub(crate) passes: &'a mut Vec<PlannedPass>,
-    pub(crate) vertices: &'a mut Vec<Vertex>,
-    pub(crate) aux: &'a mut Vec<wgpu::BindGroup>,
-    /// 过渡 draw 的绑定:`DrawKind::Transition*` 的 `bind_index` 指向
-    /// **最终 Plan** 的这张表。按需合成组(`compose_group_content`)曾用
-    /// 临时 `Vec::new()`,组内 `TRANSITION` 会把索引指向一张被丢弃的表 ⇒
-    /// 渲染时越界 panic(wgpu/lib.rs:1031,2026-11-02 ERIS demo)。
-    pub(crate) transition: &'a mut Vec<wgpu::BindGroup>,
-    pub(crate) transition_buffers: &'a mut Vec<wgpu::Buffer>,
-    pub(crate) views: &'a mut std::collections::BTreeMap<u64, wgpu::TextureView>,
-    pub(crate) textures: &'a mut std::collections::BTreeMap<u64, wgpu::Texture>,
-    pub(crate) keepalive: &'a mut std::collections::BTreeMap<u64, std::rc::Rc<TexRef>>,
-    /// 本帧宿主外部画面(E-mote 等);嵌套组重绘沿用同一集合。
-    pub(crate) externals: Option<&'a crate::ExternalTextures>,
-}
-
-impl SurfaceWrites<'_> {
-    pub(crate) fn remember(&mut self, tex: &std::rc::Rc<TexRef>) {
-        self.views.insert(tex.id, tex.view.clone());
-        self.textures.insert(tex.id, tex.texture.clone());
-        self.keepalive.insert(tex.id, tex.clone());
-    }
-
-    /// 全屏三角形成像(合成/滤镜/重采样):`bind` 已按管线布局建好。
-    pub(crate) fn fullscreen(
-        &mut self,
-        target: &std::rc::Rc<TexRef>,
-        bind: wgpu::BindGroup,
-        pipeline: AuxPipeline,
-    ) {
-        self.remember(target);
-        let index = self.aux.len() as u32;
-        self.aux.push(bind);
-        let mut pass = PlannedPass {
-            target: Some(PlannedTarget::Surface(target.id)),
-            load: true,
-            ..PlannedPass::default()
-        };
-        pass.draws.push(Draw {
-            blend: BlendMode::Normal,
-            texture_id: target.id,
-            filter: FilterKind::Point,
-            kind: DrawKind::Aux {
-                bind_index: index,
-                pipeline,
-            },
-        });
-        self.passes.push(pass);
-    }
-}
 
 /// 生成目标矩形的两个三角形,UV 取子矩形 `[u0, v0, u1, v1]`。
 pub(crate) fn push_quad_uv(
@@ -1432,48 +1193,6 @@ pub(crate) fn view_by_id<'a>(
     targets.view_by_id(id)
 }
 
-pub(crate) fn push_quad(
-    vertices: &mut Vec<Vertex>,
-    dst_width: u32,
-    dst_height: u32,
-    x: f64,
-    y: f64,
-    width: u32,
-    height: u32,
-    alpha: f32,
-) {
-    let target_w = f64::from(dst_width);
-    let target_h = f64::from(dst_height);
-    let left = 2.0 * x / target_w - 1.0;
-    let right = 2.0 * (x + f64::from(width)) / target_w - 1.0;
-    let top = 1.0 - 2.0 * y / target_h;
-    let bottom = 1.0 - 2.0 * (y + f64::from(height)) / target_h;
-    let (left, right) = (left as f32, right as f32);
-    let (top, bottom) = (top as f32, bottom as f32);
-
-    let tl = Vertex {
-        position: [left, top],
-        uv: [0.0, 0.0],
-        alpha,
-    };
-    let tr = Vertex {
-        position: [right, top],
-        uv: [1.0, 0.0],
-        alpha,
-    };
-    let bl = Vertex {
-        position: [left, bottom],
-        uv: [0.0, 1.0],
-        alpha,
-    };
-    let br = Vertex {
-        position: [right, bottom],
-        uv: [1.0, 1.0],
-        alpha,
-    };
-    vertices.extend_from_slice(&[tl, tr, bl, tr, br, bl]);
-}
-
 pub(crate) fn clear_color(clear: Clear) -> wgpu::Color {
     wgpu::Color {
         r: f64::from(clear.rgba[0]) / 255.0,
@@ -1481,74 +1200,4 @@ pub(crate) fn clear_color(clear: Clear) -> wgpu::Color {
         b: f64::from(clear.rgba[2]) / 255.0,
         a: f64::from(clear.rgba[3]) / 255.0,
     }
-}
-
-/// 存活快照的**传递闭包**(层引用 + 本帧 COPY 产出 + COPY 命令时刻的源快照
-/// + 命令时刻屏幕快照内部引用的纹理)。
-///
-/// 最后一项是 2026-11-03 真机取证补上的:旧 CGS 屏幕快照内部还引用着它
-/// 录制时刻的层快照(例如 `CGS1 → Snapshot(346)`),这些 id 不在本帧的
-/// 层/COPY pass 里,却仍是**已冻结屏幕画面**的一部分。只看前两项会把它们
-/// 当垃圾清掉;下一帧 CGS 层重新可见时 `apply_copy` 只能拿当前场景重算
-/// 旧 copy,于是淡出幕布里闪出「当前场景并不存在」的立绘/旧画面。
-///
-/// 闭包只沿 `frame.screen_snapshots` 展开;gfx 已用同一套不动点把不可达的
-/// 屏幕快照/复制项裁掉,所以这里不会把长会话里的死快照全部钉住。
-pub(crate) fn live_snapshots(
-    frame: &CompositorFrame,
-    materialized: &BTreeSet<CopyId>,
-) -> BTreeSet<CopyId> {
-    let mut live = BTreeSet::new();
-    for layer in &frame.layers {
-        if let TextureRef::Snapshot(id) = &layer.texture {
-            live.insert(*id);
-        }
-    }
-    // `CopyId → 它引用的源快照` 边表:每帧建一次,后续不动点只走边。
-    // 旧实现在 pending 每弹一个 id 就把全部 pass/op 重扫一遍 ——
-    // 快照多时是 `|pending| × |ops|`,存档/菜单反复打开会线性变慢。
-    let mut copy_sources: rustc_hash::FxHashMap<CopyId, Vec<CopyId>> =
-        rustc_hash::FxHashMap::default();
-    for pass in &frame.passes {
-        for op in &pass.ops {
-            let Op::Copy(copy) = op else { continue };
-            live.insert(copy.id);
-            if let Some(TextureRef::Snapshot(id)) = &copy.source_texture {
-                live.insert(*id);
-                copy_sources.entry(copy.id).or_default().push(*id);
-            }
-        }
-    }
-    // 最终屏幕快照纹理必须一直存活到 gfx 契约释放它:CGS 栈层可能在很多帧
-    // 之后才恢复引用(读档→菜单的 CGS1/CGS2)。内部复制链可以在物化后释放,
-    // 但最终那张屏幕纹理不能丢,否则栈恢复时只能拿当前场景重算。
-    for id in frame.screen_snapshots.keys() {
-        live.insert(*id);
-    }
-    let mut pending: Vec<CopyId> = live.iter().copied().collect();
-    while let Some(id) = pending.pop() {
-        // 屏幕快照内部引用的快照纹理(含嵌套屏幕快照),整链保活。
-        //
-        // **已物化**的屏幕快照跳过展开:它的最终屏幕纹理已经冻结,内部
-        // 复制链不再服务显示;继续展开会让每开一次存档/菜单就多钉住约
-        // 29 个历史复制,`pin_snap_tex`/`copy_emit` 随次数单调上涨。
-        if !materialized.contains(&id) {
-            if let Some(snapshot) = frame.screen_snapshots.get(&id) {
-                for texture in &snapshot.snapshot_textures {
-                    if live.insert(*texture) {
-                        pending.push(*texture);
-                    }
-                }
-            }
-        }
-        // COPY 命令时刻源快照链(中间层被 CGEND 后仍由 source_texture 引用)。
-        if let Some(sources) = copy_sources.get(&id) {
-            for src in sources {
-                if live.insert(*src) {
-                    pending.push(*src);
-                }
-            }
-        }
-    }
-    live
 }

@@ -13,9 +13,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 jni = "0.21"
-# 音频输出:Android 上 cpal 走 oboe。
-cpal = "0.15"
 log = "0.4"
+yu-host-mobile = { path = "../host-mobile" }
 yu-engine = { path = "../../yu-engine" }
 yu-backend-wgpu = { path = "../../yu-render/wgpu" }
 yu-render-core = { path = "../../yu-render/core" }
@@ -28,14 +27,9 @@ yu-save = { path = "../../yu-save" }
 yu-sound = { path = "../../yu-sound" }
 
 [target.'cfg(target_os = "android")'.dependencies]
-# 低延迟输出:直接开 AAudio/OpenSL ES LowLatency 流(cpal 的 oboe 后端
-# 不暴露 PerformanceMode,默认走大缓冲路径)。
-oboe = "0.6"
 # 全局分配器:Android so 内的 Rust 分配走 mimalloc(JVM/Java 堆不受影响)。
 # `local_dynamic_tls` 是 Android(minSdk 24)的 TLS 模型要求。
 mimalloc = { version = "0.1", default-features = false, features = ["local_dynamic_tls"] }
-# logcat 由 `src/logging.rs` 直接调 `__android_log_write`(单一日志器双写
-# logcat + 文件);不再需要 `android_logger` 这个全局 logger 后端。
 # 零拷贝上屏:ANativeWindow_fromSurface 把 Java Surface 转成原生窗口,
 # 交给 wgpu 建 surface 直接呈现(跳过 GPU→CPU 读回)。
 ndk-sys = "0.6"
@@ -45,5 +39,3 @@ raw-window-handle = "0.6"
 ndk-context = "0.1"
 # 外置影片解码:MediaExtractor + MediaCodec + ImageReader(系统媒体栈)。
 yu-movie-android = { path = "../movie-android" }
-# 系统栈不认的容器/编码(ASF/VC-1/WMA 等):FFmpeg 软解兜底。
-yu-movie-libav = { path = "../movie-libav" }

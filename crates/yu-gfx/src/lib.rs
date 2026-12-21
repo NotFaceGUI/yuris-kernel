@@ -50,6 +50,7 @@ pub mod op;
 pub mod pass;
 pub mod path;
 pub mod state;
+pub mod surface;
 pub mod table;
 pub mod text;
 pub mod transition;
@@ -57,25 +58,27 @@ pub mod transition;
 pub use error::{DiagAt, FrameDiag, MAX_FRAME_AT};
 pub use frame::{
     probe_order_from_codes, probe_order_from_codes_v500, Clear, ColorSpace, CompositorFrame,
-    FilterMode, FilterSource, MipFilter, ScreenSnapshot, TextureFilter, Viewport, WindowState,
+    FilterMode, FilterSource, MipFilter, TextureFilter, Viewport, WindowState,
 };
 pub use group::GroupDraw;
-pub use host::{GfxHost, LayerCapture, PsbProbe};
+pub use host::{GfxHost, LayerCapture, PsbProbe, SurfaceDriver};
 pub use layer::{
     fixed_pipeline_alpha, shader_alpha, Affine, BlendConfidence, BlendFactor, BlendMode, BlendOp,
     CopyId, EngineValue, FixedPipelineState, ImageFormat, Layer, LayerId, LayerKind, LayerStatus,
     MovieInfo, MovieOverlay, MovieState, RectI, SizeU32, StageArg, StageOp, StageState,
     TextureFactorRule, TextureRef, Transform, Transition,
 };
-pub use op::{
-    CopyKind, CopyOp, CopyRegion, CopySource, CopyTiming, ImageAction, ImageOp, ImageTargetBase,
-    MaskDraw, Op, OpStatus,
-};
+pub use op::{CopyKind, CopyRegion, ImageAction, Op, OpStatus};
 pub use pass::{Pass, PassTarget};
 pub use state::{GfxConfig, GfxState, TextView, TextureSampler};
+pub use surface::{
+    ImageParams, MockSurfaceSink, PixelSurface, SurfaceAck, SurfaceBase, SurfaceCommand,
+    SurfaceCommandKind, SurfaceKey, SurfaceMeta, SurfaceReadback, SurfaceSink, SurfaceSource,
+    SurfaceVersionId, SurfaceView,
+};
 pub use table::{ParamTable, ResolvedArg};
 pub use text::{
-    GlyphAtlasRef, TextDraw, TextDrawKey, TextFlagsSource, TextFontRequest, TextGlyph,
-    TextGlyphStyle, TextImage, TextLayoutFrame, TextRun, TextStroke, TextStyle,
+    GlyphAtlasRef, TextDraw, TextFlagsSource, TextFontRequest, TextGlyph,
+    TextGlyphStyle, TextLayoutFrame, TextRun, TextStroke, TextStyle,
 };
 pub use transition::{MaskTransform, TransitionDraw};

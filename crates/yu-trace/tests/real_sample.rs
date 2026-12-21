@@ -187,7 +187,7 @@ fn official_data_ypf_smoke() {
 
 #[test]
 fn fault_dump_survives_600_ticks_and_replays() {
-    // P5 验收:真语料 600 tick —— ring 记录 → 故障 dump → 离线重演到故障帧。
+    // 真语料 600 tick —— ring 记录 → 故障 dump → 离线重演到故障帧。
     let Some(path) = ypf_path() else {
         let mut sink = MemorySink::new();
         sink.emit(&sample_missing("data.ypf", "YURIS_SAMPLE_ERIS_YPF"))

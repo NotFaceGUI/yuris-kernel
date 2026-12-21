@@ -42,7 +42,7 @@ fn project() -> Option<Project> {
 
 fn engine(project: Project) -> Engine {
     let options = EngineOptions {
-        backend: Backend::Soft,
+        backend: Backend::Wgpu,
         fps: 60,
         record_events: false,
         ..EngineOptions::default()

@@ -8,13 +8,12 @@
 //!
 //! 证据与后端执行细节见 `docs/render-parity.md`。
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::error::FrameDiag;
 use crate::layer::{ImageFormat, Layer, LayerId, SizeU32};
 use crate::pass::Pass;
-use crate::text::{TextDraw, TextLayoutFrame, TextRun};
+use crate::text::{TextLayoutFrame, TextRun};
 
 /// 视口(引擎像素;来自工程 `yscfg` 或宿主注入)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,61 +324,12 @@ pub struct CompositorFrame {
     pub active_layers: Option<Vec<Arc<Layer>>>,
     /// 绘制列表(只含可见/需要执行的 op)。
     pub passes: Vec<Pass>,
-    /// 已提交到常驻图层、因而未在本帧重发的图像命令前缀终点。
-    /// 只有持有同一表面的后端能从这个命令序号之后续写。
-    pub image_prefixes: BTreeMap<LayerId, u64>,
     /// 本帧待显示文本(跨帧文本缓冲的快照;DIV-GFX-034)。
     pub text: Vec<TextRun>,
     /// 自动文本层排版结果(`_TEXT_FLAG` 逐字步进;缺失 ⇒ `None`)。
     pub text_layout: Option<TextLayoutFrame>,
-    /// `CGACT[TEXT=1]` 绘制项(按目标层 ID 稳定排序;层内保持命令序)。
-    ///
-    /// `Arc<[_]>`:内容不变的帧共享同一份投影,不再逐帧克隆全部绘制项(#3)。
-    pub text_draws: std::sync::Arc<[TextDraw]>,
-    /// 每层 `text_draws` 修订号(`CGACT[TEXT]` 内容每次实际改动 +1)。
-    ///
-    /// 后端用「层 + 修订号 + 基面身份」缓存文本合成结果:官方文本烘焙
-    /// 后不随帧变化(P8/DIV-GFX-058),逐帧重烤是纯浪费。
-    pub text_revisions: BTreeMap<LayerId, u64>,
     /// 本帧诊断(按 `(code, command, detail)` 稳定排序)。
     pub diagnostics: Vec<FrameDiag>,
-    /// `COPY ID=:/W0/` 的**命令时刻**屏幕快照(按 `CopyId`)。
-    ///
-    /// 官方主窗口截屏读的是窗口画布在该命令执行时的内容:同帧先后两次
-    /// 截屏(`es.CGTSS` → 隐藏 UI → `es.CGSSS`)内容不同,后者是隐藏后的
-    /// 画面;`es.SS.FADE` 让前一张淡出,形成「旧屏 → 新屏」的交叉叠化。
-    /// 内核原先读上一呈现帧,两次截屏完全相同 ⇒ 淡出没有可见变化
-    /// (消去/菜单无法隐藏)。这里保存命令时刻的绘制契约,由后端合成。
-    pub screen_snapshots: BTreeMap<crate::layer::CopyId, std::sync::Arc<ScreenSnapshot>>,
-}
-
-/// 命令时刻的主窗口屏幕快照(见 `CompositorFrame::screen_snapshots`)。
-#[derive(Clone, Debug, PartialEq)]
-pub struct ScreenSnapshot {
-    /// 命令时刻的完整图层状态(含随后被 `CGEND` 删除的层)。
-    pub layers: Vec<Arc<Layer>>,
-    /// 命令时刻的组离屏 pass + 最后的屏幕 pass。
-    pub passes: Vec<Pass>,
-    /// 命令时刻已烘焙的 `CGACT[TEXT]` 绘制项(与帧投影共享句柄)。
-    pub text_draws: std::sync::Arc<[TextDraw]>,
-    /// 命令时刻的文本修订号(后端文本缓存键)。
-    pub text_revisions: BTreeMap<LayerId, u64>,
-    /// 命令时刻的自动文本层排版。
-    pub text_layout: Option<TextLayoutFrame>,
-    /// 快照 pass 里引用的快照纹理(采集时算好;帧构建每帧都要用它保住
-    /// 生产者复制项,避免逐帧扫全部 op)。
-    pub snapshot_textures: std::collections::BTreeSet<crate::layer::CopyId>,
-    /// 快照里出现过的图层 ID(加工链保活用)。
-    pub layer_ids: std::collections::BTreeSet<LayerId>,
-    /// 采集时的屏幕契约指纹(同帧多次截图去重用;见 `GfxState`)。
-    pub contract_key: u64,
-    /// 采集时的逻辑帧号。
-    ///
-    /// 屏幕快照必须在**采集当帧**整链物化:后端把它冻成最终屏幕纹理后,
-    /// 内部引用的复制链不再是显示依赖。`snapshot_texture_ids` 只对
-    /// 采集帧(+1 帧发射宽限)返回内部纹理,避免每次开存档/菜单都把旧
-    /// CGS 快照的整条复制链永久钉住(`pin_snap_tex` 随打开次数单调上涨)。
-    pub frame: u64,
 }
 
 impl CompositorFrame {
@@ -396,13 +346,9 @@ impl CompositorFrame {
             layers: Vec::new(),
             active_layers: None,
             passes: Vec::new(),
-            image_prefixes: BTreeMap::new(),
             text: Vec::new(),
             text_layout: None,
-            text_draws: std::sync::Arc::from(Vec::new()),
-            text_revisions: BTreeMap::new(),
             diagnostics: Vec::new(),
-            screen_snapshots: BTreeMap::new(),
         }
     }
 }

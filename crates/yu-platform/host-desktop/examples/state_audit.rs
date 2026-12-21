@@ -66,7 +66,6 @@ fn run() -> Result<(), String> {
         backend,
         entry: "SYSTEM_START".to_string(),
         fps: 60,
-        reconcile: false,
         ..EngineOptions::default()
     };
     let mut engine = Engine::new(project, options).map_err(|e| e.message)?;
@@ -83,42 +82,49 @@ fn run() -> Result<(), String> {
         if shots.contains(&host_frame) && !dumped {
             dumped = true;
             if let Some(state) = engine.gfx_state() {
-                // 谁在读被缩放出来的层?COPY 源与转场配对的层名是判定
-                // 「UV 化是否够用」的关键事实。
-                println!("--- copies on frame {host_frame}:");
+                println!("--- surface commands on frame {host_frame}:");
                 let mut spl_copies = 0;
-                for copy in state.copies() {
-                    let source = match &copy.source {
-                        yu_gfx::op::CopySource::Layer(id) => id.display(),
-                        yu_gfx::op::CopySource::Group(id) => format!("{}(group)", id.display()),
-                        yu_gfx::op::CopySource::Screen(_) => "screen".to_string(),
-                    };
-                    if source.contains("SPL") {
-                        println!("    COPY(SPL) {source} -> {}", copy.dest.display());
-                        spl_copies += 1;
+                for cmd in state.surface_commands() {
+                    match &cmd.kind {
+                        yu_gfx::surface::SurfaceCommandKind::Copy { source, dest, .. } => {
+                            let source_label = match source {
+                                yu_gfx::surface::SurfaceSource::Layer(k) => k.layer.display(),
+                                yu_gfx::surface::SurfaceSource::Group(v) => {
+                                    format!("{}(group)", v.key.layer.display())
+                                }
+                                yu_gfx::surface::SurfaceSource::Screen(v) => {
+                                    format!("{}(screen)", v.key.layer.display())
+                                }
+                                yu_gfx::surface::SurfaceSource::Root => "root".to_string(),
+                                _ => "(other)".to_string(),
+                            };
+                            if source_label.contains("SPL") {
+                                println!("    COPY(SPL) {source_label} -> {}", dest.layer.display());
+                                spl_copies += 1;
+                            }
+                        }
+                        yu_gfx::surface::SurfaceCommandKind::Image {
+                            source, target, action, params, ..
+                        } => {
+                            println!(
+                                "    IMAGE {action} src={source:?} ->{} region=({:?},{:?},{:?},{:?}) size=({:?},{:?})",
+                                target.layer.display(),
+                                params.x,
+                                params.y,
+                                params.x2,
+                                params.y2,
+                                params.sx,
+                                params.sy
+                            );
+                        }
+                        _ => {}
                     }
                 }
-                println!("    SPL copies: {spl_copies} / {}", state.copies().len());
-                println!("--- image ops on frame {host_frame}:");
-                for image in state.images() {
-                    let target = image
-                        .target
-                        .as_ref()
-                        .map(|t| t.display())
-                        .unwrap_or_else(|| image.source.display());
-                    println!(
-                        "    IMAGE {} src={} ->{} region=({:?},{:?},{:?},{:?}) size=({:?},{:?})",
-                        image.action.name(),
-                        image.source.display(),
-                        target,
-                        image.x,
-                        image.y,
-                        image.x2,
-                        image.y2,
-                        image.sx,
-                        image.sy
-                    );
-                }
+                println!(
+                    "    SPL copies: {spl_copies} / {} (images={})",
+                    state.copy_command_count(),
+                    state.image_command_count()
+                );
                 println!("--- SPL layer states on frame {host_frame}:");
                 for id in [
                     ":/W0/SPL101",
@@ -153,7 +159,7 @@ fn run() -> Result<(), String> {
         }
         let report = engine.last_report().clone();
         let (copies, images) = match engine.gfx_state() {
-            Some(state) => (state.copies().len(), state.images().len()),
+            Some(state) => (state.copy_command_count(), state.image_command_count()),
             None => (0, 0),
         };
         println!(
@@ -172,7 +178,7 @@ fn run() -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "用法: state_audit <project-root> <scenario.json> --frames 1,600,1200 [--backend soft|wgpu]"
+    "用法: state_audit <project-root> <scenario.json> --frames 1,600,1200 [--backend wgpu]"
         .to_string()
 }
 

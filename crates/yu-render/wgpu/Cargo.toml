@@ -7,11 +7,14 @@ license.workspace = true
 [dependencies]
 log = "0.4"
 bytemuck = { version = "1.25", features = ["derive"] }
+# PipelinePlan 离线校验(与 wgpu 同一 naga 30.x;只启用输出后端,不引入运行期行为)。
+naga = { version = "30.0.1", features = ["wgsl-in", "spv-out", "glsl-out", "hlsl-out", "msl-out"] }
+# PipelinePlan plan_hash / shader 摘要。
+sha2 = "0.10"
 pollster = "0.4"
 wgpu = "30.0.1"
 # DeviceOptions::display(GLES 上屏必需)。
 raw-window-handle = "0.6"
-yu-backend-soft = { path = "../soft" }
 yu-render-core = { path = "../core" }
 yu-font = { path = "../../yu-font" }
 yu-gfx = { path = "../../yu-gfx" }
@@ -20,8 +23,11 @@ yu-log = { path = "../../yu-log" }
 rustc-hash = "2"
 
 [dev-dependencies]
+# 测试/示例显式注入 FreeType 后端;产品构造由 engine 注入。
+yu-font-freetype = { path = "../../yu-font-freetype" }
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png"] }
+yu-backend-soft = { path = "../soft" }
 yu-format = { path = "../../yu-format" }
 yu-rt = { path = "../../yu-rt" }
 yu-vfs = { path = "../../yu-vfs" }

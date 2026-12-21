@@ -13,7 +13,7 @@ use yu_log::{Boundary, Diag};
 
 /// 本 crate 新增的 `platform.gpu.*` 诊断码。
 ///
-/// `yu-log` 当前只登记 `vfs.*`/`log.*`;GPU 码域按任务书要求在本 crate 内
+/// `yu-log` 当前只登记 `vfs.*`/`log.*`;GPU 码域在本 crate 内
 /// 声明,不静默改 `yu-log`。README 的“错误码清单”逐条列出理由。
 pub mod code {
     /// 没有满足条件的适配器(含名称过滤无匹配)。
@@ -106,8 +106,7 @@ pub enum GpuBackend {
     /// Vulkan**。移动 Vulkan 驱动是崩溃率最高的组件(华为 Maleoon 实测
     /// 选 Vulkan 直接闪退,模拟器 gfxstream 在 `vkQueueSubmit` 崩溃);
     /// 本引擎是纯 2D 图元 + 纹理合成,GLES 足够。GLES 的 `read_write`
-    /// storage image 翻译不完整只会让 GPU 文本 pass 停用、文本回退 CPU
-    /// 合成(见 `text_gpu::probe`),不影响正确性。
+    /// storage image 能力仅作诊断记录,不影响 2D 图层合成正确性。
     #[default]
     Auto,
     /// wgpu 默认后端集(`PRIMARY`:Windows DX12+Vulkan,macOS Metal)。
@@ -187,11 +186,9 @@ impl GpuBackend {
 
     /// Android `auto` 的固定顺序:GLES 优先,Vulkan 兜底。
     ///
-    /// 反转理由(2026-12-13):原先是 Vulkan 优先,只为绕开 GLES 文本
-    /// pass 的 naga→GLSL 缺陷;现在 GPU 文本在建管线后会跑一次像素探针,
-    /// 不可用就回退 CPU 合成(`text_gpu::probe`),文本不再依赖 Vulkan。
-    /// 而 Vulkan 在移动端恰恰是最容易崩的:华为 Maleoon(Mate 60/Pura 70)
-    /// 选 Vulkan 直接闪退、模拟器 gfxstream 在 `vkQueueSubmit` 崩溃。
+    /// 反转理由:Vulkan 在移动端驱动覆盖面与稳定性较差(华为 Maleoon
+    /// 设备选 Vulkan 直接闪退、模拟器 gfxstream 在 `vkQueueSubmit` 崩溃);
+    /// 本引擎是纯 2D 图元 + 纹理合成,GLES 足够。
     #[cfg(any(target_os = "android", test))]
     fn android_auto_ladder() -> Vec<(&'static str, wgpu::Backends)> {
         vec![
@@ -233,9 +230,6 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     /// 所选后端对应的原始枚举(报告/测试用)。
     pub backend: wgpu::Backend,
-    /// `Rgba8Unorm` 是否支持 storage `read_write`(GPU 文本 pass 的前提;
-    /// 不支持时文本走 CPU 合成回退)。
-    pub text_storage: bool,
     /// 宿主外部画面(`Content`)的占位 `wgpu::Texture` 句柄。
     ///
     /// 外部画面只提供 `TextureView`(所有权在 E-mote 播放器),但 `TexRef`
@@ -249,7 +243,6 @@ impl std::fmt::Debug for GpuContext {
         f.debug_struct("GpuContext")
             .field("adapter", &self.adapter_info.name)
             .field("backend", &self.backend)
-            .field("text_storage", &self.text_storage)
             .finish()
     }
 }
@@ -289,18 +282,7 @@ impl GpuContext {
         let info = adapter.get_info();
         let adapter_info = AdapterSummary::from_info(&info);
 
-        // GPU 文本 pass 需要 `Rgba8Unorm` 的 storage read-write;该格式能力
-        // 属 adapter-specific,需同时启用对应 feature 才能建纹理/管线。
-        let format_flags = adapter
-            .get_texture_format_features(wgpu::TextureFormat::Rgba8Unorm)
-            .flags;
-        let text_storage =
-            format_flags.contains(wgpu::TextureFormatFeatureFlags::STORAGE_READ_WRITE);
-        let features = if text_storage {
-            adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
-        } else {
-            wgpu::Features::empty()
-        };
+        let features = wgpu::Features::empty();
         // `Limits::default()` 是**桌面**档(如
         // `max_storage_buffers_per_shader_stage = 8`),移动 GLES/Vulkan 1.0
         // 只保证 4:直接请求会被 `request_device` 拒绝,表现为「后端明明
@@ -321,17 +303,14 @@ impl GpuContext {
                 limits_summary(&limits)
             );
         }
-        // 启动即留一份完整选卡快照:现场排查「为什么选了这个后端 / 文本
-        // 为什么走 CPU」只需要这一行 + 后面的 text-gpu 行。
+        // 启动时记录设备、后端与 limits 摘要,便于现场排查适配器选择。
         log::info!(
             target: "yu-render",
-            "[wgpu] adapter={} backend={} device_type={} vendor={:#x} text_storage={} rgba8unorm={:?} limits[{}]",
+            "[wgpu] adapter={} backend={} device_type={} vendor={:#x} limits[{}]",
             info.name,
             backend_name(info.backend),
             device_type_name(info.device_type),
             info.vendor,
-            text_storage,
-            format_flags,
             limits_summary(&limits)
         );
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -366,7 +345,6 @@ impl GpuContext {
             device,
             queue,
             backend: info.backend,
-            text_storage,
             external_stub: std::sync::Arc::new(std::sync::OnceLock::new()),
         })
     }
@@ -523,9 +501,8 @@ fn device_type_name(device_type: wgpu::DeviceType) -> &'static str {
 
 /// 关键 limits 的短摘要(只列移动端最容易不达标的几项)。
 ///
-/// 完整 `Debug` 有几十个字段,日志里读不出重点;真机定位只需要这四个
-/// (`max_texture_dimension_2d` 决定画布上限,storage buffer/texture 数
-/// 决定 GPU 文本与合成 pass,bind group 数决定多纹理绑定)。
+/// 完整 `Debug` 有几十个字段,日志里读不出重点;日志保留画布上限、
+/// storage buffer/texture 与 bind group 上限。
 fn limits_summary(limits: &wgpu::Limits) -> String {
     format!(
         "tex2d={} storage_buffers={} storage_textures={} bind_groups={}",

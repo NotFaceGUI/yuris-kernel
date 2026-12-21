@@ -3,7 +3,7 @@
 mod support;
 
 use support::*;
-use yu_gfx::{LayerId, LayerStatus, Op, TextureRef};
+use yu_gfx::{LayerId, LayerStatus, TextureRef, Op};
 
 #[test]
 fn transition_op_carries_both_textures_and_fade() {
@@ -431,6 +431,9 @@ fn invisible_buffer_reverse_is_display_only_for_transition() {
         ),
         frame_end(1),
     ]);
+    // 表面模型:过渡直接读配对层命令时刻表面(`+0x90`),不再从旧
+    // `image_log` 推导 `to_base`/`MaskTransform`;各层显示加工已写进各自
+    // 表面(TRBUF REVERSE 留在 TRBUF;TR 由 SIZE 从 TRBUF 表面重采样)。
     let f = gfx.frame();
     let op = f
         .passes
@@ -441,10 +444,25 @@ fn invisible_buffer_reverse_is_display_only_for_transition() {
             _ => None,
         })
         .expect("mask 链应产出过渡 op");
-    assert_eq!(op.to_base, Some(TextureRef::Asset(b"mask".to_vec())));
-    assert!(!op.mask_transform.reverse, "源缓冲层 REVERSE 不参与采样");
-    assert!(!op.mask_transform.flip_h);
-    assert!(!op.mask_transform.flip_v);
+    assert_eq!(op.to_layer.as_ref().map(|l| l.display()), Some(":/W0/TR".into()));
+    let cmds = gfx.surface_commands();
+    let rev: Vec<String> = cmds
+        .iter()
+        .filter_map(|c| match &c.kind {
+            yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
+                if action == "reverse" =>
+            {
+                Some(target.layer.display())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rev, vec![":/W0/TRBUF".to_string()], "REVERSE 写在源缓冲表面");
+    assert!(cmds.iter().any(|c| matches!(
+        &c.kind,
+        yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
+            if action == "size" && target.layer.display() == ":/W0/TR"
+    )), "SIZE 以 TRBUF 当前表面重采样进 TR 表面");
 }
 
 #[test]
@@ -483,6 +501,7 @@ fn pair_layer_reverse_is_carried_to_transition() {
         ),
         frame_end(1),
     ]);
+    // 配对层 REVERSE 在命令时刻写入配对层表面;过渡直接采样该表面。
     let f = gfx.frame();
     let op = f
         .passes
@@ -493,10 +512,12 @@ fn pair_layer_reverse_is_carried_to_transition() {
             _ => None,
         })
         .expect("配对层应产出过渡 op");
-    assert_eq!(op.to_base, Some(TextureRef::Asset(b"mask".to_vec())));
-    assert!(op.mask_transform.reverse, "配对层自身的 REVERSE 参与采样");
-    assert!(!op.mask_transform.flip_h);
-    assert!(!op.mask_transform.flip_v);
+    assert_eq!(op.to_layer.as_ref().map(|l| l.display()), Some(":/W0/M".into()));
+    assert!(gfx.surface_commands().iter().any(|c| matches!(
+        &c.kind,
+        yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
+            if action == "reverse" && target.layer.display() == ":/W0/M"
+    )));
 }
 
 #[test]
@@ -575,6 +596,8 @@ fn pieces_pair_reverse_wins_over_buffer_double_reverse() {
         ),
         frame_end(1),
     ]);
+    // 各层 REVERSE 依次写进各自表面(BUF×2 → SIZE 进 TR → TR×1);
+    // 过渡读 TR 命令时刻表面,方向由表面最终像素决定。
     let f = gfx.frame();
     let op = f
         .passes
@@ -585,10 +608,19 @@ fn pieces_pair_reverse_wins_over_buffer_double_reverse() {
             _ => None,
         })
         .expect("mask 链应产出过渡 op");
-    assert_eq!(op.to_base, Some(TextureRef::Asset(b"mask".to_vec())));
-    assert!(op.mask_transform.reverse, "配对层 REVERSE 决定方向");
-    assert!(!op.mask_transform.flip_h);
-    assert!(!op.mask_transform.flip_v);
+    assert_eq!(op.to_layer.as_ref().map(|l| l.display()), Some(":/W0/TR".into()));
+    let cmds = gfx.surface_commands();
+    let count_rev = |name: &str| {
+        cmds.iter()
+            .filter(|c| matches!(
+                &c.kind,
+                yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
+                    if action == "reverse" && target.layer.display() == name
+            ))
+            .count()
+    };
+    assert_eq!(count_rev(":/W0/BUF"), 2);
+    assert_eq!(count_rev(":/W0/TR"), 1, "配对层表面最终为一次 REVERSE");
 }
 
 #[test]
@@ -649,6 +681,8 @@ fn visible_size_source_reverse_is_not_carried_to_transition() {
         ),
         frame_end(1),
     ]);
+    // REVERSE 只改可见源层 BUF 表面;TR 表的像素由 `SIZE ID=BUF
+    // ID2=TR` 从**已反色**的 BUF 表面重采样得到(命令序);过渡直接读 TR。
     let f = gfx.frame();
     let op = f
         .passes
@@ -659,10 +693,18 @@ fn visible_size_source_reverse_is_not_carried_to_transition() {
             _ => None,
         })
         .expect("mask 链应产出过渡 op");
-    assert_eq!(op.to_base, Some(TextureRef::Asset(b"mask".to_vec())));
-    assert!(!op.mask_transform.reverse, "可见源层的 REVERSE 不参与采样");
-    assert!(!op.mask_transform.flip_h);
-    assert!(!op.mask_transform.flip_v);
+    assert_eq!(op.to_layer.as_ref().map(|l| l.display()), Some(":/W0/TR".into()));
+    let cmds = gfx.surface_commands();
+    assert!(cmds.iter().any(|c| matches!(
+        &c.kind,
+        yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
+            if action == "reverse" && target.layer.display() == ":/W0/BUF"
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        &c.kind,
+        yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
+            if action == "size" && target.layer.display() == ":/W0/TR"
+    )));
 }
 
 /// 对照:有像素的源仍按官方语义把目标改指向复制快照。
@@ -715,9 +757,8 @@ fn copy2_from_asset_source_still_repoints_destination() {
 ///
 /// 官方 COPY/COPY2 在命令体内立即写表面(EVID-T-15 / `FUN_0042f809`);
 /// 之后 `CG[FILE]` / `INFO.INIT` 把源层换内容,不会撤销已经写进下游缓冲
-/// 的像素。内核帧末回放必须保持同一语义:活层当前持有的快照,以及它
-/// `source_texture` 记录的命令时刻源链,都必须在帧末可物化 —— 即使链上
-/// 某一环的源层已经改指。
+/// 的像素。命令时刻表面存储必须保持同一语义:快照一经写入即为不可变
+/// 版本,后续源层改指不影响已写像素。
 ///
 /// 失败形态(`<game-c>` 帧 3182–3197):`SPLBUF601` 仍持有上一轮普通复制
 /// 的当前快照,但它依赖的 `SPLBUFa601` 快照因 `a` 被重填而被判死,过渡
@@ -808,36 +849,55 @@ fn snapshot_chain_survives_source_layer_repoint() {
         .find(|layer| layer.id.display() == ":/W0/BUF2")
         .expect("BUF2 层");
     assert_eq!(buf2.texture, TextureRef::Snapshot(buf2_snapshot));
-    let copies: Vec<&yu_gfx::CopyOp> = f2
-        .passes
+    // COPY2 在命令时刻已把像素复制进 BUF2 的独立表面;BUF1 在下一帧
+    // 被 `CG[FILE]` 重指只重置 BUF1 表面,不会影响已完成的 BUF2 快照,也
+    // 不应产生任何帧末重放命令。验证两条命令时刻 Copy 与后续 ResetBase 序。
+    let cmds = gfx.surface_commands();
+    let copies: Vec<(u64, String, String)> = cmds
         .iter()
-        .flat_map(|pass| pass.ops.iter())
-        .filter_map(|op| match op {
-            Op::Copy(copy) => Some(copy),
+        .filter_map(|c| match &c.kind {
+            yu_gfx::surface::SurfaceCommandKind::Copy { id: cid, dest, source, .. } => {
+                let src = match source {
+                    yu_gfx::surface::SurfaceSource::Layer(k) => k.layer.display(),
+                    _ => "<non-layer>".to_string(),
+                };
+                Some((*cid, src, dest.layer.display()))
+            }
             _ => None,
         })
         .collect();
-    assert!(
-        copies
-            .iter()
-            .any(|copy| copy.source == yu_gfx::CopySource::Layer(id(":/W0/BUF1"))),
-        "BUF2 表面的生产者必须仍被重放"
-    );
-    assert!(
-        copies
-            .iter()
-            .any(|copy| copy.source == yu_gfx::CopySource::Layer(id(":/W0/A"))),
-        "快照链上游(命令时刻源)即使在 BUF1 改指后也必须物化"
-    );
-    // 上游生产者只物化快照,不把旧像素发布回已改指的 BUF1 活表面;
-    // pass 的目标仍是记录口径的 BUF1,发布门控由后端 `apply_copy` 负责。
-    let upstream = copies
+    assert_eq!(copies.len(), 2, "仅命令时刻两条 COPY2,后续帧不重放");
+    assert_eq!(copies[0].1, ":/W0/A");
+    assert_eq!(copies[0].2, ":/W0/BUF1");
+    assert_eq!(copies[1].1, ":/W0/BUF1");
+    assert_eq!(copies[1].2, ":/W0/BUF2");
+    let reset_buf1 = cmds
         .iter()
-        .find(|copy| copy.source == yu_gfx::CopySource::Layer(id(":/W0/A")))
-        .expect("上游生产者");
-    assert_eq!(
-        upstream.dest,
-        id(":/W0/BUF1"),
-        "pass 目标按命令记录;后端判定目标已改指后只登记快照"
-    );
+        .position(|c| matches!(
+            &c.kind,
+            yu_gfx::surface::SurfaceCommandKind::ResetBase { key, .. }
+                if key.layer.display() == ":/W0/BUF1"
+        ))
+        .expect("帧 2 CG[FILE] 重指发 ResetBase");
+    let copy_buf1_after = cmds
+        .iter()
+        .skip(reset_buf1)
+        .any(|c| matches!(
+            &c.kind,
+            yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
+                if dest.layer.display() == ":/W0/BUF1"
+        ));
+    assert!(!copy_buf1_after, "改指后旧 Copy 不得回写/重放 BUF1");
+    let buf2_cmd = cmds.iter().find_map(|c| match &c.kind {
+        yu_gfx::surface::SurfaceCommandKind::Copy { id: cid, dest, .. }
+            if dest.layer.display() == ":/W0/BUF2" =>
+        {
+            Some(*cid)
+        }
+        _ => None,
+    }).expect("BUF2 copy id");
+    // BUF2 快照的像素由命令时刻独立快照保留(SurfaceStore 同源语义);
+    // gfx 层确认层仍指向该快照 ID 且命令只执行过一次。
+    assert_eq!(buf2_snapshot.0, buf2_cmd);
+    let _ = f2;
 }

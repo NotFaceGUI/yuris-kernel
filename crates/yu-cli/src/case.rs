@@ -22,6 +22,8 @@ use crate::{CliResult, Failure};
 #[derive(Clone, Debug, Default)]
 struct CaseDiag {
     bench: bool,
+    /// 只测逐帧墙钟/引擎 tick 分段,不开启 VM 命令采样(无采样开销)。
+    bench_time: bool,
     profile_all: bool,
     trace_frames: Option<(u64, u64)>,
     shot_frames: Option<BTreeSet<u64>>,
@@ -52,6 +54,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     // case 专属诊断(原 YURIS_CASE_* 环境变量)。
     let diag = CaseDiag {
         bench: args.switch("bench"),
+        bench_time: args.switch("bench-time"),
         profile_all: args.switch("profile-all"),
         trace_frames: match args.flag("trace-frames") {
             Some(raw) => {
@@ -191,7 +194,7 @@ struct CaseSpec {
     record_events: bool,
     backend: Backend,
     inputs: Vec<CaseInput>,
-    /// 存档域用例(P4 M-C):save 根重定向到 `target/tmp/save-cases/<名>`
+    /// 存档域用例:save 根重定向到 `target/tmp/save-cases/<名>`
     /// (可写;每轮清空重建),并在 expect 里支持 `save_state_sha256`。
     save: bool,
     expect: Expect,
@@ -211,12 +214,12 @@ struct Expect {
     png_sha256: Option<String>,
     ops_total: Option<u64>,
     skipped_ops_total: Option<u64>,
-    /// 存档域快照摘要(`SaveSnapshot` 的确定性文本;P4 M-C)。
+    /// 存档域快照摘要(`SaveSnapshot` 的确定性文本)。
     save_state_sha256: Option<String>,
     /// **Fatal 诊断码断言**(2026-10-23 审查 H1:门禁曾对 Fatal 全盲 ——
     /// 主任务被 Fatal 冻结后像素不变照样 PASS)。在场的期望 = 实际发生的
     /// Fatal 码集合(去重升序)必须逐项相等;`[]` = 断言无 Fatal。
-    /// 数据源 = `Engine::take_diag_report()`(P1 H-P1-02)。
+    /// 数据源 = `Engine::take_diag_report()`。
     fatal_codes: Option<Vec<String>>,
 }
 
@@ -321,7 +324,7 @@ fn parse_case(path: &Path) -> CliResult<CaseSpec> {
     let save = value.get("save").and_then(|v| v.as_bool()).unwrap_or(false);
     let backend = match value.get("backend").and_then(|v| v.as_str()) {
         Some("wgpu") => Backend::Wgpu,
-        _ => Backend::Soft,
+        _ => Backend::Wgpu,
     };
     let mut inputs = Vec::new();
     if let Some(list) = value.get("inputs").and_then(|v| v.as_array()) {
@@ -447,6 +450,7 @@ fn run_case(
         entry: spec.entry.clone(),
         record_events: spec.record_events,
         debug_mode,
+        plan_ir: host.plan_ir,
         save_root: save_root.clone(),
         translate: translate.cloned(),
         tuning: host.render,
@@ -462,6 +466,7 @@ fn run_case(
     // 不进入用例判定与金标。命令计时是 VM 侧 1/32 抽样(逐条 `Instant`
     // 的测量开销本身就有 ~0.2µs/条,会污染结论)。
     let bench = diag.bench;
+    let timing = bench || diag.bench_time;
     if bench {
         engine.set_command_profile(true);
         if diag.profile_all {
@@ -475,18 +480,45 @@ fn run_case(
     // 定点截帧(`--shot-frames 900,1200`):诊断用,写 target/tmp。
     let shot_frames = diag.shot_frames.clone();
     let mut tick_ms: Vec<f64> = Vec::with_capacity(spec.frames as usize);
+    let mut engine_tick_ms: Vec<f64> = Vec::with_capacity(spec.frames as usize);
+    let mut engine_render_ms: Vec<f64> = Vec::with_capacity(spec.frames as usize);
+    let mut tick_vm_ms = Vec::new();
+    let mut tick_gfx_ms = Vec::new();
+    let mut tick_root_ms = Vec::new();
+    let mut tick_prune_ms = Vec::new();
+    let mut tick_build_ms = Vec::new();
     let mut cmd_totals: std::collections::BTreeMap<String, (u64, u64)> =
         std::collections::BTreeMap::new();
+    let mut engine_tick_total = 0.0f64;
+    let mut engine_render_total = 0.0f64;
     let bench_started = std::time::Instant::now();
     let mut ticks = 0u32;
     for _ in 0..spec.frames {
-        let started = bench.then(std::time::Instant::now);
+        let started = timing.then(std::time::Instant::now);
         let rendered = engine.tick()?;
+        engine_tick_total += rendered.report.tick_ms;
+        engine_render_total += rendered.report.render_ms;
+        if timing {
+            engine_tick_ms.push(rendered.report.tick_ms);
+            engine_render_ms.push(rendered.report.render_ms);
+            if host.render.perf_probe {
+                let phases = engine.last_tick_phases();
+                tick_vm_ms.push(phases.vm_us as f64 / 1000.0);
+                tick_gfx_ms.push(phases.gfx_frame_us as f64 / 1000.0);
+                tick_root_ms.push(phases.root_compose_us as f64 / 1000.0);
+                tick_prune_ms.push(phases.prune_us as f64 / 1000.0);
+                tick_build_ms.push(phases.build_us as f64 / 1000.0);
+            }
+        }
         if let Some(started) = started {
             let ms = started.elapsed().as_secs_f64() * 1000.0;
             tick_ms.push(ms);
-            let rows = engine.take_command_profile(usize::MAX).0;
-            if ms >= 30.0 {
+            let rows = if bench {
+                engine.take_command_profile(usize::MAX).0
+            } else {
+                Vec::new()
+            };
+            if bench && ms >= 30.0 {
                 // 长帧取证:该帧的命令构成(按累计耗时 top-8)。
                 let mut spike: Vec<(&str, u64, u64)> =
                     rows.iter().map(|(n, h, ns)| (n.as_str(), *h, *ns)).collect();
@@ -581,11 +613,78 @@ fn run_case(
             break;
         }
     }
-    if bench {
-        report_case_bench(&spec.name, &tick_ms, &cmd_totals, bench_started.elapsed());
+    if timing {
+        report_case_bench(
+            &spec.name,
+            &tick_ms,
+            &engine_tick_ms,
+            &engine_render_ms,
+            &cmd_totals,
+            bench_started.elapsed(),
+            engine_tick_total,
+            engine_render_total,
+        );
+        if host.render.perf_probe {
+            let avg = |values: &[f64]| -> f64 {
+                if values.is_empty() {
+                    0.0
+                } else {
+                    values.iter().sum::<f64>() / values.len() as f64
+                }
+            };
+            output::error(format!(
+                "[caseperf] vm={:.2} gfx_frame={:.2} root_compose={:.2} prune={:.2} build={:.2} ms",
+                avg(&tick_vm_ms),
+                avg(&tick_gfx_ms),
+                avg(&tick_root_ms),
+                avg(&tick_prune_ms),
+                avg(&tick_build_ms),
+            ));
+            if let Some(snap) = engine.surface_perf() {
+                let apply_us: u64 = snap.apply_us.iter().sum();
+                let cache = snap.text_cache.unwrap_or_default();
+                output::error(format!(
+                    "[caseperf] surface cmds={} apply={:.2}ms text_paint={:.2}ms text_layout={:.2}ms text_calls={} text_draws={} glyphs={} cache={}/{} hit_rate={:.3} entries={} bytes={} update_root={:.2}ms materialize={}/{}ms compose(off={:.2}ms screen={:.2}ms layer={:.2}ms transition={:.2}ms fast={} general={}) store(cow_bytes={} asset_clone_bytes={} install_bytes={} new_tex_bytes={} copy_bytes={} image_bytes={}) assets(resolve={} / {:.2}ms misses={})",
+                    snap.commands,
+                    apply_us as f64 / 1000.0,
+                    snap.text_paint_us as f64 / 1000.0,
+                    snap.text_layout_us as f64 / 1000.0,
+                    snap.text_paint_calls,
+                    snap.text_draws,
+                    snap.text_glyphs,
+                    cache.hits,
+                    cache.misses,
+                    if cache.hits + cache.misses > 0 {
+                        cache.hits as f64 / (cache.hits + cache.misses) as f64
+                    } else {
+                        0.0
+                    },
+                    cache.entries,
+                    cache.memory_bytes,
+                    snap.update_root_us as f64 / 1000.0,
+                    snap.materialize_calls,
+                    snap.materialize_us as f64 / 1000.0,
+                    snap.compose.offscreen_us as f64 / 1000.0,
+                    snap.compose.screen_us as f64 / 1000.0,
+                    snap.compose.layer_us as f64 / 1000.0,
+                    snap.compose.transition_us as f64 / 1000.0,
+                    snap.compose.fast_ops,
+                    snap.compose.general_ops,
+                    snap.store.rewrite_cow_pixel_bytes,
+                    snap.store.asset_base_clone_bytes,
+                    snap.store.install_bytes,
+                    snap.store.new_tex_bytes,
+                    snap.store.copy_bytes,
+                    snap.store.image_output_bytes,
+                    snap.asset_resolve_calls,
+                    snap.asset_resolve_us as f64 / 1000.0,
+                    snap.asset_misses,
+                ));
+            }
+        }
     }
     let report = engine.last_report().clone();
-    if bench {
+    if timing {
         let (script, pc, task) = engine
             .current_position()
             .unwrap_or_else(|| ("-".to_string(), 0, "-".to_string()));
@@ -597,6 +696,17 @@ fn run_case(
             report.passes,
             report.ops
         ));
+        let (fast, slow, reference) = engine.plan_ir_runtime_counts();
+        if fast + slow + reference > 0 {
+            output::error(format!(
+                "[casebench] plan_ir fast={fast} slow={slow} reference={reference}"
+            ));
+            for (name, fast_ops, slow_ops, reason) in engine.plan_ir_coverage().into_iter().take(12) {
+                output::error(format!(
+                    "[planir-cov] {name:<14} fast={fast_ops} slow={slow_ops} {reason}"
+                ));
+            }
+        }
     }
 
     let display_json = engine
@@ -832,8 +942,12 @@ fn save_snapshot_text(snapshot: &yu_save::SaveSnapshot) -> String {
 fn report_case_bench(
     name: &str,
     tick_ms: &[f64],
+    engine_tick_ms: &[f64],
+    engine_render_ms: &[f64],
     cmd_totals: &std::collections::BTreeMap<String, (u64, u64)>,
     elapsed: std::time::Duration,
+    engine_tick_total: f64,
+    engine_render_total: f64,
 ) {
     let mut sorted = tick_ms.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -844,16 +958,44 @@ fn report_case_bench(
         let index = ((sorted.len() - 1) as f64 * pct).round() as usize;
         sorted[index.min(sorted.len() - 1)]
     };
+    let pick_slice = |values: &[f64], pct: f64| -> f64 {
+        if values.is_empty() {
+            return 0.0;
+        }
+        let mut copy = values.to_vec();
+        copy.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let index = ((copy.len() - 1) as f64 * pct).round() as usize;
+        copy[index.min(copy.len() - 1)]
+    };
     let total: f64 = sorted.iter().sum();
     output::error(format!(
-        "[casebench] case={name} frames={} wall={:.2}s tick_total={:.1}ms p50={:.2} p95={:.2} p99={:.2} max={:.2}",
+        "[casebench] case={name} frames={} wall={:.2}s tick_total={:.1}ms engine_tick={:.1}ms engine_render={:.1}ms p50={:.2} p95={:.2} p99={:.2} max={:.2}",
         sorted.len(),
         elapsed.as_secs_f64(),
         total,
+        engine_tick_total,
+        engine_render_total,
         pick(0.50),
         pick(0.95),
         pick(0.99),
         pick(1.0),
+    ));
+    let count_gt = |threshold: f64| -> usize { tick_ms.iter().filter(|v| **v > threshold).count() };
+    output::error(format!(
+        "[casebench] long(wall): >16.7={} >20={} >33={} >50={}; engine_tick p50={:.2} p95={:.2} p99={:.2} max={:.2}ms; engine_render avg={:.2}ms",
+        count_gt(16.7),
+        count_gt(20.0),
+        count_gt(33.0),
+        count_gt(50.0),
+        pick_slice(engine_tick_ms, 0.50),
+        pick_slice(engine_tick_ms, 0.95),
+        pick_slice(engine_tick_ms, 0.99),
+        engine_tick_ms.iter().copied().fold(0.0_f64, f64::max),
+        if engine_render_ms.is_empty() {
+            0.0
+        } else {
+            engine_render_ms.iter().sum::<f64>() / engine_render_ms.len() as f64
+        },
     ));
     let mut rows: Vec<(&String, &(u64, u64))> = cmd_totals.iter().collect();
     rows.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));

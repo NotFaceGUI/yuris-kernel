@@ -72,10 +72,30 @@ fn missing_copy_source_does_not_create_nodes_or_parents() {
             count,
             "missing names must not accumulate nodes"
         );
-        let op = gfx.copies().last().expect("recorded blank copy");
-        assert_eq!(op.kind, CopyKind::Copy2);
-        assert!(op.blank_if_source_missing);
-        assert_eq!(op.source_texture, Some(TextureRef::None));
+        let cmd = gfx
+            .surface_commands()
+            .iter()
+            .rev()
+            .find_map(|c| match &c.kind {
+                yu_gfx::surface::SurfaceCommandKind::Copy {
+                    dest,
+                    source,
+                    kind,
+                    blank_if_source_missing,
+                    ..
+                } if dest.layer.display() == ":/W0/TMP" => {
+                    Some((kind, source.clone(), *blank_if_source_missing))
+                }
+                _ => None,
+            })
+            .expect("recorded blank copy command");
+        assert_eq!(*cmd.0, CopyKind::Copy2);
+        assert!(cmd.2, "目标清空且缺源时保留透明结果的显式兼容规则");
+        assert!(matches!(
+            cmd.1,
+            yu_gfx::surface::SurfaceSource::Layer(k)
+                if k.layer.display() == format!(":/W0/{source}")
+        ));
     }
 }
 
@@ -92,7 +112,11 @@ fn uncleared_missing_copy_is_rejected_without_mutating_layers() {
             "{kind} must not invent source attributes"
         );
         assert!(
-            gfx.copies().is_empty(),
+            !gfx.surface_commands().iter().any(|c| matches!(
+                &c.kind,
+                yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
+                    if dest.layer.display() == ":/W0/TMP"
+            )),
             "{kind} must not publish an unreadable replacement"
         );
         gfx.consume_events(&[copy("ABSENT/SOURCE", "ABSENT/DEST", kind)]);
@@ -124,8 +148,21 @@ fn text_after_clear_disqualifies_blank_copy() {
         ),
         copy("SRC", "TMP", "COPY2"),
     ]);
+    let cmd = gfx
+        .surface_commands()
+        .iter()
+        .rev()
+        .find_map(|c| match &c.kind {
+            yu_gfx::surface::SurfaceCommandKind::Copy {
+                dest,
+                blank_if_source_missing,
+                ..
+            } if dest.layer.display() == ":/W0/TMP" => Some(*blank_if_source_missing),
+            _ => None,
+        })
+        .expect("copy command");
     assert!(
-        !gfx.copies().last().expect("copy").blank_if_source_missing,
+        !cmd,
         "the most recent image op is a clear, but the surface now contains text"
     );
 }

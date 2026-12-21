@@ -1,28 +1,25 @@
-//! `yu-backend-soft` · `CompositorFrame` 的确定性软件参考后端。
+//! `yu-backend-soft` · tests-only 确定性软件参考后端。
 //!
-//! 本 crate 只消费 `yu-gfx` 的公开契约,把一帧 [`CompositorFrame`] 合成为
-//! RGBA8,并编码成 PNG。它是确定性参考实现,不替代 GPU 后端。
+//! 本 crate 只消费 `yu-gfx` 的公开呈现契约,把一帧 [`CompositorFrame`]
+//! 合成为 RGBA8,并编码成 PNG。它是确定性参考实现，**不进入产品依赖树**；
+//! 产品渲染走 `yu-backend-wgpu` + 命令时刻 `SurfaceStore`。
 //!
-//! # 定位(2026-10-27 起):CPU 模式 + 对拍基线
-//!
-//! 本 crate 就是 `--backend soft`(**CPU 模式**),同时充当 `yu-backend-wgpu`
-//! 的语义参考与逐像素对拍基线。两条实现**互相独立**:
+//! # 定位：测试/黄金对拍
 //!
 //! - 这里的像素算法(`apply_*`、`blend_transition`、`scale_region`、`blit`)
-//!   **不得**被 GPU 后端在运行期调用 —— GPU 模式的像素工作必须由 GPU 完成。
-//!   否则(a)双后端失去交叉验证价值,(b)GPU 模式被 CPU 循环拖住。
+//!   **不得**被 GPU 后端在运行期调用；GPU 模式的像素工作由 GPU 与命令时刻
+//!   CPU 表面路径完成。
 //! - `Surface`/`RenderReport`/`SkippedOp`/`AssetIssue`、`TextureStore`(资产
-//!   解码)、`TextComposer`(字形栅格化)、图像缓存键与 `scale_region` 已经
-//!   **迁到 `yu-render-core`**(本 crate 保留同名再导出,兼容既有路径);
-//!   GPU 后端应直接引用 `yu_render_core::`。
+//!   解码)、`TextComposer`(字形栅格化)、`scale_region` 定义在
+//!   `yu-render-core`；本 crate 仅为测试保留路径再导出。
 //!
-//! 判定规则、现状账本与迁移顺序见 `docs/architecture/backends.md`。
+//! 判定规则见 `docs/architecture/backends.md`。
 //!
 //! # 执行契约(与 `docs/render-parity.md` §12 一致)
 //!
 //! 1. 严格按 `CompositorFrame.passes` 顺序执行,不重排、不合并;
-//! 2. `PassTarget::Texture`:执行 `Op::Copy`(快照)与已取证的图像加工
-//!    (`RECTPAINT/2/3`、`REVERSE`、`HORIZONTAL`);其余按 `OpStatus` 跳过并计数;
+//! 2. `PassTarget::Texture`:像素动作已由命令时刻 `SurfaceStore` 执行,帧投影
+//!    不再生成纹理 pass;若出现旧投影则显式计入跳过项;
 //! 3. `PassTarget::Offscreen`:分配组离屏表面(组 `SX/SY`,未给时用视口),
 //!    用 pass 的 `clear`(透明黑)清屏,再按 pass 内顺序绘制;
 //! 4. `PassTarget::Screen`:用 `frame.clear` 清屏,ops = 主窗口组;
@@ -33,9 +30,9 @@
 //!    计数,不近似;
 //! 8. 双纹理过渡 = 官方 effect Pass1(psC):配对基图 R 通道为 mask,
 //!    覆盖度 `sat((YS_FadeVal - 0.5*mask/256) * TA)`(DIV-GFX-065);
-//! 9. 文本两条路径都执行:`CGACT[TEXT]` 绘制项合成到图层基图副本;
-//!    自动文本层按 `_TEXT_FLAG` 逐字排版后画到目标层/屏幕覆盖层。没有
-//!    `_TEXT_FLAG` 的 `TextRun` 仍然不猜排版(`skipped_text` 计数);
+//! 9. 文本像素由命令时刻 `SurfaceSession`/`SurfaceStore` 写入层表面；
+//!    soft 帧执行只投影层/组/过渡，不再重放文本；没有 `_TEXT_FLAG` 的
+//!    `TextRun` 计入 `skipped_text`;
 //! 10. 颜色空间按存储值混合(`gamma_encoded_srgb8`),不做线性化;
 //! 11. 过滤用 `frame.filter`:`Point` 最近邻,`Linear/Anisotropic` 双线性;
 //!     `source=placeholder` 时报告里明确标注未取证。
@@ -73,13 +70,11 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::result_large_err)]
 
-pub mod imagefilters;
-pub mod imageop;
+pub use yu_render_core::imagefilters;
+pub use yu_render_core::imageop;
 pub mod render;
-pub mod text;
 
-// 共享契约/设施的**兼容再导出**:`crate::texture::…`、`crate::png::…` 等
-// 既有路径保持可用,但定义在 `yu-render-core`(两个后端共享)。
+// 共享契约/设施再导出:定义在 `yu-render-core`。
 /// 一帧宿主外部画面(E-mote 等实时子系统)的 CPU 图像。
 ///
 /// 只由 soft 后端/测试/golden 使用;wgpu 路径直接采样宿主
@@ -155,12 +150,6 @@ pub use imagefilters::{
     apply_mosaic, apply_raster, apply_rotation, apply_saido, apply_sepia, apply_whirlpool,
 };
 pub use render::{frame_has_drawable_output, RenderOutput, SoftRenderer};
-pub use yu_render_core::{
-    blit, scale_region, ImageCacheKey, ImageOpSig, ImageSource, RenderReport, SizeKey, SizeSource,
-    SkippedOp, Surface,
-};
-pub use text::{
-    content_hash_rgba, layer_base, layer_base_dims, text_base_key, texture_content_hash,
-    ComposedLayer, TextComposer, TextPaintStats,
-};
+pub use yu_render_core::{blit, scale_region, RenderReport, SkippedOp, Surface};
+pub use yu_render_core::text::{TextComposer, TextPaintStats};
 pub use texture::{AssetIssue, Texture, TextureStore};

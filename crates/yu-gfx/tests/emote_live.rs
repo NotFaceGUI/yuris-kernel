@@ -111,8 +111,12 @@ fn copy2_into_live_emote_layer_preserves_binding() {
         "CGINFO[TEX] 必须继续返回 E-mote 种类码 2"
     );
     assert!(
-        gfx.copies().is_empty(),
-        "E-mote 目标上的 COPY2 不应生成静态快照复制项"
+        !gfx.surface_commands().iter().any(|c| matches!(
+            &c.kind,
+            yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
+                if dest.layer.display() == ":/W0/SPLBUF601"
+        )),
+        "E-mote 目标上的 COPY2 不应生成静态快照复制命令"
     );
 }
 
@@ -135,8 +139,12 @@ fn meido_on_live_emote_layer_is_not_a_baked_image_op() {
     ]);
 
     assert!(
-        gfx.images().is_empty(),
-        "E-mote 层的 MEIDO 必须由每帧 FMD 驱动，不能记成普通图像加工"
+        !gfx.surface_commands().iter().any(|c| matches!(
+            &c.kind,
+            yu_gfx::surface::SurfaceCommandKind::Image { target, .. }
+                if target.layer.display() == ":/W0/SPLBUF601"
+        )),
+        "E-mote 层的 MEIDO 必须由每帧 FMD 驱动，不能写成普通表面加工"
     );
     let frame = gfx.frame();
     let layer = frame_layer(&frame, "SPLBUF601");
@@ -146,16 +154,6 @@ fn meido_on_live_emote_layer_is_not_a_baked_image_op() {
         TextureRef::Asset(b"cg/stand/emote_test.psb".to_vec())
     );
     assert_eq!(tex_of(&gfx, "SPLBUF601"), Value::Int(2));
-    assert!(
-        !frame.passes.iter().any(|pass| {
-            pass.ops.iter().any(|op| {
-                matches!(op, yu_gfx::Op::Image(image)
-                    if image.target.as_ref().map(|t| t.as_bytes()) == Some(b":/W0/SPLBUF601")
-                        || image.source.as_bytes() == b":/W0/SPLBUF601")
-            })
-        }),
-        "帧 pass 中不应为 E-mote 层发射 MEIDO 图像加工"
-    );
 }
 
 #[test]
@@ -183,7 +181,18 @@ fn meido_on_regular_image_layer_is_still_recorded() {
         ),
         frame_end(1),
     ]);
-    assert_eq!(gfx.images().len(), 1, "普通图像层的 MEIDO 仍需保留");
+    assert_eq!(
+        gfx.surface_commands()
+            .iter()
+            .filter(|c| matches!(
+                &c.kind,
+                yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
+                    if action == "meido" && target.layer.display() == ":/W0/IMG"
+            ))
+            .count(),
+        1,
+        "普通图像层的 MEIDO 仍需命令时刻执行"
+    );
 }
 
 #[test]

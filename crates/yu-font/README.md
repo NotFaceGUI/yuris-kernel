@@ -14,7 +14,7 @@ YU-RIS 字体源 + 字形栅格化 + 文本样式合成。**只管"一个字长�
   標準ゴシック → ＭＳ Ｐゴシック → ＭＳ 明朝 → 標準明朝)与官方
   `EnumFontFamiliesExA` 行为对齐;缺失显式 `font.missing`,无静默 fallback
   (逐字形缺字回退是**可选**的 `font_fallback`,默认关,见 `render.rs`)。
-- **栅格化**(`raster.rs`):swash/skrifa outline → 8-bit coverage。
+- **栅格化**(`raster.rs` 端口 + `yu-font-freetype` 后端):FreeType 2 outline（`NO_HINTING|NO_BITMAP`、`FT_Matrix` shear、`FT_Outline_Embolden`）→ 8-bit coverage；后端由宿主显式注入，无运行时 fallback。
   对齐官方 GDI 路径的行为:BOLD 优先 bold face、否则固定合成加粗;
   ANTIALIASING 1=灰度 / 0=阈值 128;SX/SY 每轴 0..=256px(默认 20,
   非等比用 transform);无 ClearType(显式 Unimplemented)。
@@ -48,9 +48,9 @@ GDI `lfHeight` 与 SX/SY 的精确映射、`FONT[NAME]` 找不到时的官方回
 ## 验证
 
 ```bash
-cargo test -p yu-font
+cargo test -p yu-font --locked --offline
+cargo test -p yu-font-freetype --locked --offline
 cargo run -p yu-font --example render_reference   # 参考 PNG → target/tmp/font-ref/
-cargo check -p yu-font --target wasm32-unknown-unknown
 ```
 
 字形/样式 golden 在 `tests/golden/`;接口契约冻结面见 `docs/font-contract.md`。

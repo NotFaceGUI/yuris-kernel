@@ -16,7 +16,7 @@ use bytemuck::Pod;
 use yu_gfx::{CopyId, LayerId};
 use yu_render_core::TextureStore;
 
-use crate::surfaces::{Content, LayerSurfaces, TexRef};
+use crate::surfaces::TexRef;
 use yu_log::Diag;
 
 use crate::device::{code, GpuContext};
@@ -36,7 +36,7 @@ const TARGET_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
     .union(wgpu::TextureUsages::TEXTURE_BINDING)
     .union(wgpu::TextureUsages::COPY_SRC)
     .union(wgpu::TextureUsages::COPY_DST)
-    // GPU 文本 pass 在层表面就地写字形(compute storage read_write)。
+    // 纹理同时参与采样、渲染与复制。
     .union(wgpu::TextureUsages::STORAGE_BINDING);
 
 /// 一张已上传的纹理 + 稳定身份。
@@ -353,8 +353,11 @@ impl TextureCache {
         ctx: &GpuContext,
         rgba: [u8; 4],
     ) -> Result<u64, Diag> {
-        if let Some(id) = self.solid_fills.get(&rgba) {
-            return Ok(*id);
+        if let Some(id) = self.solid_fills.get(&rgba).copied() {
+            if self.textures.contains_key(&id) {
+                return Ok(id);
+            }
+            self.solid_fills.remove(&rgba);
         }
         let id = self.upload(ctx, 1, 1, &rgba, "solid color 1x1")?;
         self.solid_fills.insert(rgba, id);
@@ -430,9 +433,11 @@ impl TextureCache {
         Ok(id)
     }
 
-    /// 该纹理是否是长期缓存(资产或 1×1 黑图),不可被临时上传回收。
+    /// 该纹理是否是长期缓存(资产或 1×1 实色/黑图),不可被临时上传回收。
     fn is_pinned(&self, id: u64) -> bool {
-        self.solid_id == Some(id) || self.asset_texture_ids.contains(&id)
+        self.solid_id == Some(id)
+            || self.solid_fills.values().any(|solid| *solid == id)
+            || self.asset_texture_ids.contains(&id)
     }
 
     /// 当前缓存里全部 GPU 纹理 id(资产/1×1/影片/临时上传)。
@@ -503,50 +508,7 @@ pub struct TargetSet {
     /// 快照登记表修订号(#78):任何增删改 +1。渲染器据此跳过
     /// `snapshot_refs()` 的整表克隆(旧实现每帧一次)。
     snapshot_rev: u64,
-    /// 区域截图的**零拷贝采样窗**(`TextureRef::Snapshot` 的 UV 别名)。
-    ///
-    /// ERIS 菜单构造一次做 260+ 个按钮状态 `COPY2` 切片;每个都新建一张
-    /// 小纹理(实测 ~86µs/张,构造帧 `image_us≈25ms`)。源内容不可变,切片
-    /// 可直接引用源纹理的 UV 子窗口,由图层绘制/文本烘焙按采样窗消费。
-    /// 与 `snapshots` 同生命周期(按 `CopyId` 剪枝)。
-    snapshot_contents: BTreeMap<CopyId, Content>,
-    /// 屏幕快照合成专用的图层表面账。
-    ///
-    /// `screen_snapshot_content` 用**捕获时**的 alpha/texture 合成冻结画面;
-    /// 若写进活的 `LayerSurfaces`,`sync_base` 会把同名活层在两套 base
-    /// token 之间来回清空(读档时背景层被反复重建,烘焙跳过永远补不回来)。
-    /// 每个 `CopyId` 一份,保留跨帧缓存但绝不污染活层。
-    snapshot_surfaces: BTreeMap<CopyId, LayerSurfaces>,
-    /// 延迟物化的快照请求(`RenderTuning.snapshot_defer`;默认关)。
-    ///
-    /// 登记时冻结源 `Content` 句柄(纹理不可变 ⇒ 像素即命令时刻版本),
-    /// 当前帧没有任何读者就不分配/不清屏/不复制;后续帧被层/复制/屏幕
-    /// 引用时,规划期按同一份源内容物化。
-    deferred: BTreeMap<CopyId, DeferredSnapshot>,
-    /// 是否启用延迟物化(构造时读环境变量;测试/宿主可覆盖)。
-    defer_enabled: bool,
     scale: Option<RenderTarget>,
-}
-
-/// 一条延迟物化的快照请求。
-///
-/// 字段与 [`crate::plan::apply_copy`] 的复制参数一一对应;`source` 是登记
-/// 时刻的内容句柄,**版本固定**由此保证(内容纹理永不原地改写)。
-#[derive(Clone)]
-pub(crate) struct DeferredSnapshot {
-    pub dest: LayerId,
-    pub source: Content,
-    pub full: bool,
-    pub x0: i64,
-    pub y0: i64,
-    pub x1: i64,
-    pub y1: i64,
-    pub out_w: u32,
-    pub out_h: u32,
-    pub clip_x0: i64,
-    pub clip_y0: i64,
-    pub clip_w: u32,
-    pub clip_h: u32,
 }
 
 /// 合成目标硬上限(每个约等于一张整屏/精灵缓冲)。
@@ -567,54 +529,8 @@ impl TargetSet {
             composites: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             snapshot_rev: 0,
-            snapshot_contents: BTreeMap::new(),
-            snapshot_surfaces: BTreeMap::new(),
-            deferred: BTreeMap::new(),
-            // 默认关;宿主经 `RenderTuning.snapshot_defer` 显式开启。
-            defer_enabled: false,
             scale: None,
         }
-    }
-
-    /// 是否启用快照延迟物化。
-    pub fn defer_enabled(&self) -> bool {
-        self.defer_enabled
-    }
-
-    /// 显式开关延迟物化(测试/宿主)。
-    pub fn set_defer_enabled(&mut self, enabled: bool) {
-        self.defer_enabled = enabled;
-    }
-
-    /// 登记一条延迟物化的快照(同 id 的已物化版本作废)。
-    pub(crate) fn defer_snapshot(&mut self, id: CopyId, snapshot: DeferredSnapshot) {
-        self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
-        self.snapshots.remove(&id);
-        self.snapshot_contents.remove(&id);
-        self.deferred.insert(id, snapshot);
-    }
-
-    /// 取走一条延迟物化请求(调用方随后必须物化或重新登记)。
-    pub(crate) fn take_deferred(&mut self, id: CopyId) -> Option<DeferredSnapshot> {
-        self.deferred.remove(&id)
-    }
-
-    pub(crate) fn deferred_snapshot(&self, id: CopyId) -> Option<&DeferredSnapshot> {
-        self.deferred.get(&id)
-    }
-
-    /// 当前全部延迟物化的 id(规划期检查是否已有读者)。
-    pub(crate) fn deferred_ids(&self) -> Vec<CopyId> {
-        self.deferred.keys().copied().collect()
-    }
-
-    /// 取/还屏幕快照合成专用的表面账(见字段注释)。
-    pub(crate) fn take_snapshot_surfaces(&mut self, id: CopyId) -> LayerSurfaces {
-        self.snapshot_surfaces.remove(&id).unwrap_or_default()
-    }
-
-    pub(crate) fn put_snapshot_surfaces(&mut self, id: CopyId, surfaces: LayerSurfaces) {
-        self.snapshot_surfaces.insert(id, surfaces);
     }
 
     pub fn screen(&self) -> Option<&RenderTarget> {
@@ -634,26 +550,9 @@ impl TargetSet {
         self.snapshots.get(&id)
     }
 
-    /// 零拷贝区域截图的采样窗(没有物化纹理时存在)。
-    pub fn snapshot_content(&self, id: CopyId) -> Option<&Content> {
-        self.snapshot_contents.get(&id)
-    }
-
-    /// 快照是否已冻结(物化纹理、UV 别名或延迟物化登记都算)。
+    /// 快照是否已冻结。
     pub fn has_snapshot(&self, id: CopyId) -> bool {
         self.snapshots.contains_key(&id)
-            || self.snapshot_contents.contains_key(&id)
-            || self.deferred.contains_key(&id)
-    }
-
-    /// 已冻结的快照 id 集合(供 `live_snapshots` 停止展开其内部复制链)。
-    pub(crate) fn materialized_ids(&self) -> BTreeSet<CopyId> {
-        self.snapshots
-            .keys()
-            .chain(self.snapshot_contents.keys())
-            .chain(self.deferred.keys())
-            .copied()
-            .collect()
     }
 
     /// 快照登记表修订号(变化才需要刷新渲染器的句柄表,#78)。
@@ -671,14 +570,6 @@ impl TargetSet {
     pub fn set_snapshot(&mut self, id: CopyId, tex: std::rc::Rc<TexRef>) {
         self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
         self.snapshots.insert(id, tex);
-        self.snapshot_contents.remove(&id);
-    }
-
-    /// 冻结一张零拷贝区域截图(源纹理 + UV 窗口)。
-    pub fn set_snapshot_content(&mut self, id: CopyId, content: Content) {
-        self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
-        self.snapshot_contents.insert(id, content);
-        self.snapshots.remove(&id);
     }
 
     pub fn offscreen_count(&self) -> usize {
@@ -686,7 +577,7 @@ impl TargetSet {
     }
 
     pub fn snapshot_count(&self) -> usize {
-        self.snapshots.len() + self.deferred.len()
+        self.snapshots.len()
     }
 
     /// 按稳定的纹理 id 找 view(过渡/复制执行期用)。
@@ -735,31 +626,18 @@ impl TargetSet {
         live: &std::collections::BTreeSet<CopyId>,
         pipelines: &mut crate::pipelines::PipelineCache,
     ) {
-        // #78:每帧都会调用本函数;只有**真的删掉**了快照才递增修订号,
-        // 否则渲染器的 `refresh_snapshot_registry` 永远无法跳过整表克隆。
-        // `set_snapshot`/`set_snapshot_content`/`defer_snapshot`/
-        // `clear_snapshots` 的递增仍保留(它们直接改登记表)。
         let stale: Vec<CopyId> = self
             .snapshots
             .keys()
-            .chain(self.snapshot_contents.keys())
-            .chain(self.deferred.keys())
             .filter(|id| !live.contains(id))
             .copied()
             .collect();
         for id in stale {
             if let Some(tex) = self.snapshots.remove(&id) {
-                // 登记表内容变了:递增修订号(见函数入口注释)。
                 self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
-                // bind group 可能仍持有 view;即使 `Rc` 还被层内容引用,
-                // 这里的快照登记已经失效,必须作废旧 group(需要时从
-                // `TexRef` 的 view 按需重建)。
                 pipelines.forget_texture(tex.id);
             }
-            self.snapshot_contents.remove(&id);
-            self.deferred.remove(&id);
         }
-        self.snapshot_surfaces.retain(|id, _| live.contains(id));
     }
 
     /// 丢弃全部快照纹理(渲染器 `reset()` 用;DIV-HOST-001)。
@@ -768,13 +646,10 @@ impl TargetSet {
     /// 分配,旧纹理若保留会与同 id 的新快照冲突。
     pub fn clear_snapshots(&mut self, pipelines: &mut crate::pipelines::PipelineCache) -> usize {
         self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
-        let removed = self.snapshots.len() + self.snapshot_contents.len() + self.deferred.len();
+        let removed = self.snapshots.len();
         for (_, target) in std::mem::take(&mut self.snapshots) {
             pipelines.forget_texture(target.id);
         }
-        self.snapshot_contents.clear();
-        self.snapshot_surfaces.clear();
-        self.deferred.clear();
         removed
     }
 
@@ -941,17 +816,6 @@ impl TargetSet {
         }
         for tex in self.snapshots.values() {
             out.insert(tex.id);
-        }
-        for content in self.snapshot_contents.values() {
-            out.insert(content.tex.id);
-        }
-        // 延迟物化的源纹理仍被登记项持有,后续可能在别的帧被采样;保留其
-        // bind group,避免物化后重建。
-        for snapshot in self.deferred.values() {
-            out.insert(snapshot.source.tex.id);
-        }
-        for surfaces in self.snapshot_surfaces.values() {
-            surfaces.live_texture_ids(out);
         }
     }
 

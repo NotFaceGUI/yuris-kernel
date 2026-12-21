@@ -88,7 +88,7 @@ pub enum VmEvent {
     },
     /// 显示/图形/声音等域命令:交宿主域状态机,事件流只记事实。
     ///
-    /// `script`/`pc` 为**可选**定位(P4/`COV-M-05`):内核发出的域事件总是
+    /// `script`/`pc` 为**可选**定位(`COV-M-05`):内核发出的域事件总是
     /// `Some`;外部构造/旧 golden 可给 `None`。宿主可据此把域命令定位回
     /// 脚本(与 `Command` 事件同坐标),不再依赖事件顺序猜位置。
     DomainCall {
@@ -112,7 +112,7 @@ pub enum VmEvent {
 /// 参数求值结果(按 `kind` 序号)。
 ///
 /// `reference` = 引用型参数槽(SAVE[SET]/LOAD[LET]/FILEINFO[LET]/
-/// SOUNDINFO[LET])保留的**变量身份**(DIV-RT-042,B1 裁 1-A):引擎把
+/// SOUNDINFO[LET])保留的**变量身份**(DIV-RT-042):引擎把
 /// `SET=`/`LET=` 当变量地址执行(REA `0x44c45c`/`0x44708c`:引用经
 /// `0x683a60/0x683c00/0x683da0[slot]` 三表传递),只带求值结果会让宿主
 /// 写不出/恢复不了忠实块。`None` = 非引用槽或旧事件流(向后兼容)。
@@ -180,7 +180,7 @@ pub struct DomainArg<'a> {
     /// 参数序号(= 事件里的 `ArgValue::slot`)。
     pub slot: u8,
     /// 求值结果。引用型槽(SAVE[SET]/LOAD[LET] 等)的变量身份在
-    /// `ArgValue::reference`(DIV-RT-042,B1 已闭);本视图仍只给值,
+    /// `ArgValue::reference`(DIV-RT-042);本视图仍只给值,
     /// 需要身份的宿主走 `SaveHost` 同步契约。
     pub value: &'a Value,
 }
@@ -433,9 +433,9 @@ pub trait GraphicsHost {
     /// `SAVE[DNO=n ID=图层]`:取图层在**命令时刻**的表面像素。
     ///
     /// 引擎在 `SAVE` 处理体里直接读图层表面(REA `0x4477c0` 读取端按首
-    /// u32 = `0x640` 校验);本内核由宿主用渲染器回放当前帧的复制/加工
-    /// 命令取得同一份像素。`Ok(None)` = 宿主不具备该能力(VM 报
-    /// Unimplemented,不猜内容)。
+    /// u32 = `0x640` 校验);本内核由图形宿主读取命令时刻的表面版本取得
+    /// 同一份像素。`Ok(None)` = 宿主不具备该能力(VM 报 Unimplemented,
+    /// 不猜内容)。
     fn capture_layer(&mut self, _id: &[u8]) -> Result<Option<CapturedImage>, Diag> {
         Ok(None)
     }
@@ -737,7 +737,7 @@ pub trait EmoteHost {
     }
 }
 
-/// 一个变量的整组快照(SAVE 预约 / LOAD 写回的传输形态;B1)。
+/// 一个变量的整组快照(SAVE 预约 / LOAD 写回的传输形态)。
 ///
 /// 形态证据(REA `0x44d5dd` 尺寸式 + 官方产物):块内容 = 变量**当前全部
 /// 元素**——标量槽 `dims=[]`(save50001 DNO=421),数组槽整组(seld.sd
@@ -802,13 +802,13 @@ pub enum RegistryValue {
     Dword(u32),
 }
 
-/// 存档域同步宿主(B1 裁 1-A / 裁 2-A;与 [`GraphicsHost::query`] 同模式)。
+/// 存档域同步宿主(与 [`GraphicsHost::query`] 同模式)。
 ///
 /// 为什么同步:`SAVE` 的预约在**命令时刻序列化当前值**(REA `0x44d73d`:
 /// 写 btype/strict/var/clen/ulen + `0x44dc1d` 取值 + `0x48c4a4` 压缩,
 /// `FILE` 只写文件头与偏移表),`LOAD` 的写回在命令时刻落地——异步事件流
 /// 两者都拿不到正确时序。未安装宿主时,SAVE/LOAD/SAVEEND 保持纯域事件
-/// (M-2 既有行为,600 帧普查逐位不变)。
+/// (既有行为,600 帧普查逐位不变)。
 ///
 /// `FILEACT`/`FILEINFO`/`SAVEINFO` 也走 [`SaveHost::apply_event`](Self::apply_event),
 /// 由 `Vm::emit` 在**命令时刻**同步调用:官方 `FILEACT` 处理体就地删除/复制;

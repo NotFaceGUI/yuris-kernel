@@ -598,7 +598,7 @@ impl Vm {
                 .map(String::as_str)
                 .unwrap_or("");
             if pname == "LET" {
-                // 引用身份随事件走(DIV-RT-042/B1);`query` 参数面保持原
+                // 引用身份随事件走(DIV-RT-042);`query` 参数面保持原
                 // 契约(只含提问字段,LET 是答案目标);写回仍由 query 结果
                 // 经 write_target 完成。
                 let lv = self.eval_lvalue_window(st, w)?;
@@ -745,7 +745,7 @@ impl Vm {
                 .map(String::as_str)
                 .unwrap_or("");
             if pname == "LET" {
-                // 引用身份随事件走(DIV-RT-042/B1);`query` 参数面保持原
+                // 引用身份随事件走(DIV-RT-042);`query` 参数面保持原
                 // 契约(LET 是答案目标,不进提问字段)。
                 let lv = self.eval_lvalue_window(st, w)?;
                 let var = self.canonical_var(lv.var);

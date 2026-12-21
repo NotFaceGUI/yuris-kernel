@@ -38,7 +38,6 @@ data class SettingsSnapshot(
     val showHud: Boolean = false,
     val versionBadge: Boolean = true,
     val prefetch: Boolean = false,
-    val snapshotDefer: Boolean = false,
     val bilinearScale: Boolean = true,
     val fontFallback: Boolean = false,
     val vmProfile: Boolean = false,
@@ -79,7 +78,6 @@ object SettingsPrefs {
     private const val K_SHOW_HUD = "show_hud"
     private const val K_VERSION_BADGE = "version_badge"
     private const val K_PREFETCH = "prefetch"
-    private const val K_SNAPSHOT_DEFER = "snapshot_defer"
     private const val K_BILINEAR = "bilinear_scale"
     private const val K_FONT_FALLBACK = "font_fallback"
     private const val K_VM_PROFILE = "vm_profile"
@@ -105,7 +103,6 @@ object SettingsPrefs {
         showHud = prefs.getBoolean(K_SHOW_HUD, false),
         versionBadge = prefs.getBoolean(K_VERSION_BADGE, true),
         prefetch = prefs.getBoolean(K_PREFETCH, false),
-        snapshotDefer = prefs.getBoolean(K_SNAPSHOT_DEFER, false),
         bilinearScale = prefs.getBoolean(K_BILINEAR, true),
         fontFallback = prefs.getBoolean(K_FONT_FALLBACK, false),
         vmProfile = prefs.getBoolean(K_VM_PROFILE, false),
@@ -133,7 +130,6 @@ object SettingsPrefs {
             .putBoolean(K_SHOW_HUD, snapshot.showHud)
             .putBoolean(K_VERSION_BADGE, snapshot.versionBadge)
             .putBoolean(K_PREFETCH, snapshot.prefetch)
-            .putBoolean(K_SNAPSHOT_DEFER, snapshot.snapshotDefer)
             .putBoolean(K_BILINEAR, snapshot.bilinearScale)
             .putBoolean(K_FONT_FALLBACK, snapshot.fontFallback)
             .putBoolean(K_VM_PROFILE, snapshot.vmProfile)
@@ -211,9 +207,6 @@ object SettingsPrefs {
             json.put(K_VERSION_BADGE, current.versionBadge)
         }
         if (current.prefetch != global.prefetch) json.put(K_PREFETCH, current.prefetch)
-        if (current.snapshotDefer != global.snapshotDefer) {
-            json.put(K_SNAPSHOT_DEFER, current.snapshotDefer)
-        }
         if (current.bilinearScale != global.bilinearScale) {
             json.put(K_BILINEAR, current.bilinearScale)
         }
@@ -262,7 +255,6 @@ object SettingsPrefs {
             .remove(K_SHOW_HUD)
             .remove(K_VERSION_BADGE)
             .remove(K_PREFETCH)
-            .remove(K_SNAPSHOT_DEFER)
             .remove(K_BILINEAR)
             .remove(K_FONT_FALLBACK)
             .remove(K_VM_PROFILE)
@@ -389,7 +381,6 @@ object SettingsPrefs {
             showHud = bool(json, K_SHOW_HUD, base.showHud),
             versionBadge = bool(json, K_VERSION_BADGE, base.versionBadge),
             prefetch = bool(json, K_PREFETCH, base.prefetch),
-            snapshotDefer = bool(json, K_SNAPSHOT_DEFER, base.snapshotDefer),
             bilinearScale = bool(json, K_BILINEAR, base.bilinearScale),
             fontFallback = bool(json, K_FONT_FALLBACK, base.fontFallback),
             vmProfile = bool(json, K_VM_PROFILE, base.vmProfile),
@@ -415,8 +406,7 @@ object SettingsPrefs {
     private fun validateFps(value: Int): Int =
         if (value == 30 || value == 60 || value == 120) value else 60
 
-    private fun validateBackend(value: String?): String =
-        if (value == "soft") "soft" else "wgpu"
+    private fun validateBackend(@Suppress("UNUSED_PARAMETER") value: String?): String = "wgpu"
 
     private fun validateGpu(value: String?): String = when (value) {
         "gles", "vulkan" -> value

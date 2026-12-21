@@ -36,6 +36,11 @@ use yu_rt::input::InputTimeline;
 use yu_rt::{BootConfig, Vm};
 use yu_vfs::{Codec, DirSource, Mount, YpfSource};
 
+
+fn freetype_factory() -> yu_render_core::text::RasterizerFactory {
+    Box::new(|| Box::new(yu_font_freetype::FreeTypeRasterizer::new()))
+}
+
 fn main() {
     match run() {
         Ok(()) => {}
@@ -75,7 +80,7 @@ fn run() -> Result<(), String> {
         record_events: false,
         // 标题锚点用工程配置运行值 @_DEBUGMODE=0
         // (<project-eris>/save/data/config/projectconfig.txt DEBUGMODE=0);
-        // `YURIS_DEBUG_MODE=1` 走 debug 分支对照(B4:debug=true 已可进 title,
+        // `YURIS_DEBUG_MODE=1` 走 debug 分支对照(debug=true 已可进 title,
         // DIV-L-001 复核;黑帧根因 = _MOUSE_X2 误判按钮,已修)。
         debug_mode: std::env::var("YURIS_DEBUG_MODE")
             .map(|v| v == "1")
@@ -166,7 +171,7 @@ fn run() -> Result<(), String> {
         frame.image_probe_order.clone(),
     );
     let options = device_options()?;
-    let mut backend = match WgpuRenderer::new_with_options(store, &options) {
+    let mut backend = match WgpuRenderer::new_with_options(store, &options, freetype_factory()) {
         Ok(backend) => backend,
         Err(diag) if diag.code == code::ADAPTER_UNAVAILABLE => {
             eprintln!("SKIP: 没有可用 GPU 适配器: {}", diag.detail);

@@ -1,0 +1,499 @@
+//! VM Plan IR:纯 owned 数据、原始 pc 双向映射、Slow 回退口。
+//!
+//! Plan 只描述原始命令边界上的
+//! 一条 `FastOp`;不支持的表达式/动态标签/副作用命令一律降级
+//! [`FastOp::Slow`],由旧参考解释器执行,语义与事件顺序保持逐条一致。
+
+use crate::vm::ExecState;
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// VM 配置开关(宿主经 `BootConfig.plan_ir` 注入)。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmConfig {
+    pub plan_ir: bool,
+}
+
+/// 脚本编译指纹:任一维变化触发重编译/站点失效。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScriptFingerprint {
+    pub script_id: u32,
+    pub script_bytes: u64,
+    pub yscm_fingerprint: u64,
+    pub ysv_abi_fingerprint: u64,
+    pub yslb_fingerprint: u64,
+    pub semantic_profile: u64,
+    pub codec: u32,
+    pub sjis_lead_remap: Option<u16>,
+    pub data_loose: bool,
+    pub translation_fingerprint: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompileContext {
+    pub schema: u32,
+    pub fingerprint: ScriptFingerprint,
+    pub record_debug: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct IrTarget {
+    pub script_id: u32,
+    pub pc: u32,
+}
+
+/// 变量槽引用(纯数据:源码前缀字节 + 运行时槽号 + 显示名)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VarSlotRef {
+    pub name: Vec<u8>,
+    pub slot: u32,
+    /// `VarSpace::prefix()`(0x40 `@` / 0x24 `$` / 旧式前缀等)。
+    pub space: u8,
+}
+
+impl VarSlotRef {
+    pub fn var_ref(&self) -> crate::value::VarRef {
+        crate::value::VarRef::new(
+            crate::value::VarSpace::from_prefix(self.space),
+            self.slot as u16,
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LValueRef {
+    pub var: VarSlotRef,
+    pub indices: Vec<ExprProgram>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssignOp {
+    Set,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    And,
+    Or,
+    Xor,
+}
+
+impl AssignOp {
+    pub fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            0 => AssignOp::Set,
+            1 => AssignOp::Add,
+            2 => AssignOp::Sub,
+            3 => AssignOp::Mul,
+            4 => AssignOp::Div,
+            5 => AssignOp::Mod,
+            6 => AssignOp::And,
+            7 => AssignOp::Or,
+            8 => AssignOp::Xor,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dims {
+    pub extents: Vec<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExprOp {
+    PushInt(i64),
+    PushFloat(f64),
+    PushStr(Vec<u8>),
+    LoadVar(VarSlotRef),
+    /// `0x56/0x76`:压入变量引用(供 `ArrayLoad` 消费)。
+    PushRef(VarSlotRef),
+    /// `0x29`:取最近引用及其后下标值,按数组读出一个值。
+    ArrayLoad,
+    Neg,
+    Not,
+    /// `0x69` 字符串/数值转整数(`Value::cast_to_int`)。
+    ToInt,
+    /// `0x73` 数值转字符串(`Value::cast_to_str`)。
+    ToStr,
+    /// `LOOP` 整数参数收口(`Value::to_int_param`;仅 simple 表达式追加)。
+    ToIntParam,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LogAnd,
+    LogOr,
+    Fallback { reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExprProgram {
+    pub ops: Vec<ExprOp>,
+    pub supported: bool,
+    /// 官方整数路径(`Vm::eval_window_int`:float 常量向零截断、算术走 i64)。
+    pub int_flavor: bool,
+}
+
+impl ExprProgram {
+    pub fn fallback(reason: impl Into<String>) -> Self {
+        Self {
+            ops: vec![ExprOp::Fallback {
+                reason: reason.into(),
+            }],
+            supported: false,
+            int_flavor: false,
+        }
+    }
+    pub fn is_fast(&self) -> bool {
+        self.supported
+    }
+    pub fn with_int_flavor(mut self) -> Self {
+        self.int_flavor = true;
+        self
+    }
+}
+
+/// `GOSUB`/`RETURN` 的参数项(目标编号、参数类型码 0=Raw/1=Int/2=Float/3=Str)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanArg {
+    pub index: u8,
+    pub ty: u8,
+    pub expr: ExprProgram,
+    /// v555 引用槽实参(`GOSUB #f $array[i]`):按 lvalue 求下标后判
+    /// 字符串数组/legacy → 槽号 id;否则回落到 `expr`。
+    pub ref_slot: Option<LValueRef>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ArgsPlan {
+    pub args: Vec<PlanArg>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RetPlan {
+    pub count: u8,
+    pub args: Vec<PlanArg>,
+}
+
+/// FastOp:每条原始命令一个 IR op(除纯控制流跳转外不融合)。
+#[derive(Clone, Debug, PartialEq)]
+pub enum FastOp {
+    LetScalar {
+        pc: u32,
+        dst: VarSlotRef,
+        op: AssignOp,
+        rhs: ExprProgram,
+    },
+    LetArray {
+        pc: u32,
+        dst: LValueRef,
+        op: AssignOp,
+        rhs: ExprProgram,
+    },
+    If {
+        pc: u32,
+        cond: ExprProgram,
+        else_pc: u32,
+        end_pc: u32,
+    },
+    Else {
+        pc: u32,
+        /// `None` = 无条件 else 体(0 窗口形态)。
+        cond: Option<ExprProgram>,
+        next_pc: u32,
+        end_pc: u32,
+    },
+    IfEnd {
+        pc: u32,
+    },
+    Loop {
+        pc: u32,
+        /// `None` = 无限循环(SET 缺省)。
+        limit: Option<ExprProgram>,
+        end_pc: u32,
+    },
+    LoopEnd {
+        pc: u32,
+        body_pc: u32,
+    },
+    DeclareScalar {
+        pc: u32,
+        dst: VarSlotRef,
+        /// 1=INT 2=FLT 3=STR(`ElemType` 线码)。
+        ty: u8,
+        dims: Dims,
+        init: Option<ExprProgram>,
+        /// v555 引用槽初始化(`INT @p = $array[i]`):按 lvalue 求下标后
+        /// 判断字符串数组→槽号 id,否则回落到 `init` 表达式。
+        init_slotref: Option<LValueRef>,
+    },
+    Gosub {
+        pc: u32,
+        target: IrTarget,
+        args: ArgsPlan,
+    },
+    Return {
+        pc: u32,
+        values: RetPlan,
+    },
+    Go {
+        pc: u32,
+        target: IrTarget,
+        base_a: u8,
+        base_b: u8,
+        /// 空标签(= `GO #` 无操作)时为 true;此时 target 无意义。
+        empty_ok: bool,
+    },
+    Noop {
+        pc: u32,
+    },
+    /// 唯一回退口:同步 canonical state 后调用旧 handler。
+    Slow {
+        pc: u32,
+        reason: String,
+    },
+}
+
+impl FastOp {
+    pub fn pc(&self) -> u32 {
+        use FastOp::*;
+        match self {
+            LetScalar { pc, .. }
+            | LetArray { pc, .. }
+            | If { pc, .. }
+            | Else { pc, .. }
+            | IfEnd { pc }
+            | Loop { pc, .. }
+            | LoopEnd { pc, .. }
+            | DeclareScalar { pc, .. }
+            | Gosub { pc, .. }
+            | Return { pc, .. }
+            | Go { pc, .. }
+            | Noop { pc }
+            | Slow { pc, .. } => *pc,
+        }
+    }
+    pub fn is_slow(&self) -> bool {
+        matches!(self, FastOp::Slow { .. })
+    }
+}
+
+/// debug/site profile side table(与 ops 分离)。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DebugSite {
+    pub opcode: u8,
+    pub name: String,
+    pub pc: u32,
+    pub ir: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompiledScript {
+    pub schema: u32,
+    pub source_fp: ScriptFingerprint,
+    pub ops: Vec<FastOp>,
+    pub ir_to_pc: Vec<u32>,
+    pub pc_to_ir: Vec<Option<u32>>,
+    pub targets: Vec<IrTarget>,
+    pub exprs: Vec<ExprProgram>,
+    pub debug: Vec<DebugSite>,
+}
+
+impl CompiledScript {
+    /// 保守 Plan:所有命令先以 `Slow` 表达(语义与旧解释器一致)。
+    pub fn compile_conservative(ctx: &CompileContext, script_id: u32, pcs: &[u32]) -> Self {
+        let max_pc = pcs.iter().copied().max().unwrap_or(0) as usize;
+        let mut ops = Vec::with_capacity(pcs.len());
+        let mut ir_to_pc = Vec::with_capacity(pcs.len());
+        let mut pc_to_ir = vec![None; max_pc + 1];
+        for (ir, &pc) in pcs.iter().enumerate() {
+            ops.push(FastOp::Slow {
+                pc,
+                reason: "not_compiled".to_string(),
+            });
+            ir_to_pc.push(pc);
+            if let Some(slot) = pc_to_ir.get_mut(pc as usize) {
+                *slot = Some(ir as u32);
+            }
+        }
+        Self {
+            schema: SCHEMA_VERSION,
+            source_fp: ScriptFingerprint {
+                script_id,
+                ..ctx.fingerprint.clone()
+            },
+            ops,
+            ir_to_pc,
+            pc_to_ir,
+            targets: Vec::new(),
+            exprs: Vec::new(),
+            debug: Vec::new(),
+        }
+    }
+
+    pub fn ir_for_pc(&self, pc: u32) -> Option<u32> {
+        self.pc_to_ir.get(pc as usize).copied().flatten()
+    }
+    pub fn pc_for_ir(&self, ir: u32) -> Option<u32> {
+        self.ir_to_pc.get(ir as usize).copied()
+    }
+    pub fn matches_context(&self, fp: &ScriptFingerprint) -> bool {
+        self.schema == SCHEMA_VERSION && &self.source_fp == fp
+    }
+}
+
+/// FastOp 解释只在原命令边界停。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanStep {
+    Continue,
+    Yield,
+    Finish,
+    Exit,
+    Error,
+}
+
+/// 最小 Plan 解释循环:进入命令前 `st.pc = P + 1`(同旧 `step_one`);
+/// 回调失败恢复 `st.pc = P`(无部分写入)。
+pub fn run_plan(
+    script: &CompiledScript,
+    st: &mut ExecState,
+    mut slow: impl FnMut(&mut ExecState, u32) -> Result<PlanStep, String>,
+) -> Result<PlanStep, String> {
+    let Some(mut ir) = script.ir_for_pc(st.pc) else {
+        return Ok(PlanStep::Continue);
+    };
+    loop {
+        let Some(op) = script.ops.get(ir as usize) else {
+            return Ok(PlanStep::Finish);
+        };
+        let pc = op.pc();
+        st.pc = pc.saturating_add(1);
+        match op {
+            FastOp::Noop { .. } => {}
+            _ => match slow(st, pc) {
+                Ok(PlanStep::Continue) => {}
+                Ok(out) => return Ok(out),
+                Err(err) => {
+                    st.pc = pc;
+                    return Err(err);
+                }
+            },
+        }
+        ir = match script.ir_for_pc(st.pc) {
+            Some(next) => next,
+            None => return Ok(PlanStep::Finish),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(id: u32) -> CompileContext {
+        CompileContext {
+            schema: SCHEMA_VERSION,
+            fingerprint: ScriptFingerprint {
+                script_id: id,
+                ..Default::default()
+            },
+            record_debug: false,
+        }
+    }
+
+    #[test]
+    fn conservative_plan_roundtrips_pc_and_ir() {
+        let fp = ScriptFingerprint {
+            script_id: 3,
+            script_bytes: 0xabc,
+            ..Default::default()
+        };
+        let c = CompileContext {
+            schema: SCHEMA_VERSION,
+            fingerprint: fp.clone(),
+            record_debug: true,
+        };
+        let plan = CompiledScript::compile_conservative(&c, 3, &[0, 2, 5, 9]);
+        for (ir, &pc) in plan.ir_to_pc.iter().enumerate() {
+            assert_eq!(plan.ir_for_pc(pc), Some(ir as u32));
+            assert_eq!(plan.pc_for_ir(ir as u32), Some(pc));
+        }
+        assert_eq!(plan.ir_for_pc(3), None);
+        assert!(plan.ops.iter().all(FastOp::is_slow));
+        assert!(plan.matches_context(&fp));
+        assert!(!plan.matches_context(&ScriptFingerprint {
+            script_id: 3,
+            script_bytes: 0xdef,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn run_plan_slow_delegates_and_advances_pc() {
+        let plan = CompiledScript::compile_conservative(&ctx(1), 1, &[0, 1, 2]);
+        let mut st = ExecState::new(1, 0);
+        let mut seen = Vec::new();
+        let out = run_plan(&plan, &mut st, |st, pc| {
+            seen.push((pc, st.pc));
+            Ok(PlanStep::Continue)
+        })
+        .unwrap();
+        assert_eq!(out, PlanStep::Finish);
+        assert_eq!(seen, vec![(0, 1), (1, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn run_plan_slow_error_restores_pc() {
+        let plan = CompiledScript::compile_conservative(&ctx(1), 1, &[4, 5]);
+        let mut st = ExecState::new(1, 4);
+        let err = run_plan(&plan, &mut st, |_, pc| Err(format!("boom@{pc}"))).unwrap_err();
+        assert!(err.contains("boom@4"));
+        assert_eq!(st.pc, 4);
+    }
+
+    #[test]
+    fn outcomes_preserved_and_expr_fallback_explicit() {
+        for outcome in [
+            PlanStep::Yield,
+            PlanStep::Finish,
+            PlanStep::Exit,
+            PlanStep::Error,
+        ] {
+            let plan = CompiledScript::compile_conservative(&ctx(2), 2, &[7]);
+            let mut st = ExecState::new(2, 7);
+            assert_eq!(
+                run_plan(&plan, &mut st, |_, _| Ok(outcome)).unwrap(),
+                outcome
+            );
+        }
+        assert!(ExprProgram {
+            ops: vec![ExprOp::PushInt(1)],
+            supported: true,
+            int_flavor: false,
+        }
+        .is_fast());
+        let fb = ExprProgram::fallback("string expression");
+        assert!(!fb.is_fast());
+        assert!(matches!(fb.ops[0], ExprOp::Fallback { .. }));
+    }
+
+    #[test]
+    fn assign_op_codes_match_let_compound_range() {
+        for code in 0..=8u8 {
+            assert!(AssignOp::from_code(code).is_some());
+        }
+        assert!(AssignOp::from_code(9).is_none());
+    }
+}

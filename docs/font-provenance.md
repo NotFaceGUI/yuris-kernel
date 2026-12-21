@@ -250,7 +250,7 @@ max channel diff = 178, mean abs channel diff = 73.88
 
 归因：
 
-1. GDI outline rasterizer 与 swash/skrifa 的 hinting/AA 不同（主因）；
+1. GDI outline rasterizer 与 FreeType `NO_HINTING`（及旧 swash/skrifa 样本）的 hinting/AA 不同（主因）；
 2. 官方菜单层有浅色 rim（约 1 px），diff 的 mask 只取深色字心，未把 rim 计入；
 3. 字号取 15 px 是搜索值，官方没有暴露字号；16 px 墨迹高与 15 px 候选最接近；
 4. 像素取整/基线位置：官方 GDI 用整数墨迹框，本实现用 f32 placement 后取整。

@@ -2,7 +2,7 @@
 //! 用法:`probe_text_flow <project-root> [frames]`
 //!
 //! 配合 `YU_CSEL_SKIP=1`(Engine 内置,1500 帧写 CSEL 槽)与固定点点击,
-//! 目标帧段进入正文后观察 `text_draws` 是累积还是被清空。
+//! 目标帧段进入正文后观察 `SurfaceCommandKind::Text` 绘制项的生命周期。
 use std::path::Path;
 
 use yu_engine::engine::{Backend, Engine, EngineOptions};
@@ -18,7 +18,7 @@ fn main() {
     let patch = std::env::var("PROBE_PATCH").unwrap_or_else(|_| "big5".to_string());
     let project = Project::discover(Path::new(&root), None).expect("project");
     let opts = EngineOptions {
-        backend: Backend::Soft,
+        backend: Backend::Wgpu,
         patch: PatchSelection::parse(&patch).expect("patch"),
         // 可选:PROBE_TRANSLATE=<translate.json> 与 CLI `--translate` 同义。
         translate: std::env::var("PROBE_TRANSLATE")
@@ -77,7 +77,18 @@ fn main() {
         let Some(frame) = engine.last_frame() else {
             continue;
         };
-        let draws = frame.text_draws.len();
+        let draw_refs: Vec<yu_gfx::TextDraw> = match engine.gfx_state() {
+            Some(g) => g
+                .surface_commands()
+                .iter()
+                .filter_map(|c| match &c.kind {
+                    yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => Some((**draw).clone()),
+                    _ => None,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let draws = draw_refs.len();
         let (buf_len, flags_len) = match engine.gfx_state() {
             Some(g) => {
                 let (b, fl, _, _) = g.text_state();
@@ -87,17 +98,15 @@ fn main() {
         };
         let changed = draws != prev_draws;
         if changed || f % 60 == 0 {
-            let layout = frame.text_layout.as_ref().map(|l| {
-                (
-                    l.chars,
-                    l.target.as_ref().map(yu_gfx::LayerId::display),
-                )
-            });
+            let layout = frame
+                .text_layout
+                .as_ref()
+                .map(|l| (l.chars, Some(yu_gfx::LayerId::display(&l.target))));
             println!(
                 "f{f} draws={draws} buf={buf_len} flags={flags_len:?} text_runs={} layout={layout:?}",
                 frame.text.len()
             );
-            for d in frame.text_draws.iter().take(6) {
+            for d in draw_refs.iter().take(6) {
                 println!(
                     "   draw target={} bytes={} x={} y={} set={}",
                     d.target.display(),

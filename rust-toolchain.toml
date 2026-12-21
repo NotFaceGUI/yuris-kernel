@@ -1,0 +1,5 @@
+# 固定仓库工具链:本地/CI/Android 统一使用 Rust 1.95.0 + Rust 2021 edition workspace。
+[toolchain]
+channel = "1.95.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

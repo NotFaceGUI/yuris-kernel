@@ -10,19 +10,7 @@ use crate::task::StepOutcome;
 use crate::value::{ElemType, Value};
 use crate::vm::handlers::helpers::{checked_param_index, sp_trace, windows_error};
 use crate::vm::handlers::GOSUB_MAX_CALLS;
-use crate::vm::{Cmd, ExecState, GosubFrame as SharedFrame, Vm, VmError};
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct GosubFrame {
-    pub(crate) args_int: [Option<Value>; 16],
-    pub(crate) args_flt: [Option<Value>; 16],
-    pub(crate) args_str: [Option<Value>; 16],
-    pub(crate) arg_flags: [bool; 16],
-    pub(crate) ret_int: [Option<Value>; 16],
-    pub(crate) ret_flt: [Option<Value>; 16],
-    pub(crate) ret_str: [Option<Value>; 16],
-    pub(crate) ret_flags: [bool; 16],
-}
+use crate::vm::{Cmd, ExecState, GosubFrame as SharedFrame, V555Frame, Vm, VmError};
 
 impl Vm {
     /// 独立运行面 `GOSUB`:三组参数各自落位;控制流仍用共享帧栈。
@@ -35,7 +23,8 @@ impl Vm {
             return Err(windows_error(cmd, "至少需要 # 标签窗口").into());
         }
         let label = self.label_from_window(st, cmd, 0)?;
-        let mut frame = GosubFrame::default();
+        let mut frame = V555Frame::default();
+        let mut has_args = false;
         let mut arg_ord = 0u32;
         for w in cmd.windows.iter().skip(1) {
             if w.rec.length == 0 {
@@ -77,12 +66,13 @@ impl Vm {
                 None => value,
             };
             arg_ord += 1;
-            match ty {
-                ParamTy::Float => frame.args_flt[idx] = Some(value),
-                ParamTy::Str => frame.args_str[idx] = Some(value),
-                ParamTy::Int | ParamTy::Raw => frame.args_int[idx] = Some(value),
-            }
-            frame.arg_flags[idx] = true;
+            let kind = match ty {
+                ParamTy::Float => 1,
+                ParamTy::Str => 2,
+                ParamTy::Int | ParamTy::Raw => 0,
+            };
+            frame.set_arg(idx, kind, value);
+            has_args = true;
         }
         if sp_trace() {
             let name = cmd
@@ -100,13 +90,11 @@ impl Vm {
             let n = SP_TRACE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 30 {
                 eprintln!(
-                    "[sp] s{} pc{} -> {} int={:?} flt={:?} str={:?}",
+                    "[sp] s{} pc{} -> {} args={:?}",
                     st.script_id,
                     cmd.pc,
                     name,
-                    frame.args_int.iter().filter(|v| v.is_some()).collect::<Vec<_>>(),
-                    frame.args_flt.iter().filter(|v| v.is_some()).collect::<Vec<_>>(),
-                    frame.args_str.iter().filter(|v| v.is_some()).collect::<Vec<_>>()
+                    frame.args,
                 );
             }
         }
@@ -118,27 +106,10 @@ impl Vm {
         let mut shared = SharedFrame::new(st.script_id, st.pc, st.base_a);
         shared.if_depth = st.if_stack.len();
         shared.loop_depth = st.loops.len();
-        st.frames.push(shared);
-        // 任务名只借用查表:同名任务在首次 GOSUB 后键已存在,逐调用
-        // `to_string()` 是纯堆分配(v555 按钮/逐字宏单帧数万次)。
-        // 只有首次插入才 clone 一次。
-        let task = &self.cur_task;
-        if let Some(state) = self.other.as_mut() {
-            let frames = match state.gosub_frames.get_mut(task.as_str()) {
-                Some(frames) => frames,
-                None => state.gosub_frames.entry(task.clone()).or_default(),
-            };
-            // 任务起始的第一次 GOSUB:清掉同 id 任务遗留的旧帧,并补一个
-            // 任务基帧。共享 `st.frames` 在任务启动时就有根帧;本栈必须与
-            // 其同深,否则顶层 `RETURN` 弹出被调帧后没有调用方可承接
-            // `_RINT/_RFLT/_RSTR`,调用点读回 0(555 启动链
-            // `es._label.info.exist` → `IF $_RINT(1)` 即由此恒假)。
-            if st.frames.len() == 2 {
-                frames.clear();
-                frames.push(GosubFrame::default());
-            }
-            frames.push(frame);
+        if has_args {
+            shared.v555 = Some(Box::new(frame));
         }
+        st.frames.push(shared);
         // 与共享 GOSUB 同口径:帧里保存当前块深度,跳转本身不改深度
         // (引擎 0.495 0x445c10..0x445c2a)。
         let base_a = st.base_a;
@@ -162,13 +133,9 @@ impl Vm {
         if st.frames.len() <= 1 {
             return Ok(StepOutcome::Finish);
         }
-        // 只建返回值三组数组:旧实现建整帧 `GosubFrame`(含 3×16 个
-        // 未使用的参数槽,≈2KB 清零)。v555 单帧数万次 RETURN 时这是
-        // 主要的固定开销之一。
-        let mut ret_int: [Option<Value>; 16] = Default::default();
-        let mut ret_flt: [Option<Value>; 16] = Default::default();
-        let mut ret_str: [Option<Value>; 16] = Default::default();
-        let mut flags = [false; 16];
+        // 稀疏返回值:只存实际返回槽;无返回值也要清掉调用者上一次返回槽。
+        let mut ret = V555Frame::default();
+        let mut has_ret = false;
         for w in &cmd.windows {
             if w.rec.length == 0 {
                 continue;
@@ -176,26 +143,24 @@ impl Vm {
             let (n, ty) = self.param_plan(cmd.opcode, w.rec.kind);
             let idx = checked_param_index(n, cmd.opcode, w.rec.kind, self, "RETURN")?;
             let value = ty.coerce(self.eval_window(st, w)?);
-            match ty {
-                ParamTy::Float => ret_flt[idx] = Some(value),
-                ParamTy::Str => ret_str[idx] = Some(value),
-                ParamTy::Int | ParamTy::Raw => ret_int[idx] = Some(value),
-            }
-            flags[idx] = true;
+            let kind = match ty {
+                ParamTy::Float => 1,
+                ParamTy::Str => 2,
+                ParamTy::Int | ParamTy::Raw => 0,
+            };
+            ret.set_ret(idx, kind, value);
+            has_ret = true;
         }
         let shared = st.frames.pop().expect("帧数 > 1");
         st.if_stack.truncate(shared.if_depth);
         st.loops.truncate(shared.loop_depth);
-        let task = &self.cur_task;
-        if let Some(state) = self.other.as_mut() {
-            if let Some(frames) = state.gosub_frames.get_mut(task.as_str()) {
-                frames.pop();
-                if let Some(caller) = frames.last_mut() {
-                    caller.ret_int = ret_int;
-                    caller.ret_flt = ret_flt;
-                    caller.ret_str = ret_str;
-                    caller.ret_flags = flags;
-                }
+        if let Some(caller) = st.frames.last_mut() {
+            if has_ret || caller.v555.is_some() {
+                let frame = caller
+                    .v555
+                    .get_or_insert_with(|| Box::new(V555Frame::default()));
+                frame.ret = ret.ret;
+                frame.ret_flags = ret.ret_flags;
             }
         }
         self.jump_to(

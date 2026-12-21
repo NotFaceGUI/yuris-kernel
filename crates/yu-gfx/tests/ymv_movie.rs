@@ -1,4 +1,4 @@
-//! `YMV` 影片图层(路线图 B14 / DIV-GFX-073)。
+//! `YMV` 影片图层(DIV-GFX-073)。
 //!
 //! 证据锚点(0.495 `yu-ris.exe`,sha256 `4f5eefa3…`):
 //! - `YMV` `0x458ee0`:`FILE` 存在时解析容器并挂到图层(`0x459094`),
@@ -12,8 +12,8 @@
 
 mod support;
 
-use support::{arg, call, frame_end, frame_start, i, s, state, table};
-use yu_gfx::{MovieInfo, Op, PassTarget, TextureRef};
+use support::{arg, call, frame_end, frame_start, i, s, state, table, ProjCopy, ProjCopySource, ProjImage, ProjOp};
+use yu_gfx::{MovieInfo, PassTarget, TextureRef, Op};
 use yu_rt::event::Domain;
 use yu_rt::value::Value;
 
@@ -413,15 +413,21 @@ fn movie_overlay_exit_replays_baked_copy_snapshots() {
         ),
         frame_end(1),
     ]);
-    let has_copy = |f: &yu_gfx::CompositorFrame| {
-        f.passes.iter().any(|p| {
-            matches!(&p.target, PassTarget::Texture(id) if id.display() == ":/W0/DST")
-                && p.ops.iter().any(|op| matches!(op, Op::Copy(_)))
-        })
+    // COPY2 已在命令时刻写入独立快照(DST 层表面);影片模式只切换
+    // `frame()` 投影,不撤销/不重放命令。退出影片后 DST 仍按快照层绘制。
+    let copy_cmds = |gfx: &yu_gfx::GfxState| {
+        gfx.surface_commands()
+            .iter()
+            .filter(|c| matches!(
+                &c.kind,
+                yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
+                    if dest.layer.display() == ":/W0/DST"
+            ))
+            .count()
     };
-    assert!(has_copy(&gfx.frame()), "初始帧应发射 COPY");
-    // 模拟后端成功执行(引擎 tick 末 `commit_baked`),COPY 进入冻结集。
-    gfx.commit_baked(&[]);
+    assert_eq!(copy_cmds(&gfx), 1, "命令时刻 COPY2 执行一次");
+    let _ = &gfx.frame();
+    let _ = PassTarget::Screen;
 
     gfx.set_movie_overlay(Some(yu_gfx::MovieOverlay {
         asset: b":movie/current".to_vec(),
@@ -432,17 +438,21 @@ fn movie_overlay_exit_replays_baked_copy_snapshots() {
             height: 300,
         },
     }));
-    assert!(!has_copy(&gfx.frame()), "影片帧不投影 COPY pass");
+    let movie_frame = gfx.frame();
+    assert_eq!(movie_frame.passes.len(), 1, "影片帧只投影全屏影片层");
+    assert_eq!(copy_cmds(&gfx), 1, "影片帧不追加/重放命令");
 
     gfx.set_movie_overlay(None);
     let f = gfx.frame();
-    assert!(
-        has_copy(&f),
-        "MOVIEEND 后必须重发 COPY,否则后端已回收的快照不会重建"
-    );
+    assert_eq!(copy_cmds(&gfx), 1, "MOVIEEND 不重发 COPY(已命令时刻执行)");
     assert!(
         f.layers.iter().any(|l| l.id.display() == ":/W0/DST"
             && matches!(l.texture, TextureRef::Snapshot(_))),
         "目标层仍引用快照"
+    );
+    assert!(
+        f.passes.iter().any(|p| matches!(p.target, PassTarget::Screen)
+            && p.ops.iter().any(|op| matches!(op, Op::Layer(l) if l.id.display() == ":/W0/DST"))),
+        "退出影片后 DST 继续按快照层呈现"
     );
 }

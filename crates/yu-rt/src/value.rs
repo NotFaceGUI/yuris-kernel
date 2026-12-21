@@ -580,7 +580,7 @@ fn element_count(dims: &[usize]) -> usize {
     if dims.is_empty() {
         1
     } else {
-        // checked 乘积 + 防御上限(任务书 E R7:畸形维长不再触发
+        // checked 乘积 + 防御上限(畸形维长不再触发
         // 乘法回绕/巨型分配 panic)。上限不是引擎语义,是内核自保:
         // 2^26 元素(int = 512 MiB)远超任何真实声明。
         const MAX_ELEMS: usize = 1 << 26;
@@ -900,7 +900,7 @@ impl VariableStore {
     /// ERIS 的 `VAR.ADD` 宏依赖它做追加(`DIMSIZE+=1` → 写末元素),
     /// 若重填整个数组会把先前追加的元素抹掉(实测:13 次追加只剩最后 1 个)。
     pub fn resize_1d(&mut self, r: VarRef, new_len: usize) -> Result<(), yu_log::Diag> {
-        // 防御上限:脚本给的 DIMSIZE 值超出 2^26 ⇒ 拒绝(畸形脚本,任务书 E
+        // 防御上限:脚本给的 DIMSIZE 值超出 2^26 ⇒ 拒绝(畸形脚本,
         // R7;真实声明最大 .TX.MAX=4096)。不是引擎语义,是内核自保。
         const MAX_ELEMS: usize = 1 << 26;
         if new_len > MAX_ELEMS {
@@ -1072,6 +1072,21 @@ impl VariableStore {
     /// `VARACT` 的字符串加工输出),串槽且值为 `Str` 时直接搬字节。
     ///
     /// 可观察状态与 [`Self::write`] 完全一致(`coerce_to_owned` 与
+    /// 标量 INT 快速写入(Plan IR 热路径):目标不是标量 INT 时返回 false,
+    /// 由调用方回退 [`Self::write_owned`](保持全部诊断/类型转换语义)。
+    #[inline]
+    pub fn write_scalar_int(&mut self, r: VarRef, value: i64) -> bool {
+        let Some(slot) = self.cell_mut(r) else {
+            return false;
+        };
+        if slot.ty != ElemType::Int || !slot.is_scalar() {
+            return false;
+        }
+        slot.data[0] = Value::Int(value);
+        self.bump();
+        true
+    }
+
     /// `coerce_to` 逐分支同语义)。
     pub fn write_owned(
         &mut self,
@@ -1103,7 +1118,7 @@ impl VariableStore {
         Ok(())
     }
 
-    /// 整组恢复(`LOAD[LET]` 写回;B1):目标槽已按同型声明时替换全部元素。
+    /// 整组恢复(`LOAD[LET]` 写回):目标槽已按同型声明时替换全部元素。
     ///
     /// 手册 `file/load.html`:「保存した配列変数を読み出す時は、保存した時と
     /// 全く同じ配列サイズの配列変数を用意します。サイズが違う場合は、

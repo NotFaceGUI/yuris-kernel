@@ -85,7 +85,7 @@ fn run() -> Result<(), String> {
     let project = Project::discover(Path::new(root), None).map_err(|e| e.message)?;
     let backend = match std::env::var("PROBE_BACKEND").as_deref() {
         Ok("wgpu") => Backend::Wgpu,
-        _ => Backend::Soft,
+        _ => Backend::Wgpu,
     };
     let mut engine = Engine::new(
         project,

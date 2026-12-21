@@ -242,6 +242,8 @@ pub struct HostTuning {
     pub render: yu_render_core::RenderTuning,
     pub gpu_backend: yu_backend_wgpu::GpuBackend,
     pub gpu_adapter: Option<String>,
+    /// Plan IR 开关(VM 执行路径;默认开启,`--plan-ir=off` 保留参考解释器对拍)。
+    pub plan_ir: bool,
 }
 
 /// 旧环境变量的布尔语义(保留兼容,仅在没有显式旗标时读取)。
@@ -356,24 +358,6 @@ impl HostTuning {
         )?;
         render.bilinear_scale =
             bool_flag(args, "bilinear-scale", None, render.bilinear_scale)?;
-        render.snapshot_defer = bool_flag(
-            args,
-            "snapshot-defer",
-            Some(("YURIS_SNAPSHOT_DEFER", EnvBool::EmptyOff)),
-            render.snapshot_defer,
-        )?;
-        render.text_base_cache = bool_flag(
-            args,
-            "text-base-cache",
-            Some(("YURIS_TEXT_BASE_CACHE", EnvBool::ZeroOff)),
-            render.text_base_cache,
-        )?;
-        render.text_gpu = bool_flag(
-            args,
-            "text-gpu",
-            Some(("YURIS_TEXT_GPU", EnvBool::ZeroOff)),
-            render.text_gpu,
-        )?;
         render.font_fallback = bool_flag(
             args,
             "font-fallback",
@@ -416,18 +400,6 @@ impl HostTuning {
             Some(("YURIS_READBACK_WHY", EnvBool::Presence)),
             false,
         )?;
-        render.trans_debug = bool_flag(
-            args,
-            "trans-debug",
-            Some(("YURIS_TRANS_DEBUG", EnvBool::Presence)),
-            false,
-        )?;
-        render.text_gpu_debug = bool_flag(
-            args,
-            "text-gpu-debug",
-            Some(("YURIS_TEXT_GPU_DEBUG", EnvBool::Presence)),
-            false,
-        )?;
         render.render_timing = bool_flag(
             args,
             "render-timing",
@@ -464,6 +436,14 @@ impl HostTuning {
             Some(("YURIS_VM_PROFILE", EnvBool::Presence)),
             false,
         )?;
+        render.perf_probe = bool_flag(args, "perf-probe", None, false)?;
+
+        let plan_ir = bool_flag(
+            args,
+            "plan-ir",
+            Some(("YURIS_PLAN_IR", EnvBool::EmptyOff)),
+            true,
+        )?;
 
         let gpu_backend = match text_flag(args, "wgpu-backend", "YURIS_WGPU_BACKEND") {
             Some(value) => GpuBackend::parse(&value)
@@ -476,6 +456,7 @@ impl HostTuning {
             render,
             gpu_backend,
             gpu_adapter,
+            plan_ir,
         })
     }
 
@@ -512,14 +493,6 @@ impl HostTuning {
             defaults.asset_name_fallback,
         );
         push_flag(&mut out, "bilinear-scale", r.bilinear_scale, defaults.bilinear_scale);
-        push_flag(&mut out, "snapshot-defer", r.snapshot_defer, defaults.snapshot_defer);
-        push_flag(
-            &mut out,
-            "text-base-cache",
-            r.text_base_cache,
-            defaults.text_base_cache,
-        );
-        push_flag(&mut out, "text-gpu", r.text_gpu, defaults.text_gpu);
         push_flag(
             &mut out,
             "font-fallback",
@@ -539,20 +512,20 @@ impl HostTuning {
         push_flag(&mut out, "tick-split", r.tick_split, false);
         push_flag(&mut out, "cg-timing", r.cg_timing, false);
         push_flag(&mut out, "readback-debug", r.readback_debug, false);
-        push_flag(&mut out, "trans-debug", r.trans_debug, false);
-        push_flag(&mut out, "text-gpu-debug", r.text_gpu_debug, false);
         push_flag(&mut out, "render-timing", r.render_timing, false);
         push_flag(&mut out, "render-trace-geometry", r.render_trace_geometry, false);
         push_flag(&mut out, "p8-timing", r.p8_timing, false);
         push_flag(&mut out, "font-trace", r.font_trace, false);
         push_flag(&mut out, "png-cmp", r.png_cmp, false);
         push_flag(&mut out, "vm-profile", r.vm_profile, false);
+        push_flag(&mut out, "perf-probe", r.perf_probe, false);
         if self.gpu_backend != GpuBackend::default() {
             out.push(format!("--wgpu-backend={}", self.gpu_backend.as_str()));
         }
         if let Some(adapter) = &self.gpu_adapter {
             out.push(format!("--wgpu-adapter={adapter}"));
         }
+        push_flag(&mut out, "plan-ir", self.plan_ir, true);
         out
     }
 }
@@ -565,27 +538,24 @@ pub const HOST_TUNING_HELP: &str = "\n诊断/性能参数(与 Android run-config
   --asset-cache-mb N            资产缓存预算 MiB(默认 512;0 = 不限制)
   --asset-name-fallback[=on|off] 编码不一致时的唯一同名回退(默认 on)
   --bilinear-scale[=on|off]     SIZE 也按双线性采样(默认 off)
-  --snapshot-defer[=on|off]     COPY2 快照延迟物化(默认 off)
-  --text-base-cache[=on|off]    文本基面 CPU 缓存(默认 on)
-  --text-gpu[=on|off]           GPU 文本 pass(默认 on)
   --font-fallback[=on|off]      逐字形缺字回退(默认 off;宿主字体优先)
   --pipeline-prewarm[=on|off]   启动期管线预热(默认 on)
   --png-backend image|libpng    PNG 解码后端(默认 image;libpng 仅 Android)
   --wgpu-backend NAME           GPU 接口:auto|primary|dx12|vulkan|gl|all
   --wgpu-adapter NAME           适配器名称子串
+  --plan-ir[=on|off]            Plan IR 解释器(默认 on;off = 旧参考解释器对拍)
   --vm-profile[=on|off]         VM opcode 逐条耗时归因
   --asset-timing[=on|off]       资产装载/预取计时
   --tick-split[=on|off]         tick 内部分段计时
   --cg-timing[=on|off]          CG 差分计时
   --readback-debug[=on|off]     GPU 读回原因
-  --trans-debug[=on|off]        过渡合成取证
-  --text-gpu-debug[=on|off]     GPU 文本失败/回退原因
   --render-timing[=on|off]      渲染阶段 timing
   --render-trace-geometry[=on|off] 渲染几何 trace
-  --p8-timing[=on|off]          文本 P8 阶段 timing
+  --p8-timing[=on|off]          文本阶段 timing
   --font-trace[=on|off]         字体栅格 trace
   --font-lock[=on|off]          --font 强制锁:忽略脚本/游戏内字体选择
   --png-cmp[=on|off]            PNG 双后端逐张对拍(Android libpng)
+  --perf-probe[=on|off]         表面/文本/合成/启动分段性能探针(默认 off)
 ";
 
 /// 开关旗标:`--name` / `--name=on|off` / 缺省 false。
@@ -661,7 +631,6 @@ mod tests {
         let mut args = reader(&[
             "--vm-profile",
             "--prefetch",
-            "--text-gpu=off",
             "--font-fallback",
             "--asset-cache-mb",
             "256",
@@ -673,7 +642,6 @@ mod tests {
         args.finish().expect("不应有未知参数");
         assert!(tuning.render.vm_profile);
         assert!(tuning.render.prefetch);
-        assert!(!tuning.render.text_gpu);
         assert!(tuning.render.font_fallback);
         assert_eq!(tuning.render.asset_cache_mb, 256);
         assert_eq!(
@@ -702,7 +670,6 @@ mod tests {
         let mut args = reader(&[
             "--prefetch",
             "--prefetch-mb=64",
-            "--text-gpu=off",
             "--font-fallback",
             "--png-backend=libpng",
             "--vm-profile",

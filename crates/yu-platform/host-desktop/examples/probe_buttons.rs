@@ -2,7 +2,7 @@
 //!
 //! 菜单按钮在 ERIS 里的构造链是
 //! `es.POSDATA.SET`(算几何)→ `CG`(建层)→ `CGACT[TEXT]`(把标签画进层)。
-//! 所以「标签 ↔ 层 ↔ 屏幕矩形」三者的权威映射在 `CompositorFrame.text_draws`
+//! 所以「标签 ↔ 层 ↔ 屏幕矩形」三者的权威映射在命令时刻 `SurfaceCommand::Text`
 //! 与图层几何里,不需要也不应该靠截图估坐标。
 //!
 //! 用法:
@@ -30,7 +30,7 @@ fn run() -> Result<(), String> {
     let mut frames = 520u32;
     let mut clicks: Vec<(u64, i64, i64)> = Vec::new();
     let mut label_filter = String::new();
-    let mut backend = Backend::Soft;
+    let mut backend = Backend::Wgpu;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -84,10 +84,14 @@ fn run() -> Result<(), String> {
     }
 
     let frame = engine.last_frame().ok_or("没有帧")?;
-    // `text_draws` 是「标签画进哪个层」的权威记录;同一层可能有多段文本
-    // (例如数字 + 名字),按层聚合后取层几何。
+    // `CGACT[TEXT]` 表面命令是「标签画进哪个层」的权威记录;同一层可能有
+    // 多段文本(例如数字 + 名字),按层聚合后取层几何。
+    let gfx = engine.gfx_state().ok_or("没有 gfx state")?;
     let mut rows: Vec<(String, String, i64, i64, Option<yu_gfx::SizeU32>, i64, i64)> = Vec::new();
-    for draw in frame.text_draws.iter() {
+    for draw in gfx.surface_commands().iter().filter_map(|c| match &c.kind {
+        yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => Some(&**draw),
+        _ => None,
+    }) {
         let Ok(text) = yu_format::Codec::Cp932.decode(&draw.bytes, &draw.bytes) else {
             continue;
         };
@@ -151,44 +155,6 @@ fn run() -> Result<(), String> {
             l.texture,
             l.status
         );
-    }
-
-    println!("
-== 图像/复制操作解析检查 ==");
-    for pass in &frame.passes {
-        for op in &pass.ops {
-            match op {
-                yu_gfx::Op::Image(img) => {
-                    let src_live = frame.layers.iter().any(|l| l.id == img.source);
-                    let tgt_layer = img.target.as_ref().and_then(|t| frame.layers.iter().find(|l| &l.id == t));
-                    let need_snapshot = tgt_layer
-                        .map(|l| matches!(l.texture, yu_gfx::TextureRef::Snapshot(_)))
-                        .unwrap_or(false);
-                    println!(
-                        "  IMG {:?} src={} src_live={src_live} tgt={} tgt_tex_snapshot={need_snapshot} status={:?}",
-                        img.action,
-                        img.source.display(),
-                        img.target.as_ref().map(|t| t.display()).unwrap_or_default(),
-                        img.status
-                    );
-                }
-                yu_gfx::Op::Copy(c) => {
-                    let src_live = match &c.source {
-                        yu_gfx::CopySource::Layer(l) => frame.layers.iter().any(|x| &x.id == l),
-                        yu_gfx::CopySource::Group(g) => frame.layers.iter().any(|x| &x.id == g),
-                        yu_gfx::CopySource::Screen(_) => true,
-                    };
-                    println!(
-                        "  COPY {:?} src_live={src_live} frozen={} dest={} status={:?}",
-                        c.kind,
-                        c.source_texture.is_some(),
-                        c.dest.display(),
-                        c.status
-                    );
-                }
-                _ => {}
-            }
-        }
     }
 
     println!("

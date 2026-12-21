@@ -17,18 +17,33 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Build all targets
-        run: cargo build --workspace --all-targets
+        run: cargo build --workspace --all-targets --locked
+      - name: Dependency tree guard (soft tests-only, single font backend)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree=$(cargo tree --locked -p yu-cli -e normal)
+          if echo "$tree" | grep -q 'yu-backend-soft'; then
+            echo "ERROR: product tree depends on yu-backend-soft (tests-only reference)"; exit 1
+          fi
+          if ! echo "$tree" | grep -q 'yu-font-freetype'; then
+            echo "ERROR: product tree must contain the explicit yu-font-freetype backend"; exit 1
+          fi
+          echo "OK: no soft product backend; single explicit FreeType font backend"
       - name: Library tests (no corpus)
         # 不含 yu-backend-wgpu:hosted runner 无稳定 GPU/DX12 设备,
         # GPU 用例留给自托管或有设备的 job。
         run: >
-          cargo test
+          cargo test --locked
           -p yu-log
           -p yu-format
           -p yu-render-core
+          -p yu-font
           -p yu-gfx
           -p yu-rt
           -p yu-engine

@@ -10,9 +10,8 @@ static { System.loadLibrary("yu_host_android"); }
 ```
 
 so 的 ABI:`arm64-v8a`(真机)、`x86_64`(模拟器)。so 的 `backend` 缺省是
-**`soft`**(CPU 出帧,零 GPU 依赖,与桌面 `--backend soft` 同构);随包 Java
-壳默认传 **`wgpu`** 并走零拷贝上屏,单次启动 GPU 不可用时显式失败、不降级
-(失败回配置界面后,壳把重试参数切到 `soft`)。
+**`wgpu`**(已删除 `soft` 产品后端,传 `soft` 显式报错);随包 Java
+壳固定传 `wgpu` 并走零拷贝上屏,单次启动 GPU 不可用时显式失败、不降级。
 
 ## 入口一览
 
@@ -86,7 +85,7 @@ so 的 ABI:`arm64-v8a`(真机)、`x86_64`(模拟器)。so 的 `backend` 缺省�
   "os_sound": true,   // @_OS_SOUND 注入值(对拍口径恒 true)
   "audio": true,      // 是否真的输出音频;false 只静音,不影响 os_sound
   // ---- 视频 ----
-  "backend": "wgpu",  // soft(CPU) | wgpu(GPU);随包壳固定 wgpu,GPU 不可用即显式失败
+  "backend": "wgpu",  // 仅 wgpu;soft 已移除并显式报错
   "fps": 60,
   "screen_color": 32, // @_SCREEN_COLOR
   "dx_mode": 0,       // @_DX_MODE
@@ -116,9 +115,6 @@ so 的 ABI:`arm64-v8a`(真机)、`x86_64`(模拟器)。so 的 `backend` 缺省�
   "asset_cache_mb": 512,       // 资产缓存预算(0 = 不限)
   "asset_name_fallback": true, // 编码不一致时的唯一同名回退
   "bilinear_scale": false,     // SIZE 也按双线性采样(手机画质)
-  "snapshot_defer": false,     // COPY2 快照延迟物化
-  "text_base_cache": true,     // 文本基面 CPU 缓存
-  "text_gpu": true,            // GPU 文本 pass
   "font_fallback": false,      // 逐字形缺字回退(宿主字体优先)
   "pipeline_prewarm": true,    // 启动期管线预热
   "png_backend": "image",      // image | libpng
@@ -127,8 +123,6 @@ so 的 ABI:`arm64-v8a`(真机)、`x86_64`(模拟器)。so 的 `backend` 缺省�
   "tick_split": false,         // tick 内部分段计时
   "cg_timing": false,          // CG 差分计时
   "readback_debug": false,     // GPU 读回原因
-  "trans_debug": false,        // 过渡合成取证
-  "text_gpu_debug": false,     // GPU 文本失败/回退原因
   "render_timing": false,      // 渲染阶段 timing
   "render_trace_geometry": false,
   "p8_timing": false,
@@ -154,7 +148,7 @@ so 的 ABI:`arm64-v8a`(真机)、`x86_64`(模拟器)。so 的 `backend` 缺省�
 | `--math3d-scale N` | `math3d_scale`（「3D 缩放系数」；0.474 HD 复刻 = 1.28） |
 | `--record-events on` | `record_events` |
 | `--no-sound` | `audio: false`(不是 `os_sound`) |
-| `--backend soft` / `--backend wgpu` | `backend` |
+| `--backend wgpu` | `backend`(仅 `wgpu`;`soft` 报错) |
 | `--wgpu-backend NAME` | `gpu_backend` |
 | `--log-file PATH` | `log_file`(相对路径落 `data_root`) |
 | `--log-level LVL` | `log_level` |
@@ -226,7 +220,7 @@ JSONL 走 `BufWriter`,内核在启动收尾、`nativeStatus()` 与 `nativeShutdo
 
 | `backend` | 说明 |
 |---|---|
-| `soft`(so 缺省) | CPU 出帧。零 GPU 依赖,与桌面 `--backend soft` 同构;壳默认不选,GPU 失败返回配置界面后作为重试参数 |
+| `wgpu`(唯一产品后端/缺省) | GPU 出帧 + 零拷贝上屏;GPU 不可用显式失败 |
 | `wgpu`(壳默认) | GPU 出帧,零拷贝 `ANativeWindow` 上屏。设备不支持 Vulkan/GLES 时**显式失败**,不自动降级 |
 
 不自动降级是有意的:自动降级会让"GPU 模式画错"永远对不上号(用户看到的是

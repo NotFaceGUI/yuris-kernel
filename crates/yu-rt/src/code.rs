@@ -1,12 +1,11 @@
 //! 稳定错误码表(`yu-rt` 命名空间)。
 //!
-//! `yu-log::code` 目前只有 `vfs.*` / `log.*`(会话 A 所有)。本任务书要求
-//! `rt.*` / `table.*` / `fmt.*` 码域;为避免跨会话改动 `yu-log`,这里**先在
-//! 本 crate 定义并登记**,由仓库主人后续并入 `yu-log::code`(文件头已注明)。
+//! `yu-log::code` 目前只有 `vfs.*` / `log.*`。`rt.*` / `table.*` / `fmt.*`
+//! 码域先在本 crate 定义并登记,后续如需统一再并入 `yu-log::code`。
 //!
 //! 码是数据:可计数、可进 golden、可直链 `crates/yu-rt/docs/divergences/`。
 
-/// 表装载边界(A5:缺表拒绝启动)。
+/// 表装载边界(缺表拒绝启动)。
 pub mod table {
     /// 必需表不存在。
     pub const MISSING: &str = "table.missing";

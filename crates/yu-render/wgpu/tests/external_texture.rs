@@ -16,9 +16,15 @@ use yu_gfx::{
 use yu_rt::event::{ArgValue, Domain, VmEvent};
 use yu_rt::tables::YscmTable;
 use yu_rt::value::Value;
+use yu_render_core::surface_session::SurfaceSession;
 use yu_vfs::{Codec, MemSource};
 
 static SKIPPED: AtomicUsize = AtomicUsize::new(0);
+
+
+fn freetype_factory() -> yu_render_core::text::RasterizerFactory {
+    Box::new(|| Box::new(yu_font_freetype::FreeTypeRasterizer::new()))
+}
 
 fn command(name: &str, params: &[&str]) -> FmtCommand {
     FmtCommand {
@@ -138,8 +144,31 @@ fn store() -> TextureStore {
     TextureStore::new(Box::new(source), Codec::Cp932, vec![ImageFormat::Png])
 }
 
+fn session(renderer: &mut WgpuRenderer) -> SurfaceSession {
+    let source = MemSource::new(Codec::Cp932);
+    let session = SurfaceSession::new(
+        Box::new(source),
+        Codec::Cp932,
+        vec![ImageFormat::Png],
+        yu_render_core::RenderTuning::default(),
+        Viewport::new(8, 8),
+        Clear::explicit([0, 0, 0, 255]),
+        freetype_factory(),
+    );
+    renderer.set_surface_store(session.store_handle());
+    session
+}
+
+fn drive(gfx: &mut GfxState, session: &mut SurfaceSession) {
+    let frame = gfx.frame();
+    for cmd in gfx.drain_surface_commands() {
+        session.apply(&cmd, gfx).expect("surface command");
+    }
+    session.update_root(&frame);
+}
+
 fn renderer_or_skip() -> Option<WgpuRenderer> {
-    match WgpuRenderer::new(store()) {
+    match WgpuRenderer::new(store(), freetype_factory()) {
         Ok(renderer) => Some(renderer),
         Err(diag) if diag.code == code::ADAPTER_UNAVAILABLE => {
             SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -310,6 +339,7 @@ fn copy_from_external_texture_uses_live_canvas() {
 
     let table = table();
     let mut gfx = GfxState::new(table.clone(), GfxConfig::new(Viewport::new(8, 8)));
+    let mut session = self::session(&mut renderer);
     gfx.consume_events(&[
         VmEvent::FrameStart { frame: 1 },
         call(
@@ -335,6 +365,12 @@ fn copy_from_external_texture_uses_live_canvas() {
                 arg(&table, "SY", Value::Int(2)),
             ],
         ),
+    ]);
+    drive(&mut gfx, &mut session);
+    // 外部画面按 epoch 注册为图层表面(红 2x2)。
+    let src_id = LayerId::new(b":/W0/SRC".to_vec());
+    assert!(session.register_external_layer(&src_id, 2, 2, vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255], 1));
+    gfx.consume_events(&[
         call_named(
             1,
             "CGACT",
@@ -346,6 +382,7 @@ fn copy_from_external_texture_uses_live_canvas() {
         ),
         VmEvent::FrameEnd { frame: 1 },
     ]);
+    drive(&mut gfx, &mut session);
     let mut frame = gfx.frame();
     frame.clear = Clear::explicit([255, 255, 255, 255]);
     let src = LayerId::new(b":/W0/SRC".to_vec());
@@ -404,6 +441,7 @@ fn external_frame_changes_reach_copied_display_layer_across_frames() {
 
     let table = table();
     let mut gfx = GfxState::new(table.clone(), GfxConfig::new(Viewport::new(8, 8)));
+    let mut session = self::session(&mut renderer);
     let src_cg = call(
         1,
         vec![
@@ -442,12 +480,17 @@ fn external_frame_changes_reach_copied_display_layer_across_frames() {
         VmEvent::FrameStart { frame: 1 },
         src_cg,
         dst_cg,
+    ]);
+    drive(&mut gfx, &mut session);
+    let src_id = LayerId::new(b":/W0/SRC".to_vec());
+    assert!(session.register_external_layer(&src_id, 2, 2, vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255], 1));
+    gfx.consume_events(&[
         copy2(1),
         VmEvent::FrameEnd { frame: 1 },
     ]);
+    drive(&mut gfx, &mut session);
     let mut frame1 = gfx.frame();
     frame1.clear = Clear::explicit([255, 255, 255, 255]);
-    let src_id = LayerId::new(b":/W0/SRC".to_vec());
     Arc::make_mut(
         frame1
             .layers
@@ -461,11 +504,13 @@ fn external_frame_changes_reach_copied_display_layer_across_frames() {
         .expect("render frame 1");
     assert_eq!(pixel(&out1, 2, 2), [255, 0, 0, 255]);
 
+    assert!(session.register_external_layer(&src_id, 2, 2, vec![0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255], 2));
     gfx.consume_events(&[
         VmEvent::FrameStart { frame: 2 },
         copy2(2),
         VmEvent::FrameEnd { frame: 2 },
     ]);
+    drive(&mut gfx, &mut session);
     let mut frame2 = gfx.frame();
     frame2.clear = Clear::explicit([255, 255, 255, 255]);
     Arc::make_mut(

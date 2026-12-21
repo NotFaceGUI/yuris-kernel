@@ -139,7 +139,7 @@ pub fn detect(samples: &[&[u8]]) -> Detection {
 fn points(codec: Codec, s: &Score) -> f64 {
     // 半角假名是 CP932 信号,但 GBK 字节流被 CP932 误读时也会冒出大量
     // "半角假名";因此无假名佐证(kana==0)时降权为 0.5(实测噪声形态,
-    // 见 PROGRESS 成果 B2 的 auto 评分记录)。
+    // 半角假名佐证缺失时的权重折半。
     let hw_weight = if s.kana == 0 { 0.5 } else { 2.0 };
     let mut p = 4.0 * s.valid_ratio()
         - 8.0 * s.ratio(s.controls)

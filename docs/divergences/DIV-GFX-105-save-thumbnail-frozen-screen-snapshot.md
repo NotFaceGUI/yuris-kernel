@@ -1,6 +1,10 @@
 # DIV-GFX-105 · 存档缩略图取历史屏幕复制时用了当前存档界面而非命令时刻冻结快照
 
-- 状态:**fixed(2026-12-17;回归 `yu-engine/tests/capture_snapshot.rs::historical_screen_copy_thumbnail_uses_frozen_screen_snapshot`)**
+> **状态(2026-12-20 v2 更正):reopen/历史实现。** 官方 `SAVE[ID]` 读目标层 `+0x90`
+> (读取端 `0x44db7c`);`COPY2 :/W0/` 读根层 W0 CPU 画布(更新阶段结果);
+> v2 改为命令时刻表面版本/冻结快照读回,删除旧 `screen_snapshots` 重放与 `last_screen`。
+
+- 历史状态:**fixed(2026-12-17;回归 `yu-engine/tests/capture_snapshot.rs::historical_screen_copy_thumbnail_uses_frozen_screen_snapshot`)**
 - 优先级:高(5xx/存档缩略图显示存档 UI 本身,而非游戏 CG)
 - 发现日期 / 方式:2026-12-17 / 主人实测 `<game-a>`(0.554)内核写出的存档 DNO=3 为 DATA SAVE 界面;官方同槽缩略图为游戏 CG
 

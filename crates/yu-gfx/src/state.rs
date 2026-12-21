@@ -25,7 +25,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
-use std::hash::{Hash, Hasher};
 
 use yu_format::text::DisplayConfig;
 use yu_format::Codec;
@@ -44,17 +43,16 @@ use crate::layer::{
     LayerStatus, MovieInfo, MovieOverlay, MovieState, SizeU32, TextureRef, Transition,
 };
 use crate::op::{
-    CopyKind, CopyOp, CopyRegion, CopySource, CopyTiming, ImageAction, ImageOp, ImageTargetBase,
+    CopyKind, CopyRegion, ImageAction,
     Op, OpStatus,
 };
 use crate::pass::{Pass, PassTarget};
 use crate::path;
 use crate::table::ParamTable;
 use crate::text::{
-    TextDraw, TextDrawKey, TextFlagsSource, TextGlyph, TextGlyphStyle, TextLayoutFrame, TextRun,
-    TextStyle, MAX_TEXT_DRAWS_PER_LAYER,
+    TextDraw, TextFlagsSource, TextGlyph, TextGlyphStyle, TextLayoutFrame, TextRun, TextStyle,
 };
-use crate::transition::{MaskTransform, TransitionDraw};
+use crate::transition::TransitionDraw;
 
 /// 已解析参数(名字/值都取自 `self.params`,先复制出来以释放不可变借用)。
 struct OwnedArg {
@@ -153,10 +151,6 @@ impl GfxConfig {
     }
 }
 
-/// 状态生产日志的硬上限。`image_log` 可能因同一层反复加工而增长;
-/// 超限时丢弃最旧项并计数,避免内存无界(行为在诊断里显式可见)。
-const MAX_OP_LOG: usize = 16_384;
-
 /// `YU_CG_FILE_TRACE` 取证开关(进程内只读一次)。
 ///
 /// 逐条 `CG[FILE]` 查询环境变量在 v555 按钮/UI 脚本里是每帧上百次的
@@ -164,13 +158,6 @@ const MAX_OP_LOG: usize = 16_384;
 fn cg_file_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("YU_CG_FILE_TRACE").is_some())
-}
-
-/// `YU_GLYPH_TRACE` 取证开关(进程内只读一次)。注释一直声称“开启才打印”,
-/// 但旧实现无条件 `format!` + 诊断;图像字形逐字路径会因此每字多一次分配。
-fn glyph_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("YU_GLYPH_TRACE").is_some())
 }
 
 /// `YU_GFX_CMD_TRACE` 取证开关:逐条打印 Graphics/Window 域命令
@@ -228,119 +215,6 @@ struct Node {
     children: rustc_hash::FxHashSet<LayerId>,
 }
 
-/// 一个图层的持久 `CGACT[TEXT]` 绘制项(DIV-GFX-058)。
-///
-/// `seen` 是命令时刻的精确去重集:官方引擎重复命令会重复合成
-/// (`FONT[DRAWMODE=1]` 下逐次加深),而脚本(对话逐字路径)每帧重发
-/// 同一集合,重放时必须只保留一次。超限丢最旧并显式计数。
-#[derive(Clone, Debug, Default)]
-struct LayerTexts {
-    draws: std::collections::VecDeque<TextDraw>,
-    /// 去重集合:64-bit 无分配指纹 → 桶内精确键(#21)。
-    /// 桶内仍用 [`TextDrawKey::matches_draw`] 逐字段确认;哈希碰撞只会
-    /// 让这一条走完整键比较,不影响去重结果。
-    seen: rustc_hash::FxHashMap<u64, Vec<TextDrawKey>>,
-    dropped: u64,
-    /// 文本内容修订号:每次**实际**改动 `draws`(新绘制项/上限丢弃/交换)
-    /// 递增。后端据此缓存「基图 + 文本」合成结果,内容不变不重合成
-    /// (P8 性能契约:持久文本不能变成每帧全量重烤)。
-    revision: u64,
-}
-
-impl LayerTexts {
-    /// 追加一条绘制项;重复项按 [`TextDraw::dedup_key`] 丢弃。
-    /// 超限时丢最旧一条并把 `dropped` 加一(诊断由调用方汇总)。
-    fn push(&mut self, draw: TextDraw) -> bool {
-        // 先算无分配指纹分桶:绝大多数重复命令在这里就返回,不再构造
-        // `TextDrawKey`(bytes/style/image 克隆)。
-        let fp = draw.fingerprint();
-        if self
-            .seen
-            .get(&fp)
-            .is_some_and(|bucket| bucket.iter().any(|key| key.matches_draw(&draw)))
-        {
-            return false;
-        }
-        if self.draws.len() >= MAX_TEXT_DRAWS_PER_LAYER {
-            // `VecDeque::pop_front` 是 O(1);旧 `Vec::remove(0)` 在 16k 上限
-            // 后每追加一个字都要移动整条 Vec(含每条 TextDraw 的 Vec/String),
-            // 是「长文本层越到后面越卡」的直接来源。淘汰语义仍是只丢最旧一条。
-            let oldest = self.draws.pop_front().expect("len >= cap");
-            let ofp = oldest.fingerprint();
-            if let Some(bucket) = self.seen.get_mut(&ofp) {
-                if let Some(pos) = bucket.iter().position(|key| key.matches_draw(&oldest)) {
-                    bucket.remove(pos);
-                }
-                if bucket.is_empty() {
-                    self.seen.remove(&ofp);
-                }
-            }
-            self.dropped += 1;
-        }
-        self.seen
-            .entry(fp)
-            .or_default()
-            .push(draw.dedup_key());
-        self.draws.push_back(draw);
-        true
-    }
-}
-
-/// 外字链(`CG[图] → SIZE2 → MEIDO → MERGE2 到文本层`)的降级候选。
-///
-/// 这不是按层名识别:只跟踪“单个资产被缩放到字形尺寸、单色 MEIDO、
-/// 再合并进目标层”的数据流。最终 `MERGE2` 降级成 [`TextDraw::image`],
-/// 由文本合成器在层末画一次。
-///
-/// v555 多语言形态(<v555-4> 正文取证,2026-11-22):候选由
-/// `CGACT[COPY2]` 抠格建立 —— 源是**预制字形页**(`CG[FILE=fnt_s20_nN]`
-/// 单资产层),`COPY2` 的源区(30×30 单元,`EVID-T-11/T-12` 含端点)抠进
-/// 小号空暂存层(`CG[FILE=""] SX/SY≤256`,`E=0` 不可见),随后同一暂存层
-/// 上的 `MEIDO` + `MERGE2(→文本层)` 把单元盖章到正文/人名层。这条链没有
-/// `SIZE2` 步;不降级时盖章走图像加工日志,而加工结果只活在帧内
-/// (`texture_overrides` 只影响本帧)+ 旧 op 被烘焙记账跳过 ⇒ 跨帧累积
-/// 丢失,表现为「正文逐字消失,只剩最后一字」。
-#[derive(Clone, Debug)]
-struct GlyphChain {
-    asset: Vec<u8>,
-    /// `COPY2` 抠格形态的字形页子矩形;`None` = `SIZE2` 整图形态。
-    cell: Option<(u32, u32, u32, u32)>,
-    width: u32,
-    height: u32,
-    tint: Option<u32>,
-    /// 建立本链的 `COPY2`(抠格形态)。下一次重绑暂存层时按它精确回收。
-    copy_id: Option<CopyId>,
-    /// 本链的 `MEIDO` 图像项序号(与 `copy_id` 同一生命周期)。
-    meido_seq: Option<u64>,
-    /// `MERGE` 已把本链降级成 `TextDraw::image`:像素由绘制项承载,
-    /// 日志里的复制/加工只对可能存在的后续读者有意义。
-    merged: bool,
-}
-
-/// 一层最近一次图像加工的两条特征(见 `GfxState::layer_tail` 注释)。
-#[derive(Clone, Copy, Debug, Default)]
-struct LayerTail {
-    /// 最近一次**非**原地 MEIDO 的可执行加工序号(0 = 没有)。
-    last_non_meido_seq: u64,
-    /// 最近一次原地 MEIDO 的 `(序号, tint)`。
-    last_meido: Option<(u64, Option<u32>)>,
-}
-
-/// 层计数索引的递减(计数归零时删键)。批量路径由
-/// [`GfxState::rebuild_log_indices`] 重建,不走这里。
-fn decrement_layer_count(
-    counts: &mut rustc_hash::FxHashMap<LayerId, u32>,
-    id: &LayerId,
-) {
-    let Some(count) = counts.get_mut(id) else {
-        return;
-    };
-    *count = count.saturating_sub(1);
-    if *count == 0 {
-        counts.remove(id);
-    }
-}
-
 /// 一个菜单层(`MENU[ID=…]`;手册 `menu/menu.html`)。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct MenuEntry {
@@ -373,10 +247,6 @@ pub struct GfxState {
     nodes: FxHashMap<LayerId, Node>,
     seq: u64,
     copy_seq: u64,
-    /// COPY + 图像加工的共同命令序(EVID-T-15;`frame()` 交错输出)。
-    texture_seq: u64,
-    /// 本帧第一条加工项的命令序号(见 `create_image` 的跨帧旧实例清理)。
-    frame_start_seq: u64,
     frame: u64,
     /// 当前文字样式(= `style_slots[style_slot]` 的活副本)。
     ///
@@ -399,53 +269,9 @@ pub struct GfxState {
     text_surface: TextSurface,
     /// 已提交布局投影缓存(内容修订号 → 投影)。
     text_layout_cache: std::cell::RefCell<Option<(u64, TextLayoutFrame)>>,
-    /// 文本修订号发号器(全局单调;后端合成缓存键必须全局唯一,
-    /// 不能因层重建/内容清除而复用旧号)。
-    text_revision_seq: u64,
-    /// `CGACT[TEXT=1]` 绘制项(按目标图层,**跨帧持久**)。
-    ///
-    /// DIV-GFX-058(P8):官方把字符即时写进图层表面,画一次即常驻
-    /// (按钮标签/存读档行文本/ES.SCREENSHOT 均只画一次);对话逐字路径
-    /// 每帧重发同集合,经 [`LayerTexts`] 精确去重后可见结果不变
-    /// (DIV-GFX-055 预登记的演进)。清除只发生在层像素被重写时:
-    /// `CGEND`/`CG(FILE)`/`CGACT[COPY]` 目标/Executable 图像加工/`SWAP`。
-    text_draws: BTreeMap<LayerId, LayerTexts>,
-    /// `text_draws` 投影修订号:任何增删改(去重命中除外)+1(#3)。
-    text_draws_rev: u64,
-    /// 每帧投影缓存:(rev, 扁平化绘制项)。内容不变时整帧共享同一份。
-    text_draws_cache:
-        std::cell::RefCell<Option<(u64, std::sync::Arc<[crate::text::TextDraw]>)>>,
-    /// 外字链候选(`SIZE2` 目标层 → 资产/尺寸/MEIDO 颜色)。
-    glyph_chains: BTreeMap<LayerId, GlyphChain>,
-    copy_log: Vec<CopyOp>,
-    image_log: Vec<ImageOp>,
-    /// 图像/复制日志的读者与规模索引(与两份日志同步维护)。
-    ///
-    /// `snapshot_reads`:`CopyId → 有序 seq 多重集`(只计 `Executable` 且
-    /// `source_texture == Snapshot(id)` 的项)。`snapshot_readers()` 由此取
-    /// 每个快照的最新读者,不再重扫整份日志。小内联数组(单链通常 1~2 个
-    /// 读者)避免逐字建 `BTreeMap` 节点。
-    ///
-    /// `image_target_counts` / `copy_dest_counts`:`目标层 → 项数`。用于两个
-    /// 热路径的 O(1) 早退 —— 目标层根本没有加工项时,`prune_rebound_image_ops`
-    /// 不必扫日志;`CGEND` 删层时 `prune_copy_log` 不必先全扫一遍找命中。
-    ///
-    /// 批量删除(retain/drain)后统一 `rebuild_log_indices()`;单条删除
-    /// 走 `forget_*` 递减。索引只做判定,不改变命令序或 `CopyId` 约定。
-    snapshot_reads: rustc_hash::FxHashMap<CopyId, smallvec::SmallVec<[(u64, u32); 2]>>,
-    image_target_counts: rustc_hash::FxHashMap<LayerId, u32>,
-    copy_dest_counts: rustc_hash::FxHashMap<LayerId, u32>,
-    /// 每层最近一次图像加工的类别(字形链推导用,O(1))。
-    ///
-    /// `last_non_meido_seq`:`MERGE` 只允许「复制之后没有任何其它加工」的链;
-    /// `last_meido`:(seq, tint) 供推导时取 MEIDO 颜色。删除会保守地清掉
-    /// 尾项(被删的 MEIDO 不能当证据)。
-    layer_tail: rustc_hash::FxHashMap<LayerId, LayerTail>,
-    /// 字形链推导失败原因的剩余打印次数(每会话最多几条,不刷屏)。
-    chain_diag_budget: u8,
-    /// 被上限丢弃的最旧操作数(审计用)。
-    copy_log_dropped: u64,
-    image_log_dropped: u64,
+    /// 目标层最近一次可执行写入是否为「整层清为全透明」
+    /// (`CGACT[COPY2]` 缺源空替代用)。
+    cleared_layers: rustc_hash::FxHashSet<LayerId>,
     /// 本帧诊断(按 `(code, command, detail)` 有序去重;`FrameStart` 清空)。
     /// 本帧诊断。键 `Rc<(code, command, detail)>`:插入时构造一次,
     /// `last_diag_key` 只共享句柄(重复诊断快路径零分配,#8)。
@@ -522,33 +348,6 @@ pub struct GfxState {
     /// 引擎默认 family 的 CP932 名(宿主注入;用于识别「脚本请求的是
     /// 引擎默认字体」,不做字体名折叠)。
     font_engine_families: Vec<Vec<u8>>,
-    /// 主窗口 `COPY2 ID=:/W0/` 的**命令时刻**屏幕快照(后端合成用)。
-    ///
-    /// 与 `snapshot_sizes`/`snapshot_files` 同生命周期:只保留 `copy_log`
-    /// 里仍存在的复制项;复制结果在首帧冻结后不再重放,快照此后无副作用。
-    ///
-    /// `Arc`:快照在复制项存活期间每帧随 `CompositorFrame` 交给后端;直接
-    /// 克隆整套图层/pass 会让帧成本随场景复杂度线性增长(菜单打开越复杂
-    /// 越卡)。快照内容在采集后不可变,共享句柄即可。
-    screen_snapshots: BTreeMap<CopyId, std::sync::Arc<crate::frame::ScreenSnapshot>>,
-    /// `screen_snapshots` 的代次(insert/retain 时 +1)。
-    ///
-    /// `drop_ops_for` 每次 `CGEND` 都要判断「被删层是否出现在任一快照里」;
-    /// 旧实现每次重建 `全部快照 × layer_ids` 的集合。菜单解构帧 1400+ 次
-    /// `CGEND` 时这是纯重复工作,按代次缓存并集即可。
-    snapshot_layers_rev: u64,
-    /// `(代次, 快照 layer_ids 并集)` 缓存;代次不匹配才重建。
-    snapshot_layers_cache:
-        std::cell::RefCell<Option<(u64, std::rc::Rc<std::collections::HashSet<LayerId>>)>>,
-    /// 上一呈现帧的屏幕契约指纹(见 [`Self::screen_contract_key`])。
-    ///
-    /// 主窗口截图命令到达时,若当前契约与该指纹相同,则命令时刻画面就是
-    /// 上一呈现帧(后端已有 `last_screen`)⇒ 不构造整屏快照。ERIS 的
-    /// `CGTSS` 在构造/隐藏 UI **之前**执行,正是这种情形;省掉一次
-    /// 1400+ 层的整屏合成(菜单打开帧的主要渲染尖峰)。
-    last_screen_key: std::cell::Cell<Option<u64>>,
-    /// 本帧已经拍下的快照及指纹:同帧多次截屏且画面未变时复用一个 `Arc`。
-    last_screen_capture: Option<(u64, std::sync::Arc<crate::frame::ScreenSnapshot>)>,
     /// `windows` 投影缓存:窗口状态写入是低频命令,按代次只在变化后重建。
     ///
     /// 缓存的是按 `NO` 升序的投影,`frame()` 用 `clone_from` 复用它;
@@ -567,33 +366,15 @@ pub struct GfxState {
     /// 已排序;`frame()` 只需在末尾追加文本图像诊断后再排一次。
     diags_rev: u64,
     diags_cache: std::cell::RefCell<Option<(u64, Vec<error::FrameDiag>)>>,
-    /// 后端**确认成功执行**并烘焙进层表面的图像加工前缀
-    /// (`层 → (基图, 不透明度, 最大序号)`)。
-    ///
-    /// 官方 `CGACT` 立即写层表面;重复对话/演出里同一层的 `MERGE2`/`MEIDO`
-    /// 链会随内容无限增长。已经重放且基面未变的旧项不再进入下一帧 pass,
-    /// 只追加新项;基图/alpha 变化或日志折叠时清空对应记录。
-    ///
-    /// **必须包含 alpha**:后端 `base_token` 把 `layer.alpha` 算进基面身份,
-    /// 淡入淡出改 alpha 时表面会清空重建;若此处只比纹理,旧加工前缀会被
-    /// 误判为已烘焙而跳过,淡出期间整层图像加工结果消失(2026-11-02 审计)。
-    baked_images: std::cell::RefCell<BTreeMap<LayerId, (TextureRef, i16, u64)>>,
-    /// 本帧投影**候选**的烘焙前缀;必须等后端成功执行后才提交。
-    ///
-    /// 官方 `CGACT` 在命令处理体内写层表面;“已交给后端”不等于“已写成
-    /// 像素”。若在 `frame()` 投影时就写 `baked_images`,一次源缺失/快照缺失
-    /// 的 skip 会让该层加工链永久停止发射。后端通过 `RenderReport.failed_targets`
-    /// 回传失败目标,`Engine` 调 [`Self::commit_baked`] 只提交成功目标。
-    pending_baked: std::cell::RefCell<BTreeMap<LayerId, (TextureRef, i16, u64)>>,
-    /// 后端已成功冻结、且目标层仍持有该快照的复制项。
-    ///
-    /// 官方 COPY 在命令时刻执行一次;结果冻结后,层表面不会因为下一帧
-    /// 重放日志而变化。旧实现每帧把所有仍被目标层持有的 COPY 重新发射成
-    /// pass(菜单构造帧 `copy_live≈343`),后端只能 `has_snapshot` 早退。
-    /// 这里按“成功回执”记录,`dest.texture == Snapshot(id)` 时跳过重发。
-    baked_copies: std::cell::RefCell<BTreeSet<CopyId>>,
-    /// 本帧投影候选的复制项及目标层(成功后由 `commit_baked` 提交)。
-    pending_copies: std::cell::RefCell<BTreeMap<CopyId, LayerId>>,
+    /// 整帧投影缓存:无任何图形状态写入时复用上次 `CompositorFrame`
+    /// (只更新帧号),避免每帧全量遍历/排序 500–1000 层。
+    /// 任何状态写入经 `invalidate_frame` 清空,保证层 `Arc` 恢复唯一。
+    frame_cache: std::cell::RefCell<Option<CompositorFrame>>,
+    /// 每个父节点的子层排序缓存(按子集 `(id,z,seq)` 签名校验,签名不变
+    /// 直接复用;避免每帧为 500+ 子层重新排序/分配)。
+    sorted_cache: std::cell::RefCell<
+        rustc_hash::FxHashMap<Option<LayerId>, (u64, std::rc::Rc<[LayerId]>)>,
+    >,
     /// `COPY/COPY2` 生成的快照显示矩形尺寸(局部区域 = 复制块,整幅 = 源尺寸)。
     ///
     /// **不是源表面尺寸**:`COPY/COPY2` 的局部区域把复制块写到目标 `(0,0)`,
@@ -624,6 +405,12 @@ pub struct GfxState {
     snapshot_regions: BTreeMap<CopyId, CopyRegion>,
     /// 当前光标逻辑坐标(`CGINFO[ONMOUSE*]` 的缺省查询点;VM 每帧推入)。
     pointer: (i64, i64),
+    surface_commands: Vec<crate::surface::SurfaceCommand>,
+    surface_seq: u64,
+    surface_epochs: FxHashMap<LayerId, u64>,
+    surface_sink: Option<Box<dyn crate::surface::SurfaceSink>>,
+    surface_versions: FxHashMap<LayerId, crate::surface::SurfaceVersionId>,
+    surface_version_seq: u64,
     /// `CG[FILE]` 在命令时刻登记、等待宿主预热的资产 key(官方在 CG
     /// 处理体内同步装载纹理;gfx 不做 I/O,由引擎在同一 tick 末尾解码/上传)。
     preload_pending: BTreeSet<Vec<u8>>,
@@ -685,15 +472,8 @@ struct TextSurface {
 /// 改层/子层/日志)。
 #[derive(Default)]
 struct ProbeCache {
-    /// 已排序子表(`None` = 根);键含父层名(每次查找一次小克隆,
-    /// 换来免掉「收集 + 排序 + 全部子名克隆」)。
-    sorted: rustc_hash::FxHashMap<Option<LayerId>, std::rc::Rc<[LayerId]>>,
     /// 组可见性(显式栈 DFS 结果)。
     visible: rustc_hash::FxHashMap<LayerId, bool>,
-    /// `transition_mask_base` 的 `tid` 记忆(帧内只扫一次 image_log)。
-    mask_base: rustc_hash::FxHashMap<LayerId, Option<TextureRef>>,
-    /// `transition_mask_transform` 的 `tid` 记忆(帧内只扫一次 image_log)。
-    mask_transform: rustc_hash::FxHashMap<LayerId, MaskTransform>,
 }
 
 /// `CGINFO[ONMOUSE/ONMOUSE2/ONMOUSE3]` 需要的像素采样面。
@@ -705,6 +485,16 @@ pub trait TextureSampler {
     fn size(&mut self, texture: &TextureRef) -> Option<SizeU32>;
     /// 取纹理像素(越界/不可采样 → `None`)。
     fn sample(&mut self, texture: &TextureRef, x: i64, y: i64) -> Option<[u8; 4]>;
+    /// 图层当前表面尺寸(命令时刻 `+0x90`);未注入返回 `None`。
+    fn layer_size(&mut self, id: &LayerId) -> Option<SizeU32> {
+        let _ = id;
+        None
+    }
+    /// 按图层 ID 采样命令时刻表面像素。
+    fn sample_layer(&mut self, id: &LayerId, x: i64, y: i64) -> Option<[u8; 4]> {
+        let _ = (id, x, y);
+        None
+    }
 }
 
 /// 0.2xx → 0.4xx 的图层号参数名兼容(`CG/CGACT/CGEND`)。
@@ -735,16 +525,6 @@ fn alias_legacy_layer_names(names: Vec<Option<std::rc::Rc<str>>>) -> Vec<Option<
         .collect()
 }
 
-/// `image_log` 压缩开关:默认关闭(见 `compact_baked_image_log` 的回归说明)。
-fn compact_image_log_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("YU_GFX_COMPACT_IMAGE_LOG").as_deref(),
-            Ok("1" | "true")
-        )
-    })
-}
 
 impl GfxState {
     /// 从工程表构造(命令表 = 参数名唯一来源)。
@@ -820,8 +600,6 @@ impl GfxState {
             nodes: FxHashMap::default(),
             seq: 0,
             copy_seq: 0,
-            texture_seq: 0,
-            frame_start_seq: 0,
             frame: 0,
             style: TextStyle::default(),
             style_slots: std::array::from_fn(|_| TextStyle::default()),
@@ -830,20 +608,7 @@ impl GfxState {
             current_text: LayerId::new(Vec::new()),
             text_surface: TextSurface::default(),
             text_layout_cache: std::cell::RefCell::new(None),
-            text_revision_seq: 0,
-            text_draws: BTreeMap::new(),
-            text_draws_rev: 0,
-            text_draws_cache: std::cell::RefCell::new(None),
-            glyph_chains: BTreeMap::new(),
-            copy_log: Vec::new(),
-            image_log: Vec::new(),
-            snapshot_reads: rustc_hash::FxHashMap::default(),
-            image_target_counts: rustc_hash::FxHashMap::default(),
-            copy_dest_counts: rustc_hash::FxHashMap::default(),
-            layer_tail: rustc_hash::FxHashMap::default(),
-            chain_diag_budget: 8,
-            copy_log_dropped: 0,
-            image_log_dropped: 0,
+            cleared_layers: rustc_hash::FxHashSet::default(),
             diags: BTreeMap::new(),
             last_diag_key: None,
             script_labels: rustc_hash::FxHashMap::default(),
@@ -862,20 +627,13 @@ impl GfxState {
             font_families: Vec::new(),
             font_default_name: None,
             font_engine_families: Vec::new(),
-            screen_snapshots: BTreeMap::new(),
-            snapshot_layers_rev: 0,
-            snapshot_layers_cache: std::cell::RefCell::new(None),
-            last_screen_key: std::cell::Cell::new(None),
-            last_screen_capture: None,
             windows_rev: 0,
             window_caption_update: None,
             windows_cache: std::cell::RefCell::new(None),
             diags_rev: 0,
             diags_cache: std::cell::RefCell::new(None),
-            baked_images: std::cell::RefCell::new(BTreeMap::new()),
-            pending_baked: std::cell::RefCell::new(BTreeMap::new()),
-            baked_copies: std::cell::RefCell::new(BTreeSet::new()),
-            pending_copies: std::cell::RefCell::new(BTreeMap::new()),
+            frame_cache: std::cell::RefCell::new(None),
+            sorted_cache: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             snapshot_sizes: BTreeMap::new(),
             snapshot_origins: BTreeMap::new(),
             snapshot_files: BTreeMap::new(),
@@ -888,6 +646,12 @@ impl GfxState {
             emote_assets: BTreeSet::new(),
             external_rev: 0,
             pointer: (0, 0),
+            surface_commands: Vec::new(),
+            surface_seq: 0,
+            surface_epochs: FxHashMap::default(),
+            surface_sink: None,
+            surface_versions: FxHashMap::default(),
+            surface_version_seq: 0,
         };
         s.ensure_w0();
         s
@@ -1071,19 +835,9 @@ impl GfxState {
         if self.movie_overlay == overlay {
             return;
         }
-        // 离开影片模式时丢弃「COPY 已冻结」标记。
-        //
-        // 影片帧(`movie_only_frame`)只投影清屏 + 影片层,不带任何脚本图层/
-        // COPY pass;后端 `prune_snapshots` 按该帧把按钮/UI 的快照纹理全部
-        // 回收。`baked_copies` 若仍认为这些 COPY 已烘焙,`frame()` 会继续
-        // 跳过重发,`MOVIEEND` 后底部按钮条(BT.OFF.../TIP.MESW.TX 等)就
-        // 永久只剩黑底。清掉标记让下一帧按 `copy_log` 重发一次,后端用
-        // `source_texture` 重建快照(一次性,不进逐帧热路径)。
-        let leaving_movie = self.movie_overlay.is_some() && overlay.is_none();
+        // 切换影片 overlay 状态;快照与层表面由命令时刻版本维护。
+        let _ = self.movie_overlay.is_some() && overlay.is_none();
         self.movie_overlay = overlay;
-        if leaving_movie {
-            self.baked_copies.borrow_mut().clear();
-        }
         self.invalidate_frame();
     }
 
@@ -1125,6 +879,7 @@ impl GfxState {
                 ),
             ),
         );
+        let asset_key = key.clone();
         let Some(node) = self.nodes.get_mut(id) else {
             return false;
         };
@@ -1148,6 +903,16 @@ impl GfxState {
         layer.alpha = 256;
         layer.visible = true;
         layer.reset_status();
+        let skey = self.bump_surface_epoch(id);
+        self.emit_surface(crate::surface::SurfaceCommandKind::Load {
+            key: skey,
+            source: crate::surface::SurfaceSource::Base(crate::surface::SurfaceBase::Asset {
+                key: asset_key,
+                format: ImageFormat::Png,
+            }),
+            size: Some(size),
+            fill: None,
+        });
         true
     }
 
@@ -1214,26 +979,134 @@ impl GfxState {
         self.diags.values().cloned().collect()
     }
 
-    /// 被硬上限丢弃的最旧复制/图像操作数(审计;正常游戏为 0)。
-    pub fn dropped_ops(&self) -> (u64, u64) {
-        (self.copy_log_dropped, self.image_log_dropped)
-    }
-
     /// 纹理复制日志(状态生产;`frame()` 只输出仍被现存图层引用的项)。
-    pub fn copies(&self) -> &[CopyOp] {
-        &self.copy_log
+    fn surface_key(&self, id: &LayerId) -> crate::surface::SurfaceKey {
+        let epoch = self.surface_epochs.get(id).copied().unwrap_or(1);
+        crate::surface::SurfaceKey::new(id.clone(), epoch)
     }
 
-    /// 命令时刻 `COPY2 ID=:/W0/`(主窗口屏幕复制)冻结的屏幕快照。
+    fn bump_surface_epoch(&mut self, id: &LayerId) -> crate::surface::SurfaceKey {
+        let next = self.surface_epochs.get(id).copied().unwrap_or(1).wrapping_add(1);
+        self.surface_epochs.insert(id.clone(), next);
+        crate::surface::SurfaceKey::new(id.clone(), next)
+    }
+
+    fn surface_view(&self, id: &LayerId) -> crate::surface::SurfaceView {
+        let key = self.surface_key(id);
+        let version = self
+            .surface_versions
+            .get(id)
+            .copied()
+            .unwrap_or(crate::surface::SurfaceVersionId(0));
+        let (width, height, file) = self
+            .nodes
+            .get(id)
+            .map(|node| {
+                let size = node.layer.image_size().unwrap_or(SizeU32 {
+                    width: self.config.viewport.width,
+                    height: self.config.viewport.height,
+                });
+                let file = match &node.layer.texture {
+                    TextureRef::Asset(k) => Some(k.clone()),
+                    _ => None,
+                };
+                (size.width, size.height, file)
+            })
+            .unwrap_or((0, 0, None));
+        crate::surface::SurfaceView {
+            key,
+            version,
+            meta: crate::surface::SurfaceMeta {
+                width,
+                height,
+                file,
+                ..crate::surface::SurfaceMeta::default()
+            },
+        }
+    }
+
+    fn emit_surface(&mut self, kind: crate::surface::SurfaceCommandKind) {
+        let seq = self.surface_seq;
+        self.surface_seq = seq.wrapping_add(1);
+        self.surface_version_seq = self.surface_version_seq.wrapping_add(1);
+        let version = crate::surface::SurfaceVersionId(self.surface_version_seq);
+        if let Some(key) = surface_command_key(&kind) {
+            self.surface_versions.insert(key.layer.clone(), version);
+        }
+        let cmd = crate::surface::SurfaceCommand { frame: self.frame, seq, kind };
+        if let Some(sink) = self.surface_sink.as_mut() {
+            if let Err(diag) = sink.apply(&cmd) {
+                self.push_diag("surface", diag);
+            }
+        }
+        self.surface_commands.push(cmd);
+    }
+
+    pub fn set_surface_sink(&mut self, sink: Box<dyn crate::surface::SurfaceSink>) {
+        self.surface_sink = Some(sink);
+    }
+
+    /// 表面执行器回报命令后的实际宽高(同步 `+0x78/+0x7c` 层矩形)。
     ///
-    /// 按该屏幕复制的 `CopyId` 取。`SAVE[ID]` 抓帧沿复制链回到屏幕源时
-    /// 必须优先用它:当前/上一呈现帧在存档页或菜单打开后已是界面本身,
-    /// 而官方 `:/W0/` 复制读到的是复制命令时刻的画面(见 `GfxCapture`)。
-    pub fn screen_snapshot(
-        &self,
-        id: CopyId,
-    ) -> Option<&std::sync::Arc<crate::frame::ScreenSnapshot>> {
-        self.screen_snapshots.get(&id)
+    /// `TRIM` 会裁掉透明边缘并改变表面尺寸;GfxState 不持有像素,由驱动回报
+    /// 结果后更新层 `Image.size`,保证紧随其后的 `CGINFO[SX/SY]` 与官方
+    /// 命令内更新一致。
+    pub(crate) fn note_surface_size(
+        &mut self,
+        cmd: &crate::surface::SurfaceCommand,
+        size: crate::SizeU32,
+    ) {
+        use crate::surface::SurfaceCommandKind as K;
+        let K::Image { target, action, params, .. } = &cmd.kind else {
+            return;
+        };
+        if !params.executable || !action.eq_ignore_ascii_case("trim") {
+            return;
+        }
+        if let Some(node) = self.nodes.get_mut(&target.layer) {
+            if node.layer.is_group() {
+                return;
+            }
+            let layer = Arc::make_mut(&mut node.layer);
+            layer.kind = LayerKind::Image {
+                size: Some(size),
+            };
+            layer.display_rect = None;
+            self.invalidate_frame();
+        }
+    }
+
+    pub fn surface_commands(&self) -> &[crate::surface::SurfaceCommand] {
+        &self.surface_commands
+    }
+
+    pub fn copy_command_count(&self) -> usize {
+        self.surface_commands
+            .iter()
+            .filter(|c| matches!(c.kind, crate::surface::SurfaceCommandKind::Copy { .. }))
+            .count()
+    }
+
+    pub fn image_command_count(&self) -> usize {
+        self.surface_commands
+            .iter()
+            .filter(|c| matches!(c.kind, crate::surface::SurfaceCommandKind::Image { .. }))
+            .count()
+    }
+
+    /// 诊断:发往某层的 COPY/COPY2 命令数(不暴露 `SurfaceCommandKind` 类型)。
+    pub fn copy_count_to(&self, dest: &LayerId) -> usize {
+        self.surface_commands
+            .iter()
+            .filter(|c| matches!(
+                &c.kind,
+                crate::surface::SurfaceCommandKind::Copy { dest: d, .. } if d.layer == *dest
+            ))
+            .count()
+    }
+
+    pub fn drain_surface_commands(&mut self) -> Vec<crate::surface::SurfaceCommand> {
+        std::mem::take(&mut self.surface_commands)
     }
 
     /// 当前逻辑帧号(`frame()` 投影的 `CompositorFrame::frame`)。
@@ -1242,10 +1115,9 @@ impl GfxState {
     }
 
     /// 只含全局呈现参数的空白帧壳(`viewport`/`clear`/`dx_mode`/`filter`/
-    /// `image_probe_order`/`color_space`),供冻结 `ScreenSnapshot` 软合成。
+    /// `image_probe_order`/`color_space`)。
     ///
-    /// 与 [`Self::frame`] 不同:不构建 passes,也不写 `last_screen_key`
-    /// (抓帧发生在命令时刻,不能改写同 tick 后续 `COPY2 :/W0/` 的契约基准)。
+    /// 与 [`Self::frame`] 不同:不构建 passes,也不触发任何状态更新。
     pub fn frame_shell(&self) -> CompositorFrame {
         let mut f = CompositorFrame::new(self.frame, self.config.viewport);
         f.dx_mode = self.config.dx_mode;
@@ -1259,25 +1131,59 @@ impl GfxState {
 
     /// 快照元数据表规模(诊断/回归:`(尺寸表, 文件名表)` 条数)。
     ///
-    /// 这两张表必须与 `copy_log` 同生命周期地收缩;只增不减时,反复开关
-    /// 菜单/存档会让内存随轮次线性增长(见 `prune_copy_log` 的裁剪说明)。
+    /// 这两张表必须随层/快照生命周期收缩;只增不减时,反复开关菜单/存档
+    /// 会让内存随轮次线性增长。
     #[must_use]
     pub fn snapshot_meta_len(&self) -> (usize, usize) {
         (self.snapshot_sizes.len(), self.snapshot_files.len())
     }
 
-    /// 图像加工日志。
-    pub fn images(&self) -> &[ImageOp] {
-        &self.image_log
+    /// 回收不再被任何活层/快照派生链引用的快照元数据。
+    ///
+    /// 像素已由 `SurfaceStore` 版本持有,但 gfx 侧的显示尺寸/来源表
+    /// 仍用于 `CGINFO` 与 `ONMOUSE`;层删除或目标重绑后若 inexhaustible
+    /// 增长会随菜单/存档轮次泄漏(回归 test parity_fixes snapshot_meta_len)。
+    /// 当前仍被活层引用(含快照来源派生链)的快照 ID 集合。
+    ///
+    /// 表面存储与 wgpu 目标缓存都以同一集合回收不再可达的像素版本。
+    #[must_use]
+    pub fn live_snapshot_ids(&self) -> BTreeSet<CopyId> {
+        let mut live: BTreeSet<CopyId> = BTreeSet::new();
+        for node in self.nodes.values() {
+            if let TextureRef::Snapshot(id) = &node.layer.texture {
+                live.insert(*id);
+            }
+            if let Some(id) = node.layer.display_rect {
+                live.insert(id);
+            }
+        }
+        loop {
+            let before = live.len();
+            let derived: Vec<CopyId> = self
+                .snapshot_sources
+                .iter()
+                .filter(|(from, src)| live.contains(from) && !live.contains(*src))
+                .map(|(_, src)| *src)
+                .collect();
+            live.extend(derived);
+            if live.len() == before {
+                break;
+            }
+        }
+        live
+    }
+
+    fn prune_snapshot_meta(&mut self) {
+        let live = self.live_snapshot_ids();
+        self.snapshot_sizes.retain(|id, _| live.contains(id));
+        self.snapshot_origins.retain(|id, _| live.contains(id));
+        self.snapshot_files.retain(|id, _| live.contains(id));
+        self.snapshot_sources.retain(|id, _| live.contains(id));
+        self.snapshot_regions.retain(|id, _| live.contains(id));
     }
 
     /// `SETSTR` 载荷的显示 codec:当前显示 codec(与官方 CHS 同构)。
     fn payload_codec(&self, _bytes: &[u8]) -> Codec {
-        self.text_codec
-    }
-
-    /// 显示层 codec(当前语言)。
-    fn current_text_codec(&self) -> yu_format::Codec {
         self.text_codec
     }
 
@@ -1290,7 +1196,6 @@ impl GfxState {
         }
         self.text_codec = codec;
         self.text_layout_cache.replace(None);
-        self.text_draws_cache.replace(None);
         self.invalidate_frame();
     }
 
@@ -1318,7 +1223,7 @@ impl GfxState {
                 ..TextSurface::default()
             };
         }
-        self.current_text = id;
+        self.current_text = id.clone();
         // 待显示缓冲只做诊断镜像(自动模式下 VM 每 tick 提供当前行);
         // 内容没变(长 WAIT 的同一行)时不重复克隆。
         let pending_style = self.style.clone();
@@ -1344,7 +1249,16 @@ impl GfxState {
         for step in frame.steps.iter().skip(skip) {
             match step {
                 yu_rt::text::TextStep::Glyph(g) => {
-                    self.text_surface.glyphs.push(text_glyph_from_draw(g));
+                    let glyph = text_glyph_from_draw(g);
+                    self.text_surface.glyphs.push(glyph.clone());
+                    if self.text_surface.layer.as_ref() == Some(&id) {
+                        let key = self.surface_key(&id);
+                        self.emit_surface(crate::surface::SurfaceCommandKind::TextGlyph {
+                            target: key,
+                            glyph: Box::new(glyph),
+                            style: Box::new(self.style.clone()),
+                        });
+                    }
                 }
                 yu_rt::text::TextStep::PageClear => {
                     // 官方 `FUN_00404914` case 'P' 是 zero_fill 整个层表面:
@@ -1353,7 +1267,9 @@ impl GfxState {
                     self.text_surface.glyphs.clear();
                     let layer = self.text_surface.layer.clone();
                     if let Some(layer) = layer {
-                        self.clear_layer_texts(&layer);
+                        self.clear_auto_text_glyphs(&layer);
+                        let key = self.surface_key(&layer);
+                        self.emit_surface(crate::surface::SurfaceCommandKind::Clear { key });
                     }
                 }
             }
@@ -1420,14 +1336,12 @@ impl GfxState {
         }
     }
 
-    /// 作废未提交的烘焙候选。
+    /// 状态写入钩子。
     ///
-    /// 任何状态写入(事件或宿主 setter)都必须调用;`frame()` 不再缓存整帧,
-    /// 重复调用按当前状态重建,结果逐位一致。烘焙候选只在后端成功执行后
-    /// 由 `commit_baked` 提交。
+    /// 任何状态写入(事件或宿主 setter)都会调用;使整帧投影缓存失效并
+    /// 释放缓存持有的 `Arc<Layer>`,让下一轮命令可原地改写层对象。
     fn invalidate_frame(&self) {
-        self.pending_baked.borrow_mut().clear();
-        self.pending_copies.borrow_mut().clear();
+        self.frame_cache.borrow_mut().take();
     }
 
     /// 借用形态的域事件入口(#39 / C-02)。
@@ -1463,44 +1377,27 @@ impl GfxState {
     }
 
     pub fn on_event(&mut self, ev: &VmEvent) {
-        self.invalidate_frame();
         match ev {
             VmEvent::FrameStart { frame } => {
                 self.frame = *frame;
-                self.frame_start_seq = self.texture_seq;
                 // 自动文本的“已提交字形”跨帧持久(官方层表面语义):
                 // `TEXT[CLEAR]` 只清 VM 待显示缓冲,`'P'` 换页才清表面;
                 // 目标层被 CGEND/图像加工重写时清该层(DIV-GFX-075)。
                 // DIV-GFX-058:`CGACT[TEXT]` 绘制项同样跨帧持久(官方写层
                 // 表面,画一次即常驻);`FrameStart` 不再清空。
                 // 诊断是“本帧”诊断:每帧清空,防止跨帧无界增长。
+                if !self.diags.is_empty() || self.last_diag_key.is_some() {
+                    self.invalidate_frame();
+                }
                 self.diags.clear();
                 self.last_diag_key = None;
                 self.diags_rev = self.diags_rev.wrapping_add(1);
-                // 本帧屏幕快照复用窗口(跨帧指纹保留到下一次 frame())。
-                self.last_screen_capture = None;
-                // 复制/图像操作是**状态生产**(快照/纹理修改),不是逐帧易失;
-                // 保留日志,frame() 只输出仍被现存图层引用的项。
-                //
-                // 长会话防御:已烘焙、目标仍存活且不是转场 mask 的旧图像项
-                // 每 60 帧压缩一次。否则 image_log 单调涨到 16k,frame() 每帧
-                // 多遍扫描、每帧多发射 pass/表面(CPU 与显存一起变差)。
-                //
-                // **默认关闭**(2026-11-25 审查):压缩会删掉两类仍被需要的
-                // 历史,已在 v555 实机复现"立绘消失又浮现":
-                // 1. `TextureRef::None` 的动画/过渡输出层,像素只由 image_log
-                //    产出;压缩后 `surface_producers()` 不再认它,层不上屏;
-                // 2. 目标在压缩时还活着、本帧稍后 `COPY2+CGEND` 的加工链,
-                //    复制只拿到命令时刻裸基图,丢 tint/MERGE。
-                // 性能实验用 `YU_GFX_COMPACT_IMAGE_LOG=1` 显式开启。
-                if compact_image_log_enabled() {
-                    self.compact_baked_image_log();
-                }
             }
             VmEvent::FrameEnd { frame } => {
                 self.frame = *frame;
             }
             VmEvent::Text { frame, id, bytes } => {
+                self.invalidate_frame();
                 self.frame = *frame;
                 self.current_text = text_layer_path(id);
                 let pending = self.text_pending.get_or_insert_with(TextPending::default);
@@ -1518,6 +1415,7 @@ impl GfxState {
                 script,
                 pc,
             } => {
+                self.invalidate_frame();
                 self.frame = *frame;
                 // S1:域事件自带脚本定位,分派窗口内产生的诊断全部带上。
                 self.cur_call = script.zip(*pc);
@@ -1602,608 +1500,27 @@ impl GfxState {
         if let Some(overlay) = &self.movie_overlay {
             return self.movie_only_frame(overlay);
         }
+        // 无图形状态写入时复用上次整帧投影(只刷新帧号);缓存命中
+        // 仍克隆 `Arc` 列表/pass op,但跳过全量树遍历、排序与构建。
+        if let Some(cached) = self.frame_cache.borrow().as_ref() {
+            let mut f = cached.clone();
+            f.frame = self.frame;
+            return f;
+        }
         let mut f = CompositorFrame::new(self.frame, self.config.viewport);
         f.dx_mode = self.config.dx_mode;
         f.clear = self.config.clear;
         f.filter = self.config.filter;
-        // `CompositorFrame::new` 已带默认探测序;`clone_from` 复用其容量,
-        // 不再每帧新分配一条小 Vec。
         f.image_probe_order
             .clone_from(&self.config.image_probe_order);
         f.color_space = ColorSpace::GammaEncodedSrgb8;
-        f.image_prefixes.extend(self.baked_images.borrow().iter().filter_map(
-            |(id, (texture, alpha, seq))| {
-                let layer = &self.nodes.get(id)?.layer;
-                (&layer.texture == texture && layer.alpha == *alpha).then(|| (id.clone(), *seq))
-            },
-        ));
 
         let mut passes = Vec::new();
-
-        // 1. 纹理复制/图像加工:按**命令执行序**交错输出(EVID-T-15;
-        //    官方处理器在命令到达时立即执行,COPY 看到的是此前加工后的纹理)。
-        //
-        // 可达性:
-        // - 复制目标必须仍引用该快照(否则快照无人可见);
-        // - 或者该快照被**后续复制/图像加工的 `source_texture`** 引用:中间层
-        //   (`sp.tmpA`/`_TMP_OV` 这类)在 `CGEND` 删除后,其快照仍是下一跳
-        //   MERGE2 的源;丢掉它会让 hover 缩略图只剩底板(2026-11-01 实测);
-        // - 源层仍存在 → 按层自合成;源层已被 `CGEND` 删除 → 用命令时刻
-        //   记录的 `source_texture` 重放(`DIV-GFX-053`:ERIS 按钮快照的
-        //   源 `BT.OFF.TMP` 在同一批命令末尾被删,官方复制已经完成)。
-        //   两者都不可得才丢弃,完整历史留在 `GfxState::copies()` 供审计。
-        // 快照依赖只从**本帧仍存活**的消费者出发:
-        // - 复制:目标层仍持有该快照(`dest.texture == Snapshot(c.id)`);
-        // - 图像项:目标层仍存在(死目标的历史项不能被重放,也不该钉住快照)。
-        //
-        // 旧实现把所有历史 copy/image 的 `source_texture` 都并进来,每次读档
-        // 新增的复制会反向引用上一轮的旧复制,形成永远可达的死链:旧快照
-        // 每帧被重放一次(`copy_pinned` 随读档次数增长,2026-11-03 实测
-        // 23→45,基线 1ms→2–3ms)。
-        // 语义:快照 = **命令时刻写定、不可变的像素版本**(官方 COPY/COPY2
-        // 在命令体内立即执行,EVID-T-15 / `FUN_0042f809`;TRANSITION 同)。
-        // 对源层的后续改指(`CG[FILE]` / `INFO.INIT` 重填 `SPLBUFa`)不会
-        // 撤销已经写进其它表面的像素。
-        //
-        // 因此「快照还能不能物化」只能由**活引用闭包**决定,不能看目标层
-        // 现在指向谁:活层仍持有 `Snapshot(id)`,或本帧会重放的 op 把
-        // `Snapshot(id)` 记为命令时刻源,则 `id` 与它 `source_texture` 的
-        // 依赖链都必须保持可重放。旧口径要求链上每一级都满足
-        // `dest.texture == Snapshot(id)`:只要源层被重填,旧链就整条判死,
-        // 过渡 `from=SPLBUF` 报 `snapshot_missing`、每次换表情整段空白
-        // (<game-c> 帧 3182–3197 取证)。
-        let pin_snap_tex = self.snapshot_texture_ids();
-        let mut needed_snapshots: rustc_hash::FxHashSet<CopyId> = self
-            .nodes
-            .values()
-            .filter_map(|n| match &n.layer.texture {
-                TextureRef::Snapshot(id) => Some(*id),
-                _ => None,
-            })
-            .collect();
-        // 已被 COPY2 换掉的原地表面不是活层，只为尚未执行的读者重放。
-        let old_copy_base = |op: &ImageOp| {
-            let target = op.target.as_ref().unwrap_or(&op.source);
-            if target != &op.source {
-                return None;
-            }
-            let Some(TextureRef::Snapshot(id)) = &op.source_texture else {
-                return None;
-            };
-            let layer = &self.nodes.get(target)?.layer;
-            (layer.texture != TextureRef::Snapshot(*id)).then_some(*id)
-        };
-        needed_snapshots.extend(self.image_log.iter().filter_map(|i| {
-                    if old_copy_base(i).is_some() {
-                        return None;
-                    }
-                    // 缺 target = 原地加工(`CGACT` 只给 ID 时源即目标)。
-                    let target = i.target.as_ref().unwrap_or(&i.source); // silent-ok: 缺 target = 原地加工
-                    let node = self.nodes.get(target)?;
-                    // 已烘焙进常驻表面的历史项本帧不会重放,不再需要它的源快照;
-                    // 否则每次存档合成都会把上一轮的缩略图快照永久钉住
-                    // (`copy_pinned` 随读档次数 +11,基线 1ms→2–3ms,2026-11-03)。
-                    let baked = self.baked_images.borrow().get(target).is_some_and(
-                        |(texture, alpha, seq)| {
-                            *texture == node.layer.texture
-                                && *alpha == node.layer.alpha
-                                && i.seq <= *seq
-                        },
-                    );
-                    if baked {
-                        return None;
-                    }
-                    match &i.source_texture {
-                        Some(TextureRef::Snapshot(id)) => Some(*id),
-                        _ => None,
-                    }
-                }));
-        needed_snapshots.extend(pin_snap_tex.iter().copied());
-        // 闭包:被引用的快照还要它的生产者所捕获的命令时刻源。
-        // `copy_log` 按 `CopyId` 单调追加(裁剪保序),二分查找即可。
-        let mut pending: Vec<CopyId> = needed_snapshots.iter().copied().collect();
-        while let Some(id) = pending.pop() {
-            let Ok(index) = self.copy_log.binary_search_by_key(&id, |c| c.id) else {
-                continue;
-            };
-            let Some(TextureRef::Snapshot(parent)) = &self.copy_log[index].source_texture else {
-                continue;
-            };
-            if needed_snapshots.insert(*parent) {
-                pending.push(*parent);
-            }
-        }
-        // 命令时刻屏幕快照里出现过的层:即使本帧稍后被 `CGEND` 删除,
-        // 其图像加工也必须重放(否则快照里只剩基图:存档缩略图在淡出时
-        // 先消失,2026-11-02 实测)。
-        //
-        // 只统计**本帧仍会被消费**的快照:CGS 层还活着,或它作为某个存活
-        // 复制项的 `source_texture`。不能把所有历史快照的图层并进来 ——
-        // 长会话里旧菜单快照会保留,每帧重放它们的图像加工会让
-        // `surface_passes`/render 单调上涨。
-        //
-        // **已烘焙的屏幕快照不再展开内部图层**:它的最终屏幕纹理已经冻结,
-        // 后端 `live_snapshots` 只保留这张纹理(快照内部的复制链也随之
-        // 释放)。旧口径只看“CGS 层还活着”,于是 0.555 存档界面关闭后,
-        // 快照捕获的 ~1000 个 UI 层仍被逐帧当成读者物化(4ms 平台与
-        // merge:92 重放的根因)。尚未烘焙(采集当帧、或物化失败待重试)
-        // 的快照仍完整展开。
-        let baked_copies = self.baked_copies.borrow();
-        let mut consumed_snapshots: rustc_hash::FxHashSet<CopyId> = self
-            .nodes
-            .values()
-            .filter_map(|node| match &node.layer.texture {
-                TextureRef::Snapshot(id)
-                    if self.screen_snapshots.contains_key(id) && !baked_copies.contains(id) =>
-                {
-                    Some(*id)
-                }
-                _ => None,
-            })
-            .collect();
-        for copy in &self.copy_log {
-            if let Some(TextureRef::Snapshot(id)) = &copy.source_texture {
-                if (self.nodes.contains_key(&copy.dest) || needed_snapshots.contains(&copy.id))
-                    && self.screen_snapshots.contains_key(id)
-                    && !baked_copies.contains(id)
-                {
-                    consumed_snapshots.insert(*id);
-                }
-            }
-        }
-        let snapshot_layers: rustc_hash::FxHashSet<LayerId> = if consumed_snapshots.is_empty() {
-            rustc_hash::FxHashSet::default()
-        } else {
-            consumed_snapshots
-                .iter()
-                .filter_map(|id| self.screen_snapshots.get(id))
-                .flat_map(|snap| snap.layer_ids.iter().cloned())
-                .collect()
-        };
-        // 源快照在**帧末**已不可物化的 COPY2:不发射 pass,并把目标层在
-        // 投影里回退到覆写前的纹理。
-        //
-        // 命令时刻无法预知同帧后续复制会裁掉源快照的生产者(典型:
-        // `SPLBUFa` 的上一帧快照在 `INFO.INIT` 填充前被 `INFO.CHANGE` 读取)。
-        // 到 `frame()` 时状态已定,`snapshot_materializable` 能判准;若不回退,
-        // 目标层会指向永远建不出来的 `Snapshot`,后续过渡/缩放全空。
-        // 证据:<game-c> 2026-11-25 es_sprite 过渡帧 1239–1254。
-        let mut skipped_copies: rustc_hash::FxHashSet<CopyId> = rustc_hash::FxHashSet::default();
-        let mut copy_overrides: rustc_hash::FxHashMap<LayerId, (CopyId, TextureRef)> =
-            rustc_hash::FxHashMap::default();
-        for c in &self.copy_log {
-            if c.status != OpStatus::Executable || !matches!(c.kind, CopyKind::Copy | CopyKind::Copy2)
-            {
-                continue;
-            }
-            let dest_holds = self
-                .nodes
-                .get(&c.dest)
-                .is_some_and(|n| matches!(n.layer.texture, TextureRef::Snapshot(x) if x == c.id));
-            if !dest_holds {
-                continue;
-            }
-            if self.copy_source_unresolvable(c) {
-                // 只有目标层**原本已有真实像素**时才回退。首次出现时目标是
-                // `None`/`SolidBlack1x1`,跳过会把“第一次显示”也跳掉,表现为
-                // 角色出现瞬间闪一帧;这类情况照常发射复制,让后端用当帧
-                // 源解析(解析不到也只是维持原空层,不会更差)。
-                let prev_has_pixels = matches!(
-                    &c.dest_texture_before,
-                    Some(
-                        TextureRef::Asset(_)
-                            | TextureRef::Snapshot(_)
-                            | TextureRef::Movie { .. }
-                    )
-                );
-                if prev_has_pixels {
-                    skipped_copies.insert(c.id);
-                    if let Some(prev) = &c.dest_texture_before {
-                        copy_overrides.insert(c.dest.clone(), (c.id, prev.clone()));
-                    }
-                }
-            }
-        }
-        // 本帧**实际发射**的复制所读取的源层。只有它们(加上绘制树/过渡/
-        // 遮罩/文本目标)的像素需要在本帧物化;已烘焙复制不再把源层永久
-        // 算成读者 —— 否则隐藏菜单里每个槽位的加工链会逐帧重放。
-        let mut copy_reads: rustc_hash::FxHashSet<LayerId> = rustc_hash::FxHashSet::default();
-        let mut texture_ops: Vec<(u64, Op)> = Vec::new();
-        for c in &self.copy_log {
-            // `TEXCOPY`/`TEXSSCOPY` 是官方 PASTESPRITE/GETSS,不是本后端
-            // 能执行的纹理 blit;只保留审计记录,不发射空快照 pass。
-            if matches!(c.kind, CopyKind::TexCopy | CopyKind::TexSsCopy) {
-                continue;
-            }
-            if skipped_copies.contains(&c.id) {
-                // 不静默:逐帧挂号(Verbose),取证时能看到哪条复制被跳过、
-                // 目标层回退到了哪个纹理。
-                let source = match &c.source {
-                    CopySource::Layer(id) | CopySource::Group(id) | CopySource::Screen(id) => {
-                        id.display().to_string()
-                    }
-                };
-                f.diagnostics.push(crate::error::FrameDiag::new(
-                    error::code::COPY_SNAPSHOT_MISSING,
-                    yu_log::Severity::Verbose,
-                    "CGACT",
-                    format!(
-                        "跳过不可物化复制 #{}: `{}` ← `{}`;目标保留原像素",
-                        c.id.0,
-                        c.dest.display(),
-                        source
-                    ),
-                ));
-                continue;
-            }
-            // 复制的目标是**活层**时,通常只有它当前仍持有这条复制的快照
-            // (`dest.texture == Snapshot(c.id)`)才可以重放。目标被 `CG[FILE]`
-            // 或新 COPY 重新绑定后,旧 copy 的快照属于上一个场景;再写进
-            // 活表面会把旧场景像素灌进新场景缓冲(读档后背景停在上一个画面,
-            // 2026-11-03 实测)。
-            //
-            // 例外 = 已被活引用闭包持有的快照(`needed_snapshots`):它是
-            // 命令时刻的像素版本,必须物化给消费者(过渡的 `from`/后续复制
-            // 的 `source_texture`);后端只写快照目标,不碰已改指的目标表面。
-            let dest_holds = self
-                .nodes
-                .get(&c.dest)
-                .is_some_and(|n| matches!(n.layer.texture, TextureRef::Snapshot(id) if id == c.id));
-            let dest_live = match self.nodes.get(&c.dest) {
-                Some(_) => dest_holds || needed_snapshots.contains(&c.id),
-                None => needed_snapshots.contains(&c.id) || snapshot_layers.contains(&c.dest),
-            };
-            if !dest_live {
-                continue;
-            }
-            // 已成功冻结且目标层仍持有该快照 ⇒ 官方命令已执行完,不再重放。
-            if dest_holds && self.baked_copies.borrow().contains(&c.id) {
-                continue;
-            }
-            let source_live = match &c.source {
-                CopySource::Layer(id) | CopySource::Group(id) => self.nodes.contains_key(id),
-                // 主窗口屏幕始终存在（窗口在引擎启动时建立）。
-                CopySource::Screen(_) => true,
-            };
-            if c.status == OpStatus::Executable && !source_live && c.source_texture.is_none() {
-                continue;
-            }
-            if c.status == OpStatus::Executable {
-                self.pending_copies
-                    .borrow_mut()
-                    .insert(c.id, c.dest.clone());
-            }
-            // 本帧确实要重放这条复制 ⇒ 它的源层像素是观察依赖。已烘焙、
-            // 被跳过或目标已改指的复制不进来(源层加工链无需逐帧重放)。
-            match &c.source {
-                CopySource::Layer(id) | CopySource::Group(id) => {
-                    copy_reads.insert(id.clone());
-                }
-                CopySource::Screen(_) => {}
-            }
-            texture_ops.push((c.seq, Op::Copy(c.clone())));
-        }
-        // 图像加工的发射计划:已删临时层的加工链只在**本帧仍有未烘焙消费者**
-        // 时才重放。官方 `CGACT` 在命令时刻就把结果写进层表面,链的最终
-        // `MERGE2` 一旦烘焙进常驻层,临时层的中间像素就不再被任何东西读取。
-        // 旧实现只凭 `source_texture` 就让原地项永久重放:β4 演出1 每多一个
-        // 外字就多 3 条 `TX.GAIJI1/2/3` 的 MEIDO pass,`emitted` 随外字从
-        // 10 线性涨到 45(2026-11-02 真机 optrace),而对应 MERGE2 已烘焙。
-        //
-        // 反向扫描:先看消费者(序号更大)是否需要该源;被需要才置发射位,
-        // 并把自己的源继续往前传(链式依赖)。
-        // 复制源只来自**本帧发射**的复制(见上)。已烘焙复制不再把源层
-        // 永久算成读者;同帧被 `CGEND` 删除但 COPY 已读过像素的情况
-        // (`DIV-GFX-072 §1-8`)也由 `copy_reads` 覆盖 —— 发射判定看的是
-        // copy.id,与源层是否仍存在无关,后端按 `source_texture`/加工链重放。
-        let mut needed_sources: rustc_hash::FxHashSet<LayerId> = copy_reads.clone();
-        // 文本投影只取一次(下面读者闭包与 `f.text_*` 共用)。
-        let text_layout_now = self.text_layout_now();
-        let text_draws_now = self.text_draws_now();
-        // ---- 本帧读者闭包 ----
-        //
-        // 只有“会被看到/被读到”的层像素需要本帧物化:
-        // - 绘制树(各可见窗口的图层集,组隐藏 ⇒ 子树不合成);
-        // - 本帧实际发射复制的源层;
-        // - 被读组(复制组源/图像组源/屏幕快照层)里的可见内容;
-        // - 过渡配对层 `TID`、遮罩层(绘制 op 的跨层读取);
-        // - 文本目标(文本合成读基面);
-        // - 当帧屏幕快照捕获过的层。
-        //
-        // 这里的集合驱动图像惰性门禁,并决定哪些层进入 `active_layers`
-        // 做逐层同步;组离屏 pass 仍按既有契约全树构建(隐藏组也保留,
-        // COPY/过渡可以读它的表面)。
-        let mut read_groups: rustc_hash::FxHashSet<LayerId> = rustc_hash::FxHashSet::default();
-        for copy in &self.copy_log {
-            if copy.status != OpStatus::Executable {
-                continue;
-            }
-            if let CopySource::Group(id) = &copy.source {
-                if self.nodes.get(id).is_some_and(|n| n.layer.is_group()) {
-                    read_groups.insert(id.clone());
-                }
-            }
-        }
-        for op in &self.image_log {
-            if op.status != OpStatus::Executable {
-                continue;
-            }
-            for source in std::iter::once(&op.source)
-                .chain(op.source2.iter())
-                .chain(op.source3.iter())
-            {
-                if self.nodes.get(source).is_some_and(|n| n.layer.is_group()) {
-                    read_groups.insert(source.clone());
-                }
-            }
-        }
-        for id in &snapshot_layers {
-            if self.nodes.get(id).is_some_and(|n| n.layer.is_group()) {
-                read_groups.insert(id.clone());
-            }
-        }
-        // 窗口图层集:主窗口缺省用 `main_layer_set`(与屏幕 pass 一致);
-        // 子窗口可见时其图层集也参与合成。
-        let mut window_roots: Vec<LayerId> = Vec::new();
-        if self.windows.get(&0).is_none_or(|w| w.visible) {
-            let main = self
-                .windows
-                .get(&0)
-                .and_then(|w| w.layer_set.clone())
-                .unwrap_or_else(|| self.config.main_layer_set.clone());
-            window_roots.push(main);
-        }
-        for (no, window) in &self.windows {
-            if *no == 0 || !window.visible {
-                continue;
-            }
-            if let Some(set) = &window.layer_set {
-                window_roots.push(set.clone());
-            }
-        }
-        let mut readers = self.collect_composited(&window_roots);
-        readers.extend(copy_reads.iter().cloned());
-        readers.extend(snapshot_layers.iter().cloned());
-        for id in self.text_draws.keys() {
-            readers.insert(id.clone());
-        }
-        if let Some(target) = text_layout_now.as_ref().and_then(|l| l.target.clone()) {
-            readers.insert(target);
-        }
-        {
-            let roots: Vec<LayerId> = read_groups.iter().cloned().collect();
-            readers.extend(self.collect_composited(&roots));
-        }
-        // 配对层/遮罩是绘制 op 的跨层读取;被读组新增的可见子层继续展开。
-        // 固定点迭代,链长通常 0–1 轮。
-        let mut queue: Vec<LayerId> = readers.iter().cloned().collect();
-        while let Some(id) = queue.pop() {
-            let Some(node) = self.nodes.get(&id) else {
-                continue;
-            };
-            let mut cross: Vec<LayerId> = Vec::new();
-            if let Some(tid) = node.layer.transition.as_ref().and_then(|t| t.tid.as_ref()) {
-                cross.push(tid.clone());
-            }
-            if let Some(mask) = &node.layer.mask {
-                cross.push(mask.clone());
-            }
-            for other in cross {
-                let is_group = self.nodes.get(&other).is_some_and(|n| n.layer.is_group());
-                if readers.insert(other.clone()) {
-                    queue.push(other.clone());
-                }
-                if is_group && read_groups.insert(other.clone()) {
-                    let more = self.collect_composited(std::slice::from_ref(&other));
-                    for id in more {
-                        if readers.insert(id.clone()) {
-                            queue.push(id);
-                        }
-                    }
-                }
-            }
-        }
-        let baked_flags: Vec<bool> = {
-            let baked = self.baked_images.borrow();
-            self.image_log
-                .iter()
-                .map(|i| {
-                    // 缺 target = 原地加工(同上)。
-                    let target = i.target.as_ref().unwrap_or(&i.source); // silent-ok: 缺 target = 原地加工
-                    match self.nodes.get(target) {
-                        Some(node) => baked.get(target).is_some_and(|(texture, alpha, seq)| {
-                            *texture == node.layer.texture
-                                && *alpha == node.layer.alpha
-                                && i.seq <= *seq
-                        }),
-                        None => {
-                            // 目标已删但 COPY 仍要读它的加工结果 ⇒ 必须重放,
-                            // 即使它曾在更早帧被烘焙过(表面已随 CGEND 消失)。
-                            !snapshot_layers.contains(target)
-                                && !needed_sources.contains(target)
-                                && baked.get(target).is_some_and(|(_, _, seq)| i.seq <= *seq)
-                        }
-                    }
-                })
-                .collect()
-        };
-        let mut emit_flags: Vec<bool> = vec![false; self.image_log.len()];
-        for (idx, i) in self.image_log.iter().enumerate().rev() {
-            if baked_flags[idx] {
-                continue;
-            }
-            let target = i.target.as_ref().unwrap_or(&i.source);
-            if old_copy_base(i).is_some_and(|id| !needed_snapshots.contains(&id))
-                && !snapshot_layers.contains(target)
-            {
-                continue;
-            }
-            // 惰性物化:只有本帧真正会被看到/读到的目标层才发射加工链。
-            // 隐藏组的子层按**有效可见性**排除(不是只看自身 E 位);变可见
-            // 或被复制/过渡/遮罩/文本读取时按命令序补放,像素与官方立即
-            // 执行一致(日志未删、烘焙前缀未提交)。
-            let target_live = snapshot_layers.contains(target)
-                || readers.contains(target)
-                || needed_sources.contains(target);
-            let replayable = self.nodes.contains_key(&i.source) || i.source_texture.is_some();
-            // 目标已删时,命令时刻记录的目标基面(纹理 + fill + 显式尺寸)
-            // 仍能重建“下层”。官方 `CGACT` 在命令体内已完成像素运算,
-            // 同帧稍后的 `CGEND` 不撤销结果;不能因目标层消失就丢掉整条
-            // 加工(否则 `RECTPAINT3 → MERGE → COPY2 → CGEND` 的 CG 预览
-            // 会退化成 1×1 白底)。
-            //
-            // **目标仍存活时不使用 target_base**:缩略图/hover 层会被
-            // `CG[FILE]` 逐张复用,历史加工必须作用在当前活层像素上;
-            // 用命令时刻旧基面会把上一张图写回来。
-            // TODO(refactor-trigger): 若同类“命令时刻 vs 回放”bug 再次出现
-            // （白屏 / 上一张图 / 旧 override），不要继续加特判；先读
-            // docs/tasks/silent-gaps/task-04-layer-epoch-refactor.md，
-            // 评估 LayerEpoch 第一阶段重构。
-            let base_ok = target_live
-                || i.target_base.is_some()
-                || (target == &i.source && i.source_texture.is_some());
-            if replayable && base_ok && (target_live || needed_sources.contains(target)) {
-                emit_flags[idx] = true;
-                needed_sources.insert(i.source.clone());
-                if let Some(source2) = &i.source2 {
-                    needed_sources.insert(source2.clone());
-                }
-            }
-        }
-        for (idx, i) in self.image_log.iter().enumerate() {
-            // 缺 target = 原地加工(同上)。
-            let target = i.target.as_ref().unwrap_or(&i.source); // silent-ok: 缺 target = 原地加工
-                                                                 // 已经烘进常驻表面且基图未变的旧加工项不再产生 pass。
-                                                                 // 目标层可能已被 `CGEND` 删除(外字临时层 `TX.GAIJI*` 的
-                                                                 // `SIZE2/MEIDO/MERGE2` 链):只要它不在本帧屏幕快照里,
-                                                                 // 历史项已烘进最终目标,也同样跳过。
-            if baked_flags[idx] {
-                continue;
-            }
-            if emit_flags[idx] {
-                let mut op = i.clone();
-                if op.region_from_fixed {
-                    // `FX/FY/FX2/FY2` 是「源坐标 − 位置小数部分」:
-                    // 脚本 `@FLX = -(@LEFT_X*100 % 100)` 假设引擎把目标位置
-                    // 量化成整数,再把丢掉的小数补偿回源坐标。本内核目标位置
-                    // 保留亚像素,直接采样已正确,因此只需把这段补偿还原,
-                    // 让源坐标回到脚本算出的 `X1/X2/Y1/Y2`。
-                    // 位置在命令之后还会被 `CG[ID=… X=…]` 改写,所以必须在
-                    // 输出前解析,不能用命令时刻的快照。
-                    let target = match &op.target {
-                        Some(t) => t,
-                        None => &op.source,
-                    };
-                    if let Some(node) = self.nodes.get(target) {
-                        let (fx, fy) = (
-                            node.layer.transform.x.fract(),
-                            node.layer.transform.y.fract(),
-                        );
-                        op.x = op.x.map(|v| v + fx);
-                        op.x2 = op.x2.map(|v| v + fx);
-                        op.y = op.y.map(|v| v + fy);
-                        op.y2 = op.y2.map(|v| v + fy);
-                    }
-                }
-                if let Some(node) = self.nodes.get(target) {
-                    // External E-mote pixels change every frame; the layer's
-                    // `TextureRef::Asset` key is not an immutable base pixel
-                    // identity, so an image op on it must not be baked away.
-                    if !(node.layer.emote
-                        && matches!(node.layer.texture, TextureRef::Asset(_)))
-                    {
-                        self.pending_baked.borrow_mut().insert(
-                            target.clone(),
-                            (node.layer.texture.clone(), node.layer.alpha, op.seq),
-                        );
-                    }
-                }
-                texture_ops.push((op.seq, Op::Image(op)));
-            }
-        }
-        // 屏幕快照的**采集当帧强制物化**:
-        //
-        // `COPY2 ID=:/W0/` 的契约是命令时刻冻结像素;但 CGS 栈层可能在若干帧
-        // 之后才被恢复/引用(ERIS 读档→菜单的 CGS1/CGS2 栈)。若等到那时才
-        // 首次发射 copy,后端只能拿当前场景重算旧 id ⇒ 淡出幕布里闪出
-        // 「当前场景不存在」的立绘/旧画面(2026-11-03 真机 snapuse 取证:
-        // frame=418 copy=346 holds_layer=true,而 copy 346 采集于更早的帧)。
-        //
-        // 这里给采集当帧、尚未因真实目标层而发射的屏幕快照追加一条**内部
-        // 合成 copy**:目标用 `__screen_snapshot_<id>`(不是真实图层),后端
-        // 在命令序原位置物化 `targets.snapshot(id)`,不写任何真实层表面。
-        //
-        // 没有快照时整段跳过:旧实现仍每帧建 `emitted` 集合与 `by_id`
-        // HashMap(把整条 `copy_log` 收一遍),空快照场景是纯浪费。
-        if !self.screen_snapshots.is_empty() {
-            let emitted: rustc_hash::FxHashSet<CopyId> = texture_ops
-                .iter()
-                .filter_map(|(_, op)| match op {
-                    Op::Copy(copy) => Some(copy.id),
-                    _ => None,
-                })
-                .collect();
-            // `copy_log` 按 CopyId 建一次索引:下面逐快照查生产者。
-            // 旧写法对每个快照都 `copy_log.iter().find(...)` —— 存档界面
-            // 一次 10+ 缩略图 × 数千条日志 = 每帧数万次比较,是菜单/存档
-            // 打开帧 render 尖峰的一部分(行为不变:仍是同一条生产者记录)。
-            let by_id: std::collections::HashMap<CopyId, &CopyOp> =
-                self.copy_log.iter().map(|copy| (copy.id, copy)).collect();
-            for (id, snapshot) in &self.screen_snapshots {
-                if snapshot.frame != self.frame || emitted.contains(id) {
-                    continue;
-                }
-                let Some(original) = by_id.get(id) else {
-                    continue;
-                };
-                let mut synthetic = (*original).clone();
-                // 内部复制目标不能与真实层/快照内层同名,也不能与后端
-                // `screen_snapshot_content` 的合成组 ID 撞名(旧实现两者都
-                // 用 `__screen_snapshot_<id>`,同一个 copy 会出现“复制目标
-                // 与合成组同名”的隐患)。
-                let mut name = format!("__copy_screen_snapshot_{}", id.0);
-                while self
-                    .nodes
-                    .contains_key(&LayerId::new(name.clone().into_bytes()))
-                    || snapshot
-                        .layer_ids
-                        .iter()
-                        .any(|layer| layer.display() == name)
-                {
-                    name.push('_');
-                }
-                synthetic.dest = LayerId::new(name.into_bytes());
-                texture_ops.push((synthetic.seq, Op::Copy(synthetic)));
-            }
-        }
-        // `texture_seq` 全局唯一 ⇒ 键全序,不稳定排序结果相同。
-        texture_ops.sort_unstable_by_key(|(seq, _)| *seq);
-        for (_, op) in texture_ops {
-            let target = match &op {
-                Op::Copy(c) => c.dest.clone(),
-                Op::Image(i) => i.target.clone().unwrap_or_else(|| i.source.clone()),
-                _ => unreachable!("texture ops are copy/image"),
-            };
-            passes.push(Pass {
-                target: PassTarget::Texture(target),
-                ops: vec![op],
-                clear: None,
-            });
-        }
-
-        // 2. 组离屏 pass(后序;子组先于父组;显式栈,深树不爆栈)。
         let mut emitted_groups = rustc_hash::FxHashSet::default();
-        // 生产层集合本帧不变:算一次给全部组 pass 与屏幕 pass 共用。
-        let produced = self.surface_producers();
-        // 帧投影遍历缓存(排序子表/组可见性/过渡基图):本帧内图层树不变。
         let mut probe = ProbeCache::default();
-        self.build_group_passes(&mut passes, &mut emitted_groups, &produced, &mut probe);
-
-        // 3. 屏幕 pass(最后)。
-        //
-        // 手册 window/window.html:NO=0 是主窗口,CGID 指定其显示的图层组;
-        // 1..3 是子窗口。gfx 只把**主窗口图层组**合成到屏幕;其余根组仍产出
-        // 离屏 pass,交给后续 window/host 会话组合。
+        // 1. 组离屏 pass(后序;子组先于父组)。
+        self.build_group_passes(&mut passes, &mut emitted_groups, &mut probe);
+        // 2. 屏幕 pass(最后):主组直绘(DIV-GFX-008/041)。
         let mut screen_ops = Vec::new();
         if self.windows.get(&0).is_none_or(|w| w.visible) {
             let main = self
@@ -2211,30 +1528,10 @@ impl GfxState {
                 .get(&0)
                 .and_then(|w| w.layer_set.clone())
                 .unwrap_or_else(|| self.config.main_layer_set.clone());
-            // 显式主组缺失时不做“合成所有顶层”的猜测(D15)。
-            //
-            // 主组**直绘**(DIV-GFX-008/041,Confirmed):引擎主窗口没有离屏
-            // RT,组的合成结果直接写后缓冲;组的 `A` 不会作为整幅 alpha 再乘
-            // 一次。若先合成到 RT 再按 RT alpha 贴回,淡入淡出类效果会被
-            // 额外压暗(实测 CGS100 淡出 100→77,EVID-J3-07)。
-            // 主组是图层组 → 子层直绘;主组被显式指定为单个图像层 →
-            // 直接画该层(手册 `WINDOW[CGID]` 允许指定任意图层)。
             if self.nodes.get(&main).is_some_and(|n| n.layer.is_group()) {
-                self.emit_children_ops(
-                    &main,
-                    &mut screen_ops,
-                    &emitted_groups,
-                    &produced,
-                    &mut probe,
-                );
+                self.emit_children_ops(&main, &mut screen_ops, &emitted_groups, &mut probe);
             } else {
-                self.emit_node_ops(
-                    &main,
-                    &mut screen_ops,
-                    &emitted_groups,
-                    &produced,
-                    &mut probe,
-                );
+                self.emit_node_ops(&main, &mut screen_ops, &emitted_groups, &mut probe);
             }
         }
         passes.push(Pass {
@@ -2242,43 +1539,10 @@ impl GfxState {
             ops: screen_ops,
             clear: Some(self.config.clear),
         });
-
         f.passes = passes;
-        // ---- 本帧活跃层(后端逐层规划/同步范围) ----
-        //
-        // 覆盖所有 pass/复制/图像/文本引用到的层与它们的祖先;`f.layers` 仍是
-        // 完整状态表,后端只对 active 建索引并跑逐层 `base_token`/`sync_base`,
-        // 常驻但不可见的 UI 缓存层因此不再每帧付 O(层数) 成本,其表面与
-        // 烘焙前缀也仍由完整表保活。
-        let mut active_ids = readers;
-        for pass in &f.passes {
-            if let PassTarget::Offscreen(id) = &pass.target {
-                active_ids.insert(id.clone());
-            }
-            for op in &pass.ops {
-                Self::for_each_op_layer(op, |id| {
-                    active_ids.insert(id);
-                });
-            }
-        }
-        for draw in text_draws_now.iter() {
-            active_ids.insert(draw.target.clone());
-        }
-        if let Some(target) = text_layout_now.as_ref().and_then(|l| l.target.clone()) {
-            active_ids.insert(target);
-        }
-        active_ids.insert(self.current_text.clone());
-        // 祖先链:后端按层索引取组尺寸/变换时需要整条父链在表内。
-        let mut pending: Vec<LayerId> = active_ids.iter().cloned().collect();
-        while let Some(id) = pending.pop() {
-            let Some(parent) = self.nodes.get(&id).and_then(|n| n.parent.clone()) else {
-                continue;
-            };
-            if active_ids.insert(parent.clone()) {
-                pending.push(parent);
-            }
-        }
-        // 窗口/诊断都是低频变化的投影:按代次重建缓存,避免每帧重扫。
+
+        // 3. 纯呈现投影:层元数据 + 文本诊断镜像(像素已在命令时刻写入
+        //    层表面;frame() 只构建可见层/组/过渡呈现,不写任何状态)。
         {
             let mut cache = self.windows_cache.borrow_mut();
             if cache
@@ -2294,29 +1558,11 @@ impl GfxState {
         f.layers = self
             .nodes
             .values()
-            .map(|n| {
-                let mut layer = Arc::clone(&n.layer);
-                // 被跳过的 COPY2:目标层仍持有那条不可物化的快照 ⇒ 投影里
-                // 回退到覆写前纹理,让过渡的 `from`/后续绘制仍有上一姿态。
-                if let Some((skip_id, prev)) = copy_overrides.get(&n.layer.id) {
-                    if matches!(&n.layer.texture, TextureRef::Snapshot(x) if x == skip_id) {
-                        Arc::make_mut(&mut layer).texture = prev.clone();
-                    }
-                }
-                layer
-            })
+            .map(|n| Arc::clone(&n.layer))
             .collect::<Vec<_>>();
-        // 比较期不分配:直接比较借用字段。`seq` 全局唯一 ⇒ 键全序,
-        // 不稳定排序与稳定排序结果逐位相同。
         f.layers
             .sort_unstable_by(|a, b| (a.z, a.seq, &a.id).cmp(&(b.z, b.seq, &b.id)));
-        f.active_layers = Some(
-            f.layers
-                .iter()
-                .filter(|layer| active_ids.contains(&layer.id))
-                .cloned()
-                .collect(),
-        );
+        f.active_layers = Some(f.layers.clone());
         f.text = self
             .text_pending
             .as_ref()
@@ -2333,10 +1579,7 @@ impl GfxState {
                 }]
             })
             .unwrap_or_default(); // silent-ok: 无待显示缓冲 = 空列表
-        f.text_layout = text_layout_now;
-        f.text_draws = text_draws_now;
-        f.text_revisions = self.text_revisions_now();
-        // 诊断按代次复用已排序投影;只有追加文本图像诊断后才需要再排一次。
+        f.text_layout = self.text_layout_now();
         {
             let mut cache = self.diags_cache.borrow_mut();
             if cache.as_ref().is_none_or(|(rev, _)| *rev != self.diags_rev) {
@@ -2346,137 +1589,11 @@ impl GfxState {
             f.diagnostics
                 .clone_from(&cache.as_ref().expect("诊断投影缓存已在上方按代次填充").1);
         }
-        // 方案 E 诊断:文本层在**本帧**携带多少条图像字形。用于区分
-        // “被清掉/没进列表”和“进了列表但合成未画”。
-        for (id, texts) in &self.text_draws {
-            let images = texts
-                .draws
-                .iter()
-                .filter(|draw| draw.image.is_some())
-                .count();
-            if images > 0 {
-                f.diagnostics.push(crate::error::FrameDiag::new(
-                    "gfx.text.image_draws",
-                    yu_log::Severity::Verbose,
-                    "CGACT",
-                    format!(
-                        "文本层 {} 携带 {} 条图像字形(共 {} 条)",
-                        id.display(),
-                        images,
-                        texts.draws.len()
-                    ),
-                ));
-            }
-        }
-        // `CompositorFrame.diagnostics` 的稳定顺序约定:按
-        // `(code, command, detail)` 排序,追加项不能破坏 golden。
         f.diagnostics.sort_by(|a, b| {
             (&a.code, &a.command, &a.detail).cmp(&(&b.code, &b.command, &b.detail))
         });
-        f.screen_snapshots = self.screen_snapshots.clone();
-        // 下一帧主窗口截屏的对照基准 = 本帧最终画面契约。
-        self.last_screen_key.set(Some(Self::screen_contract_key(
-            &f.passes,
-            &self.copy_log,
-            &self.image_log,
-            &f.text_draws,
-            &f.text_revisions,
-            f.text_layout.as_ref(),
-            self.external_rev,
-        )));
+        *self.frame_cache.borrow_mut() = Some(f.clone());
         f
-    }
-
-    /// 压缩已烘焙的图像历史(长会话防御;只删“结果已经在常驻表面里”的项)。
-    ///
-    /// 全部满足才删:
-    /// - 目标层仍存在;
-    /// - 不是任何转场 `TID` 指向的 mask 层(`transition_mask_base/transform`
-    ///   需要它的 SIZE/REVERSE 历史);
-    /// - 目标层当前纹理/alpha 与 `baked_images` 记录一致(表面没被重建);
-    /// - 该项 `seq <=` 已烘焙 seq。
-    ///
-    /// 已删目标层的项一律保留:它们仍可能被 screen snapshot/COPY 按命令
-    /// 时刻重放。压缩是保守的“只删已烘焙前缀”,不改变当前像素。
-    ///
-    /// **默认不启用**(见 `FrameStart` 调用点的两条回归);仅
-    /// `YU_GFX_COMPACT_IMAGE_LOG=1` 时用于长会话性能实验。
-    fn compact_baked_image_log(&mut self) {
-        const COMPACT_MIN: usize = 4_096;
-        if self.image_log.len() < COMPACT_MIN || self.frame % 60 != 0 {
-            return;
-        }
-        let protected: rustc_hash::FxHashSet<LayerId> = self
-            .nodes
-            .values()
-            .filter_map(|n| n.layer.transition.as_ref().and_then(|t| t.tid.clone()))
-            .collect();
-        let baked: rustc_hash::FxHashMap<LayerId, (TextureRef, i16, u64)> = self
-            .baked_images
-            .borrow()
-            .iter()
-            .map(|(id, (tex, alpha, seq))| (id.clone(), (tex.clone(), *alpha, *seq)))
-            .collect();
-        let mut log = std::mem::take(&mut self.image_log);
-        let before = log.len();
-        log.retain(|op| {
-            let target = op.target.as_ref().unwrap_or(&op.source); // silent-ok: 缺 target = 原地加工
-            let Some(node) = self.nodes.get(target) else {
-                return true;
-            };
-            if protected.contains(target) {
-                return true;
-            }
-            !baked.get(target).is_some_and(|(tex, alpha, seq)| {
-                *tex == node.layer.texture && *alpha == node.layer.alpha && op.seq <= *seq
-            })
-        });
-        self.image_log = log;
-        if self.image_log.len() != before {
-            self.rebuild_log_indices();
-        }
-    }
-
-    /// 后端执行完本帧后提交烘焙前缀。
-    ///
-    /// `failed_targets` 是后端回传的失败图像/复制目标原始字节
-    /// (`RenderReport.failed_targets`)。这些目标不提交,下一帧继续发射
-    /// 并重试;其余目标才视为“已写进常驻层表面”。
-    ///
-    /// 官方 `CGACT/COPY` 在命令处理体内立即执行;只有成功执行才能视为
-    /// 层表面已更新。`frame()` 投影本身不写 `baked_images`,因此没有渲染
-    /// 的纯查询/抓帧不会误标记。
-    pub fn commit_baked(&self, failed_targets: &[Vec<u8>]) {
-        let pending = std::mem::take(&mut *self.pending_baked.borrow_mut());
-        let pending_copies = std::mem::take(&mut *self.pending_copies.borrow_mut());
-        if pending.is_empty() && pending_copies.is_empty() {
-            return;
-        }
-        let failed: BTreeSet<&[u8]> = failed_targets.iter().map(Vec::as_slice).collect();
-        {
-            let mut baked = self.baked_images.borrow_mut();
-            for (target, entry) in pending {
-                if failed.contains(target.as_bytes()) {
-                    continue;
-                }
-                baked.insert(target, entry);
-            }
-        }
-        {
-            let mut baked = self.baked_copies.borrow_mut();
-            for (id, dest) in pending_copies {
-                if failed.contains(dest.as_bytes()) {
-                    continue;
-                }
-                baked.insert(id);
-            }
-        }
-    }
-
-    /// 丢弃本帧烘焙候选(未渲染 / 渲染失败 / `--no-render` 路径)。
-    pub fn discard_baked(&self) {
-        self.pending_baked.borrow_mut().clear();
-        self.pending_copies.borrow_mut().clear();
     }
 
     /// 自动文本层的排版:只接受 `_TEXT_FLAG` 一手证据;缺失 ⇒ 不产出。
@@ -2490,8 +1607,6 @@ impl GfxState {
         if self.text_surface.glyphs.is_empty() {
             return None;
         }
-        // 层被删除/重建后不再画旧字形(官方 state+0x00 指向的对象已释放;
-        // 内核不追逐悬垂指针,按“不绘制”处理)。
         if !self.nodes.contains_key(layer) {
             return None;
         }
@@ -2502,8 +1617,7 @@ impl GfxState {
             }
         }
         let frame = TextLayoutFrame {
-            target: Some(layer.clone()),
-            origin: (0, 0),
+            target: layer.clone(),
             style: self.style.clone(),
             glyphs: self.text_surface.glyphs.clone(),
             line_height: self.style.line_height(),
@@ -2512,240 +1626,6 @@ impl GfxState {
         };
         *self.text_layout_cache.borrow_mut() = Some((rev, frame.clone()));
         Some(frame)
-    }
-
-    /// `CGACT[TEXT]` 绘制项(按目标层 ID 稳定排序;层内保持命令序)。
-    fn text_draws_now(&self) -> std::sync::Arc<[crate::text::TextDraw]> {
-        if let Some((rev, cached)) = self.text_draws_cache.borrow().as_ref() {
-            if *rev == self.text_draws_rev {
-                return std::sync::Arc::clone(cached);
-            }
-        }
-        let draws: std::sync::Arc<[crate::text::TextDraw]> = self
-            .text_draws
-            .values()
-            .flat_map(|t| t.draws.iter().cloned())
-            .collect::<Vec<_>>()
-            .into();
-        *self.text_draws_cache.borrow_mut() =
-            Some((self.text_draws_rev, std::sync::Arc::clone(&draws)));
-        draws
-    }
-
-    /// `text_draws` 投影变化(增删改):使每帧共享投影失效(#3)。
-    fn bump_text_draws(&mut self) {
-        self.text_draws_rev = self.text_draws_rev.wrapping_add(1);
-    }
-
-    /// 每层文本修订号(后端合成缓存键;内容不变不重烤)。
-    fn text_revisions_now(&self) -> BTreeMap<LayerId, u64> {
-        self.text_draws
-            .iter()
-            .map(|(id, t)| (id.clone(), t.revision))
-            .collect()
-    }
-
-    /// 命令时刻的主窗口屏幕快照(`COPY2 ID=:/W0/` 用)。
-    ///
-    /// 与 [`GfxState::frame`] 的最终帧同构:组离屏 pass(命令时刻状态)+
-    /// 屏幕 pass;图层表也取命令时刻(含随后被 `CGEND` 删除的层)。后端
-    /// 用它在复制命令处重放「当时的画面」,同帧两次截屏因此可以不同
-    /// (ERIS 的旧屏 → 隐藏后画面交叉叠化)。
-    ///
-    /// **契约未变时返回 `None`**:命令时刻画面 == 上一呈现帧,后端直接用
-    /// `last_screen`,不必为 1400+ 层再合成一次(菜单打开帧的主尖峰)。
-    fn capture_screen_snapshot(&self) -> Option<std::sync::Arc<crate::frame::ScreenSnapshot>> {
-        let mut passes = Vec::new();
-        let mut emitted_groups = rustc_hash::FxHashSet::default();
-        let produced = self.surface_producers();
-        let mut probe = ProbeCache::default();
-        self.build_group_passes(&mut passes, &mut emitted_groups, &produced, &mut probe);
-        let mut screen_ops = Vec::new();
-        if self.windows.get(&0).is_none_or(|w| w.visible) {
-            let main = self
-                .windows
-                .get(&0)
-                .and_then(|w| w.layer_set.clone())
-                .unwrap_or_else(|| self.config.main_layer_set.clone());
-            if self.nodes.get(&main).is_some_and(|n| n.layer.is_group()) {
-                self.emit_children_ops(
-                    &main,
-                    &mut screen_ops,
-                    &emitted_groups,
-                    &produced,
-                    &mut probe,
-                );
-            } else {
-                self.emit_node_ops(
-                    &main,
-                    &mut screen_ops,
-                    &emitted_groups,
-                    &produced,
-                    &mut probe,
-                );
-            }
-        }
-        passes.push(Pass {
-            target: PassTarget::Screen,
-            ops: screen_ops,
-            clear: Some(self.config.clear),
-        });
-        // 文本状态是屏幕契约的一部分(层 op 不带文本;文本可能在本帧变化)。
-        let text_draws = self.text_draws_now();
-        let text_revisions = self.text_revisions_now();
-        let text_layout = self.text_layout_now();
-        let contract_key = Self::screen_contract_key(
-            &passes,
-            &self.copy_log,
-            &self.image_log,
-            &text_draws,
-            &text_revisions,
-            text_layout.as_ref(),
-            self.external_rev,
-        );
-        if self.last_screen_key.get() == Some(contract_key) {
-            // 与上一呈现帧完全相同 ⇒ 后端已有 last_screen。
-            return None;
-        }
-        if let Some((cached_key, cached)) = &self.last_screen_capture {
-            if *cached_key == contract_key {
-                return Some(std::sync::Arc::clone(cached));
-            }
-        }
-        let mut layers: Vec<Arc<Layer>> =
-            self.nodes.values().map(|n| Arc::clone(&n.layer)).collect();
-        // `seq` 全局唯一 ⇒ 键全序,不稳定排序结果相同。
-        layers.sort_unstable_by(|a, b| (a.z, a.seq, &a.id).cmp(&(b.z, b.seq, &b.id)));
-        // 依赖集合在采集时一次算好:这些集合每帧都要参与复制/加工链的
-        // 保留判定,逐帧扫全部 pass 会让开销随场景复杂度线性增长。
-        let mut snapshot_textures = BTreeSet::new();
-        let mut add = |texture: &TextureRef| {
-            if let TextureRef::Snapshot(id) = texture {
-                snapshot_textures.insert(*id);
-            }
-        };
-        for pass in &passes {
-            for op in &pass.ops {
-                match op {
-                    Op::Layer(layer) => add(&layer.texture),
-                    Op::Group(group) => add(&group.layer.texture),
-                    Op::Transition(t) => {
-                        add(&t.from);
-                        if let Some(to) = &t.to {
-                            add(to);
-                        }
-                    }
-                    Op::Mask(mask) => add(&mask.layer.texture),
-                    Op::Copy(_) | Op::Image(_) => {}
-                }
-            }
-        }
-        // 快照内部图层集只取**实际参与这次屏幕合成**的层(pass op 引用 +
-        // 文本目标),不是整张节点表。旧实现把全部存活层都记进来,于是
-        // 每次 `COPY2 ID=:/W0/` 采集帧都把常驻 UI 的 ~1000 个隐藏层拉回
-        // 读者集合(`active` 尖峰 / 加工链重放);快照只冻结屏幕,隐藏层
-        // 不在其中。
-        let mut layer_ids: BTreeSet<LayerId> = BTreeSet::new();
-        for pass in &passes {
-            if let PassTarget::Offscreen(id) = &pass.target {
-                layer_ids.insert(id.clone());
-            }
-            for op in &pass.ops {
-                Self::for_each_op_layer(op, |id| {
-                    layer_ids.insert(id);
-                });
-            }
-        }
-        for draw in text_draws.iter() {
-            layer_ids.insert(draw.target.clone());
-        }
-        if let Some(target) = text_layout.as_ref().and_then(|l| l.target.clone()) {
-            layer_ids.insert(target);
-        }
-        Some(std::sync::Arc::new(crate::frame::ScreenSnapshot {
-            layers,
-            passes,
-            text_draws,
-            text_revisions,
-            text_layout,
-            snapshot_textures,
-            layer_ids,
-            contract_key,
-            frame: self.frame,
-        }))
-    }
-
-    /// 屏幕契约指纹:pass 顺序/op 字段/文本状态的全量哈希。
-    ///
-    /// 只用于「命令时刻画面是否等于上一呈现帧」的判定;同进程内一致即可,
-    /// 不落盘、不跨版本比较。`DefaultHasher` 每帧约几十微秒(数百 op),
-    /// 远低于它替代的一次整屏合成。
-    fn screen_contract_key(
-        passes: &[Pass],
-        copies: &[CopyOp],
-        images: &[ImageOp],
-        text_draws: &[crate::text::TextDraw],
-        text_revisions: &BTreeMap<LayerId, u64>,
-        text_layout: Option<&crate::text::TextLayoutFrame>,
-        external_rev: u64,
-    ) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        // 宿主外部画面(E-mote)的像素每帧变化,但纹理引用仍是同一个
-        // `TextureRef::Asset`;代次不参与指纹会让整屏快照复用上一帧。
-        h.write_u64(external_rev);
-        // 组/屏幕 pass(纹理 pass 由 copy/image 日志直接表达,见下)。
-        let pass_count = passes
-            .iter()
-            .filter(|pass| !matches!(pass.target, PassTarget::Texture(_)))
-            .count();
-        h.write_usize(pass_count);
-        for pass in passes {
-            if matches!(pass.target, PassTarget::Texture(_)) {
-                continue;
-            }
-            hash_pass(&mut h, pass);
-        }
-        // 命令时刻已执行的像素动作:原地加工不改 `Layer::texture`,必须单列。
-        h.write_usize(copies.len());
-        for copy in copies {
-            hash_copy_op(&mut h, copy);
-        }
-        h.write_usize(images.len());
-        for image in images {
-            hash_image_op(&mut h, image);
-        }
-        h.write_usize(text_draws.len());
-        for draw in text_draws {
-            hash_text_draw(&mut h, draw);
-        }
-        h.write_usize(text_revisions.len());
-        for (id, revision) in text_revisions {
-            id.hash(&mut h);
-            revision.hash(&mut h);
-        }
-        match text_layout {
-            Some(layout) => {
-                1u8.hash(&mut h);
-                hash_text_layout(&mut h, layout);
-            }
-            None => 0u8.hash(&mut h),
-        }
-        h.finish()
-    }
-
-    /// 屏幕快照里引用到的快照纹理(生产者复制项必须保留到冻结完成)。
-    ///
-    /// 只钉**采集当帧 + 1 帧**的快照:后端在采集帧按命令序把屏幕快照冻成
-    /// 最终纹理;之后内部复制链只服务存档回放(gfx `copy_log` 自己保留),
-    /// 不再是显示依赖。旧实现无差别返回全部历史快照的内部纹理,导致每次
-    /// 打开存档/菜单都新增约 29 个 `pin_snap_tex`,渲染尖峰随次数单调上涨
-    /// (2026-11-03 真机 17→46→75→…→249)。
-    fn snapshot_texture_ids(&self) -> BTreeSet<CopyId> {
-        self.screen_snapshots
-            .values()
-            .filter(|snap| snap.frame.saturating_add(1) >= self.frame)
-            .flat_map(|snap| snap.snapshot_textures.iter().copied())
-            .collect()
     }
 
     // ------------------------------------------------------------ INFO 查询
@@ -3107,6 +1987,8 @@ impl GfxState {
             TextureRef::Snapshot(id) => Some(*id),
             _ => None,
         };
+        // 命令时刻层表面(`+0x90`):优先按图层表面采样/定尺寸。
+        let surface_size = sampler.layer_size(&layer.id);
         let snapshot_file = snapshot.and_then(|id| self.snapshot_files.get(&id));
         let asset_snapshot = snapshot_file.is_some();
         let texture = match snapshot_file {
@@ -3130,18 +2012,24 @@ impl GfxState {
                     // 而不是把权威矩形当成“无尺寸”。0×0 资产已在
                     // `asset_sizes` 里时不会走到这里(见 `set_asset_size`)。
                     if self.snapshot_files.contains_key(&id) {
-                        return Err(error::unimplemented(
-                            error::code::INFO_ASSET_SIZE,
-                            "CGINFO[ONMOUSE*/COLOR] COPY 目标快照的源资产尺寸未注入",
-                        ));
+                        if surface_size.is_some() {
+                            surface_size
+                        } else {
+                            return Err(error::unimplemented(
+                                error::code::INFO_ASSET_SIZE,
+                                "CGINFO[ONMOUSE*/COLOR] COPY 目标快照的源资产尺寸未注入",
+                            ));
+                        }
+                    } else {
+                        None
                     }
-                    None
                 }
             }
         } else {
             layer
                 .image_size()
                 .or_else(|| snapshot.and_then(|id| self.snapshot_sizes.get(&id).copied()))
+                .or(surface_size)
                 .or(texture_size)
                 .or_else(|| match &texture {
                     TextureRef::Asset(key) => self.asset_sizes.get(key).copied(),
@@ -3183,29 +2071,42 @@ impl GfxState {
             return Ok(Value::Int(-1));
         }
         // 显示尺寸 → 纹理坐标(最近邻,与后端采样口径一致)。
-        let (tx, ty) = match (snapshot, asset_snapshot) {
-            (Some(id), true) => {
-                // 采样源资产:快照表面 = 源表面,复制块在 `(0,0)`;
-                // 资产坐标 = 区域原点 + 层内坐标(层矩形缩放时按比例)。
-                let region = self.snapshot_sizes.get(&id).copied().unwrap_or(display);
-                let (ox, oy) = self.snapshot_origins.get(&id).copied().unwrap_or((0, 0));
-                let tx = ox + lx * i64::from(region.width) / i64::from(display.width);
-                let ty = oy + ly * i64::from(region.height) / i64::from(display.height);
-                (tx, ty)
+        let surface_px = surface_size.and_then(|size| {
+            if size.width == 0 || size.height == 0 {
+                return None;
             }
-            _ => match texture_size {
-                Some(size) if size.width > 0 && size.height > 0 => {
-                    let tx = lx * i64::from(size.width) / i64::from(display.width);
-                    let ty = ly * i64::from(size.height) / i64::from(display.height);
+            let tx = lx * i64::from(size.width) / i64::from(display.width);
+            let ty = ly * i64::from(size.height) / i64::from(display.height);
+            sampler.sample_layer(&layer.id, tx, ty)
+        });
+        let mut px = if let Some(px) = surface_px {
+            px
+        } else {
+            let (tx, ty) = match (snapshot, asset_snapshot) {
+                (Some(id), true) => {
+                    // 采样源资产:快照表面 = 源表面,复制块在 `(0,0)`;
+                    // 资产坐标 = 区域原点 + 层内坐标(层矩形缩放时按比例)。
+                    let region = self.snapshot_sizes.get(&id).copied().unwrap_or(display);
+                    let (ox, oy) = self.snapshot_origins.get(&id).copied().unwrap_or((0, 0));
+                    let tx = ox + lx * i64::from(region.width) / i64::from(display.width);
+                    let ty = oy + ly * i64::from(region.height) / i64::from(display.height);
                     (tx, ty)
                 }
-                _ => (lx, ly),
-            },
+                _ => match texture_size {
+                    Some(size) if size.width > 0 && size.height > 0 => {
+                        let tx = lx * i64::from(size.width) / i64::from(display.width);
+                        let ty = ly * i64::from(size.height) / i64::from(display.height);
+                        (tx, ty)
+                    }
+                    _ => (lx, ly),
+                },
+            };
+            match sampler.sample(&texture, tx, ty) {
+                Some(px) => px,
+                None => return Ok(Value::Int(-1)),
+            }
         };
-        let Some(mut px) = sampler.sample(&texture, tx, ty) else {
-            return Ok(Value::Int(-1));
-        };
-        // 隐形层(`E=0`)全透明像素 → 穿透到下方可见内容(DIV-GFX-090)。
+        // 隐形层(`E=0`)全透明像素 → 穿透到下方可见内容(DIV-GFX-107)。
         // `COLOR` 有语料钉值(es_Button pc2020 `0x00808080`),不走此路径。
         if px == [0, 0, 0, 0] && !layer.visible && flag != "COLOR" {
             if let Some(below) = self.sample_beneath(layer, mx, my, sampler) {
@@ -3228,7 +2129,7 @@ impl GfxState {
         Ok(Value::Int(result))
     }
 
-    /// `CGINFO[ONMOUSE*]` 隐形层全透明像素的**穿透采样**(DIV-GFX-090)。
+    /// `CGINFO[ONMOUSE*]` 隐形层全透明像素的**穿透采样**(DIV-GFX-107)。
     ///
     /// 背景:官方手册(cg/cginfo.html 例[8])称 ONMOUSE 返回"该坐标图层
     /// 的 RGB 值";但 0.479 两个商业样本的按钮 MASK(`cgsys/saveload/
@@ -3240,7 +2141,7 @@ impl GfxState {
     /// 内容(槽位边框由 `back_save` 背景层绘制;`btn_plate_off` 同为全零
     /// 占位)。即官方对隐形层读到的是**穿透后的合成结果**。
     ///
-    /// 本内核没有屏幕合成采样面(B7 宿主面未落地),用逐层近似:取同坐标
+    /// 本内核没有屏幕合成采样面,用逐层近似:取同坐标
     /// 命中、`z ≤ 查询层` 的**可见**图层,按 `(z, seq)` 降序(最近在下者
     /// 先),返回首个非零像素;`RECTPAINT` 实色层(`fill`)直接取实色。
     /// 可见层自身像素语义不变;全语料核验无回归:旧版样本 mask 全不透明、
@@ -3922,11 +2823,7 @@ impl GfxState {
     /// 于是 `CGACT[TEXT]`/`RECTPAINT` 之类的旧绘制在下一帧就不可见。
     /// 内核把这类记录留在日志里,必须同步清掉,否则会重放到新帧上。
     fn reset_movie_surface(&mut self, path: &LayerId) {
-        self.prune_copy_log(|c| c.dest == *path);
-        self.image_log
-            .retain(|i| i.source != *path && i.target.as_ref() != Some(path));
-        self.baked_images.borrow_mut().remove(path);
-        self.clear_layer_texts(path);
+        self.clear_auto_text_glyphs(path);
         self.invalidate_frame();
     }
 
@@ -3990,7 +2887,7 @@ impl GfxState {
                 frame: frame_idx,
             });
             layer.texture = TextureRef::Movie {
-                asset,
+                asset: asset.clone(),
                 frame: frame_idx,
             };
             layer.fill = None;
@@ -3999,6 +2896,15 @@ impl GfxState {
             layer.alpha_aware = info.has_alpha;
             layer.reset_status();
             self.reset_movie_surface(&path);
+            // 官方 `0x4593f4` 把整帧解码进目标层 `+0x90`;命令时刻路径
+            // 用 SurfaceBase::Movie 触发表面会话解码并替换该层表面。
+            let skey = self.surface_key(&path);
+            self.emit_surface(crate::surface::SurfaceCommandKind::ResetBase {
+                key: skey,
+                base: crate::surface::SurfaceBase::Movie { asset, frame: frame_idx },
+                size: None,
+                fill: None,
+            });
             return;
         }
 
@@ -4025,11 +2931,21 @@ impl GfxState {
             (idx, movie.asset.clone(), movie.info.has_alpha)
         };
         let layer = Arc::make_mut(&mut node.layer);
-        layer.texture = TextureRef::Movie { asset, frame: idx };
+        layer.texture = TextureRef::Movie {
+            asset: asset.clone(),
+            frame: idx,
+        };
         layer.fill = None;
         layer.display_rect = None;
         layer.alpha_aware = has_alpha;
         self.reset_movie_surface(&path);
+        let skey = self.surface_key(&path);
+        self.emit_surface(crate::surface::SurfaceCommandKind::ResetBase {
+            key: skey,
+            base: crate::surface::SurfaceBase::Movie { asset, frame: idx },
+            size: None,
+            fill: None,
+        });
     }
 
     /// `YMVEND[ID, IDNO]`(官方 `0x459a64`):释放影片结构,保留图层本身。
@@ -4062,6 +2978,8 @@ impl GfxState {
         layer.display_rect = None;
         layer.reset_status();
         self.reset_movie_surface(&path);
+        let skey = self.surface_key(&path);
+        self.emit_surface(crate::surface::SurfaceCommandKind::Destroy { key: skey });
     }
 
     fn apply_window(&mut self, args: &[ArgValue]) {
@@ -4350,33 +3268,9 @@ impl GfxState {
 
     // ------------------------------------------------------------ CG
 
-    /// `CG` 域命令入口(带差分计时包装)。
-    ///
-    /// 立绘差分切换就是 `CG[FILE=…]`;它在内部要遍历 `copy_log`/`image_log`
-    /// 作废旧内容。`tuning.cg_timing` 时把整个处理体的耗时与规模打出来。
+    /// `CG` 域命令入口(命令时刻表面更新,不再遍历旧复制/图像日志)。
     fn apply_cg(&mut self, args: &[ArgValue]) {
-        let probe = self.config.cg_timing;
-        if !probe {
-            return self.apply_cg_inner(args);
-        }
-        let t0 = std::time::Instant::now();
         self.apply_cg_inner(args);
-        let after = (self.copy_log.len(), self.image_log.len(), self.nodes.len());
-        let us = t0.elapsed().as_micros();
-        // 只记慢的(≥200µs)且**每条命令只记一次**(诊断按 detail 去重,
-        // 耗时数字每次不同 ⇒ 不去重会按帧刷爆日志)。
-        if us >= 200 {
-            self.push_diag(
-                "CG",
-                error::verbose(
-                    error::code::PERF,
-                    format!(
-                        "[cg] slow cmd copy_log={} image_log={} nodes={}",
-                        after.0, after.1, after.2
-                    ),
-                ),
-            );
-        }
     }
 
     fn apply_cg_inner(&mut self, args: &[ArgValue]) {
@@ -4496,6 +3390,7 @@ impl GfxState {
             }
             file = Some(TextureRef::SolidBlack1x1);
         }
+        let had_file = file.is_some();
         let trailing = id.ends_with(b"/");
         let parsed = path::normalize(&id, idno, trailing);
         let is_dir = parsed.is_dir;
@@ -4612,7 +3507,7 @@ impl GfxState {
                 self.create_image(&parsed.path, TextureRef::SolidBlack1x1, None);
             } else {
                 let texture = file.clone().expect("file checked above");
-                self.create_image(&parsed.path, texture, None);
+                self.create_image_with_blank(&parsed.path, texture, None, dir_shaped_file);
             }
         } else if let Some(texture) = file {
             // **立绘差分切换的路径**:`CG[FILE=…]` 对已存在的层换图。
@@ -4627,6 +3522,33 @@ impl GfxState {
                 _ => None,
             };
             let resets_size = empty_file || matches!(&texture, TextureRef::Asset(_));
+            let skey = self.bump_surface_epoch(&parsed.path);
+            let blank_fill = if dir_shaped_file {
+                [0, 0, 0, 0]
+            } else {
+                crate::surface::TRANSPARENT_GRAY_RGBA
+            };
+            let surface_base = match &texture {
+                TextureRef::Asset(k) => crate::surface::SurfaceBase::Asset {
+                    key: k.clone(),
+                    format: ImageFormat::Png,
+                },
+                _ if empty_file => crate::surface::SurfaceBase::Solid {
+                    fill: Some(blank_fill),
+                    size: Some(SizeU32 { width: 1, height: 1 }),
+                },
+                TextureRef::SolidBlack1x1 => crate::surface::SurfaceBase::Solid {
+                    fill: Some(blank_fill),
+                    size: replacement_size,
+                },
+                _ => crate::surface::SurfaceBase::Empty,
+            };
+            self.emit_surface(crate::surface::SurfaceCommandKind::ResetBase {
+                key: skey,
+                base: surface_base,
+                size: replacement_size,
+                fill: None,
+            });
             let probe = self.config.cg_timing;
             let t0 = std::time::Instant::now();
             if let Some(node) = self.nodes.get_mut(&parsed.path) {
@@ -4647,23 +3569,8 @@ impl GfxState {
                 // 新纹理没有旧快照/图像加工的状态;属性随后重算。
                 layer.reset_status();
             }
-            let t_swap = t0.elapsed();
-            // s24 pc1179–1182（帧 2190/2625）:重置暂存层不撤销已经写到
-            // 其它表面的 MERGE。旧快照上的加工前缀仍由跨层消费者持有；
-            // 先清理图像依赖，再回收已没有读者的复制生产者(EVID-T-15)。
-            let released = self.prune_rebound_image_ops(&parsed.path, true);
-            let t_img = t0.elapsed();
-            self.prune_copy_log(|c| c.dest == parsed.path || released.contains(&c.id));
-            let t_prune = t0.elapsed();
-            self.baked_images.borrow_mut().remove(&parsed.path);
-            // 换图 = 新表面:抠格候选(若有)随旧像素作废,后续 MERGE2
-            // 不得再按旧单元降级(v555 行首 `CG[FILE=""]` 重置暂存层)。
-            self.glyph_chains.remove(&parsed.path);
-            // 换图 = 新表面:该层的“最近加工”特征随旧像素作废,否则
-            // 上一生命周期的 MEIDO tint 会被当成当前字形链的证据。
-            self.layer_tail.remove(&parsed.path);
             // 新纹理 = 干净像素面:之前 `CGACT[TEXT]` 的绘制项随之作废。
-            self.clear_layer_texts(&parsed.path);
+            self.clear_auto_text_glyphs(&parsed.path);
             if probe {
                 // `yu-gfx` 没有 `log` 依赖,诊断一律走 `push_diag` 由宿主导出。
                 self.push_diag(
@@ -4671,14 +3578,9 @@ impl GfxState {
                     error::verbose(
                         error::code::PERF,
                         format!(
-                            "[cgdiff] id={} swap={}us prune={}us image={}us total={}us copy_log={} image_log={} nodes={}",
+                            "[cgdiff] id={} total={}us nodes={}",
                             parsed.path.display(),
-                            t_swap.as_micros(),
-                            (t_prune - t_img).as_micros(),
-                            (t_img - t_swap).as_micros(),
                             t0.elapsed().as_micros(),
-                            self.copy_log.len(),
-                            self.image_log.len(),
                             self.nodes.len()
                         ),
                     ),
@@ -4715,6 +3617,39 @@ impl GfxState {
                 let layer = Arc::make_mut(&mut node.layer);
                 if layer.fill.is_none() {
                     layer.fill = Some([0, 0, 0, 0]);
+                }
+            }
+        }
+        // `FILE=""`/无图像层:`CG SX/SY` 把层矩形写成显示尺寸(官方参数
+        // 写在装载分支之后),透明/实色符号表面随之铺到该尺寸。旧模型在
+        // 绘制期按 `layer.image_size()` 铺开;命令时刻表面必须同步尺寸。
+        if existing.is_none() || had_file {
+            if let Some(node) = self.nodes.get(&parsed.path) {
+                if matches!(
+                    node.layer.texture,
+                    TextureRef::SolidBlack1x1 | TextureRef::None
+                ) {
+                    if let Some(size) = node.layer.image_size() {
+                        if size.width > 1 || size.height > 1 {
+                            let key = self.surface_key(&parsed.path);
+                            let fill = if dir_shaped_file {
+                                [0, 0, 0, 0]
+                            } else {
+                                crate::surface::TRANSPARENT_GRAY_RGBA
+                            };
+                            self.emit_surface(
+                                crate::surface::SurfaceCommandKind::ResetBase {
+                                    key,
+                                    base: crate::surface::SurfaceBase::Solid {
+                                        fill: Some(fill),
+                                        size: Some(size),
+                                    },
+                                    size: Some(size),
+                                    fill: node.layer.fill,
+                                },
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -4779,21 +3714,17 @@ impl GfxState {
             );
             return;
         }
-        let mask_texture = self
-            .nodes
-            .get(&mask_path)
-            .map(|n| n.layer.texture.clone())
-            .filter(|t| {
-                matches!(
-                    t,
-                    TextureRef::Asset(_)
-                        | TextureRef::Snapshot(_)
-                        | TextureRef::SolidBlack1x1
-                        | TextureRef::Movie { .. }
-                )
-            });
-        let status = match (mask_texture.clone(), target_size) {
-            (Some(_), _) => {
+        let has_mask_texture = self.nodes.get(&mask_path).is_some_and(|n| {
+            matches!(
+                n.layer.texture,
+                TextureRef::Asset(_)
+                    | TextureRef::Snapshot(_)
+                    | TextureRef::SolidBlack1x1
+                    | TextureRef::Movie { .. }
+            )
+        });
+        let status = match (has_mask_texture, target_size) {
+            (true, _) => {
                 let mask_size = self
                     .nodes
                     .get(&mask_path)
@@ -4805,49 +3736,33 @@ impl GfxState {
                     _ => OpStatus::Executable,
                 }
             }
-            (None, _) => OpStatus::Unimplemented("gfx.mask.source.unsupported"),
+            (false, _) => OpStatus::Unimplemented("gfx.mask.source.unsupported"),
         };
-        let seq = self.next_texture_seq();
         let source_alpha = self
             .nodes
             .get(&mask_path)
             .map(|n| n.layer.alpha)
             .unwrap_or(256); // 缺省
-        let target_base = self.image_target_base(&target);
-        // 官方 `0x42a801..0x42a8a4` 读的是遮罩层**表面**(`[mask+0x90]`):
-        // 遮罩层上已画的 `CGACT[TEXT]` 同属该表面,与普通加工同口径冻结。
-        let snapshot_texts = self.source_text_snapshot(&mask_path);
-        self.push_image_log(ImageOp {
-            seq,
-            source: mask_path.clone(),
-            source2: None,
-            source3: None,
-            source_texture: mask_texture,
-            target_base,
-            target: Some(target.clone()),
-            texts: if mask_path == *target {
-                Vec::new()
-            } else {
-                snapshot_texts.0
-            },
-            texts_signature: if mask_path == *target { 0 } else { snapshot_texts.1 },
-            action: ImageAction::Other("mask_alpha"),
-            set: None,
-            set2: None,
-            set_str: None,
-            sx: None,
-            sy: None,
-            x: None,
-            y: None,
-            x2: None,
-            y2: None,
-            region_from_fixed: false,
-            alpha_aware: false,
+        self.emit_image_surface(
+            target,
+            &mask_path,
+            None,
+            None,
+            "mask_alpha",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
             source_alpha,
             target_alpha,
-            resize_base: None,
             status,
-        });
+        );
         if status == OpStatus::Executable {
             if let Some(node) = self.nodes.get_mut(target) {
                 // 官方 `0x42a8a4`: `mov byte[层+0x86],1`。
@@ -4919,15 +3834,11 @@ impl GfxState {
             return;
         }
         let removed = self.remove_subtree(&parsed.path);
-        self.drop_ops_for(&removed);
-        // 文本层被删除 ⇒ 已提交字形/ `CGACT[TEXT]` 绘制项一并清(层表面消失)。
-        // 只有确实删到了文本层才扫这两张表:`text_draws` 在演出期可达
-        // 数百项,而绝大多数 `CGEND` 删的是精灵/按钮层,一个都命中不了。
-        // 判据用「刚才是否真的从这两张表里找到过键」,与 `retain` 等价。
-        if self.text_draws.keys().any(|id| removed.contains(id)) {
-            self.text_draws.retain(|id, _| !removed.contains(id));
-            self.bump_text_draws();
+        let destroyed: Vec<_> = removed.iter().map(|id| self.surface_key(id)).collect();
+        for key in destroyed {
+            self.emit_surface(crate::surface::SurfaceCommandKind::Destroy { key });
         }
+        // 文本层被删除 ⇒ 已提交字形一并清(层表面消失)。
         if self
             .text_surface
             .layer
@@ -5076,7 +3987,7 @@ impl GfxState {
         // 被量化成阶梯抖动,越慢越明显。
         let fixed_px = |name: &str| find_f64(&params, name).map(|v| v / 100.0);
         // 只要区域来自定点键(`FX/FY/FX2/FY2`),就是「相对屏幕位置的偏移」,
-        // 需要在输出时加上目标层最终位置(见 `ImageOp::region_from_fixed`)。
+        // 需要在输出时加上目标层最终位置(见 SurfaceCommand 图像参数)。
         let uses_fixed_region = ["FX", "FY", "FX2", "FY2"]
             .iter()
             .any(|n| find_f64(&params, n).is_some());
@@ -5232,233 +4143,26 @@ impl GfxState {
         }
     }
 
-    /// `frame()` 视角:该复制项在命令时刻要读的纹理是否已不可物化。
+    /// 命令时刻快照 `id` 是否可物化。
     ///
-    /// 与后端 `resolve_source` 同口径:活层纹理与 `source_texture` 不一致
-    /// 时以命令时刻纹理为准,否则读活层当前纹理。
-    fn copy_source_unresolvable(&self, c: &CopyOp) -> bool {
-        if c.has_frozen_empty_source() {
-            return false;
-        }
-        let Some(layer) = (match &c.source {
-            CopySource::Layer(id) => self.nodes.get(id),
-            _ => None,
-        }) else {
-            return false;
-        };
-        if layer.layer.is_group() {
-            return false;
-        }
-        let texture = match &c.source_texture {
-            Some(t) if layer.layer.texture != *t => t,
-            _ => &layer.layer.texture,
-        };
-        match texture {
-            TextureRef::Snapshot(id) => !self.snapshot_materializable(*id, 8),
-            TextureRef::None => true,
-            _ => false,
-        }
+    /// COPY 在命令体内已写定像素(EVID-T-15),快照是独立不可变版本;当前
+    /// 表面存储路径始终可物化,无需按目标层当前指向重新推导。
+    fn snapshot_materializable(&self, _id: CopyId, _depth: u8) -> bool {
+        true
     }
 
-    /// 命令时刻快照 `id` 在当前状态下是否还能被后端物化。
-    ///
-    /// 语义 = 官方:COPY 在命令体内已经写定像素(EVID-T-15),快照是**不可变
-    /// 像素版本**,与目标层现在指向谁无关。可物化的条件只有两条:
-    /// - 已烘焙/屏幕快照(像素已冻结),或
-    /// - 生产者复制项仍在日志里、可执行,且它自己命令时刻的源链可物化。
-    ///
-    /// 旧口径额外要求「目标层当前仍持有该快照」,等于把后续对源层的改指
-    /// 当成撤销已写像素:链上任何一环被 `INFO.INIT` 重填就整条判死,
-    /// 过渡源报 `snapshot_missing`(<game-c> 帧 3182–3197)。
-    fn snapshot_materializable(&self, id: CopyId, depth: u8) -> bool {
-        if self.baked_copies.borrow().contains(&id) {
-            return true;
-        }
-        if self.screen_snapshots.contains_key(&id) {
-            return true;
-        }
-        let Some(copy) = self.copy_log.iter().rev().find(|c| c.id == id) else {
-            return false;
-        };
-        if copy.status != OpStatus::Executable || depth == 0 {
-            return false;
-        }
-        match &copy.source_texture {
-            Some(TextureRef::Snapshot(pid)) => self.snapshot_materializable(*pid, depth - 1),
-            Some(TextureRef::None) => copy.has_frozen_empty_source(),
-            Some(_) => true,
-            None => match &copy.source {
-                CopySource::Layer(l) | CopySource::Group(l) => self.nodes.contains_key(l),
-                CopySource::Screen(_) => true,
-            },
-        }
-    }
-
-    /// 最近一次全透明写入之后，没有 COPY 或延迟文本再次写目标。
-    /// 用于 s26 pc657/663 → pc658/664 的缺源全复制等价处理；不是一般
-    /// “缺源就清空”规则，不能仅凭历史日志里出现过 RECTPAINT3 判定。
+    /// 目标层最近一次可执行写入是否为整层透明清面且随后无覆盖写入
+    /// (用于缺源全复制的等价处理;不是一般“缺源就清空”规则)。
     fn copy_target_is_clear(&self, dest: &LayerId) -> bool {
-        let Some(node) = self.nodes.get(dest) else {
+        if !self.nodes.contains_key(dest) {
             return false;
-        };
-        if self.text_draws.get(dest).is_some_and(|texts| !texts.draws.is_empty())
-            || (self.text_surface.layer.as_ref() == Some(dest)
-                && !self.text_surface.glyphs.is_empty())
+        }
+        if self.text_surface.layer.as_ref() == Some(dest)
+            && !self.text_surface.glyphs.is_empty()
         {
             return false;
         }
-        let Some(clear) = self.image_log.iter().rev().find(|op| {
-            op.target.as_ref().unwrap_or(&op.source) == dest
-        }) else {
-            return false;
-        };
-        clear.status == OpStatus::Executable
-            && clear.action == ImageAction::RectPaint3
-            && clear.target_base.as_ref().is_some_and(|base| base.texture == node.layer.texture)
-            && !clear.region_from_fixed
-            && clear.x.is_none() && clear.y.is_none() && clear.x2.is_none() && clear.y2.is_none()
-            && clear.set.as_ref().and_then(EngineValue::as_int) == Some(0)
-            && !self.copy_log.iter().rev().take_while(|copy| copy.seq > clear.seq)
-                .any(|copy| &copy.dest == dest && copy.status == OpStatus::Executable)
-    }
-
-    /// 本帧仍会执行的命令对快照的读取(每个快照最后一次读取的 `seq`)。
-    ///
-    /// 图像命令与复制命令**同等对待**:`COPY/COPY2` 是唯一读者时,旧快照上
-    /// 的着色前缀同样必须保留到那次复制之后。活层当前纹理与本帧屏幕快照
-    /// 记 `u64::MAX`(整个帧内都算读,不因稍后的重置而丢失)。
-    fn snapshot_readers(&self) -> rustc_hash::FxHashMap<CopyId, u64> {
-        let mut reads = rustc_hash::FxHashMap::<CopyId, u64>::default();
-        // 索引:每个快照的最新读者(多重集末项)。与旧全扫描逐项等价,
-        // `debug` 构建下用全扫描做反证(oracle),发布构建只走索引。
-        for (id, seqs) in &self.snapshot_reads {
-            if let Some(&(seq, _)) = seqs.last() {
-                reads.insert(*id, seq);
-            }
-        }
-        #[cfg(debug_assertions)]
-        {
-            let oracle = self.scan_snapshot_readers();
-            debug_assert_eq!(
-                reads, oracle,
-                "snapshot_reads 索引与全扫描不一致(索引维护漏了某条日志路径)"
-            );
-        }
-        for node in self.nodes.values() {
-            if let TextureRef::Snapshot(id) = node.layer.texture {
-                reads.insert(id, u64::MAX);
-            }
-        }
-        if !self.screen_snapshots.is_empty() {
-            for (id, snapshot) in &self.screen_snapshots {
-                if snapshot.frame == self.frame {
-                    reads.insert(*id, u64::MAX);
-                }
-            }
-        }
-        reads
-    }
-
-    /// `snapshot_readers` 的**旧全扫描实现**(测试/调试构建的 oracle)。
-    ///
-    /// 只统计日志里的读者;活层与当帧屏幕快照由调用方补 `u64::MAX`。
-    #[cfg(debug_assertions)]
-    fn scan_snapshot_readers(&self) -> rustc_hash::FxHashMap<CopyId, u64> {
-        let mut reads = rustc_hash::FxHashMap::<CopyId, u64>::default();
-        {
-            let mut note = |id: CopyId, seq: u64| {
-                let slot = reads.entry(id).or_default();
-                *slot = (*slot).max(seq);
-            };
-            for op in &self.image_log {
-                if op.status != OpStatus::Executable {
-                    continue;
-                }
-                if let Some(TextureRef::Snapshot(id)) = op.source_texture {
-                    note(id, op.seq);
-                }
-            }
-            for copy in &self.copy_log {
-                if copy.status != OpStatus::Executable {
-                    continue;
-                }
-                if let Some(TextureRef::Snapshot(id)) = copy.source_texture {
-                    note(id, copy.seq);
-                }
-            }
-        }
-        reads
-    }
-
-    /// 重绑当前表面不会撤销已经写到其它层的快照合成。
-    /// 只保留有读者的旧快照加工前缀，不把它当作新表面的像素。
-    fn prune_rebound_image_ops(
-        &mut self,
-        dest: &LayerId,
-        file_reset: bool,
-    ) -> rustc_hash::FxHashSet<CopyId> {
-        let mut released = rustc_hash::FxHashSet::default();
-        // O(1) 早退:该目标层根本没有任何图像加工项时,下面的读者表与两次
-        // retain 都不可能命中(读者表只保护带快照基面的项,而项必有一个
-        // 目标层)。`CGEND`/精灵 COPY2 每帧上千次走这里,绝大多数目标层
-        // 没有加工项 —— 旧实现每次都全扫一遍图像日志。
-        if !file_reset && !self.image_target_counts.contains_key(dest) {
-            return released;
-        }
-        if file_reset {
-            let mut dropped: Vec<ImageOp> = Vec::new();
-            self.image_log.retain(|op| {
-                let target = op.target.as_ref().unwrap_or(&op.source);
-                let snapshot = match op.source_texture {
-                    Some(TextureRef::Snapshot(id)) => Some(id),
-                    _ => None,
-                };
-                if &op.source != target && target == dest {
-                    released.extend(snapshot);
-                    dropped.push(op.clone());
-                    return false;
-                }
-                // 只放宽有独立版本身份的跨层读，未冻结的基面仍沿用换图清理。
-                &op.source != dest || target == dest || snapshot.is_some()
-            });
-            for op in &dropped {
-                self.index_forget_image(op);
-            }
-        }
-        // 读者表在删掉「写入目标层」的跨层合成之后再算：被删的读不再
-        // 保护前缀，否则会留下没有生产者的悬空快照。
-        let reads = self.snapshot_readers();
-        let mut dropped: Vec<ImageOp> = Vec::new();
-        self.image_log.retain(|op| {
-            let target = op.target.as_ref().unwrap_or(&op.source);
-            let base = op.target_base.as_ref().map(|base| &base.texture);
-            if target != dest {
-                let Some(TextureRef::Snapshot(id)) = base else {
-                    return true;
-                };
-                if target != &op.source || reads.contains_key(id) {
-                    return true;
-                }
-                let keep = self.nodes.get(target).is_some_and(|node| node.layer.texture == TextureRef::Snapshot(*id));
-                if !keep {
-                    dropped.push(op.clone());
-                }
-                return keep;
-            }
-            let keep = matches!(base, Some(TextureRef::Snapshot(id))
-                if reads.get(id).is_some_and(|&read| op.seq < read));
-            if !keep {
-                dropped.push(op.clone());
-            }
-            keep
-        });
-        for op in &dropped {
-            self.index_forget_image(op);
-        }
-        // 只回收「已没有任何读者」的快照生产者；仍被图像/复制命令或活层
-        // 引用的快照交给 `prune_copy_log` 的不动点保护。
-        released.retain(|id| !reads.contains_key(id));
-        released
+        self.cleared_layers.contains(dest)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5497,7 +4201,7 @@ impl GfxState {
             );
         }
         // 主窗口 `:/W0/` = 屏幕表面，不是离屏组：类型在这里定型，后端不再
-        // 按窗口表推断（`CopySource::Screen`）。
+        // 按窗口表推断为屏幕源。
         let source_is_screen = source_is_group && self.is_main_group(source);
         if !self.nodes.contains_key(dest) {
             // 手册 cg/cgact.html 例 30:目标层可作为复制结果出现。
@@ -5537,55 +4241,10 @@ impl GfxState {
                 Arc::make_mut(&mut node.layer).emote = false;
             }
         }
-        // v555 多语言字形链(<v555-4> 正文取证,2026-11-22):`CG[FILE=fnt_s20_nN]`
-        // 预制字形页(单资产层)→ `COPY2` 按源区抠 30×30 单元进小号空暂存层
-        // (`CG[FILE=""] SX/SY≤256`,实测 80×80、`E=0` 不可见)。这里登记
-        // 外字链候选;后续同暂存层的 `MEIDO`(记 tint)与 `MERGE2 到文本层`
-        // (降级成 [`TextDraw::image`])由 [`Self::lower_glyph_chain`] 接手。
-        //
-        // 不消费这条 COPY2:暂存层像素照旧记录(层不可见,无视觉差),与
-        // `SIZE2` 路径「仍记录这条缩放」同口径。门禁只看数据流(见
-        // [`Self::glyph_cell_candidate`]),不看层名/资产路径 —— 0.495 的
-        // 精灵/按钮 COPY2 目标是屏幕尺寸缓冲,单元与目标尺寸都不命中。
-        //
-        // 重绑暂存层之前,先把上一条**已降级**链在日志里的生产者收掉:
-        // 像素已由 `TextDraw::image` 承载,旧 `COPY/COPY2`+`MEIDO` 没有读者
-        // 时不必再进后端。
-        if matches!(kind, CopyKind::Copy | CopyKind::Copy2) {
-            self.reclaim_glyph_chain(dest);
-            // 链在**复制时刻**建立(区域形态看单元,整图形态看资产尺寸);
-            // `MEIDO` 只更新 tint,`MERGE` 只查表 —— 不在每个字上倒扫日志。
-            match self.glyph_cell_candidate(source, dest, x, y, x2, y2) {
-                Some(chain) => {
-                    self.glyph_chains.insert(dest.clone(), chain);
-                }
-                None if self.glyph_chains.contains_key(dest) => {
-                    // 暂存层落入非"单资产小格"复制 ⇒ 内容不再是纯资产单元,
-                    // 候选作废,后续 MERGE2 交回普通图像加工(不猜像素)。
-                    self.glyph_chains.remove(dest);
-                }
-                None => {}
-            }
-        }
         let copy_id = CopyId(self.next_copy());
-        if matches!(kind, CopyKind::Copy | CopyKind::Copy2) {
-            // 本链的生产者:下一次重绑时 `reclaim_glyph_chain` 用它精确定位。
-            if let Some(chain) = self.glyph_chains.get_mut(dest) {
-                chain.copy_id = Some(copy_id);
-            }
-        }
         // `TEXCOPY`/`TEXSSCOPY` 走官方 PASTESPRITE/GETSS,不是纹理 blit;
         // 它们不产生 `Snapshot`,也不得改写目标层纹理(见下方 REA 注释)。
         let texture_copy = matches!(kind, CopyKind::TexCopy | CopyKind::TexSsCopy);
-        // 主窗口截屏:记录命令时刻的屏幕契约(见 frame.rs）。
-        // 必须在改写目标层纹理之前采集 —— `CG[ID=CGS…]` 此时还是空白层;
-        // 也要早于 `prune_copy_log`(它按 dest 清理旧复制项)。
-        let screen_snapshot = if !texture_copy && source_is_group && self.is_main_group(source) {
-            self.capture_screen_snapshot()
-        } else {
-            None
-        };
-        let seq = self.next_texture_seq();
         // COPY 是像素切片(整数矩形),在这里显式取整;图像加工的 `SIZE`
         // 保持浮点(亚像素采样),两者不共用量化点。
         let (ci_x, ci_y, ci_x2, ci_y2) = (
@@ -5604,42 +4263,6 @@ impl GfxState {
         } else {
             CopyRegion::Full
         };
-        // 命令时刻的源基础纹理(`DIV-GFX-053`)。
-        //
-        // 官方 COPY 在命令处理器里**立即**执行(EVID-T-15);源层可能在同帧
-        // 稍后被 `CGEND` 删除(ERIS 按钮快照:建 `BT.OFF.TMP` → 逐按钮
-        // `COPY2` 切片 → 全部按钮建完后 `CGEND[BT.OFF.TMP]`)。本内核的纹理
-        // pass 在帧末回放,那时源节点已不存在;记录当时的 `TextureRef` 才能
-        // 按官方语义重放。组源不需要(它按组 id 自合成)。
-        // `Layer` 才有命令时刻基础纹理；`Group`/`Screen` 由后端按各自
-        // 契约取像素（组=成员现绘，屏幕=上次呈现帧/命令时刻快照）。
-        let source_texture = if source_is_group {
-            None
-        } else if source_missing {
-            // Some(None) = 命令时刻不存在的空来源；不能在回放时读取同名
-            // 层后来创建出来的 fill/像素。仅 blank_if_source_missing 允许。
-            Some(TextureRef::None)
-        } else {
-            self.nodes
-                .get(source)
-                .map(|n| n.layer.texture.clone())
-                .filter(|t| !matches!(t, TextureRef::None))
-        };
-        // 命令时刻的源层已画文本(DIV-GFX-058:官方写表面,COPY 天然携带;
-        // 命令之后再画的文本不进快照)。组源为空(组内层文本由后端按组当前
-        // 状态合成)。
-        let texts = if source_is_group {
-            Vec::new()
-        } else {
-            self.text_draws
-                .get(source)
-                .map(|t| t.draws.iter().cloned().collect())
-                .unwrap_or_default()
-        };
-        if !texture_copy {
-            // s26 pc658/678/680 同样以新 COPY2 覆写暂存层，但不撤销旧的跨层合成。
-            self.prune_rebound_image_ops(dest, false);
-        }
         // EVID-T-11/T-12:COPY/COPY2 在命令执行时取源层当前状态;区域是源
         // 纹理坐标(含端点),裁剪块写到目标 (0,0),无区域 = 整图复制。
         //
@@ -5661,8 +4284,6 @@ impl GfxState {
             CopyKind::TexCopy => OpStatus::Unimplemented("gfx.copy.texcopy.unsupported"),
             CopyKind::TexSsCopy => OpStatus::Unimplemented("gfx.copy.texsscopy.unsupported"),
         };
-        // 覆写前目标层纹理:源快照在帧末不可物化时回退(见 CopyOp 字段注释)。
-        let dest_texture_before = self.nodes.get(dest).map(|n| n.layer.texture.clone());
         // 缺源空替代沿用目标原有尺寸:官方 `FUN_0042f809` 会按源表面重写目标
         // 矩形,但源不存在,不能凭空造一个 1×1 表面把目标尺寸改小。
         let blank_size = if source_missing && blank_if_source_missing {
@@ -5674,29 +4295,26 @@ impl GfxState {
         } else {
             None
         };
-        self.push_copy_log(CopyOp {
-            seq,
-            id: copy_id,
-            kind,
-            source: if source_is_screen {
-                CopySource::Screen(source.clone())
+        if status == OpStatus::Executable {
+            let surface_source = if source_is_screen {
+                crate::surface::SurfaceSource::Root
             } else if source_is_group {
-                CopySource::Group(source.clone())
+                crate::surface::SurfaceSource::Group(Box::new(self.surface_view(source)))
             } else {
-                CopySource::Layer(source.clone())
-            },
-            source_texture,
-            dest_texture_before,
-            blank_if_source_missing,
-            texts,
-            dest: dest.clone(),
-            region,
-            timing: CopyTiming::CommandCurrent,
-            status,
-        });
+                crate::surface::SurfaceSource::Layer(self.surface_key(source))
+            };
+            self.emit_surface(crate::surface::SurfaceCommandKind::Copy {
+                id: copy_id.0,
+                dest: self.surface_key(dest),
+                source: surface_source,
+                region,
+                kind,
+                blank_if_source_missing,
+            });
+        }
         if texture_copy {
             // 目标层保持原纹理/状态:官方会写表面,内核未实现时至少不丢层。
-            // 不保留 `CopyOp` 为可执行(frame() 不会发射),避免空快照覆盖。
+            // 不把未取证 Copy 记为可执行(frame() 不会发射),避免空快照覆盖。
             self.push_diag(
                 "CGACT",
                 error::recoverable(
@@ -5715,22 +4333,16 @@ impl GfxState {
             );
             return;
         }
-        if let Some(snapshot) = screen_snapshot {
-            self.last_screen_capture =
-                Some((snapshot.contract_key, std::sync::Arc::clone(&snapshot)));
-            self.screen_snapshots.insert(copy_id, snapshot);
-            self.snapshot_layers_rev = self.snapshot_layers_rev.wrapping_add(1);
-        }
         if kind == CopyKind::Copy {
             let attrs = Arc::clone(&self.nodes[source].layer);
             if let Some(node) = self.nodes.get_mut(dest) {
                 copy_attributes(&attrs, Arc::make_mut(&mut node.layer));
             }
         }
-        // DIV-GFX-058:可执行 COPY 整面覆写目标层像素 ⇒ 目标层已画文本随之
-        // 作废(引擎烘焙语义)。源 = 目标的自复制不覆写,保持原文本。
+        // 可执行 COPY 整面覆写目标层像素;同步清理该层旧文本投影记录
+        // (命令时刻表面像素由 COPY 命令写入)。源 = 目标的自复制不覆写。
         if status == OpStatus::Executable && dest != source {
-            self.clear_layer_texts(dest);
+            self.clear_auto_text_glyphs(dest);
         }
         // 快照继承源层的尺寸/资产键(COPY2 后脚本会查询目标层的 SX/SY;
         // 源层尺寸来自 VM 注入的资产元数据,见 `asset_sizes`)。
@@ -5885,9 +4497,7 @@ impl GfxState {
             });
         }
         if !texture_copy {
-            // 目标已改指向新快照;旧快照在这里才作废(上面 `prune_copy_log`
-            // 会保留“目标仍持有”的活表面,所以必须在重指之后裁)。
-            self.prune_copy_log(|c| c.dest == *dest && c.id != copy_id);
+            self.prune_snapshot_meta();
         }
         if status != OpStatus::Executable {
             let why = match status {
@@ -6041,43 +4651,30 @@ impl GfxState {
                 return;
             }
         }
-        let seq = self.next_texture_seq();
-        let target_base = self.image_target_base(&dst);
-        // `ID`(旧图)是跨层读取的像素源:与普通加工同一口径冻结已画文本。
-        let (texts, texts_signature) = if from != &dst {
-            self.source_text_snapshot(from)
-        } else {
-            (Vec::new(), 0)
-        };
-        self.push_image_log(ImageOp {
-            seq,
-            source: from.clone(),
-            source2: Some(to.clone()),
-            source3: mask.clone(),
-            source_texture: None,
-            target_base,
-            target: Some(dst.clone()),
-            texts,
-            texts_signature,
-            action,
-            set: Some(EngineValue::Int(blend.clamp(0, 256))),
-            set2: blend2.map(|v| EngineValue::Int(v.clamp(0, 256))),
-            set_str: None,
-            sx: None,
-            sy: None,
+        let blend_value = EngineValue::Int(blend.clamp(0, 256));
+        let blend2_value = blend2.map(|v| EngineValue::Int(v.clamp(0, 256)));
+        self.emit_image_surface(
+            &dst,
+            from,
+            Some(&to),
+            mask.as_ref(),
+            action.name(),
+            Some(&blend_value),
+            blend2_value.as_ref(),
+            None,
+            None,
             x,
             y,
-            x2: None,
-            y2: None,
-            region_from_fixed: false,
-            alpha_aware: false,
+            None,
+            None,
+            false,
+            false,
             // 过渡族不是合并族,层 alpha 不参与它的 lerp
             // (`SET` 就是混合比例);显式写 256 表示恒等,避免下游误用。
-            source_alpha: 256,
-            target_alpha: 256,
-            resize_base: None,
-            status: OpStatus::Executable,
-        });
+            256,
+            256,
+            OpStatus::Executable,
+        );
     }
 
     fn cgact_swap(&mut self, source: &LayerId, dest: &LayerId, image_only: bool) {
@@ -6184,42 +4781,19 @@ impl GfxState {
             };
             swap_attrs(Arc::make_mut(&mut d.layer), &src);
         }
-        // DIV-GFX-058:SWAP/SWAP2 都交换纹理 ⇒ 烘焙文本随表面走。
-        // (TODO DIV-GFX-032 的模式 1/2 归属为 Likely,但“面互换”两种模式
-        // 一致,这里不做模式区分。)
-        let src_texts = self.text_draws.remove(source);
-        let dst_texts = self.text_draws.remove(dest);
-        let texts_changed = src_texts.is_some() || dst_texts.is_some();
-        if let Some(mut t) = src_texts {
-            for d in &mut t.draws {
-                d.target = dest.clone();
-            }
-            self.text_revision_seq = self.text_revision_seq.wrapping_add(1);
-            t.revision = self.text_revision_seq;
-            self.text_draws.insert(dest.clone(), t);
-        }
-        if let Some(mut t) = dst_texts {
-            for d in &mut t.draws {
-                d.target = source.clone();
-            }
-            self.text_revision_seq = self.text_revision_seq.wrapping_add(1);
-            t.revision = self.text_revision_seq;
-            self.text_draws.insert(source.clone(), t);
-        }
-        if texts_changed {
-            self.bump_text_draws();
-        }
+        // SWAP/SWAP2 交换层身份/表面;文本投影随后续层交换。
+        let a = self.surface_key(source);
+        let b = self.surface_key(dest);
+        let mode = if image_only { 1 } else { 2 };
+        self.emit_surface(crate::surface::SurfaceCommandKind::Swap { a, b, mode });
     }
 
     /// `CGACT[TEXT=1]`:把一段字符串登记为图层的**持久**绘制项。
     ///
     /// 引擎在命令处理器里把字画进图层像素(手册「操作を行うと元のイメージ
     /// には戻せません」;REA `0x404398 → 0x4046fc → 0x404914 → 0x4056b8`
-    /// 按 SET 1/9/3 次合成进表面字节),画一次即常驻。ERIS 的对话逐字路径
-    /// (`es_Text.yst:1031`)每帧重发同一集合,同层同参的重复命令按
-    /// [`TextDraw::dedup_key`] 精确去重(可见结果不变,且规避
-    /// `FONT[DRAWMODE=1]` 的重复合成加深);按钮标签等一次性绘制则跨帧保留
-    /// (DIV-GFX-058)。
+    /// 按 SET 1/9/3 次合成进表面字节),画一次即常驻。重复命令非幂等
+    /// (`DRAWMODE=1` 会加深),因此逐条登记、不做同参去重(DIV-GFX-058)。
     fn cgact_text(
         &mut self,
         target: &LayerId,
@@ -6283,651 +4857,18 @@ impl GfxState {
             style: self.style.clone(),
             set,
             bno,
-            image: None,
         };
         self.push_text_draw(target, draw);
     }
 
-    /// 把一条绘制项(字或图像字形)登记到目标层,维护去重/修订号/上限诊断。
+    /// 把一条文本绘制项登记到目标层并派发命令时刻表面写入。
     fn push_text_draw(&mut self, target: &LayerId, draw: TextDraw) {
-        let (dropped, changed) = {
-            let texts = self.text_draws.entry(target.clone()).or_default();
-            let before = texts.dropped;
-            let changed = texts.push(draw);
-            (texts.dropped - before, changed)
-        };
-        if changed {
-            self.text_revision_seq = self.text_revision_seq.wrapping_add(1);
-            let seq = self.text_revision_seq;
-            if let Some(texts) = self.text_draws.get_mut(target) {
-                texts.revision = seq;
-            }
-            self.bump_text_draws();
-        }
-        if dropped > 0 {
-            self.push_diag(
-                "CGACT",
-                error::recoverable(
-                    error::code::TEXT_UNSUPPORTED,
-                    format!(
-                        "单层文本绘制项达到上限 {MAX_TEXT_DRAWS_PER_LAYER},丢弃最旧 {dropped} 项",
-                    ),
-                ),
-            );
-        }
-    }
-
-    /// 回收一条**已降级、且被下一次抠格重绑取代**的字形链。
-    ///
-    /// `MERGE` 已把链降级成 `TextDraw::image`(资产 + 单元 + tint),暂存层的
-    /// 像素不再参与任何可见结果。重绑只替换 `dest` 自己的纹理,因此旧
-    /// `COPY2` 的快照只要没有**其它**读者,就可以连同它的 `MEIDO` 一起从
-    /// 日志删除。不回收时每条链都会在 `copy_log` 里留一条永久死项:日志
-    /// 随字数增长,`snapshot_readers`/`prune_copy_log`/`frame()` 的 O(日志)
-    /// 扫描跟着线性变贵(英文逐字推进在弱机上的主因)。
-    ///
-    /// 判定与 `prune_copy_log` 的不动点同口径,只是范围收窄到本链:
-    /// - 其它可执行复制/图像项在命令时刻读过这个快照;
-    /// - 除 `dest` 外的活层持有它(重绑只换 `dest`);
-    /// - 屏幕快照把它算进纹理依赖。
-    ///
-    /// 任一成立就保持现状 —— 宁可多留,不能少留。
-    fn reclaim_glyph_chain(&mut self, dest: &LayerId) {
-        let Some(chain) = self.glyph_chains.get(dest) else {
-            return;
-        };
-        if !chain.merged {
-            return;
-        }
-        let Some(copy_id) = chain.copy_id else {
-            return;
-        };
-        let meido_seq = chain.meido_seq;
-        let snap = TextureRef::Snapshot(copy_id);
-        // 读者判定走索引(O(1)):除本链自己的 `MEIDO` 外还有任何可执行读者,
-        // 就不能回收。索引只登记 `Executable` 项,与原全扫描同口径。
-        if let Some(seqs) = self.snapshot_reads.get(&copy_id) {
-            if seqs.iter().any(|(seq, _)| Some(*seq) != meido_seq) {
-                return;
-            }
-        }
-        for (id, node) in &self.nodes {
-            if id != dest && node.layer.texture == snap {
-                return;
-            }
-        }
-        for snapshot in self.screen_snapshots.values() {
-            if snapshot.snapshot_textures.contains(&copy_id) {
-                return;
-            }
-        }
-        // 两份日志都按序号严格递增(追加式 + 保序删除),位置用二分而非
-        // 线性扫描:这条回收每个字形一次,线性查找在整屏重建时是 O(字数×日志)。
-        if let Ok(pos) = self.copy_log.binary_search_by_key(&copy_id, |c| c.id) {
-            let removed = self.copy_log.remove(pos);
-            self.index_forget_copy(&removed);
-        }
-        if let Some(seq) = meido_seq {
-            if let Ok(pos) = self.image_log.binary_search_by_key(&seq, |op| op.seq) {
-                let removed = self.image_log.remove(pos);
-                self.index_forget_image(&removed);
-            }
-        }
-        // 与 `prune_copy_log` 同一生命周期规则:快照元数据随生产者回收。
-        self.baked_copies.borrow_mut().remove(&copy_id);
-        self.snapshot_sizes.remove(&copy_id);
-        self.snapshot_origins.remove(&copy_id);
-        self.snapshot_regions.remove(&copy_id);
-        self.snapshot_files.remove(&copy_id);
-        self.snapshot_sources.remove(&copy_id);
-    }
-
-    /// `COPY2` 抠格形态的外字链候选(v555 多语言字形页;取证见
-    /// [`GlyphChain`] 注释)。不满足数据流条件返回 `None`:
-    /// - 源 = 单资产层(整页字形图),区域四坐标齐全且为正;
-    /// - 单元 = 区域含端点宽度/高度(`EVID-T-11/T-12`),各 1..=512px
-    ///   (实测 `fnt_s20` 单元 30×30;上限只防异常值,按屏幕量级留余量);
-    /// - 目标 = 显式尺寸 ≤4096 的暂存层,纹理为空(`FILE=""`/未物化)
-    ///   或本就是抠格快照(同暂存层重复抠格)。
-    fn glyph_cell_candidate(
-        &self,
-        source: &LayerId,
-        dest: &LayerId,
-        x: Option<f64>,
-        y: Option<f64>,
-        x2: Option<f64>,
-        y2: Option<f64>,
-    ) -> Option<GlyphChain> {
-        if source == dest {
-            return None;
-        }
-        // 源必须是单资产层,且命令时刻没有已画文本(COPY 冻结的文本无法由
-        // `TextDraw::image` 承载)。
-        if self
-            .text_draws
-            .get(source)
-            .is_some_and(|texts| !texts.draws.is_empty())
-        {
-            return None;
-        }
-        let region = match (x, y, x2, y2) {
-            (None, None, None, None) => None,
-            (Some(x), Some(y), Some(x2), Some(y2)) => {
-                let (cx, cy) = (x.round() as i64, y.round() as i64);
-                let (cw, ch) = (x2.round() as i64 - cx + 1, y2.round() as i64 - cy + 1);
-                if cx < 0 || cy < 0 || !(1..=512).contains(&cw) || !(1..=512).contains(&ch) {
-                    return None;
-                }
-                Some((cx as u32, cy as u32, cw as u32, ch as u32))
-            }
-            _ => return None,
-        };
-        // 源可以是资产,也可以是**上一跳复制冻结的快照**(`_fnttmp*` 真机
-        // 形态:字形页先被复制到缓冲)。快照沿 `snapshot_files` 取回原始
-        // 资产键,用 `snapshot_origins`/显示尺寸还原采样单元;只支持整图复制
-        // (区域叠加需要复合坐标,交回 MERGE 处的推导/普通加工)。
-        let (asset, snapshot_cell, snapshot_size) = match self.nodes.get(source).map(|n| &n.layer.texture) {
-            Some(TextureRef::Asset(key)) => (key.clone(), None, None),
-            Some(TextureRef::Snapshot(parent)) if region.is_none() => {
-                let key = self.snapshot_files.get(parent)?.clone();
-                let size = self.snapshot_display_size(*parent)?;
-                let (ox, oy) = self
-                    .snapshot_origins
-                    .get(parent)
-                    .copied()
-                    .unwrap_or((0, 0));
-                if ox < 0 || oy < 0 || size.width == 0 || size.height == 0 {
-                    return None;
-                }
-                (
-                    key,
-                    Some((ox as u32, oy as u32, size.width, size.height)),
-                    Some(size),
-                )
-            }
-            _ => return None,
-        };
-        let dest_node = self.nodes.get(dest)?;
-        if dest_node.layer.is_group() {
-            return None;
-        }
-        // 首次识别要求暂存层是真空层(`CG[FILE=""]`/未物化)。之后的重复
-        // 抠格不再看纹理:上一轮 `COPY2` 已把暂存层纹理改成继承自字形页的
-        // `Asset(键)`/`Snapshot`(<v555-4> 实测;`cgact_copy` 的快照继承逻辑),
-        // 若继续要求"空纹理",候选会停在第一格(屏幕上整行变成第一个字,
-        // 实测「山山山」)。候选表本身即"该层是抠格暂存"的身份。
-        let known = self.glyph_chains.contains_key(dest);
-        let empty = known
-            || matches!(
-                dest_node.layer.texture,
-                TextureRef::SolidBlack1x1 | TextureRef::None
-            );
-        if !empty {
-            return None;
-        }
-        // 区域形态:单元尺寸自带边界,不要求目标声明过 `SX/SY`
-        // (0.481 `_fnttmp*` 实测没有声明尺寸)。
-        if let Some(cell) = region {
-            return Some(GlyphChain {
-                asset,
-                cell: Some(cell),
-                width: cell.2,
-                height: cell.3,
-                tint: None,
-                copy_id: None,
-                meido_seq: None,
-                merged: false,
-            });
-        }
-        // 整图形态:没有区域可当边界,只接受**不可见**、字形尺度
-        // (≤512²,排除全屏精灵缓冲)的暂存层(可见层的像素会直接上屏,
-        // 降级会改变它的表面)。
-        if dest_node.layer.visible {
-            return None;
-        }
-        if let (Some(cell), Some(size)) = (snapshot_cell, snapshot_size) {
-            return Some(GlyphChain {
-                asset,
-                cell: Some(cell),
-                width: size.width,
-                height: size.height,
-                tint: None,
-                copy_id: None,
-                meido_seq: None,
-                merged: false,
-            });
-        }
-        let size = self.asset_sizes.get(&asset).copied()?;
-        if size.width == 0 || size.height == 0 || size.width > 512 || size.height > 512 {
-            return None;
-        }
-        Some(GlyphChain {
-            asset,
-            cell: None,
-            width: size.width,
-            height: size.height,
-            tint: None,
-            copy_id: None,
-            meido_seq: None,
-            merged: false,
-        })
-    }
-
-    /// `MERGE` 时刻的**单资产直贴**形态:源层纹理就是资产本身(每字
-    /// `CG[FILE=字形图] → MEIDO → MERGE`,0.555 `FONTCG.L2.*` 实测),
-    /// 没有中间复制。判据只看该层最近加工:换图后没有任何其它图像加工
-    /// (`last_non_meido_seq == 0`,换图时由 `CG[FILE]` 清零),tint 取
-    /// 最近一次原地 MEIDO。像素 = 资产 + 通道增益,`TextDraw::image` 等价。
-    ///
-    /// **必须同时满足「不可见」和「有原地 MEIDO」**:普通图层合成
-    /// (`MERGE/MERGE2`,源可见、无着色)是真实画面的一部分,不能当字形
-    /// 降级 —— 它们走各自的后端混色公式,与文本合成器的 src-over 不同。
-    fn derive_chain_from_layer_asset(&self, source: &LayerId) -> Option<GlyphChain> {
-        let node = self.nodes.get(source)?;
-        if node.layer.is_group() || node.layer.visible {
-            return None;
-        }
-        let TextureRef::Asset(key) = &node.layer.texture else {
-            return None;
-        };
-        let tail = self.layer_tail.get(source);
-        if tail.is_some_and(|tail| tail.last_non_meido_seq > 0) {
-            return None;
-        }
-        let (meido_seq, tint) = match tail.and_then(|tail| tail.last_meido) {
-            Some((seq, tint)) => (Some(seq), tint),
-            // 没有原地着色时与普通 MERGE 无法区分:像素测试证明无 tint 的
-            // 直贴合成经文本合成器会改变颜色(`merge_patch_*` 全表不一致),
-            // 保持后端 MERGE 路径。
-            None => return None,
-        };
-        Some(GlyphChain {
-            asset: key.clone(),
-            cell: None,
-            // 0×0 = 资产自然尺寸(合成器按解码后的尺寸绘制)。
-            width: 0,
-            height: 0,
-            tint,
-            copy_id: None,
-            meido_seq,
-            merged: false,
-        })
-    }
-
-    /// 按 `CopyId` 二分查找复制项(日志按 id 严格递增,裁剪保序)。
-    fn lookup_copy(&self, id: CopyId) -> Option<&CopyOp> {
-        let index = self.copy_log.binary_search_by_key(&id, |c| c.id).ok()?;
-        self.copy_log.get(index)
-    }
-
-    /// `MERGE` 时刻按「源层当前快照 = 单资产复制(+ 可选原地 MEIDO)」反推
-    /// 字形链。全部是 O(1)/O(log n) 查表,**不扫日志**:
-    /// - 快照 id → `copy_log` 二分;
-    /// - 复制之后是否有其它写入 → `layer_tail.last_non_meido_seq`;
-    /// - tint/meido 序号 → `layer_tail.last_meido`(必须晚于复制)。
-    ///
-    /// 与抠格候选互补:候选要求目标"空/尺寸已知",这里以 MERGE 本身为证据
-    /// —— `MERGE` 读的就是复制刚写进去的快照,只要之后没有别的加工,降级成
-    /// `TextDraw::image` 与 `COPY+MEIDO+MERGE` 逐像素等价。
-    ///
-    /// 失败返回原因(供一次性诊断;不猜像素)。
-    fn derive_chain_from_copy(&self, dest: &LayerId) -> Result<GlyphChain, &'static str> {
-        let node = self.nodes.get(dest).ok_or("dest missing")?;
-        if node.layer.is_group() {
-            return Err("dest is group");
-        }
-        if node.layer.visible {
-            return Err("dest visible");
-        }
-        let TextureRef::Snapshot(copy_id) = node.layer.texture else {
-            return Err("dest texture not snapshot");
-        };
-        let copy = self.lookup_copy(copy_id).ok_or("producer missing")?;
-        if copy.status != OpStatus::Executable {
-            return Err("copy not executable");
-        }
-        if &copy.dest != dest {
-            return Err("copy dest mismatch");
-        }
-        if !matches!(copy.kind, CopyKind::Copy | CopyKind::Copy2) {
-            return Err("copy kind");
-        }
-        if !copy.texts.is_empty() {
-            return Err("copy froze texts");
-        }
-        if !matches!(copy.source, CopySource::Layer(_)) {
-            return Err("copy source not layer");
-        }
-        if self
-            .layer_tail
-            .get(dest)
-            .is_some_and(|tail| tail.last_non_meido_seq > copy.seq)
-        {
-            return Err("later non-meido write");
-        }
-        // 源可以是资产,也可以是「上一跳复制冻结的快照」:后者沿
-        // `snapshot_files` 取回原始资产键,用 `snapshot_origins`/显示尺寸
-        // 还原采样单元(区块被写到快照表面 `(0,0)`,与 MERGE 的落点一致)。
-        // 只支持整图复制;区域叠加需要复合坐标,交回普通加工。
-        let (asset, cell, width, height) = match (copy.source_texture.as_ref(), &copy.region) {
-            (Some(TextureRef::Asset(key)), CopyRegion::Full) => {
-                // 尺寸未知时用 `0×0` 交给文本合成器按**资产自然尺寸**绘制
-                // (`paint_draw_refs_assets`:width==0 ⇒ 取 cell 尺寸)。
-                let size = self
-                    .snapshot_sizes
-                    .get(&copy_id)
-                    .copied()
-                    .or_else(|| self.asset_sizes.get(key).copied());
-                match size {
-                    Some(size) => (key.clone(), None, size.width, size.height),
-                    None => (key.clone(), None, 0, 0),
-                }
-            }
-            (Some(TextureRef::Asset(key)), CopyRegion::Partial { x, y, x2, y2 }) => {
-                let (cx, cy) = (x.unwrap_or(0), y.unwrap_or(0));
-                let (cx2, cy2) = (x2.unwrap_or(cx), y2.unwrap_or(cy));
-                if cx < 0 || cy < 0 || cx2 < cx || cy2 < cy {
-                    return Err("region invalid");
-                }
-                let (cw, ch) = ((cx2 - cx + 1) as u32, (cy2 - cy + 1) as u32);
-                if cw == 0 || ch == 0 || cw > 4096 || ch > 4096 {
-                    return Err("region out of range");
-                }
-                (
-                    key.clone(),
-                    Some((cx as u32, cy as u32, cw, ch)),
-                    cw,
-                    ch,
-                )
-            }
-            (Some(TextureRef::Snapshot(parent)), CopyRegion::Full) => {
-                let key = self
-                    .snapshot_files
-                    .get(parent)
-                    .ok_or("snapshot source not a single asset")?
-                    .clone();
-                let size = self
-                    .snapshot_display_size(*parent)
-                    .ok_or("snapshot size unknown")?;
-                let (ox, oy) = self
-                    .snapshot_origins
-                    .get(parent)
-                    .copied()
-                    .unwrap_or((0, 0));
-                if ox < 0 || oy < 0 || size.width == 0 || size.height == 0 {
-                    return Err("snapshot region invalid");
-                }
-                (
-                    key,
-                    Some((ox as u32, oy as u32, size.width, size.height)),
-                    size.width,
-                    size.height,
-                )
-            }
-            (Some(TextureRef::Snapshot(_)), _) => return Err("snapshot source with region"),
-            _ => return Err("source texture not asset"),
-        };
-        // `0×0` 只允许出现在整图+资产形态(自然尺寸)。
-        if cell.is_some() && (width == 0 || height == 0) {
-            return Err("zero size");
-        }
-        let (meido_seq, tint) = match self.layer_tail.get(dest).and_then(|tail| tail.last_meido) {
-            Some((seq, tint)) if seq > copy.seq => (Some(seq), tint),
-            _ => (None, None),
-        };
-        Ok(GlyphChain {
-            asset,
-            cell,
-            width,
-            height,
-            tint,
-            copy_id: Some(copy_id),
-            meido_seq,
-            merged: false,
-        })
-    }
-
-    /// 外字链降级:返回 `true` 表示该 `CGACT` 已被消费为文本图像字形,
-    /// 调用方不得再记录成图像加工。
-    ///
-    /// 数据流规则(不看层名):
-    /// 1. `SIZE2/SIZE*` 的源是单个资产、目标是空层(`FILE=""` 的 1×1 黑
-    ///    或未物化)、目标尺寸 ≤256 → 记为字形候选(0.495 单字小图形态);
-    ///    `COPY2` 从单资产层抠小单元进小空暂存层 → 同样记为候选
-    ///    (v555 预制字形页形态,见 [`Self::glyph_cell_candidate`]);
-    /// 2. 候选层上的 `MEIDO` → 记 `tint`;
-    /// 3. `MERGE`/`MERGE2` 的源是候选层、目标存在 → 向目标文本列表追加
-    ///    [`TextDraw::image`];候选层自身状态不改(可见性由脚本 `E` 决定)。
-    ///
-    ///    `MERGE` 与 `MERGE2` 都走这条降级:0.500 商业族的 TTF/全角逐字
-    ///    路径(`es.SJISCODE.DRAW.ONE` / `es.ZENKAKU.DRAW.ONE`)最终用
-    ///    **`MERGE`**(不是 `MERGE2`)把字形层盖到正文层;只认 `MERGE2`
-    ///    会让每个字退回帧内图像加工,跨帧只剩最后一字。
-    #[allow(clippy::too_many_arguments)]
-    fn lower_glyph_chain(
-        &mut self,
-        action: &ImageAction,
-        source: &LayerId,
-        target: Option<&LayerId>,
-        explicit_target: bool,
-        set: Option<&EngineValue>,
-        sx: Option<f64>,
-        sy: Option<f64>,
-        x: Option<f64>,
-        y: Option<f64>,
-    ) -> bool {
-        if action.is_scale() {
-            // 原地缩放(`ID` 无 `ID2`,v555 字形链 `CGACT[ID=TX.TMP SIZE5=1
-            // SX/SY]`):像素仍只是这格字形,只是画到目标层的尺寸变了。
-            // 记成普通图像加工会给该层留一次 non-meido 写入,紧接着的
-            // `MERGE` 就判「复制之后还有别的写入」而拒绝降级 —— 整屏字形
-            // 一个都不画(2026-11-29 <v555-patches> 实测
-            // `:/W0/TX.TMP later non-meido write`)。这里把缩放并进候选的
-            // 绘制尺寸并消费该动作。
-            if let (false, Some((w, h))) = (explicit_target, sx.zip(sy)) {
-                if let Some(chain) = self.glyph_chains.get_mut(source) {
-                    if w > 0.0 && h > 0.0 && w <= 4096.0 && h <= 4096.0 {
-                        chain.width = w.round() as u32;
-                        chain.height = h.round() as u32;
-                        return true;
-                    }
-                }
-            }
-            let Some(t) = target else { return false };
-            // 重新缩放 = 新数据流:旧候选一律作废(避免保留过期资产)。
-            let Some((w, h)) = sx.zip(sy) else {
-                return false;
-            };
-            // 暂存层/字形页尺寸上限,只防异常值(实测暂存 80×80)。
-            if !(w > 0.0 && h > 0.0 && w <= 4096.0 && h <= 4096.0) {
-                return false;
-            }
-            let Some(src) = self.nodes.get(source) else {
-                return false;
-            };
-            let TextureRef::Asset(asset) = &src.layer.texture else {
-                return false;
-            };
-            let empty = self.nodes.get(t).is_some_and(|n| {
-                matches!(
-                    n.layer.texture,
-                    TextureRef::SolidBlack1x1 | TextureRef::None
-                )
-            });
-            if !empty {
-                return false;
-            }
-            self.glyph_chains.insert(
-                t.clone(),
-                GlyphChain {
-                    asset: asset.clone(),
-                    cell: None,
-                    width: w.round() as u32,
-                    height: h.round() as u32,
-                    tint: None,
-                    copy_id: None,
-                    meido_seq: None,
-                    merged: false,
-                },
-            );
-            // 仍记录这条缩放:目标层像素按官方语义参与后续层绘制。
-            return false;
-        }
-        if action.is_meido() {
-            // 缺省: 未指定 target 时作用源(源=目标)。
-            let t = target.unwrap_or(source);
-            if let Some(chain) = self.glyph_chains.get_mut(t) {
-                chain.tint = set
-                    .and_then(EngineValue::as_int)
-                    .map(|v| (v as u32) & 0x00FF_FFFF);
-            }
-            return false;
-        }
-        if matches!(action, ImageAction::Merge | ImageAction::Merge2) {
-            let Some(t) = target else { return false };
-            // 目标层不存在时 MERGE2 本身无可见结果:不消费这条链,交回
-            // 普通图像加工路径去报 `gfx.layer.missing`。
-            if t == source || !self.nodes.contains_key(t) {
-                return false;
-            }
-            // 候选表没有这条链时,按当前数据流反推(O(1)/O(log n) 查表):
-            // 1. 源层就是资产(每字 `CG[FILE] → MEIDO → MERGE`);
-            // 2. 源层是某条复制的快照(整图/区域,含快照源)。
-            // 只有快照形态失败才打印原因(资产形态失败是普通的非字形 MERGE)。
-            if !self.glyph_chains.contains_key(source) {
-                if let Some(chain) = self.derive_chain_from_layer_asset(source) {
-                    self.glyph_chains.insert(source.clone(), chain);
-                } else if matches!(
-                    self.nodes.get(source).map(|n| &n.layer.texture),
-                    Some(TextureRef::Snapshot(_))
-                ) {
-                    match self.derive_chain_from_copy(source) {
-                        Ok(chain) => {
-                            self.glyph_chains.insert(source.clone(), chain);
-                        }
-                        Err(reason) => {
-                            if self.chain_diag_budget > 0 {
-                                self.chain_diag_budget -= 1;
-                                self.push_diag(
-                                    "CGACT",
-                                    error::recoverable(
-                                        error::code::PERF,
-                                        format!(
-                                            "字形链推导未命中 `{}`: {reason}",
-                                            source.display()
-                                        ),
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            let Some(chain) = self.glyph_chains.get(source).cloned() else {
-                return false;
-            };
-            // 半透明盖章的混色公式与 `MERGE` 不同(文本合成器按 src-over),
-            // 只接受不透明度 256;带 alpha 的交回普通图像加工。
-            let src_alpha = self.nodes.get(source).map(|n| n.layer.alpha).unwrap_or(256);
-            let dst_alpha = self.nodes.get(t).map(|n| n.layer.alpha).unwrap_or(256);
-            if src_alpha < 256 || dst_alpha < 256 {
-                return false;
-            }
-            let draw = TextDraw {
-                target: t.clone(),
-                bytes: Vec::new(),
-                codec: self.current_text_codec(),
-                x: x.map(|v| v.round() as i64).unwrap_or(0),
-                y: y.map(|v| v.round() as i64).unwrap_or(0),
-                style: self.style.clone(),
-                set: 0,
-                bno: None,
-                image: Some(crate::text::TextImage {
-                    asset: chain.asset,
-                    cell: chain.cell,
-                    width: chain.width,
-                    height: chain.height,
-                    tint: chain.tint,
-                }),
-            };
-            if glyph_trace() {
-                if let Some(image) = &draw.image {
-                    // 临时取证(v555 字形山排查):`YU_GLYPH_TRACE=1` 逐次打印
-                    // 降级绘制项(资产/单元/落点/页尺寸)。
-                    self.push_diag(
-                        "CGACT",
-                        error::verbose(
-                            error::code::TEXT_IMAGE_GLYPH,
-                            format!(
-                                "外字链降级: {} -> {} asset={} cell={:?} {}x{} tint={:?} at ({},{})",
-                                source.display(),
-                                t.display(),
-                                String::from_utf8_lossy(&image.asset),
-                                image.cell,
-                                image.width,
-                                image.height,
-                                image.tint,
-                                draw.x,
-                                draw.y
-                            ),
-                        ),
-                    );
-                }
-            }
-            self.push_text_draw(t, draw);
-            // 像素已由绘制项承载:下一次抠格重绑暂存层时,本链的 COPY2/MEIDO
-            // 可以从日志里精确回收(`reclaim_glyph_chain`)。不回收时日志会
-            // 随字数线性增长(英文逐字推进最明显),所有 O(日志) 扫描跟着变贵。
-            if let Some(chain) = self.glyph_chains.get_mut(source) {
-                chain.merged = true;
-            }
-            return true;
-        }
-        // 候选层被其它图像加工改写后,不能再按“纯资产字形”降级:去掉
-        // 候选,后续 MERGE2 照常记录为图像加工,不猜被改写后的像素。
-        if let Some(t) = target {
-            self.glyph_chains.remove(t);
-        } else {
-            self.glyph_chains.remove(source);
-        }
-        false
-    }
-
-    /// 冻结目标层命令时刻的基面(纹理/实色填充/显式尺寸)。
-    ///
-    /// 官方 `CGACT` 在命令处理体内立即读写层表面;目标层随后被 `CGEND`
-    /// 删除或换图不会撤销已写入的像素。延迟回放需要这份命令时刻快照,
-    /// 否则 `CG[FILE=""] SX/SY → RECTPAINT3 → MERGE → COPY2 → CGEND`
-    /// 会把白底退化成 1×1,最终整屏白色(`es_cgmode.yst` CG 鉴赏)。
-    fn image_target_base(&self, target: &LayerId) -> Option<ImageTargetBase> {
-        self.nodes.get(target).map(|n| ImageTargetBase {
-            texture: n.layer.texture.clone(),
-            fill: n.layer.fill,
-            size: n.layer.image_size(),
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    /// 跨层加工在**命令时刻**的源层文字快照([`ImageOp::texts`] /
-    /// [`ImageOp::texts_signature`],DIV-GFX-076 §8)。
-    ///
-    /// 官方 `CGACT[TEXT]` 即时把字写进层像素表面(`FUN_0042f809` /
-    /// `FUN_004056b8`),所以随后把该层当像素源读的加工读到的是含字表面。
-    /// 只冻结命令时刻已登记的绘制项:命令之后再画的文字不属于这次读取
-    /// (与 [`CopyOp::texts`] / [`ImageOp::source_texture`] 同一语义)。
-    fn source_text_snapshot(&self, source: &LayerId) -> (Vec<TextDraw>, u64) {
-        let Some(texts) = self.text_draws.get(source) else {
-            return (Vec::new(), 0);
-        };
-        if texts.draws.is_empty() {
-            return (Vec::new(), 0);
-        }
-        let mut signature = 0xcbf2_9ce4_8422_2325_u64;
-        for draw in &texts.draws {
-            signature ^= draw.fingerprint();
-            signature = signature.wrapping_mul(0x100_0000_01b3);
-        }
-        (texts.draws.iter().cloned().collect(), signature)
+        self.cleared_layers.remove(target);
+        let key = self.surface_key(target);
+        self.emit_surface(crate::surface::SurfaceCommandKind::Text {
+            target: key,
+            draw: Box::new(draw),
+        });
     }
 
     fn cgact_image(
@@ -7000,7 +4941,6 @@ impl GfxState {
         }
         // 显式 `ID2` 与「缺省 = 原地加工」必须区分:原地缩放要并进字形候选
         // 的绘制尺寸,而 `ID2` 缩放是另一条数据流(2026-11-29)。
-        let explicit_target = target.is_some();
         let target = target.or_else(|| Some(source.clone()));
         if let Some(t) = &target {
             if !self.nodes.contains_key(t) {
@@ -7035,22 +4975,8 @@ impl GfxState {
                 return;
             }
         }
-        // 外字链降级(DIV-GFX-076 方案 E):`CG[图]→SIZE2→MEIDO→MERGE2`
-        // 的最终合并变成文本层的图像字形绘制项,不进入层表面命令序。
-        // 识别看数据流,不看层名;命中即返回,不记录该图像加工。
-        if self.lower_glyph_chain(
-            &action,
-            source,
-            target.as_ref(),
-            explicit_target,
-            set.as_ref(),
-            sx,
-            sy,
-            x,
-            y,
-        ) {
-            return;
-        }
+        // 外字链不再降级成层末 `TextDraw.image`;`SIZE2/MEIDO/MERGE2`
+        // 作为普通命令在表面存储按命令序执行(报告 §2/§12)。
         // 图像加工的可执行性门禁(像素算法本身在 soft/wgpu 两个后端里;
         // 全部 17 个执行体已逐个取证,见 `DIV-GFX-063`)。
         //
@@ -7061,9 +4987,6 @@ impl GfxState {
         // 基图为 Asset/SolidBlack1x1** 的情形;其余保持 Unimplemented。
         let explicit_target = target.is_some();
         let target = target.or_else(|| Some(source.clone()));
-        let target_base = target
-            .as_ref()
-            .and_then(|target| self.image_target_base(target));
         let status = if matches!(
             action,
             ImageAction::RectPaint | ImageAction::RectPaint2 | ImageAction::RectPaint3
@@ -7236,18 +5159,9 @@ impl GfxState {
                 | ImageAction::Other("and")
                 | ImageAction::Other("mask_alpha")
         );
-        let seq = self.next_texture_seq();
         let image_action = action.clone();
-        // 命令时刻的源基图(见 `ImageOp::source_texture`):源层可能在同帧
-        // 稍后被 `CGEND` 删除,帧末回放需要这份快照身份。
-        // 命令时刻源层的基图(`DIV-GFX-053` 的 image 版)。
-        let source_texture = self
-            .nodes
-            .get(&source)
-            .map(|n| n.layer.texture.clone())
-            .filter(|t| !matches!(t, TextureRef::None));
         // 官方模糊族把源层 `[+0x86]` 当第 9 个参数(`0x430191`),命令到达时
-        // 取值 ⇒ 在记录时就固定下来(回放期层状态可能已变)。
+        // 取值 ⇒ 在命令时刻固定下来(后续层状态变化不影响本次加工)。
         let alpha_aware = self.nodes.get(&source).is_some_and(|n| n.layer.alpha_aware);
         // 合并族的层不透明度(`[层+0x80]`):命令到达时快照。
         // `MERGE` `FUN_0043b33c` 只用上层的;`MERGE2` `FUN_0043b8ec` 两层都用。
@@ -7304,8 +5218,8 @@ impl GfxState {
         // 读取新尺寸(`es.SP.RESIZE` 逐边扩缩 `CG[FILE=""]` 的 1×1 空
         // 目标,0.486 `es_Sprite.yst`),所以尺寸必须在命令时刻落到层上。
         //
-        // 基数取**执行前**的尺寸并随 `ImageOp` 冻结:后端回放时若按已
-        // 更新的矩形重建 1×1 符号表面,会把增量再加一遍。
+        // 基数取**执行前**的尺寸并随表面命令记录:命令执行后若按已更新
+        // 的矩形重建 1×1 符号表面,会把增量再加一遍。
         let resize_base = if executable && image_action.is_resize() {
             let id = target.as_ref().unwrap_or(&source);
             self.nodes.get(id).and_then(|n| {
@@ -7342,36 +5256,23 @@ impl GfxState {
                 }
             }
         }
-        // 命令时刻的源层已画文本(DIV-GFX-076 §8,跨层读取):官方 `CGACT[TEXT]`
-        // 即时写层表面,随后读该层像素的加工读到的是**含字表面**。ERIS 文字
-        // 精灵(`es.SP.LOADCGT` → `es.CGACT_SIZE`)把字画进隐藏缓冲层
-        // `SPLBUF<n>`(`E=0`),再 `SIZE` 到显示层;缓冲层不可见,后端不会在
-        // 「层绘制」时为它合成文字,必须在命令时刻随 op 冻结(与 `CopyOp.texts`
-        // 同一语义)。原地加工不冻结:目标层文字照旧走下面的保守清空
-        // (命令序重放未落地,DIV-GFX-076 §4)。
-        let (texts, texts_signature) = if executable
-            && explicit_target
-            && target.as_ref() != Some(source)
-            && image_action.reads_source_pixels()
-        {
-            self.source_text_snapshot(source)
-        } else {
-            (Vec::new(), 0)
-        };
-        self.push_image_log(ImageOp {
-            seq,
-            source: source.clone(),
-            source2: None,
-            source3: None,
-            source_texture,
-            target_base,
-            target: target.clone(),
-            texts,
-            texts_signature,
-            action,
-            set,
-            set2,
-            set_str,
+        let full_zero_clear = executable
+            && matches!(image_action, ImageAction::RectPaint3)
+            && set.as_ref().and_then(EngineValue::as_int) == Some(0)
+            && x.is_none()
+            && y.is_none()
+            && x2.is_none()
+            && y2.is_none()
+            && !region_from_fixed;
+        let target_id = target.as_ref().unwrap_or(&source);
+        self.emit_image_surface(
+            target_id,
+            &source,
+            None,
+            None,
+            action.name(),
+            set.as_ref(),
+            set2.as_ref(),
             sx,
             sy,
             x,
@@ -7380,19 +5281,10 @@ impl GfxState {
             y2,
             region_from_fixed,
             alpha_aware,
-            source_alpha: source_layer_alpha,
-            target_alpha: target_layer_alpha,
-            resize_base,
+            source_layer_alpha,
+            target_layer_alpha,
             status,
-        });
-        // 字形链的 `MEIDO`:记下序号,下一次抠格重绑时随 COPY2 一起回收。
-        // 只认候选层上的原地形态(链表本身即"这是抠格暂存层"的身份)。
-        if image_action.is_meido() {
-            let t = target.as_ref().unwrap_or(&source);
-            if let Some(chain) = self.glyph_chains.get_mut(t) {
-                chain.meido_seq = Some(seq);
-            }
-        }
+        );
         if marks_alpha {
             if let Some(node) = self.nodes.get_mut(&source) {
                 Arc::make_mut(&mut node.layer).alpha_aware = true;
@@ -7425,6 +5317,17 @@ impl GfxState {
                 }
             }
         }
+        // 跟踪「目标层当前是否为整层透明清面」:命令时刻更新;任何非清面
+        // 可执行写入/文本都会取消该状态。
+        if let Some(t) = target.as_ref() {
+            if executable {
+                if full_zero_clear {
+                    self.cleared_layers.insert(t.clone());
+                } else {
+                    self.cleared_layers.remove(t);
+                }
+            }
+        }
         if !executable {
             let reason = match status {
                 OpStatus::Unimplemented(reason) => reason,
@@ -7446,50 +5349,18 @@ impl GfxState {
                 ),
             );
         } else {
-            // DIV-GFX-058:已执行的图像加工重写目标层像素(引擎命令处理器
-            // 立即执行)⇒ 目标层已画文本作废(`BT.CGCLEAR` 的
-            // `RECTPAINT3 SET=0` 清标签面正是这条路径,es_Button.yst:4547)。
-            //
-            // 已知语义缺口(不是补丁能解决的):官方 `CGACT[TEXT]` 在命令
-            // 时刻把字形写进层表面,后续 `MERGE2`/`SIZE2`/`MEIDO` 作用于
-            // **含文字的表面**;内核把文字延迟到层末合成,只能用“图像加工
-            // 即清文字”的保守近似。ERIS 外字链
-            // `es_font.yst`(s11)先 `CGACT[TEXT]` 画前缀/后缀、中间
-            // `CGACT[MERGE2]` 叠外字图;保守近似会清掉前缀(实机行首
-            // `」` 之前缺失)。正确修复需要按 `seq` 重放文本/图像命令序
-            // (DIV-GFX-072 §9 / DIV-GFX-076),不能按动作类型例外。
-            //
-            // **例外:纯颜色滤镜不清文字**(`MEIDO`/`SAIDO`/`AKARUSA`/
-            // `MONO`/`SEPIA`)。它们只做逐通道线性变换,官方作用在含文字的
-            // 表面上时文字**只是被改色、不会消失**;内核无法事后改色(文字
-            // 延迟合成),但删掉文字比"颜色没跟上"错得更远 —— 会把逐字
-            // 绘制路径变成"每画一个字清掉前一个",屏幕上只剩最后一个字符。
-            //
-            // 真实脚本(支持语言切换的字符集构建,`es_font.yst` 正文逐字链):
-            // 每个字符是 `TEXT 到正文层` 与 `MEIDO 到正文层` 交替。
-            // 中文走 `COPY2→MEIDO→TEXT→MERGE` 降级(着色发生在**暂存层**,
-            // 不经这里)所以正常;英文/半角直接 `TEXT+MEIDO` 打正文层,
-            // 于是每字都被清成只剩最后一个。判定用动作语义(数据),
-            // 不看层名/作品/版本。
+            // 已执行的图像加工由 `SurfaceStore` 按命令序改写目标层表面
+            // (`CGACT[TEXT]` 也是同一表面上的命令时刻写入,像素不被此分支
+            // 改变)。纯颜色滤镜与局部叠加族保留自动文本字形投影,其余
+            // 图像加工清理该层的自动文本投影。
             if color_only {
                 return;
             }
-            // **局部叠加族也不清文字**(`MERGE`/`MERGE2`/`XOR`/`AND`/
-            // `MASK_ALPHA`):官方只把上层贴进落点矩形,矩形外是下层的原像素
-            // —— 已画的字必须留。矩形内官方确实会覆盖下层像素,但网格字形页
-            // 逐字链里落点内要画的**就是那个字本身**,保留已画文字只会在
-            // "同位置重复叠加"时偏亮,远小于"每画一个字清掉整行"的错误。
-            //
-            // 真实脚本(支持语言切换的字符集构建,`es_font.yst`/`es_fontcg.yst`
-            // 逐字链):每个字符 `COPY2 抠格 → MEIDO → TEXT×N → MERGE 到正文层`。
-            // 空格走 `.sp` 页(不发行)⇒ 抠格源为空、候选识别不了 ⇒ `MERGE`
-            // 落回真实图像加工;若这里清文字,正文层就只剩最后写的那一个字符
-            // (用户实测:"一个字一个字出现时上一个会消失")。
             if keeps_text_on_composite {
                 return;
             }
             if let Some(t) = target {
-                self.clear_layer_texts(&t);
+                self.clear_auto_text_glyphs(&t);
             }
         }
     }
@@ -7532,7 +5403,7 @@ impl GfxState {
                     // 会照发 `FONT[COLOR2=-1]`。**-1 = “未给 COLOR2”的哨兵**:
                     // 表示该 pass 用**纯色**(COLOR),不做渐变。
                     //
-                    // P8 曾按 clamp(REA `0x444620..0x44464a`)把 -1 落成纯黑,
+                    // 早先按 clamp(REA `0x444620..0x44464a`)把 -1 落成纯黑,
                     // 结果描边/影子被画成 `蓝→黑` 渐变(官方截图里描边是纯紫蓝、
                     // 没有黑色)。哨兵判定必须在 clamp 之前 —— 与 `_txcolor`
                     // 的 `IF[@_PINT(2)>=-1 …]` 放行 -1 的写法一致。
@@ -7638,52 +5509,15 @@ impl GfxState {
         self.text_layout_cache.borrow_mut().take();
     }
 
-    /// 层像素被重写:清空该层文本内容并发全局新修订号(后端缓存随之失效)。
-    /// 不删条目 —— 删除后重建会让修订号从头开始,和旧缓存撞键。
-    fn clear_layer_texts(&mut self, id: &LayerId) {
-        // 自动文本的已提交字形也是层表面像素:层被重写时必须一起清。
+    /// 层像素被重写时清理自动文本的已提交字形投影并递增布局修订号。
+    ///
+    /// 像素本身由 `SurfaceStore` 命令时刻写入;这里只让 `frame.text_layout`
+    /// 的自动文本元数据与层表面变化保持同步。
+    fn clear_auto_text_glyphs(&mut self, id: &LayerId) {
         if self.text_surface.layer.as_ref() == Some(id) {
             self.text_surface.glyphs.clear();
             self.text_surface.rev = self.text_surface.rev.wrapping_add(1);
         }
-        let Some((draws, images)) = self.text_draws.get(id).map(|texts| {
-            (
-                texts.draws.len(),
-                texts
-                    .draws
-                    .iter()
-                    .filter(|draw| draw.image.is_some())
-                    .count(),
-            )
-        }) else {
-            return;
-        };
-        if draws == 0 {
-            return;
-        }
-        if images > 0 {
-            self.push_diag(
-                "CGACT",
-                error::verbose(
-                    error::code::TEXT_IMAGE_GLYPH,
-                    format!(
-                        "清文本层 {}: 丢弃 {} 条图像字形(共 {} 条)",
-                        id.display(),
-                        images,
-                        draws
-                    ),
-                ),
-            );
-        }
-        self.text_revision_seq = self.text_revision_seq.wrapping_add(1);
-        let seq = self.text_revision_seq;
-        if let Some(texts) = self.text_draws.get_mut(id) {
-            texts.draws.clear();
-            texts.seen.clear();
-            texts.dropped = 0;
-            texts.revision = seq;
-        }
-        self.bump_text_draws();
     }
 
     fn w0() -> LayerId {
@@ -7737,12 +5571,6 @@ impl GfxState {
         c
     }
 
-    fn next_texture_seq(&mut self) -> u64 {
-        let s = self.texture_seq;
-        self.texture_seq += 1;
-        s
-    }
-
     fn ensure_w0(&mut self) {
         let w0 = Self::w0();
         if self.nodes.contains_key(&w0) {
@@ -7790,7 +5618,6 @@ impl GfxState {
             return;
         }
         self.missing_cg_reported.remove(path);
-        self.baked_images.borrow_mut().remove(path);
         self.ensure_parents(path);
         let layer = Layer {
             id: path.clone(),
@@ -7821,41 +5648,42 @@ impl GfxState {
     }
 
     fn create_image(&mut self, path: &LayerId, texture: TextureRef, size: Option<SizeU32>) {
+        self.create_image_with_blank(path, texture, size, false);
+    }
+
+    fn create_image_with_blank(
+        &mut self,
+        path: &LayerId,
+        texture: TextureRef,
+        size: Option<SizeU32>,
+        blank_transparent: bool,
+    ) {
         if self.nodes.contains_key(path) {
             return;
         }
         self.missing_cg_reported.remove(path);
-        // 同名层重建:旧实例的外字链候选与“最近加工”特征作废。
-        self.glyph_chains.remove(path);
-        self.layer_tail.remove(path);
-        // `CG` 重建同名层 = 官方新建一个层实例,旧实例的像素与加工链全部
-        // 作废。除了清烘焙记录,还要把引用该层名的历史加工项从日志里丢掉:
-        // 存档界面每次打开都用 `CG[ID="_TMP_OF" FILE=""]` + `CGEND` 重建
-        // 同一个名字。旧项若留在日志里,屏幕快照成员集合会把
-        // 它们永久保留并每帧重放 ⇒ 反复开关存档时 render 单调上升
-        // (2026-11-03 真机 optrace:`_TMP_OF` 每次 +10 条 AKARUSA)。
-        self.baked_images.borrow_mut().remove(path);
-        // 只丢**上一帧及更早**的旧实例项:同一帧内 `_TMP_OF` 会被多个
-        // 存档槽复用,前一槽的 AKARUSA 链仍是后一槽 MERGE2 的源,必须保留
-        // (`thumbnail_merge_chain_survives_cg_end_and_reused_tmp_layers`)。
-        let frame_start = self.frame_start_seq;
-        let mut dropped: Vec<ImageOp> = Vec::new();
-        self.image_log.retain(|i| {
-            let touches = i.target.as_ref().is_none_or(|t| t != path) && i.source != *path;
-            let keep = touches || i.seq >= frame_start;
-            if !keep {
-                dropped.push(i.clone());
-            }
-            keep
+        let skey = self.bump_surface_epoch(path);
+        let base = match &texture {
+            TextureRef::Asset(k) => crate::surface::SurfaceBase::Asset {
+                key: k.clone(),
+                format: ImageFormat::Png,
+            },
+            TextureRef::SolidBlack1x1 => crate::surface::SurfaceBase::Solid {
+                fill: Some(if blank_transparent {
+                    [0, 0, 0, 0]
+                } else {
+                    crate::surface::TRANSPARENT_GRAY_RGBA
+                }),
+                size,
+            },
+            _ => crate::surface::SurfaceBase::Empty,
+        };
+        self.emit_surface(crate::surface::SurfaceCommandKind::Create {
+            key: skey,
+            base,
+            size,
+            fill: None,
         });
-        // 日志删项必须同步索引:否则 `snapshot_reads` 仍记着旧实例的快照
-        // 读者,`snapshot_readers()` 的 debug 全扫描 oracle 会抓到
-        // "索引有、日志无"(2026-12-12 v476 三部在存档界面 `_TMP_OF`
-        // 重建后冻结)。单条删除走 `index_forget_image`,不做全量
-        // `rebuild_log_indices`(CG 重建是菜单热路径)。
-        for op in &dropped {
-            self.index_forget_image(op);
-        }
         self.ensure_parents(path);
         let layer = Layer {
             id: path.clone(),
@@ -7924,9 +5752,8 @@ impl GfxState {
         while let Some(p) = stack.pop() {
             if let Some(node) = self.nodes.remove(&p) {
                 removed.insert(p.clone());
-                // 不在这里丢弃 baked 前缀:外字临时层被 `CGEND` 后,
-                // 历史 `SIZE2/MEIDO/MERGE2` 仍会作为最终 MERGE2 的源被
-                // 引用;重新建同名层时 `create_image` 会清空。
+                // 只移除层节点;历史表面版本由 SurfaceStore/快照引用计数
+                // 维护,重新建同名层时创建新 epoch 表面。
                 stack.extend(node.children);
             }
         }
@@ -7935,261 +5762,16 @@ impl GfxState {
                 p.children.remove(path);
             }
         }
-        self.glyph_chains.retain(|id, _| !removed.contains(id));
-        // 被删图层的“最近加工”特征一并回收:否则按行/字创建唯一临时层的
-        // 脚本会让这张表随会话线性增长(CPU 账本,不随 `CGEND` 收缩)。
-        self.layer_tail.retain(|id, _| !removed.contains(id));
+        self.prune_snapshot_meta();
         removed
-    }
-
-    fn drop_ops_for(&mut self, removed: &BTreeSet<LayerId>) {
-        // 快照是独立纹理:源图层被删后,已完成的复制仍需留给后端物化。
-        // 目标层被删时不能无条件丢掉复制项 —— 后续 copy 可能以它的快照
-        // 为 `source_texture`(sprite 的 `sp.tmpA` 中转层),依赖闭包见
-        // `prune_copy_log`。目的地计数为 0 时 O(1) 早退(绝大多数 CGEND)。
-        if removed
-            .iter()
-            .any(|id| self.copy_dest_counts.contains_key(id))
-        {
-            self.prune_copy_log(|c| removed.contains(&c.dest));
-        }
-        if removed.is_empty() {
-            return;
-        }
-        // 图像加工:官方在命令到达时就把结果写进层表面,目标层随后被
-        // `CGEND` 删除**不会撤销**已产生的像素。因此只要还有后续项把它
-        // 当源读取(COPY 或 MERGE/MERGE2),这条加工链就要保留到帧末重放;
-        // 否则 CG 缩略图的 AKARUSA 明暗差会丢(hover 只剩底板,2026-11-01)。
-        // 只做成员判定(不依赖顺序):`CGEND` 单帧上千次,哈希集比
-        // `BTreeSet` 少掉每个节点的堆分配与 O(log n) 比较。
-        let no_image_ops = !removed
-            .iter()
-            .any(|id| self.image_target_counts.contains_key(id));
-        let mut needed: rustc_hash::FxHashSet<LayerId> = rustc_hash::FxHashSet::default();
-        // 命令时刻屏幕快照里出现过的层:其加工链决定快照像素,删除不撤销。
-        // 这里按「被删目标」逐个查快照成员,不能把整份快照图层表克隆进
-        // `needed`:菜单解构有 2000+ 次 `CGEND`,每次都克隆 1400+ 个
-        // `LayerId` 会让关闭 tick 从 ~180ms 涨到 1.5s(2026-11-02 实测)。
-        // 复制在命令时刻已取像素:源层若是被删层,它的加工前缀同样需要。
-        // 目标层没有任何加工项时连这份扫描也省掉(与 `no_image_ops` 同判据)。
-        if !no_image_ops {
-            for copy in &self.copy_log {
-                if let CopySource::Layer(id) = &copy.source {
-                    if removed.contains(id) {
-                        needed.insert(id.clone());
-                    }
-                }
-            }
-        }
-        let mut keep = vec![true; self.image_log.len()];
-        if !no_image_ops {
-            // 快照成员集合按**代次**缓存:集合内容只在 `screen_snapshots` 变更
-            // 时变化,而菜单解构帧有 1400+ 次 `CGEND`;旧实现每次 `drop_ops_for`
-            // 都把「全部快照 × layer_ids」重新 collect 一遍。
-            let snapshot_layers: Option<std::rc::Rc<std::collections::HashSet<LayerId>>> =
-                if self.screen_snapshots.is_empty() {
-                    None
-                } else {
-                    let rev = self.snapshot_layers_rev;
-                    let mut cache = self.snapshot_layers_cache.borrow_mut();
-                    if cache
-                        .as_ref()
-                        .is_none_or(|(cached_rev, _)| *cached_rev != rev)
-                    {
-                        let set: std::collections::HashSet<LayerId> = self
-                            .screen_snapshots
-                            .values()
-                            .flat_map(|snap| snap.layer_ids.iter().cloned())
-                            .collect();
-                        *cache = Some((rev, std::rc::Rc::new(set)));
-                    }
-                    cache.as_ref().map(|(_, set)| std::rc::Rc::clone(set))
-                };
-            for i in (0..self.image_log.len()).rev() {
-                let op = &self.image_log[i];
-                // 借用而不是 clone:下面是热循环,`LayerId` 是 `Vec<u8>`,
-                // 每项一次克隆在 1184 次 `CGEND` × 上千项的日志上是纯浪费。
-                // `removed` 只含被删子树的少数层,绝大多数项在这里就被跳过。
-                // 缺省: 未指定 target 时目标就是源。
-                let target = op.target.as_ref().unwrap_or(&op.source);
-                if removed.contains(target) && !needed.contains(target) {
-                    let in_snapshot = snapshot_layers
-                        .as_ref()
-                        .is_some_and(|set| set.contains(target));
-                    if in_snapshot {
-                        needed.insert(target.clone());
-                    } else {
-                        keep[i] = false;
-                        continue;
-                    }
-                }
-                if removed.contains(&op.source) {
-                    needed.insert(op.source.clone());
-                }
-            }
-        }
-        if keep.iter().any(|keep| !*keep) {
-            let mut dropped: Vec<ImageOp> = Vec::new();
-            let mut index = 0usize;
-            self.image_log.retain(|op| {
-                let result = keep.get(index).copied().unwrap_or(true);
-                index += 1;
-                if !result {
-                    dropped.push(op.clone());
-                }
-                result
-            });
-            for op in &dropped {
-                self.index_forget_image(op);
-            }
-        }
-        // 第二遍:此时 `image_log` 只剩真正会被重放的项,快照依赖闭包收紧
-        // 一步 —— 第一遍可能为「随后被丢弃的加工项」保留了生产者。两遍都是
-        // 保守的(只多留、不漏留),日志上限 `MAX_OP_LOG` 兜底。
-        if removed
-            .iter()
-            .any(|id| self.copy_dest_counts.contains_key(id))
-        {
-            self.prune_copy_log(|c| removed.contains(&c.dest));
-        }
-    }
-
-    /// 删除满足 `remove` 的复制项,但保留仍被后续复制/图像加工
-    /// `source_texture` 引用的快照生产者;屏幕快照的纹理依赖只对**仍存活**
-    /// 的复制项生效(不能让已删除复制项的快照把自己/D 依存链永久钉住)。
-    fn prune_copy_log(&mut self, remove: impl Fn(&CopyOp) -> bool) {
-        let count = self.copy_log.len();
-        // 快速返回:没有任何复制项命中 `remove` 时,后面整段(keep 向量 +
-        // 不动点循环 + 每轮两次集合重建)都是纯开销。
-        //
-        // `CGEND` 解构场景每帧上千次走这里,而 `removed` 通常只含刚删的
-        // 一层 —— 绝大多数调用一个都命中不了。旧实现无条件跑完整闭包。
-        //
-        // 语义等价:`keep` 初值 = `!remove(copy) || 当帧快照`;若 `remove`
-        // 全假则 `keep` 全真,不动点循环首轮就 `changed=false` 退出,
-        // `retain` 保留全部 —— 与直接返回逐项相同。
-        if !self.copy_log.iter().any(&remove) {
-            return;
-        }
-        // 采集当帧的屏幕快照必须活到 `frame()` 发射合成 copy:目标层可能
-        // 在同一个 tick 稍后被 `CGEND`(CGS 栈先把 id 存进脚本变量),
-        // 此时不能把生产者复制项/契约删掉,否则后端永远拿不到冻结像素,
-        // 栈恢复时只能用当前场景重算旧 id(闪出当前不存在的立绘)。
-        let mut keep: Vec<bool> = (0..count)
-            .map(|i| {
-                let copy = &self.copy_log[i];
-                // 目标层当前纹理正引用这条快照 ⇒ 它是**活表面**,不是历史。
-                // 官方层表面在 COPY 后持续存在;删掉生产者会让下一帧的
-                // TRANSITION/消费方拿不到像素(残留 `snapshot_missing`)。
-                let dest_holds = self
-                    .nodes
-                    .get(&copy.dest)
-                    .is_some_and(|n| matches!(n.layer.texture, TextureRef::Snapshot(id) if id == copy.id));
-                !remove(copy)
-                    || dest_holds
-                    || self
-                        .screen_snapshots
-                        .get(&copy.id)
-                        .is_some_and(|snapshot| snapshot.frame == self.frame)
-            })
-            .collect();
-        // 不动点:keep → 存活快照 → 纹理依赖 → 生产者 keep。轮数很少
-        // (每条依赖边只可能把项从 false 翻到 true),日志上限也有界。
-        loop {
-            // `live`/`needed` 只做成员判定(不依赖顺序),用哈希集:每轮
-            // `insert` 摊还 O(1),而 `BTreeSet` 每个节点一次堆分配。
-            // `CGEND` 解构场景 813 次/帧 × 两遍 prune,分配数是它单次
-            // 10µs 的主成分。
-            let live: rustc_hash::FxHashSet<CopyId> = self
-                .copy_log
-                .iter()
-                .zip(&keep)
-                .filter(|(_, keep)| **keep)
-                .map(|(copy, _)| copy.id)
-                .collect();
-            let mut needed: rustc_hash::FxHashSet<CopyId> = rustc_hash::FxHashSet::default();
-            // 图像加工的源快照也是消费者(`_TMP_OV` → MERGE2)。
-            for image in &self.image_log {
-                if let Some(TextureRef::Snapshot(id)) = &image.source_texture {
-                    needed.insert(*id);
-                }
-            }
-            for (copy, keep) in self.copy_log.iter().zip(&keep) {
-                if !*keep {
-                    continue;
-                }
-                if let Some(TextureRef::Snapshot(id)) = &copy.source_texture {
-                    needed.insert(*id);
-                }
-            }
-            // 命令时刻屏幕快照引用的快照纹理:只保留其复制项**仍存活**的
-            // 快照(复制项被删后后端不再读这份快照)。
-            if !self.screen_snapshots.is_empty() {
-                for (id, snapshot) in &self.screen_snapshots {
-                    if live.contains(id) {
-                        needed.extend(snapshot.snapshot_textures.iter().copied());
-                    }
-                }
-            }
-            let mut changed = false;
-            for (copy, keep) in self.copy_log.iter().zip(&mut keep) {
-                if !*keep && needed.contains(&copy.id) {
-                    *keep = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        let mut index = 0usize;
-        self.copy_log.retain(|_| {
-            // 良性:keep 与 copy_log 等长。
-            let result = match keep.get(index) {
-                Some(keep_it) => *keep_it,
-                None => true,
-            };
-            index += 1;
-            result
-        });
-        // 复制项与快照同一生命周期:批量 retain 后重建日志索引。
-        self.rebuild_log_indices();
-        // 快照随复制项消亡(复制冻结后不再重放,快照数据不再被后端读取)。
-        let live: rustc_hash::FxHashSet<CopyId> = self.copy_log.iter().map(|c| c.id).collect();
-        self.baked_copies
-            .borrow_mut()
-            .retain(|id| live.contains(id));
-        self.screen_snapshots
-            .retain(|id, snapshot| live.contains(id) || snapshot.frame == self.frame);
-        self.snapshot_layers_rev = self.snapshot_layers_rev.wrapping_add(1);
-        // **快照元数据必须同一生命周期**。
-        //
-        // `snapshot_sizes`/`snapshot_files` 原来只插入、从不删除:
-        // `CopyId` 单调递增且**永不复用**,于是每轮 `COPY2`/`CGS` 都留下
-        // 一条永不释放的陈旧条目 —— 反复开关菜单/存档/读档时随轮次线性
-        // 增长(实测一轮 2218 次复制)。它们按 id 精确查(`SX`/`SY`/`MFILE`),
-        // 陈旧条目不会被误查,只会纯粹占内存,因此按「copy_log 是否仍持有
-        // 该 id」裁剪是安全且语义等价的。
-        //
-        // 与 `screen_snapshots` 的差异:那者保留**当帧**快照(后端本帧仍要
-        // 合成),而这两张表只被命令处理体按 `TextureRef::Snapshot(id)` 查,
-        // 该引用本身只在复制项存活期间存在 ⇒ 不需要当帧豁免。
-        self.snapshot_sizes.retain(|id, _| live.contains(id));
-        self.snapshot_origins.retain(|id, _| live.contains(id));
-        self.snapshot_files.retain(|id, _| live.contains(id));
-        self.snapshot_sources.retain(|id, _| live.contains(id));
-        self.snapshot_regions.retain(|id, _| live.contains(id));
     }
 
     fn sorted_children(
         &self,
         parent: Option<&LayerId>,
-        cache: &mut ProbeCache,
+        _cache: &mut ProbeCache,
     ) -> std::rc::Rc<[LayerId]> {
         let key = parent.cloned();
-        if let Some(hit) = cache.sorted.get(&key) {
-            return std::rc::Rc::clone(hit);
-        }
         let ids: Vec<LayerId> = if let Some(parent) = parent {
             self.nodes
                 .get(parent)
@@ -8202,19 +5784,44 @@ impl GfxState {
                 .map(|n| n.layer.id.clone())
                 .collect()
         };
-        // 预先取 (z,seq,id) 键,排序比较期不再查 BTreeMap / 分配。
+        // 子集签名:成员 + (z,seq,id)。签名不变直接复用跨帧排序结果;
+        // 结构/z 改变时重排。只扫描直接子层,不重排整棵 500+ 层树。
+        let mut sig = 0xcbf2_9ce4_8422_2325u64;
+        sig ^= ids.len() as u64;
+        sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
+        for id in &ids {
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            for b in node.layer.id.as_bytes() {
+                sig ^= u64::from(*b);
+                sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            sig ^= node.layer.z as u64;
+            sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
+            sig ^= node.layer.seq;
+            sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if let Some((cached_sig, sorted)) = self.sorted_cache.borrow().get(&key) {
+            if *cached_sig == sig {
+                return std::rc::Rc::clone(sorted);
+            }
+        }
+        // 预先取 (z,seq,id) 键,排序比较期不再查表 / 分配。
         let mut keyed: Vec<(i64, u64, LayerId)> = ids
             .into_iter()
-            .map(|id| {
-                let layer = &self.nodes[&id].layer;
-                (layer.z, layer.seq, id)
+            .filter_map(|id| {
+                let layer = &self.nodes.get(&id)?.layer;
+                Some((layer.z, layer.seq, id))
             })
             .collect();
         // `seq` 全局唯一 ⇒ 键全序,不稳定排序结果相同(发射顺序不变)。
         keyed.sort_unstable();
         let sorted: std::rc::Rc<[LayerId]> =
             keyed.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>().into();
-        cache.sorted.insert(key, std::rc::Rc::clone(&sorted));
+        self.sorted_cache
+            .borrow_mut()
+            .insert(key, (sig, std::rc::Rc::clone(&sorted)));
         sorted
     }
 
@@ -8260,15 +5867,13 @@ impl GfxState {
     /// 所有组离屏 pass,后序(子组先于父组)。显式栈遍历全树,包括
     /// 挂在图像层下面的组。
     ///
-    /// `produced` 由调用方算一次传进来:[`Self::surface_producers`] 要全量扫
-    /// `image_log`(上限 16384)与 `copy_log`,而组可以有数百个 —— 逐组重算
-    /// 会退化成本帧 `组数 × 日志长度`(ERIS 菜单 282 组 ≈ 每帧数百万次迭代,
-    /// 实测 render 尖峰 8–14ms)。`frame()` 期间日志不变,提到循环外语义等价。
+    /// `produced` 由调用方算一次传进来:全量扫描可见层/表面来源在组多时
+    /// 会退化成本帧 `组数 × 表面数`;`frame()` 期间集合不变,提到循环外
+    /// 语义等价。
     fn build_group_passes(
         &self,
         out: &mut Vec<Pass>,
         emitted: &mut rustc_hash::FxHashSet<LayerId>,
-        produced: &rustc_hash::FxHashSet<LayerId>,
         cache: &mut ProbeCache,
     ) {
         // 后序:进入节点时先压“展开”标记,再压子节点;展开时记录组。
@@ -8315,7 +5920,7 @@ impl GfxState {
                 continue;
             }
             let mut ops = Vec::new();
-            self.emit_children_ops(&id, &mut ops, emitted, produced, cache);
+            self.emit_children_ops(&id, &mut ops, emitted, cache);
             if ops.is_empty() {
                 continue;
             }
@@ -8337,7 +5942,6 @@ impl GfxState {
         id: &LayerId,
         out: &mut Vec<Op>,
         emitted: &rustc_hash::FxHashSet<LayerId>,
-        produced: &rustc_hash::FxHashSet<LayerId>,
         cache: &mut ProbeCache,
     ) {
         let Some(node) = self.nodes.get(id) else {
@@ -8359,7 +5963,7 @@ impl GfxState {
             }
             return;
         }
-        self.emit_image_subtree(id, out, emitted, produced, cache);
+        self.emit_image_subtree(id, out, emitted, cache);
     }
 
     /// 组(layer set)上的 `T/TA/TID`:引擎按层表统一解析配对(组也是层),
@@ -8380,7 +5984,6 @@ impl GfxState {
         Some(Op::Transition(TransitionDraw {
             from: TextureRef::Offscreen(id.clone()),
             to: Some(to),
-            to_base: None,
             fade,
             t: t.t,
             ta: t.ta,
@@ -8388,8 +5991,6 @@ impl GfxState {
             from_layer: Some(id.clone()),
             // 组过渡的 `from` 是组离屏纹理,配对层即 TID 本身。
             to_layer: Some(tid.clone()),
-            // `to_base=None`:后端读配对层当前表面,变换已算在表面里。
-            mask_transform: MaskTransform::default(),
             layer: l,
         }))
     }
@@ -8399,123 +6000,13 @@ impl GfxState {
         parent: &LayerId,
         out: &mut Vec<Op>,
         emitted: &rustc_hash::FxHashSet<LayerId>,
-        produced: &rustc_hash::FxHashSet<LayerId>,
         cache: &mut ProbeCache,
     ) {
         for child in self.sorted_children(Some(parent), cache).iter() {
-            self.emit_node_ops(child, out, emitted, produced, cache);
+            self.emit_node_ops(child, out, emitted, cache);
         }
     }
 
-    /// 按绘制语义收集会被合成的层/组:
-    /// - 组隐藏 ⇒ 整棵子树不参与合成(`emit_node_ops` 直接 return);
-    /// - 图像层隐藏只影响自身,子层仍按各自 E 位绘制;
-    /// - 根(窗口图层集/被读组)自身 E 位不限制入口,与屏幕/离屏 pass 一致。
-    fn collect_composited(&self, roots: &[LayerId]) -> rustc_hash::FxHashSet<LayerId> {
-        let mut out = rustc_hash::FxHashSet::default();
-        let mut stack: Vec<(LayerId, bool)> =
-            roots.iter().cloned().map(|id| (id, true)).collect();
-        while let Some((id, is_root)) = stack.pop() {
-            let Some(node) = self.nodes.get(&id) else {
-                continue;
-            };
-            if node.layer.is_group() {
-                if !is_root && !node.layer.visible {
-                    continue;
-                }
-                out.insert(id);
-                for child in &node.children {
-                    stack.push((child.clone(), false));
-                }
-            } else {
-                if node.layer.visible {
-                    out.insert(id.clone());
-                }
-                for child in &node.children {
-                    stack.push((child.clone(), false));
-                }
-            }
-        }
-        out
-    }
-
-    /// 收集一个 op 引用到的全部图层 id(含掩码/过渡配对/复制源/图像源)。
-    ///
-    /// 帧投影的 `active_layers` 与屏幕快照的 `layer_ids` 共用这一份口径:
-    /// 任何被 op 引用的层都必须进入后端层索引,否则规划期查找会退化成
-    /// “层不存在”。两处手写 match 容易漂移,集中在这里。
-    fn for_each_op_layer(op: &Op, mut f: impl FnMut(LayerId)) {
-        match op {
-            Op::Layer(layer) => {
-                f(layer.id.clone());
-                if let Some(mask) = &layer.mask {
-                    f(mask.clone());
-                }
-            }
-            Op::Group(group) => {
-                f(group.layer.id.clone());
-                f(group.offscreen.clone());
-                if let Some(mask) = &group.layer.mask {
-                    f(mask.clone());
-                }
-            }
-            Op::Transition(t) => {
-                f(t.layer.id.clone());
-                if let Some(id) = &t.from_layer {
-                    f(id.clone());
-                }
-                if let Some(id) = t.tid.as_ref() {
-                    f(id.clone());
-                }
-                if let Some(id) = &t.to_layer {
-                    f(id.clone());
-                }
-                if let Some(mask) = &t.layer.mask {
-                    f(mask.clone());
-                }
-            }
-            Op::Mask(m) => {
-                f(m.layer.id.clone());
-                f(m.mask.clone());
-            }
-            Op::Copy(c) => {
-                f(c.dest.clone());
-                match &c.source {
-                    CopySource::Layer(id)
-                    | CopySource::Group(id)
-                    | CopySource::Screen(id) => f(id.clone()),
-                }
-            }
-            Op::Image(i) => {
-                f(i.source.clone());
-                if let Some(id) = &i.source2 {
-                    f(id.clone());
-                }
-                if let Some(id) = &i.source3 {
-                    f(id.clone());
-                }
-                if let Some(target) = &i.target {
-                    f(target.clone());
-                }
-            }
-        }
-    }
-
-    /// 本帧有可执行加工/复制把像素写进表面的层(官方 `层+0x90`)。
-    fn surface_producers(&self) -> rustc_hash::FxHashSet<LayerId> {
-        let mut produced = rustc_hash::FxHashSet::default();
-        for image in &self.image_log {
-            if image.status == OpStatus::Executable {
-                produced.insert(image.target.clone().unwrap_or_else(|| image.source.clone()));
-            }
-        }
-        for copy in &self.copy_log {
-            if copy.status == OpStatus::Executable {
-                produced.insert(copy.dest.clone());
-            }
-        }
-        produced
-    }
 
     /// 图像节点及其非组后代的绘制顺序 = 引擎后序:子层全部先于本层。
     /// 组子节点只输出 `Op::Group`(其内部在本组的 Offscreen pass)。
@@ -8524,7 +6015,6 @@ impl GfxState {
         id: &LayerId,
         out: &mut Vec<Op>,
         emitted: &rustc_hash::FxHashSet<LayerId>,
-        produced: &rustc_hash::FxHashSet<LayerId>,
         cache: &mut ProbeCache,
     ) {
         enum Frame {
@@ -8581,8 +6071,7 @@ impl GfxState {
                     // 旧实现按 `texture != None` 过滤,会让
                     // `es_SPExec.yst` 的动画帧层(基图 None、像素来自
                     // `SIZE2` 加工)整层不上屏 ⇒ 立绘眨眼/换表情闪空白。
-                    let has_surface =
-                        !matches!(node.layer.texture, TextureRef::None) || produced.contains(&id);
+                    let has_surface = !matches!(node.layer.texture, TextureRef::None);
                     if node.layer.visible && has_surface {
                         out.push(self.op_for_layer(&node.layer, cache));
                     }
@@ -8615,30 +6104,17 @@ impl GfxState {
                 if let Some(to) = to {
                     let mut l = Arc::clone(layer);
                     Arc::make_mut(&mut l).set_texture_status(LayerStatus::Executable);
-                    // 官方 `YS_Texture2` 取配对层**基图**(`+0x21c`),
-                    // 不是 CGACT 加工表面(`+0x90`)。配对层是空壳、
-                    // 图案由 SIZE 从另一层做进表面时,基图 = 图案资产。
-                    let to_base = self.transition_mask_base(tid, cache);
-                    // 只有走基图时才需要补 mask 的显示变换;若后端回退到
-                    // 加工表面(`to_layer`),那步 REVERSE 已经算在表面里,
-                    // 再应用一次会把 mask 反回去(tests/transition_alpha
-                    // 的 RECTPAINT+REVERSE 空壳层就是这条路径)。
-                    let mask_transform = if to_base.is_some() {
-                        self.transition_mask_transform(tid, cache)
-                    } else {
-                        MaskTransform::default()
-                    };
+                    // 表面模型:转场直接读双方命令时刻层表面(`+0x90`),
+                    // `MaskTransform` 恒等(不再推导基图变换)。
                     return Op::Transition(TransitionDraw {
                         from,
                         to: Some(to),
-                        to_base,
                         fade,
                         t: t.t,
                         ta: t.ta,
                         tid: t.tid.clone(),
                         from_layer: Some(layer.id.clone()),
                         to_layer: Some(tid.clone()),
-                        mask_transform,
                         layer: l,
                     });
                 }
@@ -8678,96 +6154,6 @@ impl GfxState {
         })
     }
 
-    /// 配对层的**基图**(引擎 `YS_Texture2 = 层+0x21c`)。
-    ///
-    /// 官方转场取样的是基图,不是 `CGACT` 加工表面(`+0x90`)。配对层自己是
-    /// `FILE=""` 空壳、图案由 `CGACT[ID=$TRBUF ID2=$TR1 SIZE=1]` 做进表面时,
-    /// 基图取自该 SIZE 命令的 `source_texture`(图案资产本体);配对层自身与
-    /// 源层的 `REVERSE`/镜像算子都参与采样(engine frame 762)。没有基图时
-    /// 返回 `None`,由后端回退加工表面。
-    fn transition_mask_base(&self, tid: &LayerId, cache: &mut ProbeCache) -> Option<TextureRef> {
-        if let Some(hit) = cache.mask_base.get(tid) {
-            return hit.clone();
-        }
-        let result = self.transition_mask_base_uncached(tid);
-        cache.mask_base.insert(tid.clone(), result.clone());
-        result
-    }
-
-    fn transition_mask_base_uncached(&self, tid: &LayerId) -> Option<TextureRef> {
-        let node = self.nodes.get(tid)?;
-        if !matches!(
-            node.layer.texture,
-            TextureRef::None | TextureRef::SolidBlack1x1
-        ) {
-            return Some(node.layer.texture.clone());
-        }
-        self.image_log.iter().rev().find_map(|op| {
-            if op.target.as_ref() != Some(tid) || op.status != OpStatus::Executable {
-                return None;
-            }
-            if !matches!(
-                op.action,
-                ImageAction::SizeNearest | ImageAction::SizeBilinear
-            ) {
-                return None;
-            }
-            match &op.source_texture {
-                Some(texture)
-                    if !matches!(texture, TextureRef::None | TextureRef::SolidBlack1x1) =>
-                {
-                    Some(texture.clone())
-                }
-                _ => None,
-            }
-        })
-    }
-
-    /// 配对 mask 在采样前要补的显示变换(`REVERSE`/镜像)奇偶。
-    ///
-    /// 只归约**配对层自身**(`TID` 指向的层)上的算子:psC 采样该层基图时
-    /// 随它的显示状态翻转(engine frame 762,`cg/tr/ysr031`)。`SIZE` 源层
-    /// (`SPLTRBUF<n>`)上的 `REVERSE` **不参与**——它只改源表面/显示,官方
-    /// 转场读基图时看不到。
-    ///
-    /// 2026-11-24 逐帧运行取证(两作实机):
-    /// - `<v555-pieces>`:`SPLTR101` 正向 `pair Reverse=1 + src Reverse=2`,
-    ///   反向 `pair=0 + src=1`;方向差异由 `LOADTR.REV`
-    ///   (`es_sprite_cgload.yst` pc184/185)反**配对层自身**表达。
-    /// - `<v481-x>`:`SPLTR*` 恒 `pair=0 + src=1`,配对层从不反色 → 不翻。
-    ///
-    /// 早期实现把源层奇偶也并进来,`<v481-x>` 被多翻一次(眨眼反向);
-    /// 只算源层又会让 pieces 正向漏翻。与两端实机同时吻合的判据只有配对层。
-    ///
-    /// 其它改像素的 `CGACT`(MEIDO/模糊等)不在此列,不猜。
-    ///
-    /// TODO(主人 2026-11-24): 主人计划重构。正确解是把图层显示状态与像素
-    /// 加工分开建模、转场按官方取样点直接取表面,届时 `MaskTransform` 整段
-    /// 删除,不靠采样侧补偿。
-    fn transition_mask_transform(
-        &self,
-        tid: &LayerId,
-        cache: &mut ProbeCache,
-    ) -> MaskTransform {
-        if let Some(hit) = cache.mask_transform.get(tid) {
-            return *hit;
-        }
-        let mut transform = MaskTransform::default();
-        for op in &self.image_log {
-            if op.target.as_ref() != Some(tid) || op.status != OpStatus::Executable {
-                continue;
-            }
-            match op.action {
-                ImageAction::Reverse => transform.reverse = !transform.reverse,
-                ImageAction::Horizontal => transform.flip_h = !transform.flip_h,
-                ImageAction::Vertical => transform.flip_v = !transform.flip_v,
-                _ => {}
-            }
-        }
-        cache.mask_transform.insert(tid.clone(), transform);
-        transform
-    }
-
     /// 当前域命令定位(仅诊断路径调用;构造 `DiagAt` 要两次分配)。
     fn diag_at(&self) -> Option<error::DiagAt> {
         let (script, pc) = self.cur_call?;
@@ -8776,6 +6162,11 @@ impl GfxState {
             pc,
             cmd: Some(self.cur_call_cmd.clone()),
         })
+    }
+
+    /// 记录表面执行端口错误(诊断,不改变已提交表面)。
+    pub fn push_surface_error(&mut self, d: Diag) {
+        self.push_diag("surface", d);
     }
 
     fn push_diag(&mut self, command: &str, d: Diag) {
@@ -8840,524 +6231,71 @@ impl GfxState {
         label
     }
 
-    fn push_copy_log(&mut self, op: CopyOp) {
-        if self.copy_log.len() >= MAX_OP_LOG {
-            let drop = self.copy_log.len() / 2;
-            self.copy_log.drain(..drop);
-            self.copy_log_dropped += drop as u64;
-            self.rebuild_log_indices();
-            self.push_diag(
-                "CGACT",
-                error::unimplemented(
-                    error::code::LOG_TRUNCATED,
-                    format!("复制日志达到上限 {MAX_OP_LOG},最旧项被丢弃"),
-                ),
-            );
-        }
-        self.index_note_copy(&op);
-        self.copy_log.push(op);
-    }
-
-    fn push_image_log(&mut self, op: ImageOp) {
-        self.supersede_image_op(&op);
-        self.supersede_full_paint(&op);
-        if self.image_log.len() >= MAX_OP_LOG {
-            let drop = self.image_log.len() / 2;
-            self.image_log.drain(..drop);
-            self.baked_images.borrow_mut().clear();
-            self.image_log_dropped += drop as u64;
-            self.rebuild_log_indices();
-            self.push_diag(
-                "CGACT",
-                error::unimplemented(
-                    error::code::LOG_TRUNCATED,
-                    format!("图像日志达到上限 {MAX_OP_LOG},最旧项被丢弃"),
-                ),
-            );
-        }
-        self.index_note_image(&op);
-        self.image_log.push(op);
-    }
-
-    /// 索引:登记一条日志项(读者多重集 + 目标层计数)。
-    ///
-    /// 与 `push_copy_log`/`push_image_log` 同一入口;`OpStatus::Executable`
-    /// 才计入读者(与 `snapshot_readers` 原口径一致),目标计数则统计全部
-    /// 项(只用于“该层有没有加工项”的 O(1) 判定)。
-    fn index_note_copy(&mut self, op: &CopyOp) {
-        if op.status == OpStatus::Executable {
-            self.note_snapshot_read(op.source_texture.as_ref(), op.seq);
-        }
-        *self.copy_dest_counts.entry(op.dest.clone()).or_insert(0) += 1;
-    }
-
-    fn index_note_image(&mut self, op: &ImageOp) {
-        if op.status == OpStatus::Executable {
-            self.note_snapshot_read(op.source_texture.as_ref(), op.seq);
-        }
-        let target = op.target.as_ref().unwrap_or(&op.source);
-        *self
-            .image_target_counts
-            .entry(target.clone())
-            .or_insert(0) += 1;
-        let tail = self.layer_tail.entry(target.clone()).or_default();
-        if op.status != OpStatus::Executable || !op.action.is_meido() || target != &op.source {
-            tail.last_non_meido_seq = op.seq;
-        } else {
-            tail.last_meido = Some((
-                op.seq,
-                op.set
-                    .as_ref()
-                    .and_then(EngineValue::as_int)
-                    .map(|v| (v as u32) & 0x00FF_FFFF),
-            ));
-        }
-    }
-
-    fn index_forget_copy(&mut self, op: &CopyOp) {
-        if op.status == OpStatus::Executable {
-            self.forget_snapshot_read(op.source_texture.as_ref(), op.seq);
-        }
-        decrement_layer_count(&mut self.copy_dest_counts, &op.dest);
-    }
-
-    fn index_forget_image(&mut self, op: &ImageOp) {
-        if op.status == OpStatus::Executable {
-            self.forget_snapshot_read(op.source_texture.as_ref(), op.seq);
-        }
-        let target = op.target.as_ref().unwrap_or(&op.source);
-        decrement_layer_count(&mut self.image_target_counts, target);
-        // 被删的 MEIDO 不能再当推导证据:把它降级成“非 MEIDO 写入”,
-        // 让复制之后的链一律交给普通图像加工(宁可多算,不能少着色)。
-        if let Some(tail) = self.layer_tail.get_mut(target) {
-            if tail.last_meido.is_some_and(|(seq, _)| seq == op.seq) {
-                tail.last_meido = None;
-                tail.last_non_meido_seq = tail.last_non_meido_seq.max(op.seq);
-            } else if op.action.is_meido() && target == &op.source {
-                tail.last_non_meido_seq = tail.last_non_meido_seq.max(op.seq);
+    #[allow(clippy::too_many_arguments)]
+    fn emit_image_surface(
+        &mut self,
+        target: &LayerId,
+        source: &LayerId,
+        source2: Option<&LayerId>,
+        source3: Option<&LayerId>,
+        action: &str,
+        set: Option<&EngineValue>,
+        set2: Option<&EngineValue>,
+        sx: Option<f64>,
+        sy: Option<f64>,
+        x: Option<f64>,
+        y: Option<f64>,
+        x2: Option<f64>,
+        y2: Option<f64>,
+        region_from_fixed: bool,
+        alpha_aware: bool,
+        source_alpha: i16,
+        target_alpha: i16,
+        status: OpStatus,
+    ) {
+        let target_key = self.surface_key(target);
+        let source_key = crate::surface::SurfaceSource::Layer(self.surface_key(source));
+        let source2 = source2.map(|id| crate::surface::SurfaceSource::Layer(self.surface_key(id)));
+        let source3 = source3.map(|id| crate::surface::SurfaceSource::Layer(self.surface_key(id)));
+        let executable = status == OpStatus::Executable;
+        // `FX/FY/FX2/FY2` 是「源坐标 − 位置小数部分」的定点补偿;命令时刻
+        // 按目标层当前位置还原绝对源坐标再交给表面存储。
+        let (mut px, mut py, mut px2, mut py2) = (x, y, x2, y2);
+        if region_from_fixed {
+            if let Some(node) = self.nodes.get(target) {
+                let (fx, fy) = (node.layer.transform.x.fract(), node.layer.transform.y.fract());
+                px = px.map(|v| v + fx);
+                px2 = px2.map(|v| v + fx);
+                py = py.map(|v| v + fy);
+                py2 = py2.map(|v| v + fy);
             }
         }
-    }
-
-    fn note_snapshot_read(&mut self, source_texture: Option<&TextureRef>, seq: u64) {
-        let Some(TextureRef::Snapshot(id)) = source_texture else {
-            return;
+        let params = crate::surface::ImageParams {
+            set: set.and_then(EngineValue::as_int),
+            set2: set2.and_then(EngineValue::as_int),
+            sx,
+            sy,
+            x: px,
+            y: py,
+            x2: px2,
+            y2: py2,
+            source_alpha,
+            target_alpha,
+            alpha_aware,
+            executable,
+            reject_reason: match status {
+                OpStatus::Unimplemented(reason) => Some(reason),
+                OpStatus::Executable => None,
+            },
         };
-        let seqs = self.snapshot_reads.entry(*id).or_default();
-        // 序号全程单调(复制/加工共用一个计数器),绝大多数是尾部追加。
-        match seqs.last_mut() {
-            Some((last, count)) if *last == seq => *count += 1,
-            Some((last, _)) if *last < seq => seqs.push((seq, 1)),
-            Some(_) => {
-                let index = seqs.partition_point(|(value, _)| *value < seq);
-                match seqs.get_mut(index) {
-                    Some((value, count)) if *value == seq => *count += 1,
-                    _ => seqs.insert(index, (seq, 1)),
-                }
-            }
-            None => seqs.push((seq, 1)),
-        }
-    }
-
-    fn forget_snapshot_read(&mut self, source_texture: Option<&TextureRef>, seq: u64) {
-        let Some(TextureRef::Snapshot(id)) = source_texture else {
-            return;
-        };
-        let Some(seqs) = self.snapshot_reads.get_mut(id) else {
-            return;
-        };
-        let index = seqs.partition_point(|(value, _)| *value < seq);
-        let Some((value, count)) = seqs.get_mut(index) else {
-            return;
-        };
-        if *value != seq {
-            return;
-        }
-        *count -= 1;
-        if *count == 0 {
-            seqs.remove(index);
-        }
-        if seqs.is_empty() {
-            self.snapshot_reads.remove(id);
-        }
-    }
-
-    /// 批量删除(retain/drain/整表回收)后重建索引。
-    ///
-    /// 这些路径本来就要 O(日志) 扫描,重建不改变量级;单条删除走
-    /// `index_forget_*`,不触发全量重建。
-    fn rebuild_log_indices(&mut self) {
-        // 先把两份日志移出 `self`,避免「迭代日志 + 写索引」的借用冲突。
-        let image_log = std::mem::take(&mut self.image_log);
-        let copy_log = std::mem::take(&mut self.copy_log);
-        self.snapshot_reads.clear();
-        self.image_target_counts.clear();
-        self.copy_dest_counts.clear();
-        self.layer_tail.clear();
-        for op in &image_log {
-            if op.status == OpStatus::Executable {
-                self.note_snapshot_read(op.source_texture.as_ref(), op.seq);
-            }
-            let target = op.target.as_ref().unwrap_or(&op.source);
-            *self
-                .image_target_counts
-                .entry(target.clone())
-                .or_insert(0) += 1;
-            let tail = self.layer_tail.entry(target.clone()).or_default();
-            if op.status != OpStatus::Executable || !op.action.is_meido() || target != &op.source {
-                tail.last_non_meido_seq = op.seq;
-            } else {
-                tail.last_meido = Some((
-                    op.seq,
-                    op.set
-                        .as_ref()
-                        .and_then(EngineValue::as_int)
-                        .map(|v| (v as u32) & 0x00FF_FFFF),
-                ));
-            }
-        }
-        for op in &copy_log {
-            if op.status == OpStatus::Executable {
-                self.note_snapshot_read(op.source_texture.as_ref(), op.seq);
-            }
-            *self.copy_dest_counts.entry(op.dest.clone()).or_insert(0) += 1;
-        }
-        self.image_log = image_log;
-        self.copy_log = copy_log;
-    }
-
-    /// 图层当前基面的像素尺寸(与后端 `base_texture`/`layer_surface` 同口径)。
-    ///
-    /// 只用于判断过渡写矩形是否覆盖整面;无法确定时返回 `None`(不折叠)。
-    fn layer_surface_size(&self, id: &LayerId) -> Option<SizeU32> {
-        let layer = &self.nodes.get(id)?.layer;
-        match &layer.texture {
-            TextureRef::Asset(key) => self.asset_sizes.get(key).copied(),
-            TextureRef::Snapshot(copy_id) => self.snapshot_display_size(*copy_id),
-            TextureRef::Movie { asset, .. } => self.movie_metas.get(asset).map(|meta| SizeU32 {
-                width: meta.width,
-                height: meta.height,
-            }),
-            TextureRef::Offscreen(group) => self
-                .nodes
-                .get(group)
-                .and_then(|node| node.layer.group_size())
-                .or_else(|| Some(viewport_to_size(self.config.viewport))),
-            TextureRef::SolidBlack1x1 => layer.image_size().or(Some(SizeU32 {
-                width: 1,
-                height: 1,
-            })),
-            TextureRef::None => None,
-        }
-    }
-
-    /// 过渡是否**整面覆盖**目标、且目标不参与三源读取。
-    ///
-    /// 满足时旧目标像素不会再被任何像素读到,可像缩放族一样折叠;带落点但
-    /// 只写求交矩形的过渡仍保留(矩形外读目标旧像素)。
-    fn transition_covers_target(&self, op: &ImageOp) -> bool {
-        let is_t2 = op.action == ImageAction::Other("transition2");
-        let anchored_t1 = op.action == ImageAction::Other("transition")
-            && (op.x.is_some() || op.y.is_some());
-        if !is_t2 && !anchored_t1 {
-            return false;
-        }
-        let target = op.target.as_ref().unwrap_or(&op.source);
-        if target == &op.source
-            || op.source2.as_ref() == Some(target)
-            || op.source3.as_ref() == Some(target)
-        {
-            return false;
-        }
-        let Some(target_size) = self.layer_surface_size(target) else {
-            return false;
-        };
-        if target_size.width == 0 || target_size.height == 0 {
-            return false;
-        }
-        // `SIZE` 会改变后端的内容逻辑尺寸(源/目标表面被重采样),`image_log`
-        // 里的资产/快照尺寸不再等于实际参与过渡的表面;此时保守不折叠。
-        for old in &self.image_log {
-            if old.action.is_scale() {
-                let old_target = old.target.as_ref().unwrap_or(&old.source);
-                if old_target == target || old_target == &op.source {
-                    return false;
-                }
-            }
-        }
-        let Some(from_size) = self.layer_surface_size(&op.source) else {
-            return false;
-        };
-        if from_size.width == 0 || from_size.height == 0 {
-            return false;
-        }
-        let dx = op.x.map_or(0, |v| v.round() as i64);
-        let dy = op.y.map_or(0, |v| v.round() as i64);
-        let x_start = dx.max(0);
-        let y_start = dy.max(0);
-        let x_end = dx.saturating_add(i64::from(from_size.width));
-        let y_end = dy.saturating_add(i64::from(from_size.height));
-        x_start == 0
-            && y_start == 0
-            && x_end >= i64::from(target_size.width)
-            && y_end >= i64::from(target_size.height)
-    }
-
-    /// 丢弃被新 `SIZE/SIZE2` 完全覆盖的旧缩放项(同源同目标)。
-    ///
-    /// 引擎的 `CGACT` 图像加工是**破坏性立即执行**(REA `0x42f809`:分配新缓冲 →
-    /// 从层当前纹理读 → 写回层),缩放动画因此每帧真的重算一次。本内核不能在
-    /// 命令时刻做像素工作(纹理在后端),只能把加工项逐帧重放;若不折叠,
-    /// 立绘缩放/移动每帧追加一条 `SIZE` ⇒ `image_log` 线性增长 ⇒ `frame()`
-    /// 为每条产出一个 pass ⇒ 渲染耗时随游玩时长线性上升(实测 passes
-    /// 103→139、skip 累计到 336 的 resize 尖峰就是这条)。
-    ///
-    /// 只折叠 `SIZE/SIZE2`,因为后端对它们**只读源层**:
-    /// `apply_image_op` 无区域时直接复用源纹理,有区域时 `scale_region` 从源
-    /// 区域重建一整张目标纹理 —— 两种路径都不读目标旧像素。反过来
-    /// `RECTPAINT`(RGB 填充保留目标 alpha)、`REVERSE/HORIZONTAL`(变换目标
-    /// 自身)都以目标旧像素为输入,折叠会改变结果,故一律不折叠。
-    ///
-    /// 追加条件:`(源, 目标)` 相同、源 ≠ 目标(原地缩放会叠加)、且旧项之后
-    /// 没有任何项把该目标当源读过(有 ⇒ 中间像素仍被引用)。
-    fn supersede_image_op(&mut self, op: &ImageOp) {
-        // 「纯写」动作:结果只由源(以及 `SET` 等参数)决定,不读目标旧像素。
-        //
-        // - 缩放族 `SIZE..SIZE5`、`HORIZONTAL/VERTICAL`(纯采样修饰);
-        // - `TRANSITION`:两源按 `SET` 插值写 ID3(`es_Sprite.yst:7978`
-        //   立绘换表情/眨眼每帧一条),同样不读 ID3 旧像素。
-        //
-        // 后两种此前没有折叠 ⇒ 转场/表情每帧追加一条 ⇒ `frame()` 每帧多出
-        // 一个 pass,`render` 随游玩时长线性上涨(实测 680 层时
-        // passes 128→139、render 30.8→40.8ms/帧,2026-10-26)。
-        // 带落点 `X/Y` 的 `TRANSITION` 只覆盖目标层的求交矩形、矩形外读目标
-        // 旧像素(REA `FUN_0043b518`),不是纯写;但求交矩形**覆盖整面**时
-        // 旧像素不再被读到,等价于纯写。`TRANSITION2` 同理:遮罩/两源都
-        // 不读目标时才可折叠。
-        let anchored_transition = op.action == ImageAction::Other("transition")
-            && (op.x.is_some() || op.y.is_some());
-        let full_cover = self.transition_covers_target(op);
-        let pure_write = op.action.is_scale()
-            || matches!(
-                op.action,
-                ImageAction::Horizontal
-                    | ImageAction::Vertical
-                    | ImageAction::Other("mask_alpha")
-            )
-            || (op.action == ImageAction::Other("transition") && (!anchored_transition || full_cover))
-            || (op.action == ImageAction::Other("transition2") && full_cover);
-        if !pure_write {
-            return;
-        }
-        // 缺省: 未指定 target 时目标就是源。
-        let target = op.target.as_ref().unwrap_or(&op.source);
-        // 缩放族源=目标时是原地重采样(会叠加),不能折叠。
-        //
-        // `TRANSITION` 例外:官方 `FUN_00442c60` 的混合是「读两源 → 写目标」,
-        // **不读目标旧像素**,原地过渡(语料 `SPLBUFb601` 的
-        // `TRANSITION=1 … ID=SPLBUF601 ID2=SPLBUFa601 ID3=SPLBUFb601`,
-        // `SET` 逐帧 0→131 递增)每帧一条,折叠后只保留最后一条,像素与
-        // 逐帧重算完全相同。旧实现被这条规则挡掉 ⇒ 立绘渐变期
-        // passes 每帧 +1、render 3.7→63ms 一路爬升(2026-10-26 实测)。
-        let is_transition_family = matches!(
-            op.action,
-            ImageAction::Other("transition" | "transition2")
-        );
-        if target == &op.source && !is_transition_family {
-            return;
-        }
-        // 折叠键:**缩放族只按 `(动作族, 目标)`**,不比 `source`;过渡族按
-        // `(动作, 源, 目标)`。
-        //
-        // 依据是官方语义:`CGACT` 把结果**覆盖写进目标层表面**
-        // (`FUN_0042f809` 尾部 `*(iVar4+0x90) = local_68`),同一目标在一帧里
-        // 被写多次时只有最后一次留下,与源是谁无关。
-        //
-        // 语料实测:`es_Sprite.yst` 立绘淡入结束时,同一帧里脚本先发
-        // `SIZE2`(源 = 过渡临时层 `SPLBUFb601`)、再发 `SIZE2`(源 = 数据层
-        // `SPLBUF601`)。两条都留着时,先前那条把 `SPL601` 的绘制修饰绑到
-        // 已删除的 `SPLBUFb601` 上 ⇒ 屏幕 pass 报 `gfx.copy.source.gone`
-        // ⇒ 整层消失一帧(归位闪,`H-SPRITE-PARITY` §5)。
-        //
-        // 过渡族仍比 `source`:同帧连发的数十条 `TRANSITION` 源相同、
-        // `SET` 0→131 递增,只保留最后一条即等价(不进键的 `source2`/`SET`
-        // 见下)。
-        let is_scale = op.action.is_scale();
-        let Some(pos) = self.image_log.iter().rposition(|old| {
-            old.action == op.action
-                && old.target.as_ref().unwrap_or(&old.source) == target
-                && (is_scale || old.source == op.source)
-        }) else {
-            return;
-        };
-        let later_seq = self.image_log[pos].seq;
-        // 「旧结果是否仍被读」:纯写动作不读目标旧像素,所以只有**后续
-        // 其它项把该目标当源**时才算被读。这里必须排除「自身读自身」——
-        // 原地 `TRANSITION`(`ID3` = 目标 = 它自己那一层)的
-        // `source` 恰好等于 `target`,若不排除就永远判成「被读了」,
-        // 折叠全部失效(实测立绘淡入期 passes 每帧 +1、render 至 105ms)。
-        let read_later = self.image_log.iter().skip(pos + 1).any(|later| {
-            let reads_target = &later.source == target
-                || later.source2.as_ref() == Some(target)
-                || later.source3.as_ref() == Some(target);
-            if !reads_target {
-                return false;
-            }
-            // 原地过渡(源=目标)自己读自己不算阻断。
-            if is_transition_family && later.target.as_ref() == Some(target) {
-                return false;
-            }
-            // 折叠项是过渡时,**同帧紧接着的缩放族**是它的消费者
-            // (`es_Sprite.yst:7978` 的 `TRANSITION` 之后立刻
-            // `GOSUB es.CGACT_SIZE`),读的正是最新结果,不构成
-            // 「中间像素被引用」。旧实现把它当阻断 ⇒ 立绘淡入期
-            // 单帧堆 29 条过渡 pass、render 涨到 105ms。
-            if is_transition_family && later.action.is_scale() {
-                return false;
-            }
-            true
-        }) || self.copy_log.iter().any(|copy| {
-            copy.seq > later_seq && matches!(&copy.source, CopySource::Layer(id) if id == target)
+        self.emit_surface(crate::surface::SurfaceCommandKind::Image {
+            target: target_key,
+            source: source_key,
+            source2,
+            source3,
+            action: action.to_string(),
+            params,
         });
-        if read_later {
-            return;
-        }
-        let removed = self.image_log.remove(pos);
-        self.index_forget_image(&removed);
-        self.baked_images.borrow_mut().remove(target);
-    }
-
-    /// 折叠被**整面填充**覆盖的旧图像项。
-    ///
-    /// `CGACT[RECTPAINT/2/3]` 不带区域 = 用纯色改写整个目标表面。`es_Button`
-    /// 的文本框清理每帧/每条消息重发一次,旧实现全部保留 ⇒ `image_log`
-    /// 持续增长 ⇒ `frame()` 每项产出一个 pass,渲染耗时随游玩时长线性上升
-    /// (2026-10-26 β4 演出实测:passes 107→155、render 4.9→14.0ms/帧,
-    /// 图层数与可见数都不变)。
-    ///
-    /// 安全性:整面填充把目标每个像素都覆盖掉,之前的写入不再影响最终像素;
-    /// 但若中间有项把目标当**源**读过,那些中间像素仍被引用,只能删除读取
-    /// 之后的项。区域填充(`X/Y/X2/Y2` 有值)不折叠。
-    fn supersede_full_paint(&mut self, op: &ImageOp) {
-        if !matches!(
-            op.action,
-            ImageAction::RectPaint | ImageAction::RectPaint2 | ImageAction::RectPaint3
-        ) {
-            return;
-        }
-        if op.x.is_some() || op.y.is_some() || op.x2.is_some() || op.y2.is_some() {
-            return;
-        }
-        // 良性:未给 target 时加工原地进行(source 即目标)。
-        let target = op.target.as_ref().unwrap_or(&op.source);
-        // 只有 `RECTPAINT3`(ARGB 全量)才覆盖目标全部旧像素,可以安全删除
-        // 更早的写项。`RECTPAINT` 只写 RGB、`RECTPAINT2` 只写 alpha(存档
-        // 缩略图用它把 alpha 置 255、保留画面 RGB),旧项的另一个通道仍然
-        // 参与最终像素,不能折叠。
-        //
-        // β4 演出1 的消息层每帧重发 `RECTPAINT3 SET=0`,旧实现保留 275 条
-        // 历史 `MERGE2` ⇒ 每帧整链重烘(2026-11-02 真机 optrace)。
-        // 只保留「在本次填充之前被后续项当源读过」的中间项。
-        let repeated_full_paint = matches!(op.action, ImageAction::RectPaint3)
-            && self.image_log.iter().any(|old| {
-                old.action == op.action
-                    && old.source == op.source
-                    && old.target == op.target
-                    && old.set == op.set
-                    && old.set2 == op.set2
-                    && old.set_str == op.set_str
-                    && old.sx == op.sx
-                    && old.sy == op.sy
-            });
-        if repeated_full_paint {
-            let paint_seq = op.seq;
-            let mut read_seqs: Vec<u64> = self
-                .image_log
-                .iter()
-                .filter(|old| &old.source == target)
-                .map(|old| old.seq)
-                .chain(
-                    self.copy_log
-                        .iter()
-                        .filter(
-                            |copy| matches!(&copy.source, CopySource::Layer(id) if id == target),
-                        )
-                        .map(|copy| copy.seq),
-                )
-                .collect();
-            read_seqs.sort_unstable();
-            let mut dropped = 0usize;
-            self.image_log.retain(|old| {
-                // 缺省: 未指定 target 时目标就是源。
-                let old_target = old.target.as_ref().unwrap_or(&old.source);
-                if old_target != target || old.seq >= paint_seq {
-                    return true;
-                }
-                // `(old.seq, paint_seq)` 内还有读取者 ⇒ 中间像素仍被引用。
-                let after = read_seqs.partition_point(|seq| *seq <= old.seq);
-                if read_seqs.get(after).is_some_and(|seq| *seq < paint_seq) {
-                    true
-                } else {
-                    dropped += 1;
-                    false
-                }
-            });
-            if dropped > 0 {
-                self.image_log_dropped += dropped as u64;
-                self.rebuild_log_indices();
-            }
-        }
-        let same = |old: &ImageOp| {
-            old.action == op.action
-                && old.source == op.source
-                && old.target == op.target
-                && old.set == op.set
-                && old.set2 == op.set2
-                && old.set_str == op.set_str
-                && old.sx == op.sx
-                && old.sy == op.sy
-        };
-        // 目标被当作源读取的最后位置:读取之后才产生的填充不可能影响它。
-        let last_read = self
-            .image_log
-            .iter()
-            .filter(|old| &old.source == target)
-            .map(|old| old.seq)
-            .chain(
-                self.copy_log
-                    .iter()
-                    .filter(|copy| matches!(&copy.source, CopySource::Layer(id) if id == target))
-                    .map(|copy| copy.seq),
-            )
-            .max();
-        let before = self.image_log.len();
-        match last_read {
-            // 只保留“最后一次读取之前的最新一次同参填充”;读取看到的状态
-            // 不变,更早的重复填充对该读取没有贡献。
-            Some(cutoff) => {
-                let keep = self
-                    .image_log
-                    .iter()
-                    .filter(|old| same(old) && old.seq <= cutoff)
-                    .map(|old| old.seq)
-                    .max();
-                let keep_seq = keep;
-                self.image_log.retain(|old| {
-                    if !same(old) {
-                        return true;
-                    }
-                    match keep_seq {
-                        Some(seq) => old.seq == seq,
-                        None => false,
-                    }
-                });
-            }
-            None => self.image_log.retain(|old| !same(old)),
-        }
-        if self.image_log.len() != before {
-            self.rebuild_log_indices();
-        }
-        self.baked_images.borrow_mut().remove(target);
     }
 
     fn arg_slot_missing(&mut self, command: &str, slot: u8) {
@@ -9820,200 +6758,6 @@ fn affine_slot<'a>(a: &'a mut crate::layer::Affine, name: &str) -> Option<&'a mu
     })
 }
 
-// ------------------------------------------------------------------ 屏幕契约哈希
-//
-// 主窗口截图(`COPY2 ID=:/W0/`)的命令时刻画面是否等于上一呈现帧,由这份
-// 指纹判定。只哈希后端实际消费的字段(绘制/复制/文本);`Layer::extra`
-// 等非视觉留档不参与,避免无意义失效。
-
-fn hash_texture(h: &mut impl Hasher, texture: &TextureRef) {
-    match texture {
-        TextureRef::Asset(key) => {
-            0u8.hash(h);
-            key.hash(h);
-        }
-        TextureRef::SolidBlack1x1 => 1u8.hash(h),
-        TextureRef::Offscreen(id) => {
-            2u8.hash(h);
-            id.hash(h);
-        }
-        TextureRef::Snapshot(id) => {
-            3u8.hash(h);
-            id.hash(h);
-        }
-        // 影片帧:资产 + 帧号都参与(换帧即换画面,必须让屏幕契约失效)。
-        TextureRef::Movie { asset, frame } => {
-            5u8.hash(h);
-            asset.hash(h);
-            frame.hash(h);
-        }
-        TextureRef::None => 4u8.hash(h),
-    }
-}
-
-fn hash_size(h: &mut impl Hasher, size: Option<SizeU32>) {
-    match size {
-        Some(size) => {
-            1u8.hash(h);
-            size.width.hash(h);
-            size.height.hash(h);
-        }
-        None => 0u8.hash(h),
-    }
-}
-
-fn hash_layer_status(h: &mut impl Hasher, status: LayerStatus) {
-    match status {
-        LayerStatus::Executable => 0u8.hash(h),
-        LayerStatus::Unimplemented(reason) => {
-            1u8.hash(h);
-            reason.hash(h);
-        }
-    }
-}
-
-fn hash_op_status(h: &mut impl Hasher, status: OpStatus) {
-    match status {
-        OpStatus::Executable => 0u8.hash(h),
-        OpStatus::Unimplemented(reason) => {
-            1u8.hash(h);
-            reason.hash(h);
-        }
-    }
-}
-
-fn hash_engine_value(h: &mut impl Hasher, value: &EngineValue) {
-    match value {
-        EngineValue::Int(v) => {
-            0u8.hash(h);
-            v.hash(h);
-        }
-        EngineValue::Float(v) => {
-            1u8.hash(h);
-            v.to_bits().hash(h);
-        }
-        EngineValue::Str(bytes) => {
-            2u8.hash(h);
-            bytes.hash(h);
-        }
-    }
-}
-
-fn hash_rect(h: &mut impl Hasher, rect: Option<crate::layer::RectI>) {
-    match rect {
-        Some(rect) => {
-            1u8.hash(h);
-            rect.x.hash(h);
-            rect.y.hash(h);
-            rect.width.hash(h);
-            rect.height.hash(h);
-        }
-        None => 0u8.hash(h),
-    }
-}
-
-fn hash_layer(h: &mut impl Hasher, layer: &Layer) {
-    layer.id.hash(h);
-    layer.seq.hash(h);
-    layer.z.hash(h);
-    layer.alpha.hash(h);
-    layer.blend.hash(h);
-    layer.visible.hash(h);
-    match &layer.kind {
-        LayerKind::Image { size } => {
-            0u8.hash(h);
-            hash_size(h, *size);
-        }
-        LayerKind::Group { size } => {
-            1u8.hash(h);
-            hash_size(h, *size);
-        }
-    }
-    hash_texture(h, &layer.texture);
-    match layer.fill {
-        Some(px) => {
-            1u8.hash(h);
-            px.hash(h);
-        }
-        None => 0u8.hash(h),
-    }
-    layer.parts.len().hash(h);
-    for part in &layer.parts {
-        hash_texture(h, &part.texture);
-        part.raw.hash(h);
-    }
-    layer.transform.x.to_bits().hash(h);
-    layer.transform.y.to_bits().hash(h);
-    let affine = &layer.transform.affine;
-    affine.bx.to_bits().hash(h);
-    affine.by.to_bits().hash(h);
-    affine.cx.to_bits().hash(h);
-    affine.cy.to_bits().hash(h);
-    affine.rx.to_bits().hash(h);
-    affine.ry.to_bits().hash(h);
-    affine.rz.to_bits().hash(h);
-    affine.ex.to_bits().hash(h);
-    affine.ey.to_bits().hash(h);
-    affine.ez.to_bits().hash(h);
-    affine.sd.hash(h);
-    affine.md.hash(h);
-    affine.qu.hash(h);
-    affine.flags.hash(h);
-    match &layer.mask {
-        Some(id) => {
-            1u8.hash(h);
-            id.hash(h);
-        }
-        None => 0u8.hash(h),
-    }
-    match &layer.transition {
-        Some(transition) => {
-            1u8.hash(h);
-            transition.t.hash(h);
-            transition.ta.hash(h);
-            transition.tid.hash(h);
-            transition.tid_raw.hash(h);
-        }
-        None => 0u8.hash(h),
-    }
-    hash_rect(h, layer.clip);
-    layer.tex.hash(h);
-    layer.alpha_aware.hash(h);
-    hash_layer_status(h, layer.status);
-}
-
-fn hash_text_draw(h: &mut impl Hasher, draw: &crate::text::TextDraw) {
-    draw.target.hash(h);
-    draw.bytes.hash(h);
-    draw.x.hash(h);
-    draw.y.hash(h);
-    draw.style.hash(h);
-    draw.set.hash(h);
-    draw.bno.hash(h);
-    draw.image.hash(h);
-}
-
-fn hash_text_layout(h: &mut impl Hasher, layout: &crate::text::TextLayoutFrame) {
-    layout.target.hash(h);
-    layout.origin.hash(h);
-    layout.style.hash(h);
-    layout.glyphs.len().hash(h);
-    for glyph in &layout.glyphs {
-        glyph.bytes.hash(h);
-        glyph.codec.hash(h);
-        glyph.full.hash(h);
-        glyph.x.hash(h);
-        glyph.y.hash(h);
-        glyph.width.hash(h);
-        glyph.height.hash(h);
-        glyph.style.hash(h);
-        glyph.draw_mode.hash(h);
-        glyph.bno.hash(h);
-    }
-    layout.line_height.hash(h);
-    layout.chars.hash(h);
-}
-
 /// VM 已提交字形 → gfx 字形。
 fn text_glyph_from_draw(draw: &yu_rt::text::TextGlyphDraw) -> TextGlyph {
     let mut bytes = smallvec::SmallVec::new();
@@ -10035,161 +6779,8 @@ fn text_glyph_from_draw(draw: &yu_rt::text::TextGlyphDraw) -> TextGlyph {
         },
         draw_mode: draw.draw_mode,
         bno: draw.bno,
-    }
-}
-
-fn hash_op(h: &mut impl Hasher, op: &Op) {
-    match op {
-        Op::Layer(layer) => {
-            0u8.hash(h);
-            hash_layer(h, layer);
-        }
-        Op::Group(group) => {
-            1u8.hash(h);
-            hash_layer(h, &group.layer);
-            group.offscreen.hash(h);
-        }
-        Op::Transition(transition) => {
-            2u8.hash(h);
-            hash_layer(h, &transition.layer);
-            hash_texture(h, &transition.from);
-            match &transition.to {
-                Some(texture) => {
-                    1u8.hash(h);
-                    hash_texture(h, texture);
-                }
-                None => 0u8.hash(h),
-            }
-            transition.fade.to_bits().hash(h);
-            transition.t.hash(h);
-            transition.ta.hash(h);
-            transition.tid.hash(h);
-            transition.from_layer.hash(h);
-            transition.to_layer.hash(h);
-        }
-        Op::Mask(mask) => {
-            3u8.hash(h);
-            hash_layer(h, &mask.layer);
-            mask.mask.hash(h);
-        }
-        Op::Copy(copy) => {
-            4u8.hash(h);
-            hash_copy_op(h, copy);
-        }
-        Op::Image(image) => {
-            5u8.hash(h);
-            hash_image_op(h, image);
-        }
-    }
-}
-
-fn hash_copy_op(h: &mut impl Hasher, copy: &CopyOp) {
-    copy.seq.hash(h);
-    copy.id.hash(h);
-    copy.kind.name().hash(h);
-    copy.blank_if_source_missing.hash(h);
-    match &copy.source {
-        CopySource::Layer(id) => {
-            0u8.hash(h);
-            id.hash(h);
-        }
-        CopySource::Group(id) => {
-            1u8.hash(h);
-            id.hash(h);
-        }
-        CopySource::Screen(id) => {
-            2u8.hash(h);
-            id.hash(h);
-        }
-    }
-    match &copy.source_texture {
-        Some(texture) => {
-            1u8.hash(h);
-            hash_texture(h, texture);
-        }
-        None => 0u8.hash(h),
-    }
-    copy.texts.len().hash(h);
-    for draw in &copy.texts {
-        hash_text_draw(h, draw);
-    }
-    copy.dest.hash(h);
-    match copy.region {
-        CopyRegion::Full => 0u8.hash(h),
-        CopyRegion::Partial { x, y, x2, y2 } => {
-            1u8.hash(h);
-            x.hash(h);
-            y.hash(h);
-            x2.hash(h);
-            y2.hash(h);
-        }
-    }
-    hash_op_status(h, copy.status);
-}
-
-fn hash_image_op(h: &mut impl Hasher, image: &ImageOp) {
-    image.seq.hash(h);
-    image.source.hash(h);
-    image.source2.hash(h);
-    image.target.hash(h);
-    match &image.source_texture {
-        Some(texture) => {
-            1u8.hash(h);
-            hash_texture(h, texture);
-        }
-        None => 0u8.hash(h),
-    }
-    image.action.name().hash(h);
-    match &image.set {
-        Some(value) => {
-            1u8.hash(h);
-            hash_engine_value(h, value);
-        }
-        None => 0u8.hash(h),
-    }
-    match &image.set2 {
-        Some(value) => {
-            1u8.hash(h);
-            hash_engine_value(h, value);
-        }
-        None => 0u8.hash(h),
-    }
-    image.set_str.hash(h);
-    image.sx.map(f64::to_bits).hash(h);
-    image.sy.map(f64::to_bits).hash(h);
-    image.x.map(f64::to_bits).hash(h);
-    image.y.map(f64::to_bits).hash(h);
-    image.x2.map(f64::to_bits).hash(h);
-    image.y2.map(f64::to_bits).hash(h);
-    image.region_from_fixed.hash(h);
-    image.alpha_aware.hash(h);
-    image.source_alpha.hash(h);
-    image.target_alpha.hash(h);
-    hash_op_status(h, image.status);
-}
-
-fn hash_pass(h: &mut impl Hasher, pass: &Pass) {
-    match &pass.target {
-        PassTarget::Screen => 0u8.hash(h),
-        PassTarget::Offscreen(id) => {
-            1u8.hash(h);
-            id.hash(h);
-        }
-        PassTarget::Texture(id) => {
-            2u8.hash(h);
-            id.hash(h);
-        }
-    }
-    match &pass.clear {
-        Some(clear) => {
-            1u8.hash(h);
-            clear.rgba.hash(h);
-        }
-        None => 0u8.hash(h),
-    }
-    pass.ops.len().hash(h);
-    for op in &pass.ops {
-        hash_op(h, op);
+        font_name: draw.font_name.clone(),
+        font_no: draw.font_no,
     }
 }
 
@@ -10732,4 +7323,22 @@ fn text_layer_path(raw: &[u8]) -> LayerId {
         return LayerId::new(Vec::new());
     }
     crate::path::normalize(raw, None, raw.ends_with(b"/")).path
+}
+
+
+fn surface_command_key(kind: &crate::surface::SurfaceCommandKind) -> Option<&crate::surface::SurfaceKey> {
+    use crate::surface::SurfaceCommandKind as K;
+    match kind {
+        K::Create { key, .. }
+        | K::ResetBase { key, .. }
+        | K::Clear { key }
+        | K::Destroy { key }
+        | K::Load { key, .. } => Some(key),
+        K::Copy { dest, .. } => Some(dest),
+        K::Image { target, .. } | K::Text { target, .. } | K::TextGlyph { target, .. } => {
+            Some(target)
+        }
+        K::Swap { a, .. } => Some(a),
+        K::Present { screen } => Some(&screen.key),
+    }
 }

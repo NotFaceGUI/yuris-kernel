@@ -360,10 +360,6 @@ private fun GlobalSettingsScreen(activity: GlobalSettingsActivity) {
                             state.update { s -> s.copy(prefetch = it) }
                         }
                         SettingsDivider()
-                        SwitchRow(t("快照延迟"), t("菜单少拷贝"), settings.snapshotDefer) {
-                            state.update { s -> s.copy(snapshotDefer = it) }
-                        }
-                        SettingsDivider()
                         SwitchRow(
                             t("SIZE 双线性"),
                             t("手机关闭时按官方最近邻"),

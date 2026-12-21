@@ -7,7 +7,7 @@
 //! `script_errors` / `main_finished` / `frame` / `held_buttons`)。
 //! 内核里没有公开接口的读数(等待任务 label、`_KEYLAST/_MOUSELAST`、
 //! `DomainCall` 的 script/pc)在这里**显式缺席**,由面板标成
-//! `n/a · H-P1-02`,不猜值(A5)。
+//! `n/a · 未提供`,不猜值。
 //!
 //! 这是“为什么卡”的唯一判定处:画面指纹、逻辑帧推进、Fatal 挂号与
 //! script 错误四路证据合成一条人话提示。
@@ -143,7 +143,7 @@ impl StuckReport {
         }
         if self.logic_stall_frames >= STUCK_LOGIC_FRAMES {
             return format!(
-                "逻辑帧停在 {} 已 {} 宿主帧:主任务在等待输入或阻塞(等待任务 label 需 H-P1-02)",
+                "逻辑帧停在 {} 已 {} 宿主帧:主任务在等待输入或阻塞(等待任务 label 未提供)",
                 self.engine_frame, self.logic_stall_frames
             );
         }
@@ -343,15 +343,24 @@ impl DiagnosticsHost {
     }
 
     /// 每宿主帧一次:取走引擎与声音诊断、聚合 skipped、更新卡住判定。
-    pub fn observe(&mut self, engine: &mut Engine, surface: &[u8], host_frame: u64) {
+    pub fn observe(&mut self, engine: &mut Engine, surface: Option<&[u8]>, host_frame: u64) {
         let report = engine.last_report().clone();
-        let fingerprint = fingerprint(surface);
         self.ledger.observe_logic(report.frame);
-        self.ledger.observe_pixels(fingerprint);
+        // 流式呈现(GPU 直出)默认没有每帧 CPU 屏幕像素:只在调用方显式
+        // 刷新出当帧 RGBA 时更新像素指纹/像素停滞检测,避免用陈旧/黑缓冲
+        // 误报“画面卡住”。
+        let fingerprint = match surface {
+            Some(bytes) => {
+                let fp = fingerprint(bytes);
+                self.ledger.observe_pixels(fp);
+                fp
+            }
+            None => self.last_snapshot.fingerprint,
+        };
 
         let mut diags = engine.take_diags();
         diags.extend(engine.take_sound_diags());
-        // 存档域诊断(P4 M-C 的 `sv.*`;未接 SaveHost 时为空)。
+        // 存档域诊断(`sv.*`;未接 SaveHost 时为空)。
         diags.extend(engine.take_save_diags());
         // Q1 R2:同一次 drain 两路消费——控制台行(统一格式/聚合/JSONL)
         // 与面板聚合互不影响。gfx 帧诊断(S1:带脚本位置)同源出行。

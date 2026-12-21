@@ -697,7 +697,7 @@ fn write_diff_json(outdir: &Path, b: &DiffCandidate) -> R<()> {
         "  \"mean_abs_channel_diff\": {:.4},\n",
         b.mean_abs_diff
     ));
-    s.push_str("  \"attribution\": \"residual differences are dominated by GDI vs swash outline/AA and the unmodeled light rim; the best match is 15 px bold MS Gothic, close to the measured 54x16 official ink box\"\n");
+    s.push_str("  \"attribution\": \"residual differences are dominated by GDI vs FreeType outline/AA and the unmodeled light rim; the best match is 15 px bold MS Gothic, close to the measured 54x16 official ink box\"\n");
     s.push_str("}\n");
     std::fs::write(outdir.join("diff_report.json"), s)?;
     Ok(())
@@ -1092,7 +1092,7 @@ fn contact_sheet(
     draw_line(
         &mut c,
         r,
-        "Glyph coverage (MS Gothic via swash, 48px, AA)",
+        "Glyph coverage (MS Gothic via FreeType, 48px, AA)",
         &label,
         30,
         y,
@@ -1471,7 +1471,7 @@ fn main() -> R<()> {
             max_entries: 8192,
             max_pixels: 16 * 1024 * 1024,
         },
-    );
+    Box::new(yu_font_freetype::FreeTypeRasterizer::new()));
 
     // 4. Samples + JSON + contact sheet.
     let samples = build_samples(&mut renderer, default_face, &eris)?;

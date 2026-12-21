@@ -27,7 +27,7 @@ yu-rt(运行核) → yu-gfx(CompositorFrame) → yu-backend-soft / yu-backend-wg
 ## 命令
 
 ```text
-yu-cli run  <project-root> [--mode headless|desktop] [--backend soft|wgpu]
+yu-cli run  <project-root> [--mode headless|desktop] [--backend wgpu]
                            [--entry LABEL] [--frames N] [--patch MODE]
                            [--save-root DIR] [--save-codec zlib|snappy]
                            [--movie-backend auto|builtin|external]
@@ -35,11 +35,11 @@ yu-cli run  <project-root> [--mode headless|desktop] [--backend soft|wgpu]
                            [--wgpu-backend NAME] [--log-level LVL]
                            [--until-visible] [--shot PATH] [--json PATH]
                            [--record-events on|off] [--script-key HEX]
-yu-cli serve <project-root> [--backend soft|wgpu] [--port 4173] [--no-open]
+yu-cli serve <project-root> [--backend wgpu] [--port 4173] [--no-open]
                            [--entry LABEL] [--fps 60] [--record-events on|off]
                            [--patch MODE] [--compat-mode auto|strict|loose]
                            [--pause-at N]
-yu-cli dev  <project-root> [--port 4173] [--no-open] [--backend soft|wgpu]
+yu-cli dev  <project-root> [--port 4173] [--no-open] [--backend wgpu]
 yu-cli case <project-root> --all | --case NAME [--update]
 yu-cli bench <project-root>
 ```

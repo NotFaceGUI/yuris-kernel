@@ -1,10 +1,16 @@
 # DIV-GFX-075 · 文本“待显示行缓冲” vs 图层表面
 
-- 状态: **fixed(2026-11-16;REA 严格模型落地,残余见 §6.5)**
-- 影响面: `crates/yu-rt/src/text.rs`、`crates/yu-gfx/src/state.rs`、
-  `crates/yu-engine/src/engine.rs`、自动文本层(`TEXT[ID]`)
-- 证据基线: 官方 0.495 `yu-ris.exe` sha256 `4f5eefa3…`(Ghidra 12.1.4)、
-  手册 `text/text.html`、`<project-eris>` 141 脚本
+> **状态(2026-12-20 v2 更正):官方 REA 结论仍有效;实现层 reopen。**
+> `CGACT[TEXT]` 在命令处理体内直接写目标层 `+0x90`(`0x42e22f→0x4056b8→
+> 0x406184/0x407cf0`),`SET` 0→1 次、1..10→9 次、≥11→3 次;自动文本 `'P'`
+> 对整层表面 `zero_fill`,`TEXT[CLEAR]` 只清 pending 缓冲。旧实现的层末文本
+> 列表/去重/`TextDraw.image` 降级在 Phase 2 移除,改走入统一表面命令序。
+>
+> 历史状态: **fixed(2026-11-16;REA 严格模型落地,残余见 §6.5)**
+> 影响面: `crates/yu-rt/src/text.rs`、`crates/yu-gfx/src/state.rs`、
+> `crates/yu-engine/src/engine.rs`、自动文本层(`TEXT[ID]`)
+> 证据基线: 官方 0.495 `yu-ris.exe` sha256 `4f5eefa3…`(Ghidra 12.1.4)、
+> 手册 `text/text.html`、`<project-eris>` 141 脚本
 
 ## 1. 官方模型(逐指令复核)
 

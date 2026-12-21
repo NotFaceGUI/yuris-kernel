@@ -1,12 +1,13 @@
 {
+  "backend": "wgpu",
   "entry": "SYSTEM_START",
   "expect": {
-    "display_json_sha256": "45dd1f0508c8bd78bb3b4b6a501626484f0d802b8c0aa273171b59bbde1e6053",
+    "display_json_sha256": "13ccd916b809c81d21ff8824bc23493794232f35b1d14829135ac5779d25f201",
     "fatal_codes": [],
-    "ops_total": 28,
-    "png_sha256": "8454a68ba9ac21922460d1dae6eca960008796a256af553fdd2eb106ba1203e3",
-    "save_state_sha256": "11ede4e5f92d86bf6f2e504d6900e3e06a99a3c320222951ca3553ac14c04be3",
-    "skipped_ops_total": 2
+    "ops_total": 25,
+    "png_sha256": "f921f4c26ace0e04410510c7bc58636ece692d904762432feee205b63a90f246",
+    "save_state_sha256": "1ed57b5b1076a3f46f9c6b14399efaedac1533952c01bcc1e216c477a1be0318",
+    "skipped_ops_total": 0
   },
   "frames": 1400,
   "inputs": [

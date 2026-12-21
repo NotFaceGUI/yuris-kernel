@@ -2,7 +2,7 @@
 
 <!-- 本文件由 tools/release/gen_third_party_notices.py 生成，请勿手工编辑。 -->
 
-> 生成依据：`cargo metadata --locked`（`Cargo.lock` sha256 `698f420a2931e488063199ca68166cdaafe9e4b9be7c90a0e914c34c064b0de2`）；第三方 crate 共 **432** 个。
+> 生成依据：`cargo metadata --locked`（`Cargo.lock` sha256 `5bd1a5655a99e1eab064d1ebc0e3238af5118265cdeb592914e1ca45160b19c7`）；第三方 crate 共 **430** 个。
 >
 > 本项目自身代码以 **GPL-3.0-or-later** 发布，见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)。本文件随发行产物一并分发；许可证全文见 [`third_party/licenses/`](third_party/licenses/)。
 
@@ -10,7 +10,8 @@
 
 | 组件 | 位置 | 许可 | 许可文本 |
 | --- | --- | --- | --- |
-| swash（本地 fork） | `third_party/swash/` | Apache-2.0 OR MIT | `third_party/swash/LICENSE-APACHE`、`LICENSE-MIT` |
+| FreeType 2（经 `freetype-sys` 0.23.0 本地补丁 bundled 构建） | `third_party/freetype-sys/freetype2/`（随仓源码，`yu-font-freetype` 编译并静态链接） | FreeType License (FTL-1.1) 或 GPL-2.0-or-later；本项目按 FTL-1.1 使用 | `third_party/licenses/FTL.txt`、`third_party/licenses/FreeType-LICENSE.TXT`；上游 `third_party/freetype-sys/freetype2/LICENSE.TXT`、`docs/FTL.TXT` |
+| `freetype-sys` 0.23.0（本地补丁） | `third_party/freetype-sys/` | MIT；捆绑 libpng 为 Libpng | `third_party/freetype-sys/LICENSE`、`third_party/freetype-sys/libpng/LICENSE`；汇总 `third_party/licenses/MIT.txt`、`Libpng.txt` |
 | egui 默认字体（`epaint_default_fonts`） | crate 依赖 | OFL-1.1 AND Ubuntu-font-1.0 | `third_party/licenses/OFL-1.1.txt`、`third_party/licenses/Ubuntu-font-1.0.txt` |
 | libpng（`libpng-sys` vendored） | crate 依赖 | Libpng | `third_party/licenses/Libpng.txt` |
 | FFmpeg 7.1.1 | `third_party/ffmpeg/`（源码与静态库不入库，由 `tools/android/build-ffmpeg.sh` 现场构建并静态链接进 Android 产物；桌面端调用系统 `ffmpeg`，不随仓库分发） | LGPL-2.1-or-later（未启用 `--enable-gpl` / `--enable-version3`） | `third_party/licenses/LGPL-2.1.txt`、`third_party/licenses/FFmpeg-LICENSE.md` |
@@ -438,10 +439,8 @@
 | xkbcommon-dl | 0.4.2 | MIT | https://github.com/rust-windowing/xkbcommon-dl |
 | xkeysym | 0.2.1 | MIT OR Apache-2.0 OR Zlib | https://github.com/notgull/xkeysym |
 | xml-rs | 0.8.29 | MIT | https://github.com/kornelski/xml-rs |
-| yazi | 0.2.1 | Apache-2.0 OR MIT | https://github.com/dfrg/yazi |
 | yoke | 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | yoke-derive | 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
-| zeno | 0.3.3 | Apache-2.0 OR MIT | https://github.com/dfrg/zeno |
 | zerocopy | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy |
 | zerocopy-derive | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy |
 | zerofrom | 0.1.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
@@ -701,10 +700,8 @@
 - **xkbcommon-dl 0.4.2** — Copyright (c) 2023 Kirill Chibisov
 - **xkeysym 0.2.1** — Copyright 2022-2023 John Nunley；Copyright (c) 2022-2023 John Nunley
 - **xml-rs 0.8.29** — Copyright (c) 2014 Vladimir Matveev
-- **yazi 0.2.1** — Copyright (c) 2020 Chad Brokaw
 - **yoke 0.8.4** — Copyright © 2020-2024 Unicode, Inc.
 - **yoke-derive 0.8.4** — Copyright © 2020-2024 Unicode, Inc.
-- **zeno 0.3.3** — Copyright (c) 2020 Chad Brokaw
 - **zerocopy 0.8.63** — Copyright 2023 The Fuchsia Authors；Copyright 2019 The Fuchsia Authors.
 - **zerocopy-derive 0.8.63** — Copyright 2023 The Fuchsia Authors；Copyright 2019 The Fuchsia Authors.
 - **zerofrom 0.1.8** — Copyright © 2020-2024 Unicode, Inc.

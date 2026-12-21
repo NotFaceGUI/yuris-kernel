@@ -7,13 +7,13 @@
 //! - 指定帧的 PNG + display JSON(黑屏/无字/未响应的视觉证据);
 //! - 结束时的 skipped top-N、`main_finished`、脚本错误。
 //!
-//! 用途:P1 台账的“稳定复现步骤 + 证据”一栏。**本工具不改变引擎语义**,
+//! 用途:记录稳定复现步骤与证据。**本工具不改变引擎语义**,
 //! 只读 `Engine` 的公开 API。
 //!
 //! ```text
 //! cargo run -p yu-host-desktop --example scenario_probe -- \
 //!     <project-root> cases/symptom-enter-story.json \
-//!     [--backend soft|wgpu] [--shots 300,360,420] [--out target/tmp/p1]
+//!     [--backend wgpu] [--shots 300,360,420] [--out target/tmp/p1]
 //! ```
 //!
 //! 场景文件字段(`cases/*.json` 的子集,多一个 `shots`):
@@ -153,7 +153,7 @@ fn run() -> Result<(), String> {
         let rendered = engine.tick().map_err(|e| e.message)?;
         if std::env::var("YU_PROBE_STATE").is_ok() && host_frame % 100 == 0 {
             let p = engine.render_phases();
-            let g = engine.gfx_state().map(|g| (g.copies().len(), g.images().len()));
+            let g = engine.gfx_state().map(|g| (g.copy_command_count(), g.image_command_count()));
             eprintln!(
                 "state host={host_frame} layers={} passes={} ops={} render={:.2} gfx={:?} phases={:?}",
                 rendered.report.layers,
@@ -285,7 +285,7 @@ fn run() -> Result<(), String> {
 
 fn usage() -> String {
     "用法: scenario_probe <project-root> <scenario.json> \
-     [--backend soft|wgpu] [--shots 300,360] [--out DIR] [--hash-csv PATH]"
+     [--backend wgpu] [--shots 300,360] [--out DIR] [--hash-csv PATH]"
         .to_string()
 }
 
@@ -315,7 +315,7 @@ fn parse_scenario(path: &Path) -> Result<Scenario, String> {
         .max(1) as u32;
     let backend = match value.get("backend").and_then(Value::as_str) {
         Some("wgpu") => Backend::Wgpu,
-        _ => Backend::Soft,
+        _ => Backend::Wgpu,
     };
     let mut inputs = Vec::new();
     if let Some(list) = value.get("inputs").and_then(Value::as_array) {

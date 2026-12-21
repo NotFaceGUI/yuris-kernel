@@ -3,7 +3,7 @@
 mod support;
 
 use support::*;
-use yu_gfx::{Op, PassTarget};
+use yu_gfx::{PassTarget, Op};
 
 #[test]
 fn subwindow_layer_set_is_offscreen_not_screen() {

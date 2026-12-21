@@ -1,22 +1,25 @@
-//! `yu-render-core` · 两个渲染后端共享的契约与平台设施。
+//! `yu-render-core` · 产品表面/文本/资产设施与渲染契约。
 //!
 //! # 为什么存在
 //!
-//! `yu-backend-soft`(CPU 模式)与 `yu-backend-wgpu`(GPU 模式)是**两条独立
-//! 实现**(`docs/architecture/backends.md`)。它们共享的只有**数据契约**与
-//! **平台设施**,不共享渲染实现:
+//! `yu-backend-soft` 是 tests-only 参考与对拍基线，产品渲染走
+//! `yu-backend-wgpu` + 命令时刻 `SurfaceStore`（见
+//! `docs/architecture/backends.md`）。本 crate 提供两者共享的契约与平台设施：
 //!
-//! - [`surface`]/[`report`]:`Surface`、`RenderReport`、`SkippedOp`、`blit`;
-//! - [`texture`]:`TextureStore`(资产解码)、`Texture`、`AssetIssue`;
-//! - [`cache`]:图像加工缓存键(与后端无关的纯数据);
-//! - [`scale`]:共享区域重采样原语(GPU 后端只在 CPU 读回路径使用);
-//! - [`png`]:RGBA8 → PNG(确定性编码);
-//! - [`frame`]:帧级判断。
+//! - [`surface`]/[`surface_store`]/[`surface_session`]/[`compose`]：命令时刻
+//!   CPU 表面、组/根更新阶段合成、外部表面与读回；
+//! - [`report`]:`RenderReport`、`SkippedOp`、`RenderPhases`；
+//! - [`texture`]:`TextureStore`（资产解码）、`Texture`、`AssetIssue`；
+//! - [`text`]:`TextComposer`（字体解析/缓存、命令时刻文本贴合绘制）；
+//! - [`scale`]/[`png`]：共享重采样原语与 RGBA8 → PNG 确定性编码；
+//! - [`tuning`]:`RenderTuning` 运行参数。
 //!
-//! 这里**不放**任何后端行为:软后端的 `apply_*` 像素算法、wgpu 后端的
-//! 管线/目标管理各自留在本 crate 之外。
+//! 这里**不放**任何后端行为：wgpu 的管线/目标管理与 tests-only soft 的帧参考
+//! 执行各自留在本 crate 之外。
 
-pub mod cache;
+pub mod compose;
+pub mod imagefilters;
+pub mod imageop;
 pub mod png;
 /// PNG 解码(官方 libpng;**仅 Android**,arm64 上启用 NEON 反滤波)。
 #[cfg(target_os = "android")]
@@ -24,15 +27,19 @@ pub mod png_libpng;
 pub mod report;
 pub mod scale;
 pub mod surface;
+pub mod surface_session;
+pub mod surface_store;
 pub mod text;
 pub mod texture;
 pub mod tuning;
 
-pub use cache::{ImageCacheKey, ImageOpSig, ImageSource, SizeKey, SizeSource};
+pub use compose::ComposeStats;
 pub use tuning::{PngBackend, RenderTuning};
 pub use report::{RenderPhases, RenderReport, SkippedOp};
 pub use scale::scale_region;
 pub use surface::{blit, blit_rgba, Surface};
+pub use surface_session::{SurfacePerfSnapshot, SURFACE_KIND_NAMES};
+pub use surface_store::SurfaceStorePerf;
 
 /// 快照像素的按需来源(SAVE[ID] 命令时刻读回上一帧快照)。
 ///
@@ -41,17 +48,12 @@ pub use surface::{blit, blit_rgba, Surface};
 pub trait SnapshotSource {
     fn read(&mut self, id: yu_gfx::CopyId) -> Option<Surface>;
 
-    /// 读回后端保存的“上一呈现帧”屏幕(命令时刻的真实像素)。
+    /// 读回后端保存的上一呈现帧屏幕(命令时刻的真实像素)。
     ///
-    /// `COPY2 ID=:/W0/` 的命令时刻快照被省略时,存档缩略图仍必须拿到
-    /// 真实画面;CPU 后端没有常驻 GPU 屏幕面,返回 `None`,由
-    /// `GfxCapture` 退回 `last_screen`。
+    /// 没有常驻屏幕面的后端返回 `None`,由调用方按可用命令时刻表面处理。
     fn read_screen(&mut self) -> Option<Surface> {
         None
     }
 }
-pub use text::{
-    content_hash_rgba, text_base_key, texture_content_hash, ComposedLayer, GlyphPlacement,
-    TextComposer, TextPaintStats,
-};
+pub use text::{TextCacheStats, TextComposer, TextPaintStats};
 pub use texture::{AssetIssue, Texture, TextureStore, SOLID_BLACK_PX, SOLID_EMPTY};

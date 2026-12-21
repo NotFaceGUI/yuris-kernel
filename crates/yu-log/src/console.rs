@@ -226,6 +226,11 @@ fn elapsed_secs() -> f64 {
     STARTED.get().map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0)
 }
 
+/// 自 [`init_process_start`] 起的进程内耗时(毫秒;未初始化时 0)。
+pub fn process_elapsed_ms() -> f64 {
+    elapsed_secs() * 1000.0
+}
+
 // ------------------------------------------------------------ 格式化(纯函数)
 
 /// 时间域的 ANSI 色码(暗灰;与级别色分离,降低视觉权重)。

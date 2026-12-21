@@ -987,7 +987,7 @@ fn main_end_sets_main_finished() {
 /// 被调层未闭合的 `LOOP` 不能泄漏到调用方。
 ///
 /// 引擎 RETURN 处理器 `0x44b418` 用帧里记录的深度 truncate IF/循环栈
-/// (旧线逆向成果 51.5);否则调用方 `LOOPEND` 会弹出被调层的帧,
+/// (逆向依据 51.5);否则调用方 `LOOPEND` 会弹出被调层的帧,
 /// 跳到被调脚本的 `body_pc`(跨脚本越界)。
 #[test]
 fn callee_loop_frame_does_not_leak_into_caller() {
@@ -1070,7 +1070,7 @@ fn bare_wait_yields_one_frame() {
     );
 }
 
-// ---------------------------------------------------------------- 存档闭环(B1/DIV-RT-042)
+// ---------------------------------------------------------------- 存档闭环(DIV-RT-042)
 
 
 /// 手册 `control/gosub.html`:同编号的 `PINT1` / `PFLT1` / `PSTR1` 是

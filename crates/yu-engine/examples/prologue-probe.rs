@@ -22,7 +22,7 @@ fn main() {
 
     let project = Project::discover(Path::new(root), None).expect("open project");
     let opts = EngineOptions {
-        backend: Backend::Soft,
+        backend: Backend::Wgpu,
         patch: PatchSelection::new(PatchKind::Original),
         save_root: Some(PathBuf::from("target/game-save-es")),
         warm_text: true,

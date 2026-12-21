@@ -2,7 +2,7 @@
 
 - 状态:**fixed(2026-12-17;回归 `yu-gfx/tests/info_query.rs::invisible_mask_onmouse_hits_over_opaque_black_underlay`)**
 - 优先级:高(0.479 `<v479-x>` 存/读档槽位几乎不可点)
-- 关联:`DIV-GFX-090`(透明层穿透采样)
+- 关联:`DIV-GFX-107`(透明层穿透采样)
 
 ## 复现
 
@@ -35,6 +35,6 @@
 
 - 宿主窗口 `window=1280x800 viewport=1280x800`,缩放 1:1,排除窗口/DPI 缩放。
 - 在干净 `HEAD`(stash 掉当天工作区改动后重编译)同样复现;因此不是
-  2026-12-17 的 5xx 存档/缩略图/`cgact_copy` 改动引起,属旧 `DIV-GFX-090`
+  2026-12-17 的 5xx 存档/缩略图/`cgact_copy` 改动引起,属旧 `DIV-GFX-107`
   近似穿透逻辑对纯黑底图的遗漏。
 - 回归:trace 构建 + 主 0.479 实机验证,整块槽位 hover/点击恢复。

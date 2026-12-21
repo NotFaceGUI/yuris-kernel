@@ -3,7 +3,7 @@
 //! 用法:`probe_text_state <project-root> [frames] [click_frame:x,y ...]`
 //! 存档根可用 `YURIS_SAVE_ROOT` 覆盖;缺省写 `target/tmp/probe-text-state/save`。
 //!
-//! 只读 `Engine` 公开 API:脚本变量、`CompositorFrame.text_draws`、
+//! 只读 `Engine` 公开 API:脚本变量、`SurfaceCommand::Text` 命令、
 //! `GfxState::text_state`。用于定位「正文自动推进 / 文本框不出现」时,
 //! 文本任务状态(@6205)、字符游标(@6125)与绘制项数量之间的时序关系。
 use std::path::{Path, PathBuf};
@@ -75,7 +75,18 @@ fn main() {
             break;
         }
         let Some(cf) = engine.last_frame() else { continue };
-        let draws = cf.text_draws.len();
+        let draw_refs: Vec<yu_gfx::TextDraw> = match engine.gfx_state() {
+            Some(g) => g
+                .surface_commands()
+                .iter()
+                .filter_map(|c| match &c.kind {
+                    yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => Some((**draw).clone()),
+                    _ => None,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let draws = draw_refs.len();
         let texts = cf.text.len();
         let layout = cf.text_layout.as_ref().map(|l| l.chars).unwrap_or(0);
         let state = read_int(&engine, 6205);
@@ -105,7 +116,7 @@ fn main() {
             last = key;
         }
         if draws > 0 && (changing || frame % 300 == 0) {
-            for (i, d) in cf.text_draws.iter().take(4).enumerate() {
+            for (i, d) in draw_refs.iter().take(4).enumerate() {
                 let text = String::from_utf8_lossy(&d.bytes);
                 let decoded = yu_format::Codec::Gbk
                     .decode(&d.bytes, b"draw")

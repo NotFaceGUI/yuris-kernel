@@ -30,7 +30,7 @@ fn main() {
             max_entries: 4096,
             max_pixels: 64 * 1024 * 1024,
         },
-    );
+    Box::new(yu_font_freetype::FreeTypeRasterizer::new()));
     for sy in [24u16, 48, 96] {
         let face = renderer.source().default_face().expect("default face");
         let style = TextStyle {

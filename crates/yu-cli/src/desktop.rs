@@ -29,7 +29,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "SYSTEM_START".to_string());
     let data = args.flag("data").map(PathBuf::from);
-    // 桌面缺省 wgpu、headless 缺省 soft —— 这是**模式策略**,不是两套解析:
+    // 桌面/headless 缺省均为 wgpu(soft 仅 tests-only 参考,不在产品路径);
     // 旗标取值统一交给 `Backend::parse`,避免两处校验文案/取值漂移。
     let backend = match args.flag("backend") {
         Some(value) => Backend::parse(&value)?,
@@ -48,7 +48,6 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     let pixel = args.switch("pixel");
     let debug_ui = args.switch("debug-ui");
     let no_sound = args.switch("no-sound");
-    let reconcile = args.switch("reconcile");
     let script = args.flag("script").map(PathBuf::from);
     let panic_selftest = parse_opt::<u64>(&mut args, "panic-selftest")?;
     let log_file = args.flag("log-file").map(PathBuf::from);
@@ -96,7 +95,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
             .map(|value| value == "1")
             .unwrap_or(false),
     };
-    // 存档根(P4 M-C):缺省 = 工程根 `save/`;显式给目录才重定向。
+    // 存档根:缺省 = 工程根 `save/`;显式给目录才重定向。
     let save_root = args.flag("save-root").map(PathBuf::from);
     // 强制存档块压缩层(与 headless 同一口径;只影响写盘)。
     let save_codec = crate::args::save_codec_flag(args.flag("save-codec"))?;
@@ -222,18 +221,19 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         record_events: false,
         fps,
         debug_mode,
+        plan_ir: host_tuning.plan_ir,
         screen_color: 32,
         // 当前内核完整支持 `_DXMODE=0` 脚本分支(固定管线 + E-mote
         // `CGACT_SIZE` 路径);官方 Windows 带 YSEmote.dll 时 `_DXMODE=1`
         // 依赖 DXBUF 屏幕复制层,该分支尚未在宿主接入。
         dx_mode: 0,
-        // 解耦决策(2026-10-25 v2):`@_OS_SOUND` 是 VM 可见变量,注入恒按
+        // 解耦决策():`@_OS_SOUND` 是 VM 可见变量,注入恒按
         // 对拍口径 `true`;`--no-sound` 只控制是否注入 cpal 出声端口。
         os_sound: true,
         media_readonly: false,
-        reconcile,
         // 桌面宿主始终渲染(窗口就是产品本身)。
         render: true,
+        streaming_present: true,
         // 渲染/诊断参数(CLI 旗标 / 兼容环境变量 → 引擎参数)。
         tuning: host_tuning.render,
         gpu_backend: host_tuning.gpu_backend,
@@ -276,14 +276,18 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         // 路径系统变量走平台默认解析(HOME/USERPROFILE)。
         font_bytes,
         path_overrides: Default::default(),
+        clock: None,
+        save_fs: None,
+        asset_source: None,
+        platform: None,
     };
-    // **不做 GPU→CPU 自动回退**:soft 与 wgpu 是两条独立实现,自动降级会让
+    // **不做 GPU→CPU 自动回退**(soft 产品路径已删除):
     // 「GPU 模式变慢/画错」永远对不上号(用户看到的是 CPU 结果,却以为在
-    // 看 GPU)。要 CPU 模式请显式 `--backend soft`。
+    // 看 GPU)。
     //
     // 注意:**不要**把 `Engine::new` 的错误统一包装成「wgpu 后端启动失败」——
     // boot(表/数据入口)也在这条路径上,缺 `ysbin/*.ybn` 与 GPU 无关;
-    // wgpu 初始化失败自带「wgpu 初始化失败 + 可改用 --backend soft」文案。
+
     let mut engine = Engine::new(project.clone(), options.clone())?;
     // `REGINFO`:只有真实桌面进程才读 Windows 注册表;headless/case 不装,
     // 走官方失败默认值(确定性)。
@@ -409,9 +413,9 @@ where
 
 fn usage() -> String {
     "用法: yu-cli run <project-root> --mode desktop [--entry NAME] [--data PATH]\n\
-     \x20      [--backend wgpu|soft] [--title TEXT] [--width N] [--height N] [--fps N]\n\
+     \x20      [--backend wgpu] [--title TEXT] [--width N] [--height N] [--fps N]\n\
      \x20      [--frames N] [--shot PNG] [--fullscreen] [--pixel] [--debug-ui]\n\
-     \x20      [--no-sound] [--reconcile] [--script case.json] [--save-root DIR]\n\
+     \x20      [--no-sound] [--script case.json] [--save-root DIR]\n\
      \x20      [--log-file PATH] [--frame-stats CSV] [--profile-frames 1,4,340] [--pump-cap N]\n\
      \x20      [--spike-log PATH] [--spike-ms 20] [--max-step-ms N] [--fixed-step]\n\
      \x20      [--step-frames N] [--capture-dir DIR] [--paused] [--step-to N] [--record]\n\

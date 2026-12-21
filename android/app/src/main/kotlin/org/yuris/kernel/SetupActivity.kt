@@ -119,10 +119,7 @@ class SetupActivity : AppCompatActivity() {
             settings.fontPath?.takeIf { it.isNotEmpty() }?.let {
                 intent.putExtra(MainActivity.EXTRA_FONT_PATH, it)
             }
-            intent.putExtra(
-                MainActivity.EXTRA_BACKEND,
-                if (settings.backend == "soft") "soft" else "wgpu",
-            )
+            intent.putExtra(MainActivity.EXTRA_BACKEND, "wgpu")
             intent.putExtra(MainActivity.EXTRA_GPU_BACKEND, settings.gpuBackend)
             intent.putExtra(MainActivity.EXTRA_MOVIE_BACKEND, settings.movieBackend)
             intent.putExtra(MainActivity.EXTRA_COMPAT_MODE, settings.compatMode)
@@ -133,7 +130,6 @@ class SetupActivity : AppCompatActivity() {
             intent.putExtra(MainActivity.EXTRA_SHOW_HUD, settings.showHud)
             intent.putExtra(MainActivity.EXTRA_VERSION_BADGE, settings.versionBadge)
             intent.putExtra(MainActivity.EXTRA_PREFETCH, settings.prefetch)
-            intent.putExtra(MainActivity.EXTRA_SNAPSHOT_DEFER, settings.snapshotDefer)
             intent.putExtra(MainActivity.EXTRA_BILINEAR_SCALE, settings.bilinearScale)
             intent.putExtra(MainActivity.EXTRA_FONT_FALLBACK, settings.fontFallback)
             intent.putExtra(MainActivity.EXTRA_VM_PROFILE, settings.vmProfile)
@@ -478,7 +474,6 @@ class SetupActivity : AppCompatActivity() {
         intent.putExtra(MainActivity.EXTRA_SHOW_HUD, state.showHud)
         intent.putExtra(MainActivity.EXTRA_VERSION_BADGE, state.versionBadge)
         intent.putExtra(MainActivity.EXTRA_PREFETCH, state.prefetch)
-        intent.putExtra(MainActivity.EXTRA_SNAPSHOT_DEFER, state.snapshotDefer)
         intent.putExtra(MainActivity.EXTRA_BILINEAR_SCALE, state.bilinearScale)
         intent.putExtra(MainActivity.EXTRA_FONT_FALLBACK, state.fontFallback)
         intent.putExtra(MainActivity.EXTRA_VM_PROFILE, state.vmProfile)

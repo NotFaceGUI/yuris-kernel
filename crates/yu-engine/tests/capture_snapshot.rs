@@ -1,19 +1,21 @@
-//! 晚一帧 `SAVE[ID]` 的端到端回归:帧 N 的 `COPY/COPY2` 产生快照,
-//! 帧 N+1 的 `SAVE[ID]` 才去取像素。
+//! `SAVE[ID]` 命令时刻表面读回回归(表面模型)。
 //!
-//! wgpu 引擎在 `SAVE` 命令时刻通过 `SnapshotSource` 读**上一帧已冻结**的
-//! 快照(官方读取端 `0x4477c0` 同帧直接读层表面);这里验证:
-//! - 渲染后的 `observe` 不主动回读(eager=false);
-//! - `capture` 按需读一次并缓存;
-//! - 端口拿不到像素时显式计数并登记 `wanted`,不静默返回空图。
+//! 官方 `SAVE[ID]` 直接读目标层当前 `+0x90` 表面(`0x44db7c`);`COPY/COPY2`
+//! 在命令时刻把源像素复制成独立表面;`COPY2 :/W0/` 读根层 W0 的 CPU 合成
+//! 画布(脚本执行期 = 上次更新阶段结果,首帧更新前为全零透明)。本文件用
+//! 真实 `SurfaceSession` 驱动 `GfxState` 发出的 `SurfaceCommand`,验证:
+//! - 同 tick `COPY2 → SAVE` 不需要渲染即可拿到命令时刻像素;
+//! - 历史 `:/W0/` 缩略图取旧游戏画面而不是当前存档 UI;
+//! - 首帧更新前 `:/W0/` 复制为全零;无表面时显式返回 None(不猜假像素)。
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use yu_backend_soft::{png, Surface, TextureStore};
 use yu_engine::capture::GfxCapture;
+use yu_render_core::surface_session::SurfaceSession;
 use yu_format::yscm::{Arg as FmtArg, Command as FmtCommand, CommandTable};
-use yu_gfx::{CopyId, GfxConfig, GfxState, LayerCapture, Op, ParamTable, Viewport};
+use yu_gfx::{Clear, CopyId, GfxConfig, GfxState, LayerCapture, ParamTable, Viewport};
+use yu_render_core::{png, RenderTuning, Surface};
 use yu_rt::event::{ArgValue, Domain, VmEvent};
 use yu_rt::tables::YscmTable;
 use yu_rt::value::Value;
@@ -72,6 +74,38 @@ fn call(frame: u64, name: &str, args: Vec<ArgValue>) -> VmEvent {
     }
 }
 
+fn png_asset(rgba: [u8; 4], size: u32) -> Vec<u8> {
+    png::png_bytes(&Surface::new(size, size, rgba)).expect("fixture png")
+}
+
+fn freetype_factory() -> yu_render_core::text::RasterizerFactory {
+    Box::new(|| Box::new(yu_font_freetype::FreeTypeRasterizer::new()))
+}
+
+fn make_session(source: MemSource, viewport: Viewport, clear: Clear) -> SurfaceSession {
+    SurfaceSession::new(
+        Box::new(source),
+        Codec::Cp932,
+        vec![yu_gfx::ImageFormat::Png],
+        RenderTuning::default(),
+        viewport,
+        clear,
+        freetype_factory(),
+    )
+}
+
+fn drain(gfx: &mut GfxState, session: &mut SurfaceSession) {
+    for cmd in gfx.drain_surface_commands() {
+        session.apply(&cmd, gfx).expect("surface command");
+    }
+}
+
+fn capture_with(session: Rc<RefCell<SurfaceSession>>) -> GfxCapture {
+    let mut capture = GfxCapture::new(SharedMem::new(Codec::Cp932));
+    capture.set_session(session);
+    capture
+}
+
 /// 帧 N:建源层 + `CGACT[COPY2]` 生成目标快照。
 fn state_with_copy() -> (GfxState, CopyId) {
     let table = table();
@@ -99,126 +133,82 @@ fn state_with_copy() -> (GfxState, CopyId) {
         ),
         VmEvent::FrameEnd { frame: 1 },
     ]);
-    let frame = gfx.frame();
-    let copy_id = frame
-        .passes
+    let copy_id = gfx
+        .surface_commands()
         .iter()
-        .flat_map(|pass| pass.ops.iter())
-        .find_map(|op| match op {
-            Op::Copy(copy) => Some(copy.id),
+        .find_map(|c| match &c.kind {
+            yu_gfx::surface::SurfaceCommandKind::Copy { id, dest, .. }
+                if dest.layer.display() == ":/W0/DST" =>
+            {
+                Some(CopyId(*id))
+            }
             _ => None,
         })
-        .expect("COPY2 快照");
+        .expect("COPY2 表面命令");
     (gfx, copy_id)
-}
-
-struct FakeSource {
-    id: CopyId,
-    calls: Rc<RefCell<u32>>,
-}
-
-impl yu_render_core::SnapshotSource for FakeSource {
-    fn read(&mut self, id: CopyId) -> Option<Surface> {
-        *self.calls.borrow_mut() += 1;
-        (id == self.id).then(|| Surface::new(2, 2, [1, 2, 3, 255]))
-    }
-}
-
-struct ScreenSource {
-    surface: Option<Surface>,
-    calls: Rc<RefCell<u32>>,
-}
-
-impl yu_render_core::SnapshotSource for ScreenSource {
-    fn read(&mut self, _id: CopyId) -> Option<Surface> {
-        None
-    }
-
-    fn read_screen(&mut self) -> Option<Surface> {
-        *self.calls.borrow_mut() += 1;
-        self.surface.clone()
-    }
-}
-
-fn capture_with(source_id: CopyId) -> (GfxCapture, Rc<RefCell<u32>>) {
-    let store = TextureStore::new(
-        Box::new(MemSource::new(Codec::Cp932)),
-        Codec::Cp932,
-        Vec::new(),
-    );
-    let mut capture = GfxCapture::new(store, SharedMem::new(Codec::Cp932));
-    let calls = Rc::new(RefCell::new(0));
-    capture.set_source(Box::new(FakeSource {
-        id: source_id,
-        calls: Rc::clone(&calls),
-    }));
-    capture.set_eager(false);
-    (capture, calls)
 }
 
 #[test]
 fn next_frame_save_reads_frozen_snapshot_once() {
-    let (gfx, copy_id) = state_with_copy();
-    let frame = gfx.frame();
-    let (mut capture, calls) = capture_with(copy_id);
+    let (mut gfx, copy_id) = state_with_copy();
+    let mut source = MemSource::new(Codec::Cp932);
+    source
+        .insert(b"src.png", png_asset([1, 2, 3, 255], 2))
+        .expect("insert src");
+    let session = Rc::new(RefCell::new(make_session(
+        source,
+        gfx.config().viewport,
+        gfx.config().clear,
+    )));
+    drain(&mut gfx, &mut session.borrow_mut());
+    let mut capture = capture_with(Rc::clone(&session));
 
-    // 渲染后:wgpu 路径不主动回读。
-    assert!(capture.observe(&frame).is_empty());
-    assert_eq!(*calls.borrow(), 0, "没有 SAVE 不得回读快照");
 
-    // 下一帧 `SAVE[ID]`:按需读一次,像素正确。
     let image = capture
         .capture(&gfx, b"DST")
         .expect("capture")
         .expect("snapshot pixels");
     assert_eq!((image.width, image.height), (2, 2));
     assert_eq!(image.rgba, Surface::new(2, 2, [1, 2, 3, 255]).rgba);
-    assert_eq!(*calls.borrow(), 1);
     assert_eq!(capture.missing_pixels, 0);
+    let _ = copy_id;
 
-    // 再次 SAVE 命中镜像缓存。
-    capture.capture(&gfx, b"DST").expect("capture").expect("cached");
-    assert_eq!(*calls.borrow(), 1, "同一快照只读一次");
+    let again = capture
+        .capture(&gfx, b"DST")
+        .expect("capture")
+        .expect("cached");
+    assert_eq!(again.rgba, image.rgba);
 }
 
 #[test]
-fn unavailable_snapshot_is_counted_and_queued() {
+fn unavailable_surface_is_reported_none_not_guessed() {
     let (gfx, _copy_id) = state_with_copy();
-    let frame = gfx.frame();
-    let (mut capture, calls) = capture_with(CopyId(999));
-
+    let mut capture = GfxCapture::new(SharedMem::new(Codec::Cp932));
     assert!(capture
         .capture(&gfx, b"DST")
         .expect("capture")
         .is_none());
     assert_eq!(capture.missing_pixels, 1, "缺像素必须显式计数");
-    assert_eq!(*calls.borrow(), 1);
-
-    // 仍未物化 ⇒ 渲染后登记给宿主补齐。
-    let wanted = capture.observe(&frame);
-    assert_eq!(wanted.len(), 1, "缺像素的快照进入 wanted");
-    assert!(capture.capture(&gfx, b"DST").expect("capture").is_none());
-    assert_eq!(capture.missing_pixels, 2);
+    assert!(capture
+        .capture(&gfx, b"NOPE")
+        .expect("capture")
+        .is_none());
 }
 
-/// 官方存档脚本同 tick `CG[FILE=""] → COPY2 → SAVE[ID]`
-/// (`es_saveload` pc312/pc313/pc319)。渲染还没发生,必须按命令时刻
-/// 软回放拿到快照,不能退化成 1×1 占位。
+/// 官方存档脚本同 tick `CG[FILE=""] → COPY2 → SAVE[ID]`:
+/// 渲染还没发生,命令时刻表面会话必须已产出快照。
 #[test]
 fn same_tick_copy_then_save_uses_source_chain() {
     let table = table();
-    let png = png::png_bytes(&Surface::new(8, 8, [20, 40, 60, 255])).expect("fixture png");
     let mut source = MemSource::new(Codec::Cp932);
-    source.insert(b"base.png", png).expect("insert asset");
-    let store = TextureStore::new(Box::new(source), Codec::Cp932, vec![yu_gfx::ImageFormat::Png]);
-    let mut capture = GfxCapture::new(store, SharedMem::new(Codec::Cp932));
-
+    source
+        .insert(b"base.png", png_asset([20, 40, 60, 255], 8))
+        .expect("insert asset");
     let mut config = GfxConfig::new(Viewport::new(800, 600));
     config.image_probe_order = vec![yu_gfx::ImageFormat::Png];
     let mut gfx = GfxState::new(table.clone(), config);
     gfx.consume_events(&[
         VmEvent::FrameStart { frame: 1 },
-        // pc312 形态:先建 1×1 占位层。
         call(
             1,
             "CG",
@@ -229,7 +219,6 @@ fn same_tick_copy_then_save_uses_source_chain() {
                 arg(&table, "CG", "SY", Value::Int(1)),
             ],
         ),
-        // 被拷贝的真实内容。
         call(
             1,
             "CG",
@@ -238,7 +227,6 @@ fn same_tick_copy_then_save_uses_source_chain() {
                 arg(&table, "CG", "FILE", Value::Str(b"base".to_vec())),
             ],
         ),
-        // pc313 形态:同 tick 落快照。
         call(
             1,
             "CGACT",
@@ -250,58 +238,75 @@ fn same_tick_copy_then_save_uses_source_chain() {
         ),
         VmEvent::FrameEnd { frame: 1 },
     ]);
-
-    // 关键:没有任何渲染/observe,直接 SAVE。
+    let session = Rc::new(RefCell::new(make_session(
+        source,
+        gfx.config().viewport,
+        gfx.config().clear,
+    )));
+    drain(&mut gfx, &mut session.borrow_mut());
+    let mut capture = capture_with(Rc::clone(&session));
     let image = capture
         .capture(&gfx, b"SLTEMP2")
         .expect("capture")
-        .expect("命令时刻裁剪必须产出快照");
+        .expect("命令时刻复制必须产出快照");
     assert_eq!((image.width, image.height), (8, 8));
     assert_eq!(&image.rgba[..4], [20, 40, 60, 255]);
-    assert_eq!(capture.snapshot_replays, 0, "资产源走裁剪快路径");
     assert_eq!(capture.missing_pixels, 0);
-
-    // 同一快照只物化一次。
     let again = capture
         .capture(&gfx, b"SLTEMP2")
         .expect("capture")
-        .expect("cached");
+        .expect("repeat");
     assert_eq!(again.rgba, image.rgba);
-    assert_eq!(capture.snapshot_replays, 0);
 }
 
-/// 源是组/后缓冲(命令时刻无法从资产链裁剪):同一 tick 内直接用上一帧
-/// 呈现面(整帧软回放会吃掉同帧开始的淡入/淡出,见 `screen_frame_for`)。
+/// G1:`COPY2 :/W0/` 读根层 W0 上次更新阶段合成画布;同 tick 后续命令
+/// 不改变已冻结的复制结果。
 #[test]
-fn same_tick_group_copy_then_save_uses_last_screen() {
+fn same_tick_root_copy_then_save_uses_last_update_stage() {
     let table = table();
-    let store = TextureStore::new(
-        Box::new(MemSource::new(Codec::Cp932)),
-        Codec::Cp932,
-        Vec::new(),
-    );
-    let mut capture = GfxCapture::new(store, SharedMem::new(Codec::Cp932));
-    capture.set_last_screen(Some(std::sync::Arc::new(Surface::new(
-        4,
-        4,
-        [9, 8, 7, 255],
-    ))));
-
-    let mut config = GfxConfig::new(Viewport::new(800, 600));
+    let mut source = MemSource::new(Codec::Cp932);
+    source
+        .insert(b"bg.png", png_asset([9, 8, 7, 255], 4))
+        .expect("insert bg");
+    let mut config = GfxConfig::new(Viewport::new(4, 4));
     config.image_probe_order = vec![yu_gfx::ImageFormat::Png];
     let mut gfx = GfxState::new(table.clone(), config);
+    let session = Rc::new(RefCell::new(make_session(
+        source,
+        gfx.config().viewport,
+        gfx.config().clear,
+    )));
+
     gfx.consume_events(&[
         VmEvent::FrameStart { frame: 1 },
         call(
             1,
             "CG",
             vec![
+                arg(&table, "CG", "ID", Value::Str(b"BG".to_vec())),
+                arg(&table, "CG", "FILE", Value::Str(b"bg".to_vec())),
+            ],
+        ),
+        VmEvent::FrameEnd { frame: 1 },
+    ]);
+    drain(&mut gfx, &mut session.borrow_mut());
+    let frame1 = gfx.frame();
+    session.borrow_mut().update_root(&frame1);
+
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 2 },
+        call(
+            2,
+            "CG",
+            vec![
                 arg(&table, "CG", "ID", Value::Str(b"THUMB".to_vec())),
                 arg(&table, "CG", "FILE", Value::Str(Vec::new())),
+                arg(&table, "CG", "SX", Value::Int(4)),
+                arg(&table, "CG", "SY", Value::Int(4)),
             ],
         ),
         call(
-            1,
+            2,
             "CGACT",
             vec![
                 arg(&table, "CGACT", "ID", Value::Str(b":/W0/".to_vec())),
@@ -309,52 +314,53 @@ fn same_tick_group_copy_then_save_uses_last_screen() {
                 arg(&table, "CGACT", "COPY2", Value::Int(1)),
             ],
         ),
-        VmEvent::FrameEnd { frame: 1 },
+        VmEvent::FrameEnd { frame: 2 },
     ]);
-
+    drain(&mut gfx, &mut session.borrow_mut());
+    let mut capture = capture_with(Rc::clone(&session));
     let image = capture
         .capture(&gfx, b"THUMB")
         .expect("capture")
-        .expect("整帧回放必须产出快照");
+        .expect("root copy snapshot");
     assert_eq!((image.width, image.height), (4, 4));
     assert_eq!(&image.rgba[..4], [9, 8, 7, 255]);
-    assert_eq!(capture.snapshot_replays, 0, "上一帧屏幕直取,不再整帧回放");
 }
 
-/// `:/W0/` 兜底优先读后端真实屏幕面:流式 CPU 后缓冲可能滞后/为空,
-/// 不能被它覆盖(issue #12)。
+/// 首帧更新阶段之前 `W0+0x90` 由 `0x42bfc4` 清零(全零 alpha=0);
+/// `COPY2 :/W0/` 读到透明面,不是黑屏也不是当前脚本层。
 #[test]
-fn same_tick_screen_copy_prefers_backend_screen_surface() {
+fn first_frame_screen_copy_before_update_is_transparent_zero() {
     let table = table();
-    let store = TextureStore::new(
-        Box::new(MemSource::new(Codec::Cp932)),
-        Codec::Cp932,
-        Vec::new(),
-    );
-    let mut capture = GfxCapture::new(store, SharedMem::new(Codec::Cp932));
-    capture.set_last_screen(Some(std::sync::Arc::new(Surface::new(
-        4,
-        4,
-        [9, 8, 7, 255],
-    ))));
-    let calls = Rc::new(RefCell::new(0));
-    capture.set_source(Box::new(ScreenSource {
-        surface: Some(Surface::new(4, 4, [200, 100, 50, 255])),
-        calls: Rc::clone(&calls),
-    }));
-    capture.set_eager(false);
-
-    let mut config = GfxConfig::new(Viewport::new(800, 600));
+    let mut source = MemSource::new(Codec::Cp932);
+    source
+        .insert(b"bg.png", png_asset([9, 8, 7, 255], 4))
+        .expect("insert bg");
+    let mut config = GfxConfig::new(Viewport::new(4, 4));
     config.image_probe_order = vec![yu_gfx::ImageFormat::Png];
     let mut gfx = GfxState::new(table.clone(), config);
+    let session = Rc::new(RefCell::new(make_session(
+        source,
+        gfx.config().viewport,
+        gfx.config().clear,
+    )));
     gfx.consume_events(&[
         VmEvent::FrameStart { frame: 1 },
         call(
             1,
             "CG",
             vec![
+                arg(&table, "CG", "ID", Value::Str(b"BG".to_vec())),
+                arg(&table, "CG", "FILE", Value::Str(b"bg".to_vec())),
+            ],
+        ),
+        call(
+            1,
+            "CG",
+            vec![
                 arg(&table, "CG", "ID", Value::Str(b"THUMB".to_vec())),
                 arg(&table, "CG", "FILE", Value::Str(Vec::new())),
+                arg(&table, "CG", "SX", Value::Int(4)),
+                arg(&table, "CG", "SY", Value::Int(4)),
             ],
         ),
         call(
@@ -368,52 +374,40 @@ fn same_tick_screen_copy_prefers_backend_screen_surface() {
         ),
         VmEvent::FrameEnd { frame: 1 },
     ]);
-
+    drain(&mut gfx, &mut session.borrow_mut());
+    let mut capture = capture_with(Rc::clone(&session));
     let image = capture
         .capture(&gfx, b"THUMB")
         .expect("capture")
-        .expect("屏幕源必须产出快照");
+        .expect("first frame root copy");
     assert_eq!((image.width, image.height), (4, 4));
-    assert_eq!(
-        &image.rgba[..4],
-        [200, 100, 50, 255],
-        "必须用后端真实屏幕面,不能用黑的 last_screen"
+    assert!(
+        image.rgba.iter().all(|b| *b == 0),
+        "首帧更新前 W0 表面全零 alpha=0"
     );
-    assert_eq!(*calls.borrow(), 1, "read_screen 只读一次");
 }
 
-/// 历史屏幕复制(此前帧的 `COPY2 :/W0/ → SLTEMP_ → SLTEMP`)在存档页/菜单
-/// 打开后(随后帧 `SLTEMP2 = COPY2(SLTEMP)` + `SAVE[ID]`)必须取复制命令
-/// 时刻冻结的 `ScreenSnapshot`,不能取当前/上一呈现的存档界面。
-///
-/// 2026-12-17 真机:0.554 `<game-a>` 存档 DNO=3 存成 DATA SAVE 界面本身,
-/// 官方同槽缩略图是游戏 CG;根因是 `screen_frame_for` 在 `CopySource::Screen`
-/// 直接读 `read_screen`/`last_screen`(此时已是存档页)。
+/// 历史屏幕复制(此前帧 `COPY2 :/W0/`)在存档页打开后必须取旧游戏画面,
+/// 不能取当前存档 UI。根画布为更新阶段结果:`GAME` 更新后的下一帧
+/// 复制得到红屏,随后 `SAVEUI` 更新成绿屏,缩略图仍为红。
 #[test]
 fn historical_screen_copy_thumbnail_uses_frozen_screen_snapshot() {
     let table = table();
-    let red = Surface::new(8, 8, [200, 30, 40, 255]);
-    let green = Surface::new(8, 8, [20, 220, 20, 255]);
     let mut source = MemSource::new(Codec::Cp932);
     source
-        .insert(b"game.png", png::png_bytes(&red).expect("game png"))
-        .expect("insert");
+        .insert(b"game.png", png_asset([200, 30, 40, 255], 8))
+        .expect("insert game");
     source
-        .insert(b"ui.png", png::png_bytes(&green).expect("ui png"))
-        .expect("insert");
-    let store = TextureStore::new(
-        Box::new(source),
-        Codec::Cp932,
-        vec![yu_gfx::ImageFormat::Png],
-    );
-    let mut capture = GfxCapture::new(store, SharedMem::new(Codec::Cp932));
-    // 存档页打开后的当前/上一呈现帧 = UI 画面(绿色)。
-    capture.set_last_screen(Some(std::sync::Arc::new(green.clone())));
-    capture.set_eager(false);
-
+        .insert(b"ui.png", png_asset([20, 220, 20, 255], 8))
+        .expect("insert ui");
     let mut config = GfxConfig::new(Viewport::new(8, 8));
     config.image_probe_order = vec![yu_gfx::ImageFormat::Png];
     let mut gfx = GfxState::new(table.clone(), config);
+    let session = Rc::new(RefCell::new(make_session(
+        source,
+        gfx.config().viewport,
+        gfx.config().clear,
+    )));
 
     let cg = |id: &str, e: Option<i64>, file: &[u8], z: Option<i64>| {
         let mut args = vec![
@@ -436,31 +430,37 @@ fn historical_screen_copy_thumbnail_uses_frozen_screen_snapshot() {
         ]
     };
 
-    // 帧 2(场景画面):显示游戏 CG;截图暂存层隐藏;屏幕复制到 SLTEMP_,
-    // 再全幅复制到 SLTEMP(与 s19 `ES.SCENARIO.SS` pc721–727 同序)。
     gfx.consume_events(&[
         VmEvent::FrameStart { frame: 2 },
         call(2, "CG", cg("GAME", Some(1), b"game", None)),
         call(2, "CG", cg("SLTEMP", Some(0), b"", Some(1))),
         call(2, "CG", cg("SLTEMP_", Some(0), b"", Some(1))),
-        call(2, "CGACT", copy2(":/W0/", "SLTEMP_")),
-        call(2, "CGACT", copy2("SLTEMP_", "SLTEMP")),
         VmEvent::FrameEnd { frame: 2 },
     ]);
-    // 帧 3(存档页打开):UI 画面覆盖屏幕。
+    drain(&mut gfx, &mut session.borrow_mut());
+    let frame2 = gfx.frame();
+    session.borrow_mut().update_root(&frame2);
+
     gfx.consume_events(&[
         VmEvent::FrameStart { frame: 3 },
+        call(3, "CGACT", copy2(":/W0/", "SLTEMP_")),
+        call(3, "CGACT", copy2("SLTEMP_", "SLTEMP")),
         call(3, "CG", cg("SAVEUI", Some(1), b"ui", Some(10))),
         VmEvent::FrameEnd { frame: 3 },
     ]);
-    // 帧 4(点击存档槽):SLTEMP2 = COPY2(SLTEMP),随后 SAVE[ID=SLTEMP2]。
+    drain(&mut gfx, &mut session.borrow_mut());
+    let frame3 = gfx.frame();
+    session.borrow_mut().update_root(&frame3);
+
     gfx.consume_events(&[
         VmEvent::FrameStart { frame: 4 },
         call(4, "CG", cg("SLTEMP2", Some(0), b"", Some(1))),
         call(4, "CGACT", copy2("SLTEMP", "SLTEMP2")),
         VmEvent::FrameEnd { frame: 4 },
     ]);
+    drain(&mut gfx, &mut session.borrow_mut());
 
+    let mut capture = capture_with(Rc::clone(&session));
     let image = capture
         .capture(&gfx, b"SLTEMP2")
         .expect("capture")
@@ -469,6 +469,6 @@ fn historical_screen_copy_thumbnail_uses_frozen_screen_snapshot() {
     assert_eq!(
         &image.rgba[..4],
         &[200, 30, 40, 255],
-        "缩略图必须是帧 2 冻结的游戏画面(红),不能是当前存档 UI(绿)"
+        "缩略图必须是旧游戏画面(红),不能是当前存档 UI(绿)"
     );
 }

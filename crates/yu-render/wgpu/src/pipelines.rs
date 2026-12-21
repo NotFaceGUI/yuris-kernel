@@ -188,9 +188,6 @@ pub struct PipelineCache {
     paint_pipeline_layout: wgpu::PipelineLayout,
     paint_shader: wgpu::ShaderModule,
     paint_pipelines: [Option<wgpu::RenderPipeline>; 2],
-    /// `CGACT[MERGE/MERGE2]` 的 GPU 合成管线:`false` = 只写 RGB(保留目标
-    /// alpha,`MERGE`),`true` = 连同 alpha 一起写(`MERGE2`)。
-    merge_pipelines: [Option<wgpu::RenderPipeline>; 2],
     /// `CGACT[TRANSITION]` 的双源整数 lerp(两张纹理 → 目标表面)。
     lerp_shader: wgpu::ShaderModule,
     lerp_layout: wgpu::BindGroupLayout,
@@ -223,6 +220,12 @@ pub struct PipelineCache {
     anchor_transition_layout: wgpu::BindGroupLayout,
     anchor_transition_pipeline_layout: wgpu::PipelineLayout,
     anchor_transition_pipeline: Option<wgpu::RenderPipeline>,
+    /// 宿主注入的持久化管线缓存(`wgpu::PipelineCache`;仅 Vulkan 有效)。
+    ///
+    /// 创建 `wgpu::PipelineCache` 的 wgpu API 是 `unsafe`(要求 data 来自
+    /// 上一次 `get_data`),受“不新增 unsafe”红线限制,本 crate 只接受宿主的
+    /// 显式注入并把它传给每个 `create_render_pipeline` 的 `cache` 字段。
+    pipeline_cache: Option<wgpu::PipelineCache>,
     pub total_pipelines_created: u64,
     pub total_bind_groups_created: u64,
 }
@@ -259,8 +262,6 @@ impl PipelineCache {
         warm!(self.ensure_scale_pipeline(ctx, ScaleFilter::Bicubic));
         warm!(self.ensure_paint_pipeline(ctx, false));
         warm!(self.ensure_paint_pipeline(ctx, true));
-        warm!(self.ensure_merge_pipeline(ctx, false));
-        warm!(self.ensure_merge_pipeline(ctx, true));
         // 过渡变体按 blend 模式缓存;只预热最常用的 Normal,避免 36 条管线。
         warm!(self.ensure_psc_pipeline(ctx, BlendMode::Normal));
         warm!(self.ensure_psd_pipeline(ctx, BlendMode::Normal));
@@ -273,6 +274,14 @@ impl PipelineCache {
     }
 
     pub fn new(ctx: &GpuContext) -> Result<Self, Diag> {
+        Self::new_with_cache(ctx, None)
+    }
+
+    /// 用宿主注入的持久管线缓存初始化(`cache: Some` 的接线点)。
+    pub fn new_with_cache(
+        ctx: &GpuContext,
+        pipeline_cache: Option<wgpu::PipelineCache>,
+    ) -> Result<Self, Diag> {
         let shader = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -675,7 +684,6 @@ impl PipelineCache {
             paint_pipeline_layout,
             paint_shader,
             paint_pipelines: [None, None],
-            merge_pipelines: [None, None],
             lerp_shader,
             lerp_layout,
             lerp_pipeline_layout,
@@ -701,9 +709,20 @@ impl PipelineCache {
             anchor_transition_pipeline_layout: transition_anchor_pipeline_layout,
             anchor_transition_pipeline: None,
             paint_groups: BTreeMap::new(),
+            pipeline_cache,
             total_pipelines_created: 0,
             total_bind_groups_created: 0,
         })
+    }
+
+    /// 注入/替换宿主持久管线缓存(仅影响之后创建的管线)。
+    pub fn set_pipeline_cache(&mut self, cache: Option<wgpu::PipelineCache>) {
+        self.pipeline_cache = cache;
+    }
+
+    /// 是否已注入持久管线缓存。
+    pub fn has_pipeline_cache(&self) -> bool {
+        self.pipeline_cache.is_some()
     }
 
     pub fn pipelines(&self) -> usize {
@@ -809,7 +828,7 @@ impl PipelineCache {
                         })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: self.pipeline_cache.as_ref(),
                 })
         })?;
         self.pipelines.insert((mode, opaque_tex), pipeline);
@@ -868,7 +887,7 @@ impl PipelineCache {
                         })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: self.pipeline_cache.as_ref(),
                 })
         })?;
         match variant {
@@ -928,7 +947,7 @@ impl PipelineCache {
                         })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: self.pipeline_cache.as_ref(),
                 })
         })?;
         self.scale_pipelines[variant.index()] = Some(pipeline);
@@ -1088,7 +1107,7 @@ impl PipelineCache {
                         })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: self.pipeline_cache.as_ref(),
                 })
         })?;
         self.lerp_pipeline = Some(pipeline);
@@ -1171,7 +1190,7 @@ impl PipelineCache {
                         })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: self.pipeline_cache.as_ref(),
                 })
         })?;
         self.layer_merge_pipeline = Some(pipeline);
@@ -1194,6 +1213,7 @@ impl PipelineCache {
                 "yu-backend-wgpu composite",
                 &self.composite_shader,
                 &self.composite_pipeline_layout,
+                self.pipeline_cache.as_ref(),
             )
         })?;
         self.composite_pipeline = Some(pipeline);
@@ -1216,6 +1236,7 @@ impl PipelineCache {
                 "yu-backend-wgpu transition anchored",
                 &self.anchor_transition_shader,
                 &self.anchor_transition_pipeline_layout,
+                self.pipeline_cache.as_ref(),
             )
         })?;
         self.anchor_transition_pipeline = Some(pipeline);
@@ -1363,6 +1384,7 @@ impl PipelineCache {
                 "yu-backend-wgpu transform",
                 &self.transform_shader,
                 &self.transform_pipeline_layout,
+                self.pipeline_cache.as_ref(),
             )
         })?;
         self.transform_pipeline = Some(pipeline);
@@ -1452,6 +1474,7 @@ impl PipelineCache {
                 "yu-backend-wgpu resample",
                 &self.resample_shader,
                 &self.resample_pipeline_layout,
+                self.pipeline_cache.as_ref(),
             )
         })?;
         self.resample_pipeline = Some(pipeline);
@@ -1601,123 +1624,12 @@ impl PipelineCache {
                         })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: self.pipeline_cache.as_ref(),
                 })
         })?;
         self.paint_pipelines[index] = Some(pipeline);
         self.total_pipelines_created += 1;
         Ok(())
-    }
-
-    /// `CGACT[MERGE/MERGE2]` 的**旧**合成管线(2b53786 之后的帧契约不再使用)。
-    ///
-    /// ⚠️ **已废弃,无调用点**。合并族现在走两个专用像素 shader:
-    /// `merge.wgsl`(MERGE,归一化 over)与 `composite.wgsl`(MERGE2/XOR/AND)。
-    /// 之所以保留这个函数而没有删除:它记录的「上层表面用一次带纹理 quad
-    /// 画到目标表面」这个**模型**在 2b 之前是对的;但函数本身用
-    /// `Normal` 混合 + 可选 alpha 写出,与现在的整数量化实现**不一致**,
-    /// 任何人接回去都会引入偏差。要么一并删除,要么先按 shader 重写。
-    ///
-    /// **勘误(2026-10-31)**:此注释曾把该模型归给官方 `FUN_004405a4`
-    /// (0x4405a4);那是 `EMOTE` 域处理体(依赖 YSEmote.dll),**不是**
-    /// CGACT 的 MERGE。合并族的真实执行体**尚未取证**。
-    pub fn ensure_merge_pipeline(
-        &mut self,
-        ctx: &GpuContext,
-        write_alpha: bool,
-    ) -> Result<(), Diag> {
-        let index = usize::from(write_alpha);
-        if self.merge_pipelines[index].is_some() {
-            return Ok(());
-        }
-        let Some(mut blend) = blend_state(BlendMode::Normal) else {
-            return Ok(());
-        };
-        let Some(src_mode) = src_mode(BlendMode::Normal) else {
-            return Ok(());
-        };
-        // `MERGE` 只写 RGB:alpha 用 `One/Zero`(恒等)混合,配合
-        // `ColorWrites::COLOR` 不写出 —— 即目标 alpha 保持不变。
-        // 直接沿用 Normal 的 alpha 混合会让 alpha 被上层覆盖,
-        // 与软后端 `apply_merge`(merge2=false 不写 alpha)不一致。
-        if !write_alpha {
-            blend.alpha = wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::Zero,
-                operation: wgpu::BlendOperation::Add,
-            };
-        }
-        let constants = [("SRC_MODE", f64::from(src_mode))];
-        let label = if write_alpha {
-            "yu-backend-wgpu merge2"
-        } else {
-            "yu-backend-wgpu merge"
-        };
-        let pipeline = ctx.checked(code::TARGET, "MERGE 合成管线", || {
-            ctx.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&self.layout),
-                    vertex: wgpu::VertexState {
-                        module: &self.shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions {
-                            constants: &constants,
-                            ..Default::default()
-                        },
-                        buffers: &[Some(wgpu::VertexBufferLayout {
-                            array_stride: Vertex::SIZE,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &[
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32x2,
-                                    offset: 0,
-                                    shader_location: 0,
-                                },
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32x2,
-                                    offset: 8,
-                                    shader_location: 1,
-                                },
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32,
-                                    offset: 16,
-                                    shader_location: 2,
-                                },
-                            ],
-                        })],
-                    },
-                    primitive: primitive_state(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &self.shader,
-                        entry_point: Some("fs_main"),
-                        compilation_options: wgpu::PipelineCompilationOptions {
-                            constants: &constants,
-                            ..Default::default()
-                        },
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: TARGET_FORMAT,
-                            blend: Some(blend),
-                            write_mask: if write_alpha {
-                                wgpu::ColorWrites::ALL
-                            } else {
-                                wgpu::ColorWrites::COLOR
-                            },
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
-        })?;
-        self.merge_pipelines[index] = Some(pipeline);
-        self.total_pipelines_created += 1;
-        Ok(())
-    }
-
-    pub fn merge_pipeline(&self, write_alpha: bool) -> Option<&wgpu::RenderPipeline> {
-        self.merge_pipelines[usize::from(write_alpha)].as_ref()
     }
 
     pub fn paint_pipeline(&self, alpha_only: bool) -> Option<&wgpu::RenderPipeline> {
@@ -1870,6 +1782,7 @@ fn fullscreen_pipeline(
     label: &str,
     shader: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     ctx.device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1895,7 +1808,7 @@ fn fullscreen_pipeline(
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         })
 }
 

@@ -953,6 +953,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "freetype-sys"
+version = "0.23.0"
+dependencies = [
+ "cc",
+ "libz-sys",
+ "pkg-config",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2926,15 +2935,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
 
 [[package]]
-name = "swash"
-version = "0.2.10"
-dependencies = [
- "skrifa",
- "yazi",
- "zeno",
-]
-
-[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4158,12 +4158,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
-name = "yazi"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e01738255b5a16e78bbb83e7fbba0a1e7dd506905cfc53f4622d89015a03fbb5"
-
-[[package]]
 name = "yoke"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4194,6 +4188,7 @@ dependencies = [
  "log",
  "sha2",
  "yu-font",
+ "yu-font-freetype",
  "yu-format",
  "yu-gfx",
  "yu-log",
@@ -4217,6 +4212,7 @@ dependencies = [
  "wgpu",
  "yu-backend-soft",
  "yu-font",
+ "yu-font-freetype",
  "yu-format",
  "yu-gfx",
  "yu-log",
@@ -4232,7 +4228,6 @@ dependencies = [
  "log",
  "mimalloc",
  "wgpu",
- "yu-backend-soft",
  "yu-backend-wgpu",
  "yu-engine",
  "yu-format",
@@ -4291,6 +4286,7 @@ dependencies = [
  "yu-backend-wgpu",
  "yu-emote-host",
  "yu-font",
+ "yu-font-freetype",
  "yu-format",
  "yu-gfx",
  "yu-host-disk",
@@ -4311,11 +4307,21 @@ dependencies = [
  "fontdb",
  "log",
  "png 0.17.16",
- "swash",
  "ttf-parser",
+ "yu-font-freetype",
  "yu-format",
  "yu-log",
  "yu-vfs",
+]
+
+[[package]]
+name = "yu-font-freetype"
+version = "0.6.2"
+dependencies = [
+ "freetype-sys",
+ "log",
+ "yu-font",
+ "yu-log",
 ]
 
 [[package]]
@@ -4344,21 +4350,19 @@ name = "yu-host-android"
 version = "0.6.2"
 dependencies = [
  "bytemuck",
- "cpal",
  "jni 0.21.1",
  "log",
  "mimalloc",
  "ndk-context",
  "ndk-sys 0.6.0+11769913",
- "oboe",
  "raw-window-handle",
  "wgpu",
  "yu-backend-wgpu",
  "yu-engine",
  "yu-font",
+ "yu-host-mobile",
  "yu-log",
  "yu-movie-android",
- "yu-movie-libav",
  "yu-render-core",
  "yu-rt",
  "yu-save",
@@ -4379,9 +4383,7 @@ dependencies = [
  "wgpu",
  "windows-sys 0.61.2",
  "winit",
- "yu-backend-soft",
  "yu-backend-wgpu",
- "yu-cli",
  "yu-engine",
  "yu-format",
  "yu-gfx",
@@ -4405,7 +4407,31 @@ name = "yu-host-ios"
 version = "0.6.2"
 dependencies = [
  "log",
- "yu-host-android",
+ "yu-host-mobile",
+]
+
+[[package]]
+name = "yu-host-mobile"
+version = "0.6.2"
+dependencies = [
+ "bytemuck",
+ "cpal",
+ "jni 0.21.1",
+ "log",
+ "ndk-context",
+ "ndk-sys 0.6.0+11769913",
+ "oboe",
+ "wgpu",
+ "yu-backend-wgpu",
+ "yu-engine",
+ "yu-font",
+ "yu-log",
+ "yu-movie-android",
+ "yu-movie-libav",
+ "yu-render-core",
+ "yu-rt",
+ "yu-save",
+ "yu-sound",
 ]
 
 [[package]]
@@ -4477,6 +4503,7 @@ dependencies = [
  "log",
  "rustc-hash 2.1.3",
  "yu-font",
+ "yu-font-freetype",
  "yu-format",
  "yu-gfx",
  "yu-log",
@@ -4533,12 +4560,6 @@ dependencies = [
  "yu-format",
  "yu-log",
 ]
-
-[[package]]
-name = "zeno"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6df3dc4292935e51816d896edcd52aa30bc297907c26167fec31e2b0c6a32524"
 
 [[package]]
 name = "zerocopy"

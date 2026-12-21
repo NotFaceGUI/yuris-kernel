@@ -35,7 +35,7 @@ fn run() -> Result<(), String> {
         .ok_or("用法: probe_skips <project-root> [--frames N] [--click F,X,Y]... [--wgpu]")?;
     let mut frames = 2950u32;
     let mut clicks: Vec<(u64, i64, i64)> = Vec::new();
-    let mut backend = Backend::Soft;
+    let mut backend = Backend::Wgpu;
     let mut dump = String::new();
     let mut i = 1;
     while i < args.len() {
@@ -155,67 +155,6 @@ fn run() -> Result<(), String> {
         );
     }
 
-    // 目标为 SPL 的图像 op:看源是否存在
-    println!("
-== 图像 op(texture pass,按 target 过滤 SPL)==");
-    for pass in &frame.passes {
-        for op in &pass.ops {
-            if let yu_gfx::Op::Image(i) = op {
-                let tgt = i.target.as_ref().map(|t| t.display()).unwrap_or_default();
-                if !tgt.contains("SPL") {
-                    continue;
-                }
-                let src_live = frame.layers.iter().any(|l| l.id == i.source);
-                let src2 = i
-                    .source2
-                    .as_ref()
-                    .map(|s| {
-                        format!(
-                            "{} (live={})",
-                            s.display(),
-                            frame.layers.iter().any(|l| &l.id == s)
-                        )
-                    })
-                    .unwrap_or_default();
-                println!(
-                    "  {:?} src={} live={} src2={src2} tgt={tgt} sx={:?} sy={:?} status={:?}",
-                    i.action, i.source.display(), src_live, i.sx, i.sy, i.status
-                );
-            }
-        }
-    }
-
-    // 快照链:图层 `Snapshot(CopyId)` → `Op::Copy` → 源层是否还活着。
-    // wgpu 的 `resolve_cpu_source` 用惰性重建,soft 用早期捕获的 snapshots 表;
-    // 若 COPY 源层已被 CGEND 删除,惰性链就断在这里。
-    println!("\n== 快照链(图层 Snapshot → Copy op → 源层存活)==");
-    for pass in &frame.passes {
-        for op in &pass.ops {
-            let yu_gfx::Op::Copy(c) = op else { continue };
-            let src = match &c.source {
-                yu_gfx::CopySource::Layer(l) => {
-                    let live = frame.layers.iter().any(|x| &x.id == l);
-                    format!("Layer {} live={live}", l.display())
-                }
-                yu_gfx::CopySource::Group(g) => format!("Group {}", g.display()),
-                yu_gfx::CopySource::Screen(_) => "Screen".to_string(),
-            };
-            let users: Vec<String> = frame
-                .layers
-                .iter()
-                .filter(|l| matches!(&l.texture, yu_gfx::TextureRef::Snapshot(id) if *id == c.id))
-                .map(|l| l.id.display())
-                .collect();
-            println!(
-                "  CopyId({}) dest={} src={src} frozen={} status={:?}\n      users={users:?}",
-                c.id.0,
-                c.dest.display(),
-                c.source_texture.is_some(),
-                op.status()
-            );
-        }
-    }
-
     // 屏幕 pass 里到底画了什么
     println!("\n== 结束帧屏幕 pass ==");
     for pass in &frame.passes {
@@ -245,14 +184,6 @@ fn run() -> Result<(), String> {
                     t.layer.status
                 ),
                 yu_gfx::Op::Group(g) => println!("    group {}", g.layer.id.display()),
-                yu_gfx::Op::Mask(m) => println!("    mask {}", m.layer.id.display()),
-                yu_gfx::Op::Copy(c) => println!("    copy -> {}", c.dest.display()),
-                yu_gfx::Op::Image(i) => println!(
-                    "    image {:?} {} -> {}",
-                    i.action,
-                    i.source.display(),
-                    i.target.as_ref().map(|t| t.display()).unwrap_or_default()
-                ),
             }
         }
     }

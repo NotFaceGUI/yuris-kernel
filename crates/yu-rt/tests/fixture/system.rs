@@ -133,7 +133,7 @@ fn domain_args_map_slots_through_project_yscm() {
     let named = call
         .domain_args(&vm.tables().boot.yscm)
         .expect("DomainCall");
-    // P4:域事件带可选脚本坐标(内核发出的总是 Some)。
+    // 域事件带可选脚本坐标(内核发出的总是 Some)。
     if let yu_rt::VmEvent::DomainCall { script, pc, .. } = call {
         assert_eq!(*script, Some(0));
         assert_eq!(*pc, Some(0));
@@ -233,7 +233,7 @@ fn inp_and_code_constants_share_the_engine_counter_table() {
     assert_eq!(vm.input().code_value(code_enter, 0x0D), 0x5A);
 }
 
-// ---------------------------------------------------------------- panic 收口(任务书 E R7)
+// ---------------------------------------------------------------- panic 收口
 
 /// 官方默认槽 `0x459e90`(F_INT 等):报一次「スクリプト実行エラー」+
 /// 返回 -1 ⇒ 本帧让出、pc 已前进、任务继续(DIV-RT-043)。
@@ -752,7 +752,7 @@ fn dialog_unsupported_param_is_aligned_noop() {
     assert!(r.main_finished, "回答后执行 END");
 }
 
-// ---------------------------------------------------------------- P3 系统变量收口
+// ---------------------------------------------------------------- 系统变量收口
 
 /// `_WINDOW_INIT_POS` 由宿主注入(`yscfg.dat` 第 10 项;DIV-RT-047)。
 #[test]
@@ -786,7 +786,7 @@ fn window_init_pos_is_host_injected() {
     assert_eq!(vm.store().read(v, &[]).unwrap(), Value::Int(1));
 }
 
-// ---------------------------------------------------------------- P1/P2 域与 no-op
+// ---------------------------------------------------------------- 域与 no-op
 
 /// `CLIPACT`/`CLIPINFO` 内核镜像:写后读回;`<0x20` 字节按官方过滤。
 #[test]
@@ -844,7 +844,7 @@ fn clipact_and_clipinfo_round_trip_with_control_filtering() {
         Value::Str(b"AB".to_vec()),
         "CLIPINFO 丢弃 < 0x20 的字节(REA 0x43e4d2)"
     );
-    // 事件带脚本坐标(P4)。
+    // 事件带脚本坐标。
     let clip = vm
         .events()
         .iter()

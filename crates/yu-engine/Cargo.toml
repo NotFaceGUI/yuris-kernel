@@ -9,19 +9,27 @@ description = "Engine assembly shared by all hosts (boot/tick/restart) + host-co
 name = "yu_engine"
 path = "src/lib.rs"
 
+[features]
+# 默认组合与 v0.6.2 行为一致;精简 headless/slim 可按需关闭 movie/emote/工具导出。
+default = ["backend-wgpu", "movie", "emote", "tools-export"]
+backend-wgpu = ["dep:yu-backend-wgpu", "dep:wgpu"]
+movie = ["dep:yu-movie-plmpeg"]
+emote = ["dep:yu-emote-host"]
+tools-export = []
+
 [dependencies]
 log = "0.4"
 memchr = "2"
 sha1 = "0.10"
 sha2 = "0.10"
-wgpu = "30.0.1"
-yu-backend-soft = { path = "../yu-render/soft" }
+wgpu = { version = "30.0.1", optional = true }
 yu-render-core = { path = "../yu-render/core" }
-yu-backend-wgpu = { path = "../yu-render/wgpu" }
+yu-backend-wgpu = { path = "../yu-render/wgpu", optional = true }
 yu-font = { path = "../yu-font" }
+yu-font-freetype = { path = "../yu-font-freetype" }
 yu-format = { path = "../yu-format" }
 yu-gfx = { path = "../yu-gfx" }
-yu-movie-plmpeg = { path = "../yu-platform/movie-plmpeg" }
+yu-movie-plmpeg = { path = "../yu-platform/movie-plmpeg", optional = true }
 yu-host-disk = { path = "../yu-platform/host-disk" }
 yu-log = { path = "../yu-log" }
 yu-rt = { path = "../yu-rt" }
@@ -33,4 +41,7 @@ yu-vfs = { path = "../yu-vfs" }
 # wasm 没有进程级本地时区,不链它(见 host_clock 模块文档)。
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 time = { version = "0.3", features = ["local-offset"] }
-yu-emote-host = { path = "../yu-emote-host" }
+yu-emote-host = { path = "../yu-emote-host", optional = true }
+
+[dev-dependencies]
+yu-backend-soft = { path = "../yu-render/soft" }

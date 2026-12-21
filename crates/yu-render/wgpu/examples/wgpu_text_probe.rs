@@ -27,6 +27,11 @@ use yu_rt::input::{InputFrame, InputTimeline};
 use yu_rt::{BootConfig, Vm};
 use yu_vfs::{Codec, DataSource, DirSource, Mount, YpfSource};
 
+
+fn freetype_factory() -> yu_render_core::text::RasterizerFactory {
+    Box::new(|| Box::new(yu_font_freetype::FreeTypeRasterizer::new()))
+}
+
 fn main() {
     if let Err(message) = run() {
         eprintln!("wgpu_text_probe: {message}");
@@ -99,11 +104,14 @@ fn run() -> Result<(), String> {
         Codec::Cp932,
         probe_order.clone(),
     ));
-    let mut wgpu = WgpuRenderer::new(TextureStore::new(
-        Box::new(mount(&root_path)?),
-        Codec::Cp932,
-        probe_order,
-    ))
+    let mut wgpu = WgpuRenderer::new(
+        TextureStore::new(
+            Box::new(mount(&root_path)?),
+            Codec::Cp932,
+            probe_order,
+        ),
+        freetype_factory(),
+    )
     .map_err(|d| format!("GPU 初始化失败: {}", d.detail))?;
 
     println!("entry={entry} ticks={ticks}\ntick\tglyphs\tsoft_ink\twgpu_ink\tmatch\tsoft_hash\twgpu_hash");
@@ -155,8 +163,8 @@ fn run() -> Result<(), String> {
         if !match_ {
             if let Some((x, y, a, b)) = first_diff(&soft_out.surface, &wgpu_out.surface) {
                 println!(
-                    "# diff t{tick} at ({x},{y}) soft={a:?} wgpu={b:?} report soft glyphs={} wgpu glyphs={}",
-                    soft_out.report.text_glyphs, wgpu_out.report.text_glyphs
+                    "# diff t{tick} at ({x},{y}) soft={a:?} wgpu={b:?} report skipped_text soft={} wgpu={}",
+                    soft_out.report.skipped_text, wgpu_out.report.skipped_text
                 );
             }
             if mismatches >= 5 {

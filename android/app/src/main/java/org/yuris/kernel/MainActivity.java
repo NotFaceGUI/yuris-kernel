@@ -99,8 +99,6 @@ public final class MainActivity extends Activity
     static final String EXTRA_FPS = "fps";
     /** 性能特性:资产异步预取(等价桌面 --prefetch)。 */
     static final String EXTRA_PREFETCH = "prefetch";
-    /** 性能特性:COPY2 快照延迟物化(等价桌面 --snapshot-defer)。 */
-    static final String EXTRA_SNAPSHOT_DEFER = "snapshot_defer";
     /** 手机画质:`SIZE`(官方最近邻)改双线性采样,缓解 CG/差分缩放锯齿。 */
     static final String EXTRA_BILINEAR_SCALE = "bilinear_scale";
     /** 字体缺字补全:主字体缺字时用宿主注入/系统字体补字形。 */
@@ -939,9 +937,6 @@ public final class MainActivity extends Activity
             // 性能特性开关(默认关;壳界面显式开启才写 true)。
             if (getIntent().getBooleanExtra(EXTRA_PREFETCH, false)) {
                 config.put("prefetch", true);
-            }
-            if (getIntent().getBooleanExtra(EXTRA_SNAPSHOT_DEFER, false)) {
-                config.put("snapshot_defer", true);
             }
             if (getIntent().getBooleanExtra(EXTRA_BILINEAR_SCALE, false)) {
                 config.put("bilinear_scale", true);

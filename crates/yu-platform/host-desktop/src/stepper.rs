@@ -750,13 +750,6 @@ impl Stepper {
                 ("offscreen", num_v(offscreen as f64)),
                 ("snapshots", num_v(snapshots as f64)),
                 ("target_bytes", opt_num(engine.target_bytes().map(|b| b as f64))),
-                (
-                    "reconciled",
-                    match engine.wgpu_reconciled() {
-                        Some(ok) => Value::Bool(ok),
-                        None => Value::Null,
-                    },
-                ),
             ]),
             None => Value::Null,
         };
@@ -767,15 +760,10 @@ impl Stepper {
             match engine.render_phases() {
                 Some(phases) => obj(vec![
                     ("plan_us", num_v(phases.plan_us as f64)),
-                    ("snap_us", num_v(phases.snap_us as f64)),
-                    ("image_us", num_v(phases.image_us as f64)),
-                    ("text_us", num_v(phases.text_us as f64)),
-                    ("copy_text_us", num_v(phases.copy_text_us as f64)),
                     ("rest_us", num_v(phases.rest_us as f64)),
                     ("encode_us", num_v(phases.encode_us as f64)),
                     ("readback_us", num_v(phases.readback_us as f64)),
                     ("tail_us", num_v(phases.tail_us as f64)),
-                    ("text_bake_us", num_v(phases.text_bake_us as f64)),
                 ]),
                 None => Value::Null,
             },
@@ -812,9 +800,6 @@ impl Stepper {
                         ("skipped", Value::Array(skips)),
                         ("missing_assets", Value::Array(missing)),
                         ("skipped_text", num_v(render.skipped_text as f64)),
-                        ("text_draws", num_v(render.text_draws as f64)),
-                        ("text_glyphs", num_v(render.text_glyphs as f64)),
-                        ("text_missing", num_v(render.text_missing as f64)),
                         (
                             "text_diags",
                             Value::Array(
@@ -991,10 +976,10 @@ impl Stepper {
                         ),
                     ),
                     (
-                        "image_log_all",
+                        "image_commands",
                         Value::Array(
                             summary
-                                .image_log_all
+                                .image_commands
                                 .iter()
                                 .map(|row| str_v(row.clone()))
                                 .collect(),

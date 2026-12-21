@@ -1,6 +1,13 @@
 # 文本表面语义与 seq 重放规范
 
-- 状态: **partially implemented(2026-11-24)**:路线 E 的 `MERGE` 降级已落地
+- **状态(2026-12-20 v2 更正):本文是 v2 Phase 2 的表面命令序设计依据,旧实现
+  (文本基面/层末合成/去重)被取代。** 官方 `CGACT[TEXT]` 命令时刻直接写目标层
+  `+0x90`(`0x4056b8→0x406184/0x407cf0`),无独立文本绘制列表;`SET` 0→1 次、
+  1..10→9 次、≥11→3 次;`'P'` 清整层表面。v2 以 `SurfaceCommand` 统一
+  Copy/Image/Text/Swap/Load 命令序,删除 `TextDrawKey` 去重与 `TextDraw.image`
+  降级;外字/位图页走普通图像命令链。详见报告 §2.0/§12.2。
+
+- 历史状态: **partially implemented(2026-11-24)**:路线 E 的 `MERGE` 降级已落地
   (`lower_glyph_chain` 同时接受 `MERGE/MERGE2`,夹具
   `merge_glyph_chain_accumulates_text_images`);P0–P4 的通用 seq/矩形失效
   仍按本文推进。

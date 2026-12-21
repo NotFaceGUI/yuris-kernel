@@ -27,7 +27,7 @@ fn run() -> Result<(), String> {
     let mut frames = 1500u32;
     let mut clicks: Vec<(u64, i64, i64)> = Vec::new();
     let mut watch = String::new();
-    let mut backend = Backend::Soft;
+    let mut backend = Backend::Wgpu;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {

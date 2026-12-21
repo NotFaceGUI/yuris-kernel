@@ -4,7 +4,7 @@
 //! 用法:
 //! ```text
 //! probe_layers <root> <from> <to> <prefix> [--click f,x,y,interval]
-//!              [--px x,y ...] [--backend soft|wgpu]
+//!              [--px x,y ...] [--backend wgpu]
 //! ```
 //!
 //! - `<from>..<to>`:宿主帧区间(含端点);
@@ -49,7 +49,7 @@ fn parse_args() -> Result<Args, String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.len() < 4 {
         return Err(
-            "用法: probe_layers <root> <from> <to> <prefix> [--click f,x,y,interval] [--px x,y] [--backend soft|wgpu]"
+            "用法: probe_layers <root> <from> <to> <prefix> [--click f,x,y,interval] [--px x,y] [--backend wgpu]"
                 .to_string(),
         );
     }
@@ -221,26 +221,6 @@ fn run() -> Result<(), String> {
                         }
                         continue;
                     }
-                    if let yu_gfx::Op::Image(image) = op {
-                        let target = image
-                            .target
-                            .as_ref()
-                            .map(|t| t.display())
-                            .unwrap_or_else(|| format!("<self:{}>", image.source.display()));
-                        if target.contains(&args.prefix) || image.source.display().contains(&args.prefix)
-                        {
-                            println!(
-                                "  IMG {} {} -> {} set={:?} region={:?} src_tex={:?} status={:?}",
-                                image.action.name(),
-                                image.source.display(),
-                                target,
-                                image.set,
-                                (image.x, image.y, image.x2, image.y2),
-                                image.source_texture,
-                                op.status()
-                            );
-                        }
-                    }
                 }
             }
         }
@@ -260,19 +240,24 @@ fn run() -> Result<(), String> {
         };
         let mut lines = Vec::new();
         if let Some(state) = engine.gfx_state() {
-            for copy in state.copies() {
-                let dest = copy.dest.display();
-                let src = match &copy.source {
-                    yu_gfx::CopySource::Layer(id) => id.display(),
-                    yu_gfx::CopySource::Group(id) => format!("group:{}", id.display()),
-                    yu_gfx::CopySource::Screen(_) => "screen".to_string(),
+            for cmd in state.surface_commands() {
+                let yu_gfx::surface::SurfaceCommandKind::Copy { id, dest, source, region, .. } = &cmd.kind else {
+                    continue;
                 };
-                if !dest.contains(&args.prefix) && !src.contains(&args.prefix) {
+                let dest_label = dest.layer.display();
+                let src = match source {
+                    yu_gfx::surface::SurfaceSource::Layer(k) => k.layer.display(),
+                    yu_gfx::surface::SurfaceSource::Group(v) => format!("group:{}", v.key.layer.display()),
+                    yu_gfx::surface::SurfaceSource::Screen(v) => format!("screen:{}", v.key.layer.display()),
+                    yu_gfx::surface::SurfaceSource::Root => "root".to_string(),
+                    _ => "(other)".to_string(),
+                };
+                if !dest_label.contains(&args.prefix) && !src.contains(&args.prefix) {
                     continue;
                 }
                 lines.push(format!(
-                    "  COPY {:>4} {} <- {} src_tex={:?} region={:?} status={:?}",
-                    copy.id.0, dest, src, copy.source_texture, copy.region, copy.status
+                    "  COPY {:>4} {} <- {} region={region:?}",
+                    id, dest_label, src
                 ));
             }
         }

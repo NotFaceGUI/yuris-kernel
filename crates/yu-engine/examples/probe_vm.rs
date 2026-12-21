@@ -29,7 +29,7 @@ fn main() {
     let mut engine = Engine::new(
         project,
         EngineOptions {
-            backend: Backend::Soft,
+            backend: Backend::Wgpu,
             entry,
             record_events: false,
             patch,

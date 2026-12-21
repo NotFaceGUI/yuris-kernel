@@ -1,5 +1,10 @@
 # DIV-GFX-088 · `TRANSITION` 的 X/Y 落点与 `TRANSITION2` 三源遮罩过渡
 
+> **v2 更正(2026-12-20)**:`TRANSITION/TRANSITION2` 是命令时刻 CPU 原地写目标
+> `+0x90`(`0x43bad0`/`0x43bca0`),不是延迟 D3D 混合;显示型 `T/TID/TA`
+> 采样语义旧 `+0x21c=基图` 说法与 0.495(`+0x21c..` 为 D3D tile 纹理数组)冲突,
+> 需重新取证。X/Y 落点与三源公式结论保留。
+
 - 状态:**fixed(no-manual)**(2026-11-15)
 - 取证对象:官方 0.495 `yu-ris.exe`(sha256 `4f5eefa3…`):
   `0x43bad0`(TRANSITION)、`0x43bca0`(TRANSITION2)、

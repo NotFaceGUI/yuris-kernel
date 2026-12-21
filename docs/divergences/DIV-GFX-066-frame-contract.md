@@ -1,6 +1,16 @@
 # DIV-GFX-066 · 帧契约:图层表面常驻,帧不再逐 op 重放
 
-> 状态:`fixed`(2026-10-28)。改动范围:`yu-backend-wgpu` 的帧规划/执行 +
+> **状态(2026-12-20 v2 取证更正):历史旧模型,已由 v2 命令时刻表面模型取代。**
+> 0.495 官方取证(报告 §2.0,exe sha256 `4f5eefa3…`):每个 Layer 各自持有一张
+> CPU BGRA8 像素表面 `+0x90`(不是纹理句柄);`+0x21c..+0x61c` 是 256 个派生
+> D3D tile 纹理指针,`+0x61c` 是 E-mote 实时对象(不是组 RT);根层 `W0` 也是
+> 普通 Layer,每帧由 `0x408b1d` CPU 合成 kind=0 子层到父/组/根 `+0x90`,
+> GDI `0x4178c4` 呈现;D3D `0x413dc8` 跳过 kind=0。官方没有帧命令日志/
+> 重放/前缀/COW/版本栈。`SAVE[ID]` 读取端是 `0x44c45c→0x44d73d→0x44db7c`
+> (`0x4477c0` 是 LOAD 反序列化器)。本文件下方的“常驻表面 + 前缀复用 +
+> 冻结烘焙”是旧内核优化模型,仅作历史记录;v2 按命令时刻表面语义重写。
+>
+> 历史状态:`fixed`(2026-10-28)。改动范围:`yu-backend-wgpu` 的帧规划/执行 +
 > `yu-engine` 的存档抓帧 + `yu-render-core::RenderPhases` 新字段。
 > soft 后端**未改**(它保留为逐像素 oracle)。
 
@@ -10,7 +20,7 @@
 |---|---|
 | `CGACT` 在命令处理器内**就地**改目标表面 | `crates/yu-gfx/src/state.rs:3440`(`FUN_0042f809` 尾部 `*(iVar4+0x90) = local_68`) |
 | `COPY` 直接改纹理,不读“上一帧”缓冲 | `DIV-GFX-051` §官方行为 |
-| 图层有常驻像素表面;存档直接读它 | `crates/yu-gfx/src/host.rs:37`(读取端 `0x4477c0`,首 u32 = `0x640` 位图头) |
+| 图层有常驻像素表面;存档直接读它 | `crates/yu-gfx/src/host.rs:37`(v2 更正:SAVE 读取端 `0x44c45c→0x44d73d→0x44db7c`;`0x4477c0` 是 LOAD 反序列化器) |
 | `CGACT[TEXT]` 即时写层表面 | `DIV-GFX-055` |
 | `MERGE`/`MERGE2` 的 alpha 公式未 REA 级验证 | `DIV-GFX-063` §2.4 |
 

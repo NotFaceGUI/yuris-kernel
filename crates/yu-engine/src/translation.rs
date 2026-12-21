@@ -675,10 +675,10 @@ fn collect_scenario_pairs(
     used: &mut BTreeSet<[u8; 2]>,
 ) -> Result<(), Failure> {
     let mut dirs = Vec::new();
-    crate::export::find_scenario_dirs(source, &[], "", 0, None, &mut dirs)?;
+    crate::scenario_walk::find_scenario_dirs(source, &[], "", 0, None, &mut dirs)?;
     for (dir_name, dir_bytes) in dirs {
         let mut files = Vec::new();
-        crate::export::walk_files(source, &dir_bytes, &dir_name, 0, &mut files)?;
+        crate::scenario_walk::walk_files(source, &dir_bytes, &dir_name, 0, &mut files)?;
         for (_rel, name_bytes) in files {
             let key = yu_vfs::LookupKey::new(&name_bytes, crate::project::CODEC)
                 .map_err(|e| Failure::runtime(format!("翻译隧道扫描:剧本键非法 {e}")))?;

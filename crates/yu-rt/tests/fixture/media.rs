@@ -333,7 +333,7 @@ fn movie_state_machine_and_info_queries() {
     b.entry(0, 0);
     b.scripts = vec![vec![
         // MOVIEINFO[CODEC="pac/op_movie.mpg" LET=@a]
-        // 回归(B14):`es_MoviePlay.yst` 在 `MOVIE[FILE]` **之前**用 CODEC
+        // 回归:`es_MoviePlay.yst` 在 `MOVIE[FILE]` **之前**用 CODEC
         // 预检参数文件;官方 `0x44bac9` 探测的是 CODEC 参数本身,不是当前
         // 已打开影片。旧实现读 `movie.file`(此时为空)恒得 0,宏路径随即
         // `IFBREAK` 放弃播放。

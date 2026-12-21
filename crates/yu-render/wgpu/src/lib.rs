@@ -7,7 +7,7 @@
 //! 本 crate 是 `--backend wgpu`(GPU 模式)的**独立实现**:像素工作必须由
 //! GPU 自己完成,运行期**不得**调用 `yu-backend-soft` 的像素算法
 //! (`apply_*` / `blend_*` / `scale_region` / `blit`)。软后端是同契约的
-//! **CPU 模式**与对拍基线,不是本 crate 的兜底,也不是实现库 ——
+//! **tests-only 参考**与对拍基线,不是本 crate 的兜底,也不是实现库 ——
 //! 违反这条会让双后端失去交叉验证价值,并让 GPU 模式被 CPU 逐像素循环
 //! 拖住(已发生过多轮)。允许共享的只有契约与平台设施:
 //! `Surface`/`RenderReport`/`SkippedOp`/`AssetIssue`、`TextureStore`(资产解码)、
@@ -55,7 +55,9 @@
 //!     Codec::Cp932,
 //!     frame.image_probe_order.clone(),
 //! );
-//! let mut backend = WgpuRenderer::new(store).expect("GPU 初始化");
+//! // 字体光栅后端由装配层显式注入(核心无隐式默认/无运行时 fallback)。
+//! let factory = Box::new(|| Box::new(yu_font_freetype::FreeTypeRasterizer::new()));
+//! let mut backend = WgpuRenderer::new(store, factory).expect("GPU 初始化");
 //! let out = backend.render_frame(frame).expect("渲染");
 //! assert_eq!((out.surface.width, out.surface.height),
 //!            (frame.viewport.width, frame.viewport.height));
@@ -71,12 +73,11 @@
 
 pub mod device;
 pub mod passes;
+pub mod pipeline_plan;
 pub mod pipelines;
-pub(crate) mod plan;
 pub mod readback;
 mod shaders;
 pub mod surfaces;
-mod text_gpu;
 pub mod textures;
 
 pub use device::{AdapterSummary, AndroidNdkDisplay, DeviceOptions, GpuBackend, GpuContext};
@@ -84,6 +85,11 @@ pub use readback::ReadbackCache;
 pub use textures::{GpuTexture, RenderTarget, TextureCache};
 
 pub use yu_render_core::{AssetIssue, RenderReport, SkippedOp, Surface, TextureStore};
+
+pub mod render_service;
+pub use yu_render_core::surface_store;
+mod present;
+mod resolve;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -299,6 +305,14 @@ impl yu_render_core::SnapshotSource for WgpuSnapshotSource {
     }
 }
 
+/// 渲染器启动分段耗时(性能探针/启动摘要用;毫秒)。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RendererStartup {
+    pub gpu_init_ms: f64,
+    pub pipelines_ms: f64,
+    pub prewarm_ms: f64,
+}
+
 /// wgpu 渲染器:持有设备、纹理解析缓存、GPU 纹理/目标/管线缓存。
 pub struct WgpuRenderer {
     ctx: GpuContext,
@@ -319,11 +333,6 @@ pub struct WgpuRenderer {
     total_draw_calls: u64,
     /// 图层常驻表面(每层一张 GPU 纹理;`CGACT` 就地改它)。
     surfaces: LayerSurfaces,
-    /// 文本合成的上传缓存(内容哈希命中时不重传)。
-    text_uploads: plan::TextUploads,
-    /// 图像加工源面文字合成的上传缓存(派生键 `<源层 ID>\0#t`,
-    /// DIV-GFX-076 §8;内容哈希命中时不重传)。
-    source_text_uploads: plan::TextUploads,
     /// 上一帧呈现内容(`COPY ID=:/W0/` 读后缓冲;EVID-J3-06)。
     backbuffer: Option<Arc<Surface>>,
     /// 上次呈现帧的真实 GPU 屏幕面(`_DXMODE=0` 的 `:/W0/` 复制源)。
@@ -336,8 +345,6 @@ pub struct WgpuRenderer {
     backbuffer_gpu: Option<(u64, u64)>,
     /// 文本栅格化/合成器(与 soft 同一实现;懒加载系统字体)。
     text: yu_render_core::TextComposer,
-    /// GPU 文本 pass(字形直接写层表面;能力不支持时为 `None` → CPU 回退)。
-    text_gpu: Option<text_gpu::TextGpuRenderer>,
     /// 快照句柄表(每帧刷新;供 SAVE[ID] 在命令时刻按需读回上一帧快照)。
     snapshot_registry: Rc<RefCell<BTreeMap<CopyId, Rc<surfaces::TexRef>>>>,
     /// `snapshot_registry` 对应的 `TargetSet::snapshot_rev`(#78)。
@@ -349,9 +356,15 @@ pub struct WgpuRenderer {
     /// 默认 false(与官方一致);Android 壳可在配置页开启,缓解高 DPI 屏幕
     /// 上 CG/差分缩放的锯齿。见 `DIV-GFX-083-mobile-bilinear-size`。
     force_bilinear_scale: bool,
-    /// 宿主运行参数(GPU 文本/管线预热/诊断开关;经
-    /// `EngineOptions.tuning` 注入,不再读进程环境变量)。
+    /// 宿主运行参数(管线预热/诊断开关;经 `EngineOptions.tuning`
+    /// 注入,不再读进程环境变量)。
     tuning: yu_render_core::RenderTuning,
+    /// 命令时刻表面存储(引擎共享;呈现时按版本上传图层表面)。
+    surface_store: Option<Rc<RefCell<yu_render_core::surface_store::SurfaceStore>>>,
+    /// 图层表面 GPU 上传缓存:`LayerId -> (版本, TexRef)`。
+    surface_uploads: BTreeMap<yu_gfx::LayerId, (u64, Rc<crate::surfaces::TexRef>)>,
+    /// 启动分段耗时(设备/管线/预热)。
+    startup: RendererStartup,
 }
 
 impl WgpuRenderer {
@@ -359,8 +372,11 @@ impl WgpuRenderer {
     ///
     /// 无适配器时返回 [`device::code::ADAPTER_UNAVAILABLE`];调用方应显式
     /// 跳过并计数,不要空跑通过。
-    pub fn new(textures: TextureStore) -> Result<Self, Diag> {
-        Self::new_with_options(textures, &DeviceOptions::default())
+    pub fn new(
+        textures: TextureStore,
+        factory: yu_render_core::text::RasterizerFactory,
+    ) -> Result<Self, Diag> {
+        Self::new_with_options(textures, &DeviceOptions::default(), factory)
     }
 
     /// 在命令时刻预热资产:只解码 CPU 像素(官方 `CG[FILE]` 在命令处理体内
@@ -401,16 +417,6 @@ impl WgpuRenderer {
         self.textures.prefetch_enabled()
     }
 
-    /// 开关快照延迟物化(默认来自 `RenderTuning.snapshot_defer`;测试/宿主用)。
-    pub fn set_defer_snapshots(&mut self, enabled: bool) {
-        self.targets.set_defer_enabled(enabled);
-    }
-
-    /// 快照延迟物化是否生效。
-    pub fn defer_snapshots_enabled(&self) -> bool {
-        self.targets.defer_enabled()
-    }
-
     /// 开启/关闭 `SIZE` 的双线性采样(手机画质选项;默认关闭 = 官方最近邻)。
     pub fn set_force_bilinear_scale(&mut self, enabled: bool) {
         self.force_bilinear_scale = enabled;
@@ -443,13 +449,21 @@ impl WgpuRenderer {
     ///
     /// 宿主自己决定底层接口(GLES/Vulkan)与回退顺序 —— Android 模拟器的
     /// gfxstream Vulkan 在 `vkQueueSubmit` 内空指针崩溃,需要宿主选 GLES。
-    pub fn new_with_context(textures: TextureStore, ctx: GpuContext) -> Result<Self, Diag> {
-        Self::new_with_context_and_tuning(textures, ctx, Default::default())
+    pub fn new_with_context(
+        textures: TextureStore,
+        ctx: GpuContext,
+        factory: yu_render_core::text::RasterizerFactory,
+    ) -> Result<Self, Diag> {
+        Self::new_with_context_and_tuning(textures, ctx, Default::default(), factory)
     }
 
     /// 指定后端/适配器名称子串等选项初始化。
-    pub fn new_with_options(textures: TextureStore, options: &DeviceOptions) -> Result<Self, Diag> {
-        Self::new_with_options_and_tuning(textures, options, Default::default())
+    pub fn new_with_options(
+        textures: TextureStore,
+        options: &DeviceOptions,
+        factory: yu_render_core::text::RasterizerFactory,
+    ) -> Result<Self, Diag> {
+        Self::new_with_options_and_tuning(textures, options, Default::default(), factory)
     }
 
     /// 宿主预建上下文 + 运行参数(引擎主路径)。
@@ -457,8 +471,25 @@ impl WgpuRenderer {
         textures: TextureStore,
         ctx: GpuContext,
         tuning: yu_render_core::RenderTuning,
+        factory: yu_render_core::text::RasterizerFactory,
     ) -> Result<Self, Diag> {
-        Self::from_context(textures, ctx, tuning)
+        Self::from_context(textures, ctx, tuning, factory, None)
+    }
+
+    /// 同 [`Self::new_with_context_and_tuning`],并接受宿主持久管线缓存
+    /// (`wgpu::PipelineCache`;仅 Vulkan 有效)。
+    ///
+    /// 受项目“不新增 unsafe”红线约束,本 crate 不调用
+    /// `unsafe fn wgpu::Device::create_pipeline_cache`;需要持久缓存的宿主
+    /// 在允许 unsafe 的装配层创建缓存后经此注入,其余平台传 `None`。
+    pub fn new_with_context_and_tuning_and_cache(
+        textures: TextureStore,
+        ctx: GpuContext,
+        tuning: yu_render_core::RenderTuning,
+        factory: yu_render_core::text::RasterizerFactory,
+        pipeline_cache: Option<wgpu::PipelineCache>,
+    ) -> Result<Self, Diag> {
+        Self::from_context(textures, ctx, tuning, factory, pipeline_cache)
     }
 
     /// 设备选项 + 运行参数(引擎主路径)。
@@ -466,9 +497,14 @@ impl WgpuRenderer {
         textures: TextureStore,
         options: &DeviceOptions,
         tuning: yu_render_core::RenderTuning,
+        factory: yu_render_core::text::RasterizerFactory,
     ) -> Result<Self, Diag> {
+        let started = std::time::Instant::now();
         let ctx = GpuContext::new(options)?;
-        Self::from_context(textures, ctx, tuning)
+        let gpu_init_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let mut renderer = Self::from_context(textures, ctx, tuning, factory, None)?;
+        renderer.startup.gpu_init_ms = gpu_init_ms;
+        Ok(renderer)
     }
 
     /// 实际构造(所有构造入口共用)。
@@ -476,56 +512,22 @@ impl WgpuRenderer {
         textures: TextureStore,
         ctx: GpuContext,
         tuning: yu_render_core::RenderTuning,
+        factory: yu_render_core::text::RasterizerFactory,
+        pipeline_cache: Option<wgpu::PipelineCache>,
     ) -> Result<Self, Diag> {
-        let mut pipelines = PipelineCache::new(&ctx)?;
+        let pipelines_started = std::time::Instant::now();
+        let mut pipelines = PipelineCache::new_with_cache(&ctx, pipeline_cache)?;
+        let pipelines_ms = pipelines_started.elapsed().as_secs_f64() * 1000.0;
         // 首次过渡/缩放/合成若现编译管线,在移动端会是一次可见尖峰;启动期
         // 统一预热(失败不阻断,首次使用仍按原路径重试)。
+        let prewarm_started = std::time::Instant::now();
         if tuning.pipeline_prewarm {
             pipelines.prewarm(&ctx);
         }
-        let text_gpu = if ctx.text_storage && tuning.text_gpu {
-            match text_gpu::TextGpuRenderer::new(&ctx) {
-                Ok(renderer) => {
-                    log::info!(
-                        target: "yu-render",
-                        "[text-gpu] 启用: backend={:?} adapter={} (rgba8 storage 读改写探针通过)",
-                        ctx.backend,
-                        ctx.adapter_info.name
-                    );
-                    Some(renderer)
-                }
-                Err(diag) => {
-                    // 现场最需要看的就是这一行:哪个后端/驱动、为什么 GPU
-                    // 文本被停用。停用只影响文本阶段的性能,不影响正确性
-                    // (改走 CPU 合成,与 soft 逐像素一致)。
-                    log::warn!(
-                        target: "yu-render",
-                        "[text-gpu] 禁用,回退 CPU 合成: backend={:?} adapter={} text_storage=true: {}",
-                        ctx.backend,
-                        ctx.adapter_info.name,
-                        diag.detail
-                    );
-                    None
-                }
-            }
-        } else {
-            let why = if !tuning.text_gpu {
-                "text_gpu=false(配置关闭)"
-            } else {
-                "text_storage=false(适配器不支持 rgba8 storage read-write)"
-            };
-            log::info!(
-                target: "yu-render",
-                "[text-gpu] 未启用: {why};文本走 CPU 合成(backend={:?} adapter={})",
-                ctx.backend,
-                ctx.adapter_info.name
-            );
-            None
-        };
+        let prewarm_ms = prewarm_started.elapsed().as_secs_f64() * 1000.0;
         let mut gpu_textures = TextureCache::new();
         gpu_textures.set_asset_timing(tuning.asset_timing);
-        let mut targets = TargetSet::new();
-        targets.set_defer_enabled(tuning.snapshot_defer);
+        let targets = TargetSet::new();
         Ok(Self {
             ctx,
             textures,
@@ -540,25 +542,57 @@ impl WgpuRenderer {
             frame_copy_count: 0,
             total_draw_calls: 0,
             surfaces: LayerSurfaces::new(),
-            text_uploads: plan::TextUploads::default(),
-            source_text_uploads: plan::TextUploads::default(),
             backbuffer: None,
             backbuffer_gpu: None,
             screen_surface: Rc::new(RefCell::new(None)),
-            text: yu_render_core::TextComposer::with_tuning(tuning),
-            text_gpu,
+            text: yu_render_core::TextComposer::with_tuning(tuning, factory),
             snapshot_registry: Rc::new(RefCell::new(BTreeMap::new())),
             snapshot_registry_rev: std::cell::Cell::new(0),
             last_phases: yu_render_core::RenderPhases::default(),
             force_bilinear_scale: tuning.bilinear_scale,
             tuning,
+            surface_store: None,
+            surface_uploads: BTreeMap::new(),
+            startup: RendererStartup {
+                gpu_init_ms: 0.0,
+                pipelines_ms,
+                prewarm_ms,
+            },
         })
     }
 
+    /// 启动分段耗时(设备初始化/管线布局/预热;毫秒)。
+    pub fn startup_timings(&self) -> RendererStartup {
+        self.startup
+    }
+
+    /// 注入/替换宿主持久管线缓存(仅影响之后创建的管线)。
+    pub fn set_pipeline_cache(&mut self, cache: Option<wgpu::PipelineCache>) {
+        self.pipelines.set_pipeline_cache(cache);
+    }
+
+    /// 当前持久管线缓存是否已注入。
+    #[must_use]
+    pub fn has_pipeline_cache(&self) -> bool {
+        self.pipelines.has_pipeline_cache()
+    }
+
     /// 用调用方字体源构造文本合成器(测试/自带字体)。
-    pub fn with_text_source(mut self, source: yu_font::FontSource) -> Self {
-        self.text = yu_render_core::TextComposer::with_source(source);
+    pub fn with_text_source(
+        mut self,
+        source: yu_font::FontSource,
+        factory: yu_render_core::text::RasterizerFactory,
+    ) -> Self {
+        self.text = yu_render_core::TextComposer::with_source(source, factory);
         self
+    }
+
+    /// 注入 命令时刻表面存储(引擎共享)。
+    pub fn set_surface_store(
+        &mut self,
+        store: Rc<RefCell<yu_render_core::surface_store::SurfaceStore>>,
+    ) {
+        self.surface_store = Some(store);
     }
 
     /// 文本合成器(诊断/测试用)。
@@ -649,16 +683,8 @@ impl WgpuRenderer {
         self.backbuffer_gpu = None;
         *self.screen_surface.borrow_mut() = None;
         self.surfaces.reset();
-        for id in self.text_uploads.clear() {
-            self.gpu_textures.remove(id, &mut self.pipelines);
-        }
-        for id in self.source_text_uploads.clear() {
-            self.gpu_textures.remove(id, &mut self.pipelines);
-        }
-        if let Some(text_gpu) = &mut self.text_gpu {
-            text_gpu.clear();
-        }
         self.snapshot_registry.borrow_mut().clear();
+        self.surface_uploads.clear();
         self.targets.clear_snapshots(&mut self.pipelines);
         self.targets.clear_offscreen(&mut self.pipelines);
         // 重启 = 新运行代际:文本/回缓冲等临时上传与 bind group 全部作废。
@@ -666,8 +692,6 @@ impl WgpuRenderer {
         self.gpu_textures.clear_transient(&mut self.pipelines);
         self.pipelines.clear_runtime_groups();
         self.readback = ReadbackCache::new();
-        // 同 soft:新会话文本修订号从 0 开始,清 CPU 侧合成/基面缓存。
-        self.text.clear_text_caches();
     }
 
     pub fn textures(&self) -> &TextureStore {
@@ -737,6 +761,29 @@ impl WgpuRenderer {
         frame: &CompositorFrame,
     ) -> Result<StreamingFrameOutput, Diag> {
         self.render_frame_streaming_with_externals(frame, None)
+    }
+
+    /// 同步精确读回 + 屏幕目标句柄(引擎主路径:测试/截图/呈现都拿当帧像素)。
+    pub fn render_frame_sync_with_externals(
+        &mut self,
+        frame: &CompositorFrame,
+        externals: Option<&ExternalTextures>,
+    ) -> Result<StreamingFrameOutput, Diag> {
+        let (out, screen) = self.render_inner(frame, None, false, externals)?;
+        let Some(screen) = screen else {
+            return Err(
+                Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
+                    .with_detail("同步帧没有屏幕目标"),
+            );
+        };
+        Ok(StreamingFrameOutput {
+            surface: out.surface,
+            report: out.report,
+            stats: out.stats,
+            screen_id: screen.0,
+            screen_width: screen.1,
+            screen_height: screen.2,
+        })
     }
 
     /// 流式帧 + 宿主外部画面(E-mote);`None` 等价于
@@ -828,19 +875,17 @@ impl WgpuRenderer {
         Ok(surface)
     }
 
-    /// 已物化层的**逻辑显示尺寸**(`层名, 宽, 高`),供宿主做逐帧判异。
-    ///
-    /// 用**逻辑尺寸**而不是纹理尺寸:`SIZE*` 是零拷贝 UV 别名,内容可能是
-    /// 一张 1×1 纯色纹理而逻辑尺寸是 643×825(画出来正常)。用纹理尺寸判
-    /// 会把合法的纯色别名误报成"退化成 1×1"。
+    /// 已上传图层表面的**纹理尺寸**(`层名, 宽, 高`),供宿主做逐帧判异。
     ///
     /// 只读元数据,不做 GPU 读回,可以每帧调用。
     pub fn materialized_layer_sizes(&self) -> Vec<(String, u32, u32)> {
-        self.surfaces
-            .materialized_layer_logical()
-            .into_iter()
-            .map(|(id, w, h)| (id.display(), w, h))
-            .collect()
+        let mut sizes: Vec<(String, u32, u32)> = self
+            .surface_uploads
+            .iter()
+            .map(|(id, (_, tex))| (id.display(), tex.width, tex.height))
+            .collect();
+        sizes.sort_by(|a, b| a.0.cmp(&b.0));
+        sizes
     }
 
     /// **全量资源快照**(诊断;每 60 帧打一次)。
@@ -855,20 +900,15 @@ impl WgpuRenderer {
     /// - `live_surfaces/live_bytes`:常驻层表面。
     /// - `composites/offscreen/snapshots`:合成目标/离屏/快照数。
     /// - `dd/dfr`:同帧快照去重次数 / 延迟物化登记数(见 `DIV-GFX-082`)。
-    /// - `atlas`:字形图集 `页/字形/命中/未命中/淘汰`。
     /// - `pf`:预取池 `命中/解码失败/占用MB/挂起`(`tuning.prefetch` 才有值)。
     pub fn resource_snapshot(&self) -> String {
         let s = self.surfaces.stats();
         let (composites, offscreen, snapshots) = self.targets.resource_counts();
-        let atlas = self
-            .text_gpu
-            .as_ref()
-            .map_or_else(|| "-".to_string(), |text| text.atlas_stats());
         let (pf_hits, _, pf_errors, pf_bytes, pf_pending) = self.textures.prefetch_stats();
         format!(
             "created={} reused={} released={} mat={} passes={} blits={} dd={} dfr={} \
              dsw={} tel={} live={}/{}MB pooled={}/{}MB comps={} off={} snap={} \
-             bg={} atlas={} pf={}h/{}e/{}MB/{}p vram={}MB",
+             bg={} pf={}h/{}e/{}MB/{}p vram={}MB",
             s.created,
             s.reused,
             s.released,
@@ -887,7 +927,6 @@ impl WgpuRenderer {
             offscreen,
             snapshots,
             self.pipelines.bind_group_count(),
-            atlas,
             pf_hits,
             pf_errors,
             pf_bytes / (1024 * 1024),
@@ -914,10 +953,14 @@ impl WgpuRenderer {
         filter: &str,
         mut emit: impl FnMut(&str, &Surface),
     ) -> Result<usize, Diag> {
-        let items = self.surfaces.materialized_layers();
+        let mut items: Vec<(String, Rc<surfaces::TexRef>)> = self
+            .surface_uploads
+            .iter()
+            .map(|(id, (_, tex))| (id.display(), Rc::clone(tex)))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
         let mut written = 0usize;
-        for (id, tex) in items {
-            let name = id.display();
+        for (name, tex) in items {
             if !filter.is_empty() && !name.contains(filter) {
                 continue;
             }
@@ -993,21 +1036,18 @@ impl WgpuRenderer {
         let bytes_before = self.gpu_textures.total_upload_bytes;
         let asset_before = self.gpu_textures.asset_upload_bytes;
 
-        let (plan, report, mut phases) = plan::plan(
+        let surface_store_rc = self.surface_store.clone();
+        let surface_guard = surface_store_rc.as_ref().map(|store| store.borrow());
+        let (plan, report, mut phases) = present::plan_surfaces(
             &self.ctx,
             frame,
+            surface_guard.as_deref(),
+            &mut self.surface_uploads,
             &mut self.textures,
             &mut self.gpu_textures,
             &mut self.pipelines,
             &mut self.targets,
             &mut self.surfaces,
-            &mut self.text_uploads,
-            &mut self.source_text_uploads,
-            self.backbuffer.as_deref(),
-            &mut self.backbuffer_gpu,
-            self.screen_surface.borrow().as_ref(),
-            &mut self.text,
-            &mut self.text_gpu,
             self.force_bilinear_scale,
             self.tuning,
             externals,
@@ -1027,9 +1067,6 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("yu-backend-wgpu frame"),
             });
-        if let Some(text_gpu) = &self.text_gpu {
-            text_gpu.encode(&plan.text_jobs, &mut encoder);
-        }
         self.encode_passes(&plan, &mut encoder)?;
         // 呈现前把屏幕目标拷进 `screen_surface`：下一 tick 的
         // `COPY2 ID=:/W0/` 在命令时刻读到的就是这一帧的真实像素。
@@ -1047,11 +1084,11 @@ impl WgpuRenderer {
         // bind group 在编码时仍要被命令缓冲引用,提前清会画不出内容。
         {
             let mut live_tex = std::collections::BTreeSet::new();
-            self.surfaces.live_texture_ids(&mut live_tex);
+            for (_, tex) in self.surface_uploads.values() {
+                live_tex.insert(tex.id);
+            }
             self.targets.live_texture_ids(&mut live_tex);
             self.gpu_textures.live_texture_ids(&mut live_tex);
-            self.text_uploads.live_texture_ids(&mut live_tex);
-            self.source_text_uploads.live_texture_ids(&mut live_tex);
             if let Some(externals) = externals {
                 for texture in externals.layers.values() {
                     live_tex.insert(EXTERNAL_TEXTURE_BASE | texture.id);
@@ -1075,52 +1112,24 @@ impl WgpuRenderer {
         //   (`screen_texture`)上屏,`last_surface` 只是 `copy :/W0/` 的兜底
         //   来源,允许滞后 —— 而 `read()` 本来就是异步一帧滞后。
         //
-        // 实时路径下**只在真有 CPU 消费者时才读**:`backbuffer` 的唯一严格
-        // 消费者是主窗口截屏在**没有命令时刻快照**时的兜底分支
-        // (`backbuffer_content`);有快照时 `screen_snapshot_content` 用 GPU
-        // 侧的图层/绘制契约重合成,完全不碰 CPU 面。
+        // 实时路径下**只在真有 CPU 消费者时才读**:`backbuffer` 供没有
+        // 命令时刻快照时仍需要 CPU 像素的消费者使用。
         //
         // 真机实测(Android Vulkan 1100×825):无条件读回每帧 1~33ms
         // (`phases[readback=33159]us`),是「立绘/镜头运动卡顿」的主因之一。
         let screen_width = frame.viewport.width;
         let screen_height = frame.viewport.height;
-        let needs_cpu_screen = !streaming || frame_needs_cpu_backbuffer(frame);
+        let needs_cpu_screen = !streaming;
         // 归因(只读,`YURIS_READBACK_WHY` 开关):
         // 真机实测 `rb` p99=15.7ms / max=719ms 且每帧都非零,必须先确定
         // 「是走读回分支,还是仅仅在等 `queue.submit`」——两者的修法完全不同。
         if self.tuning.readback_debug {
-            let group_copies: Vec<String> = frame
-                .passes
-                .iter()
-                .flat_map(|p| p.ops.iter())
-                .filter_map(|op| match op {
-                    yu_gfx::Op::Copy(c) => Some(c),
-                    _ => None,
-                })
-                .filter(|c| matches!(c.source, yu_gfx::CopySource::Group(_)))
-                .map(|c| {
-                    format!(
-                        "copy{}snap={}",
-                        c.id.0,
-                        frame.screen_snapshots.contains_key(&c.id)
-                    )
-                })
-                .collect();
-            let total_copy = frame
-                .passes
-                .iter()
-                .flat_map(|p| p.ops.iter())
-                .filter(|op| matches!(op, yu_gfx::Op::Copy(_)))
-                .count();
             log::warn!(
                 target: "yu-kernel",
-                "[rbwhy] frame={} need={} streaming={} copies={} groupsnap=[{}] snapshots={}",
+                "[rbwhy] frame={} need={} streaming={}",
                 frame.frame,
                 needs_cpu_screen,
-                streaming,
-                total_copy,
-                group_copies.join(","),
-                frame.screen_snapshots.len()
+                streaming
             );
         }
         // **计时起点移到这里**:上面只做判断,不含 GPU 提交。旧实现把
@@ -1128,12 +1137,14 @@ impl WgpuRenderer {
         // 「提交 + 可能的读回」,读数被 `queue.submit` 污染(真机日志里
         // `rb` 每帧 374µs~15.7ms 无法区分是哪个)。
         let t_read0 = started.elapsed();
+        // 实时路径:GPU 直出屏幕纹理;无 CPU 消费者时不提交读回。
+        // 提交(encoder)本身计入 encode 阶段,不计作 readback。
+        let mut streaming_submit_us = 0u64;
         let mut screen_surface = {
             if !needs_cpu_screen {
-                // 实时路径且本帧无 `:/W0/` 兜底需求:不提交读回拷贝。
-                // encoder 仍要提交(它带着本帧全部绘制);`last_surface`
-                // 沿用上一份 —— 本帧没有消费者读它。
+                let submit_started = started.elapsed();
                 self.ctx.queue.submit(Some(encoder.finish()));
+                streaming_submit_us = started.elapsed().saturating_sub(submit_started).as_micros() as u64;
                 match self.backbuffer.as_deref() {
                     Some(prev) => prev.clone(),
                     None => Surface::new(screen_width, screen_height, [0, 0, 0, 255]),
@@ -1177,8 +1188,12 @@ impl WgpuRenderer {
         };
         let t_readback = started.elapsed() - t_read0;
         phases.plan_us = t_plan.as_micros() as u64;
-        phases.encode_us = t_encode.as_micros() as u64;
-        phases.readback_us = t_readback.as_micros() as u64;
+        phases.encode_us = (t_encode.as_micros() as u64).saturating_add(streaming_submit_us);
+        phases.readback_us = if needs_cpu_screen {
+            t_readback.as_micros() as u64
+        } else {
+            0
+        };
         phases.draw_calls = draw_calls;
         phases.copy_bytes = self.frame_copy_bytes;
         phases.copy_count = self.frame_copy_count;
@@ -1227,17 +1242,18 @@ impl WgpuRenderer {
                 Arc::new(surface)
             }
             None => {
-                readback_bytes = screen_surface.rgba.len() as u64;
+                readback_bytes = if needs_cpu_screen {
+                    screen_surface.rgba.len() as u64
+                } else {
+                    0
+                };
                 Arc::clone(&screen_surface)
             }
         };
-        let screen_handle = if streaming {
-            self.targets
-                .screen()
-                .map(|target| (target.id, target.width, target.height))
-        } else {
-            None
-        };
+        let screen_handle = self
+            .targets
+            .screen()
+            .map(|target| (target.id, target.width, target.height));
         if timing {
             let total = started.elapsed();
             log::trace!(
@@ -1321,174 +1337,11 @@ impl WgpuRenderer {
     ) -> Result<(), Diag> {
         let pipelines = &self.pipelines;
         let targets = &self.targets;
-        let gpu = &self.gpu_textures;
         let vertex_buffer = self.vertex_buffer.as_ref().map(|slot| &slot.buffer);
-        let resolve_view = |id: u64| -> Option<&wgpu::TextureView> {
-            plan.views
-                .get(&id)
-                .or_else(|| gpu.get(id).map(|texture| &texture.view))
-                .or_else(|| targets.view_by_id(id))
-        };
-        let resolve_texture = |id: u64| -> Option<&wgpu::Texture> {
-            plan.textures
-                .get(&id)
-                .or_else(|| gpu.get(id).map(|texture| &texture.texture))
-                .or_else(|| targets.texture_by_id(id))
-        };
         for pass in &plan.passes {
-            // 先清屏(池里复用的表面可能带旧内容;TRANSPARENT = 引擎空面)。
-            for id in &pass.clear_targets {
-                let Some(view) = resolve_view(*id) else {
-                    return Err(
-                        Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
-                            .with_detail(format!("清屏目标 {id} 缺失")),
-                    );
-                };
-                let attachments = [Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })];
-                let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("yu-backend-wgpu clear"),
-                    color_attachments: &attachments,
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-            }
-            // 清成**指定实色**(`RECTPAINT{RectPaint,RectPaint3}` 的全图替换)。
-            // 与画一个全屏 quad 逐像素等价,但走硬件 clear 路径 —— 立绘过渡链
-            // 每帧要清 4 张 1332×3351,这是纯带宽浪费的主要来源。
-            for (id, color) in &pass.clear_colors {
-                let Some(view) = resolve_view(*id) else {
-                    return Err(
-                        Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
-                            .with_detail(format!("实色清屏目标 {id} 缺失")),
-                    );
-                };
-                let attachments = [Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: f64::from(color[0]),
-                            g: f64::from(color[1]),
-                            b: f64::from(color[2]),
-                            a: f64::from(color[3]),
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })];
-                let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("yu-backend-wgpu clear color"),
-                    color_attachments: &attachments,
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-            }
             let Some(planned_target) = pass.target.as_ref() else {
                 continue;
             };
-            if matches!(planned_target, PlannedTarget::Commands) {
-                // 纹理区域复制(COPY 快照/RESIZE/TRIM/保留内容)。
-                for blit in &pass.blits {
-                    let source = resolve_texture(blit.source_id).ok_or_else(|| {
-                        Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform).with_detail(
-                            format!("blit({}) 源纹理 {} 缺失", blit.label, blit.source_id),
-                        )
-                    })?;
-                    let dest = resolve_texture(blit.dest_id).ok_or_else(|| {
-                        Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform).with_detail(
-                            format!("blit({}) 目标纹理 {} 缺失", blit.label, blit.dest_id),
-                        )
-                    })?;
-                    encoder.copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: source,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: blit.src_origin.0,
-                                y: blit.src_origin.1,
-                                z: 0,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: dest,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d {
-                                x: blit.dst_origin.0,
-                                y: blit.dst_origin.1,
-                                z: 0,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::Extent3d {
-                            width: blit.width,
-                            height: blit.height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                    self.frame_copy_bytes = self.frame_copy_bytes.saturating_add(
-                        u64::from(blit.width)
-                            .saturating_mul(u64::from(blit.height))
-                            .saturating_mul(8),
-                    );
-                    self.frame_copy_count += 1;
-                }
-                // 表面上的 RECTPAINT 族:每条独立 render pass(Load 保留内容)。
-                for paint in &pass.paints {
-                    let Some(view) = resolve_view(paint.target_id) else {
-                        return Err(
-                            Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
-                                .with_detail(format!("填充目标 {} 缺失", paint.target_id)),
-                        );
-                    };
-                    let pipeline = pipelines.paint_pipeline(paint.alpha_only).ok_or_else(|| {
-                        Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
-                            .with_detail("填充管线缺失")
-                    })?;
-                    let bind = pipelines
-                        .paint_bind_group(paint.alpha_only, paint.color)
-                        .ok_or_else(|| {
-                            Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
-                                .with_detail("填充 bind group 缺失")
-                        })?;
-                    let attachments = [Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })];
-                    let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("yu-backend-wgpu surface paint"),
-                        color_attachments: &attachments,
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    if let Some(buffer) = vertex_buffer {
-                        render_pass.set_vertex_buffer(0, buffer.slice(..));
-                    }
-                    render_pass.set_pipeline(pipeline);
-                    render_pass.set_bind_group(0, bind, &[]);
-                    render_pass.draw(paint.first_vertex..paint.first_vertex + 6, 0..1);
-                }
-                continue;
-            }
             let target_view: &wgpu::TextureView = match planned_target {
                 PlannedTarget::Screen => {
                     targets.screen().map(|target| &target.view).ok_or_else(|| {
@@ -1503,23 +1356,13 @@ impl WgpuRenderer {
                         Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
                             .with_detail(format!("缺少离屏目标 {}", id.display()))
                     })?,
-                PlannedTarget::Surface(id) => resolve_view(*id).ok_or_else(|| {
-                    Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
-                        .with_detail(format!("缺少层表面 {id}"))
-                })?,
-                PlannedTarget::Commands => unreachable!("handled above"),
-            };
-            let load = if pass.load {
-                wgpu::LoadOp::Load
-            } else {
-                wgpu::LoadOp::Clear(pass.clear)
             };
             let attachments = [Some(wgpu::RenderPassColorAttachment {
                 view: target_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load,
+                    load: wgpu::LoadOp::Clear(pass.clear),
                     store: wgpu::StoreOp::Store,
                 },
             })];
@@ -1548,21 +1391,13 @@ impl WgpuRenderer {
                     passes::DrawKind::TransitionPsd { .. } => {
                         (pipelines.psd_pipeline(draw.blend), 3)
                     }
-                    passes::DrawKind::Aux { pipeline, .. } => match pipeline {
-                        passes::AuxPipeline::LayerMerge => (pipelines.layer_merge_pipeline(), 10),
-                        passes::AuxPipeline::Composite => (pipelines.composite_pipeline(), 6),
-                        passes::AuxPipeline::Lerp => (pipelines.lerp_pipeline(), 7),
-                        passes::AuxPipeline::Transition => (pipelines.anchor_transition_pipeline(), 11),
-                        passes::AuxPipeline::Transform => (pipelines.transform_pipeline(), 8),
-                        passes::AuxPipeline::Resample => (pipelines.resample_pipeline(), 9),
-                    },
                 };
                 let pipeline = pipeline.ok_or_else(|| {
                     Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform).with_detail(
                         format!(
                             "缺少 blend {} 的{}管线",
                             draw.blend.name(),
-                            if pipe_kind == 0 { "" } else { "表面写入" }
+                            if pipe_kind == 0 { "" } else { "过渡" }
                         ),
                     )
                 })?;
@@ -1575,9 +1410,6 @@ impl WgpuRenderer {
                     passes::DrawKind::TransitionPsc { bind_index }
                     | passes::DrawKind::TransitionPsd { bind_index } => {
                         &plan.transition_bind_groups[*bind_index as usize]
-                    }
-                    passes::DrawKind::Aux { bind_index, .. } => {
-                        &plan.aux_bind_groups[*bind_index as usize]
                     }
                     passes::DrawKind::Quad | passes::DrawKind::GroupQuad => pipelines
                         .bind_group(draw.texture_id, draw.filter)
@@ -1594,9 +1426,6 @@ impl WgpuRenderer {
                     | passes::DrawKind::TransitionPsd { bind_index } => {
                         (u64::MAX - u64::from(*bind_index), draw.filter)
                     }
-                    passes::DrawKind::Aux { bind_index, .. } => {
-                        (u64::MAX / 2 - u64::from(*bind_index), draw.filter)
-                    }
                     passes::DrawKind::Quad | passes::DrawKind::GroupQuad => {
                         (draw.texture_id, draw.filter)
                     }
@@ -1605,29 +1434,17 @@ impl WgpuRenderer {
                     render_pass.set_bind_group(0, bind, &[]);
                     current_bind = Some(bind_key);
                 }
-                // 全屏三角形(合成/滤镜/重采样)不读顶点缓冲。
-                if matches!(draw.kind, passes::DrawKind::Aux { .. }) {
-                    render_pass.draw(0..3, 0..1);
-                } else {
-                    let first = pass.first_vertex + (index as u32) * 6;
-                    render_pass.draw(first..first + 6, 0..1);
-                }
+                let first = pass.first_vertex + (index as u32) * 6;
+                render_pass.draw(first..first + 6, 0..1);
             }
         }
         Ok(())
     }
 
-    /// 把本帧屏幕目标拷进 `screen_surface`（上次呈现帧的真实像素）。
+    /// 把本帧屏幕目标拷进 `screen_surface`(上次呈现帧的真实像素)。
     ///
-    /// 证据：官方 ERIS `es_Scenario.yst:1174-1182` 的 `_DXMODE=0` ELSE 分支
-    /// 用 `COPY2 ID=:/W0/` 读**当前屏幕**。gfx 在“命令时刻屏幕契约 ==
-    /// 上一呈现帧契约”时不再构造整屏快照（主尖峰优化）；这要求后端始终
-    /// 有一张**真实的上次呈现表面**。soft 有 `last_screen`，而桌面 wgpu
-    /// streaming 的 CPU 后缓冲是滞后的（读回可跳过）——点击帧据此退化成
-    /// 清屏黑，CGS 幕布整段淡出无内容（2026-11-18 实机复现）。
-    ///
-    /// 每帧在**同一 encoder 末尾**做 GPU→GPU 拷贝：本帧更早编码的
-    /// `:/W0/` 复制读到的是上一帧内容，本帧结束时才更新为当帧像素。
+    /// 每帧在**同一 encoder 末尾**做 GPU→GPU 拷贝:本帧更早编码的
+    /// `:/W0/` 复制读到的是上一帧内容,本帧结束时才更新为当帧像素。
     fn capture_screen_surface(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1787,31 +1604,13 @@ impl WgpuRenderer {
 
 /// 实时路径下,本帧是否真的需要一份 **CPU** 后缓冲(整屏读回)。
 ///
-/// 唯一的严格消费者是 `COPY ID=:/W0/` 的兜底分支:该复制**没有**命令时刻
-/// 快照时,后端只能拿 CPU 后缓冲重新上传(`backbuffer_content`)。有快照时
-/// `screen_snapshot_content` 直接用快照的图层/绘制契约在 GPU 上重合成,
-/// 完全不碰 CPU 面。
+/// 实时路径下只有在需要 CPU 后缓冲时(如无命令时刻快照的 `COPY :/W0/`
+/// 兜底路径)才读回整帧。
 ///
 /// 存档缩略图那条(`capture_bridge`)用的是「上一帧屏幕」,本身允许滞后。
 ///
 /// **只用于 `streaming == true`**:headless 的像素哈希与 golden 依赖
 /// 每帧精确的 `last_surface`,那条路径必须无条件读回。
-fn frame_needs_cpu_backbuffer(frame: &yu_gfx::CompositorFrame) -> bool {
-    for pass in &frame.passes {
-        for op in &pass.ops {
-            let yu_gfx::Op::Copy(copy) = op else {
-                continue;
-            };
-            if !matches!(copy.source, yu_gfx::CopySource::Group(_)) {
-                continue;
-            }
-            if !frame.screen_snapshots.contains_key(&copy.id) {
-                return true;
-            }
-        }
-    }
-    false
-}
 
 fn force_opaque(surface: &mut Surface) {
     // 每 64 字节一次写 16 个 alpha。`chunks_exact_mut(4)` 的迭代器与

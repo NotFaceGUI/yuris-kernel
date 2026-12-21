@@ -23,7 +23,7 @@ fn main() {
         output::error(format!("[yu-serve] {message}"));
         std::process::exit(EXIT_FAIL);
     }
-    // log 门面桥(P4 M-E):HMR 子进程与主进程同口径(统一格式/颜色)。
+    // log 门面桥:HMR 子进程与主进程同口径(统一格式/颜色)。
     yu_log::facade::init(std::sync::Arc::new(yu_log::console::facade_line_to_stderr));
     let code = match run(tokens) {
         Ok(()) => 0,

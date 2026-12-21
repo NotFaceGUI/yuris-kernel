@@ -1,13 +1,16 @@
-# 双后端架构:`soft` = CPU 模式,`wgpu` = GPU 模式(两条独立实现)
+# 双后端架构:`wgpu` 产品路径 + `soft` tests-only 参考
 
 - 状态:2026-10-27 立项(此前多轮性能收口均因违反本原则而返工)
 - 适用:`crates/yu-render/soft`、`crates/yu-render/wgpu`、`crates/yu-engine`、`crates/yu-cli`
 
 ## 0. 一句话原则
 
+> **v2 现状（2026-12-21）：产品渲染只有 `wgpu` + 命令时刻 `SurfaceStore`；
+> `yu-backend-soft` 仅保留为 tests-only 确定性参考/对拍基线，不进产品依赖树。
+> 下文 §1–§5、§7.3 是 2026-10-27 双后端时期的历史台账；§6/§7.4 为 v2 现状。**
+>
 > **`yu-backend-soft` 与 `yu-backend-wgpu` 是两条独立的渲染实现。
-> soft 是 CPU 模式(同时充当语义参考/对拍基线);wgpu 是 GPU 模式,
-> 它的像素工作必须由 GPU 完成 —— 运行期不得把像素算法委托给 soft。**
+> wgpu 的像素工作必须由 GPU 完成 —— 运行期不得把像素算法委托给 soft。**
 >
 > 用户报告里反复出现的「越玩越卡」,历史根因之一就是 GPU 后端悄悄走了
 > soft 的逐像素循环(先例:MERGE 每帧 40 条 CPU 合成 = 10.9ms;
@@ -29,7 +32,7 @@
 |---|---|---|
 | 输出/报告契约 | `Surface`、`blit`、`RenderReport`、`SkippedOp` | `yu-render-core`(2026-10-27 已迁) |
 | 资产解码 | `TextureStore`(vfs 探测、PNG/BMP/JPG/GIF/PSB 解码)、`Texture`、`AssetIssue` | `yu-render-core`(已迁) |
-| 字形栅格化/排版 | `TextComposer`、`TextPaintStats`、`text_base_key`、`ComposedLayer` | `yu-render-core`(已迁;**字体栅格天然是 CPU**,不是后端职责) |
+| 字形栅格化/排版 | `TextComposer`、`TextPaintStats`、`GlyphRasterizer` 端口；具体后端 `yu-font-freetype` | `yu-render-core`/`yu-font`(**字体栅格天然是 CPU**,不是后端职责) |
 | 图像缓存键 | `ImageCacheKey`/`ImageOpSig`/`ImageSource`/`SizeKey`/`SizeSource` | `yu-render-core`(已迁) |
 | 栅格原语 | `scale_region` | `yu-render-core`(已迁;GPU 只允许在 CPU 读回路径用) |
 | PNG | `png_bytes` | `yu-render-core`(已迁) |
@@ -49,7 +52,7 @@
   —— 这些是**CPU 后端的像素实现**。
 - **允许**:`yu_render_core::*`(契约与平台设施,见 §2)。其中
   `scale_region` 只允许出现在「CPU 消费者确实需要像素」的读回路径,并需在
-  调用处标注原因;`blit`/`text_base_key` 等为共享原语。
+  调用处标注原因;`blit` 等为共享原语。
 
 审查命令(应只剩账本 §4 里在册的 `apply_*`):
 
@@ -115,21 +118,24 @@ grep -rn "yu_backend_soft::" crates/yu-render/wgpu/src
 4. 在关闭 soft(或让 soft 对应函数 `unreachable!()`)的构建下仍能出画面
    —— 这是「没有偷偷走 CPU」的硬证明。
 
-## 6. 后端选择(两个独立项目,同一入口)
+## 6. 后端选择（v2 现状，2026-12-21）
 
-`Backend` 是运行期开关(`yu_engine::engine::Backend::{Soft, Wgpu}`),
-CLI 已暴露:
+产品只有 GPU 路径 `Backend::Wgpu`（`yu-engine::engine::Backend` 单变体）；
+命令时刻像素由 `yu-gfx::SurfaceCommand` → `yu-render-core::SurfaceStore` /
+`SurfaceSession` 执行，呈现走 `yu-backend-wgpu::present::plan_surfaces`。
+`yu-backend-soft` 仅作为 **tests-only 参考/对拍基线**保留，不进入产品依赖树。
 
 ```bash
-yu-cli run <project> --mode desktop --backend wgpu   # GPU 模式(产品路径)
-yu-cli run <project> --mode headless --backend soft  # CPU 模式(无 GPU/确定性)
-yu-cli serve <project> --backend soft                # 服务端 CPU 渲染
-yu-cli dev <project> --backend wgpu
+yu-cli run  <project> --mode desktop --backend wgpu
+yu-cli run  <project> --mode headless --backend wgpu
+yu-cli serve <project> --backend wgpu
+yu-cli dev  <project> --backend wgpu
 ```
 
-缺省:`headless` = `soft`(确定性、无 GPU 依赖),`desktop` = `wgpu`。
-两个后端消费**同一份** `CompositorFrame`(`yu-gfx` 是唯一语义来源),
-互不引用实现;**soft 可以理解为「CPU 模式」**,不是 wgpu 的兜底。
+`Backend::parse("soft")` 明确报错（“--backend soft 已移除…”），缺省全部为
+`wgpu`；wgpu 初始化失败是硬失败，不允许回退到 soft。旧 §7.4 的
+`EngineOptions.reconcile` / `--reconcile` 运行期对拍已删除，对拍只保留在
+tests/examples/case 的显式调用中。
 
 ## 7. 耦合审查(2026-10-27)
 
@@ -152,7 +158,7 @@ yu-cli dev <project> --backend wgpu
 
 ```text
 wgpu 后端启动失败:<原因>
-本内核不会自动回退到 CPU 模式;确需 CPU 渲染请显式加 --backend soft。
+本内核不会自动回退到 CPU 模式;请修复 GPU 后端环境后使用 --backend wgpu。
 ```
 
 `yu-engine` 侧本来就是硬失败(`Failure::runtime("wgpu 初始化失败…")`),
@@ -162,14 +168,13 @@ wgpu 后端启动失败:<原因>
 
 `run.rs`(headless)与 `desktop.rs`(desktop)各写了一份取值校验,缺省值与
 错误文案都可能漂移。已统一为 `Backend::parse`,两个入口只保留**缺省策略**
-(headless=soft、desktop=wgpu)—— 缺省属于模式策略,不重复实现校验。
+(headless=wgpu、desktop=wgpu)—— 缺省属于模式策略,不重复实现校验。
 
 ### 7.3 已清:契约类型不再寄居 soft(2026-10-27)
 
 新建 `crates/yu-render/core`(`yu-render-core`),承接:两后端的表面/报告
 (`Surface`/`blit`/`RenderReport`/`SkippedOp`)、资产解码(`TextureStore`/
-`Texture`/`AssetIssue`)、字形栅格(`TextComposer`/`TextPaintStats`/
-`text_base_key`)、图像缓存键(`ImageCacheKey`/`ImageOpSig`/`ImageSource`)、
+`Texture`/`AssetIssue`)、字形栅格(`TextComposer`/`TextPaintStats`)、图像缓存键(`ImageCacheKey`/`ImageOpSig`/`ImageSource`)、
 共享栅格原语(`scale_region`)、PNG。
 
 - `yu-backend-soft` 保留同名再导出(既有路径不破),实现留在本地;
@@ -180,19 +185,14 @@ wgpu 后端启动失败:<原因>
 
 剩下的唯一 `wgpu → soft` 依赖就是 §4 账本里的 `apply_*` 像素算法。
 
-### 7.4 唯一允许两后端共存的地方:对拍
+### 7.4 对拍与 soft 边界（v2）
 
-`yu-engine` 在 `opts.reconcile == true` 时,于 `Renderer::Wgpu` 变体里额外持一个
-`SoftRenderer` 做逐帧比对(`check` 字段)。**这是对拍装置,不是回退路径**:
-
-- 缺省关闭(`EngineOptions::reconcile = false`);
-- 它读的是同一份 `CompositorFrame`,不参与 wgpu 的任何像素产生;
-- 比对结果只进报告/诊断,不影响上屏。
-
-新增「两后端共存」代码前先问一句:是不是对拍?不是就不允许。
+`yu-engine` 不再持有 `SoftRenderer` 或 `opts.reconcile` 对拍装置；
+`Backend::Soft` 已删除。soft 后端仅由 `crates/yu-render/soft` 的测试/
+examples 和显式对拍用例引用，不进入 `yu-cli` 产品依赖树。
 
 ### 7.5 宿主层的边界
 
 `crates/yu-platform/host-desktop` 通过 `Engine::wgpu_renderer()` 拿 device 做
-窗口呈现与 egui 渲染,并要求 `--backend wgpu`(soft 下显式报错要求切后端)。
+窗口呈现与 egui 渲染，产品路径固定 `--backend wgpu`。
 这是**平台/呈现层**的职责,不是渲染语义;后端内部的 `Targets`/管线缓存不对外暴露。

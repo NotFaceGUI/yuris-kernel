@@ -3,23 +3,16 @@
 iOS 宿主骨架:C ABI + 复用平台中立会话核心。与 Android / 桌面共用同一份
 `yu-engine` 装配;本 crate 不解释游戏语义,只做会话管理与平台出口。
 
-> **现状(2026-11-16)**:`soft` 后端完整会话可用(启动 / tick / RGBA 帧 /
-> 输入 / DIALOG / 挂起恢复 / 存档);Metal 零拷贝上屏**尚未接线**,
-> `yu_ios_attach_layer` 固定返回 `-3`。C ABI 见
+> **现状**:`yu-host-mobile` 会话/输入/存档与 RGBA 帧回退可用;Metal 零拷贝
+> 上屏**尚未接线**,`yu_ios_attach_layer` 固定返回 `-3`。C ABI 见
 > [`include/yu_ios.h`](include/yu_ios.h),Swift 壳见 [`ios/`](../../../ios/)。
 
-## 为什么能复用 Android 宿主
+## 会话核心
 
-`yu-host-android` 的 JNI 导出(`src/lib.rs` 的 `jni_entry`)只是薄壳;
-真正的跨平台逻辑是 `init_session` / `start_session_json` / `tick` /
-`frame_rgba` / `set_input` / `set_cursor` / `suspend` / `resume` /
+平台中立逻辑在 `yu-host-mobile`(`init_session` / `start_session_json` /
+`tick` / `frame_rgba` / `set_input` / `set_cursor` / `suspend` / `resume` /
 `pending_dialogs_json` / `answer_dialog` / `probe_game_root` /
-`list_font_families` 等公开 Rust 函数。该 crate 的
-[`tests/session.rs`](../host-android/tests/session.rs) 在开发机上直接对真实
-语料跑这条链路,不依赖 Android 设备。
-
-本 crate 目前以 `yu-host-android` 为**临时桥**;等平台中立会话抽成
-`yu-host-mobile` 后,本 crate 改为依赖公共核心,C ABI 与 Swift 壳不变。
+`list_font_families` 等),Android 与 iOS 宿主共用;JNI/C ABI 各自只是薄壳。
 
 ## C ABI
 
@@ -75,20 +68,17 @@ YURIS_IOS_XCODE=1 bash tools/ios/build.sh    # 再生成 Xcode 工程并构建�
 
 ## Metal 上屏:接线步骤(待 Mac)
 
-1. `host-android` 抽 `Presenter` 端口:`size` / `present`,把
-   `Session.presenter` 改为 `Option<Box<dyn Presenter>>`,
-   `attach_surface` 泛化为 `attach_surface<P: Presenter + 'static>`。
-   Android 的 `NativePresenter` 实现该 trait,行为零变化。
-2. 本 crate 实现 `CaPresenter::new(layer: *mut c_void, gpu: &GpuContext)`:
-   `wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer)`(wgpu 30
-   `src/api/surface.rs:430`,默认 `metal` feature 开启)。
-3. blit 管线与 `present.wgsl` 同源;建议把 Android `present.rs` 的管线/
-   采样器/绑定组抽成共享的 `present-blit`。
-4. 验证:同一工程首 N 帧与 `soft` 逐字节 hash 对齐,再比较帧率/功耗。
+1. 平台中立 `Presenter` 端口已在 `yu-host-mobile`,共享 blit 管线在
+   `yu-host-mobile::present_blit`。
+2. 在平台边界实现 `CaPresenter`:
+   `wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer)`(wgpu 30 默认
+   `metal` feature 开启),注意该调用需要受审计的 `unsafe` 边界。
+3. 生命周期:`CAMetalLayer` 由 Swift 壳持有,surface 先于 layer 释放;
+   present 回调在渲染线程,UIKit 操作回主线程。
+4. 验证:同一工程首 N 帧与 RGBA 回退路径逐字节对齐,再比较帧率/功耗。
 
 ## 证据
 
 - `docs/architecture.md` §2.5:新平台 = 新宿主 + 端口实现,内核零改动。
 - wgpu 30 `SurfaceTargetUnsafe::CoreAnimationLayer`;cpal 0.15 iOS
   CoreAudio 后端;fontdb 0.24 `target_os = "ios"` CoreText 分支。
-- `PROGRESS.md` 成果 IOS-SCAFFOLD。

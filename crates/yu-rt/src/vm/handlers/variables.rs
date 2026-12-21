@@ -314,21 +314,36 @@ impl Vm {
                         return Ok(StepOutcome::Continue);
                     }
                     let idx = (n - 1) as usize;
-                    let task = self.current_task().to_string();
-                    let frame = self
-                        .other
-                        .as_ref()
-                        .and_then(|s| s.gosub_frames.get(&task))
-                        .and_then(|f| f.last());
-                    let Some(frame) = frame else {
-                        self.report(diag::recoverable(
-                            code::rt::SYSVAR_WRITE,
-                            Boundary::Script,
-                            "_PINT 写入时不在 GOSUB 帧内(官方 0x18b1e)",
-                        ));
-                        return Ok(StepOutcome::Continue);
+                    let cur = st
+                        .frames
+                        .last()
+                        .and_then(|f| f.v555.as_deref())
+                        .map(|frame| frame.arg(idx, 0).cloned().unwrap_or(Value::Int(0)));
+                    let cur = match cur {
+                        Some(v) => v,
+                        None => {
+                            // v555 GOSUB 无参时不再分配 V555Frame；若当前确实在
+                            // GOSUB 帧内，写入 `_PINT` 时按需创建。
+                            if st.frames.len() > 1 {
+                                let _ = st
+                                    .frames
+                                    .last_mut()
+                                    .expect("len > 1")
+                                    .v555
+                                    .get_or_insert_with(|| {
+                                        Box::new(crate::vm::V555Frame::default())
+                                    });
+                                Value::Int(0)
+                            } else {
+                                self.report(diag::recoverable(
+                                    code::rt::SYSVAR_WRITE,
+                                    Boundary::Script,
+                                    "_PINT 写入时不在 GOSUB 帧内(官方 0x18b1e)",
+                                ));
+                                return Ok(StepOutcome::Continue);
+                            }
+                        }
                     };
-                    let cur = frame.args_int[idx].clone().unwrap_or(Value::Int(0));
                     let rhs = self.eval_window(st, &cmd.windows[1])?;
                     self.note_lossy_int_rhs("_PINT", &rhs);
                     let rhs = Value::Int(rhs.to_int_lossy());
@@ -338,12 +353,8 @@ impl Vm {
                     } else {
                         compound(op, &cur, &rhs)?
                     };
-                    if let Some(state) = self.other.as_mut() {
-                        if let Some(frame) =
-                            state.gosub_frames.get_mut(&task).and_then(|f| f.last_mut())
-                        {
-                            frame.args_int[idx] = Some(value);
-                        }
+                    if let Some(frame) = st.frames.last_mut().and_then(|f| f.v555.as_deref_mut()) {
+                        let _ = frame.set_arg_value(idx, 0, value);
                     }
                     return Ok(StepOutcome::Continue);
                 }
@@ -773,7 +784,7 @@ impl Vm {
             Some("SEARCH") => {
                 let need = array_needle(&varinfo_names, self, cmd, st, set_var)?;
                 let (ty, dims) = shape;
-                let (ty, dims) = (ty, dims.to_vec());
+                let (ty, dims) = (ty, dims.to_vec()); // SmallVec -> owned for search helper
                 if dims.len() != 1 {
                     return Err(diag::fatal(
                         code::rt::VAR_SHAPE,

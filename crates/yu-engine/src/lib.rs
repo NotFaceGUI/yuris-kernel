@@ -1,4 +1,4 @@
-//! `yu-engine` · 唯一引擎装配(2026-10-25 架构 v2,H1)。
+//! `yu-engine` · 唯一引擎装配(,H1)。
 //!
 //! 从 `yu-cli` 上移的装配层:`Engine`/`EngineOptions`/`Project`/boot/tick/
 //! restart。所有宿主(`yu-cli` headless、`--mode desktop`、未来的 wasm 与
@@ -16,6 +16,7 @@
 
 pub mod capture;
 pub mod engine;
+#[cfg(feature = "tools-export")]
 pub mod export;
 pub mod host_clock;
 pub mod host_paths;
@@ -27,6 +28,8 @@ pub mod math3d_scale;
 pub mod movie;
 pub mod output;
 pub mod patch;
+pub mod ports;
+mod scenario_walk;
 pub mod translation;
 pub mod uif;
 pub mod project;

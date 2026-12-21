@@ -58,7 +58,7 @@ fn split_at(value: &str) -> Result<(u64, PathBuf), String> {
 }
 
 struct Probe {
-    /// 后端选择(P8 起为 GPU 诊断保留;默认 soft)。
+    /// 后端选择(默认 soft;保留用于 GPU 诊断对照)。
     backend: Backend,
     frames: u32,
     clicks: Vec<(u64, i64, i64)>,
@@ -106,7 +106,7 @@ impl Probe {
         })?;
         let backend = match args.flag("backend") {
             Some(value) => Backend::parse(&value).map_err(|error| error.to_string())?,
-            None => Backend::Soft,
+            None => Backend::Wgpu,
         };
         let frames = match args.flag("frames") {
             Some(value) => to_u64(&value, "frames")? as u32,

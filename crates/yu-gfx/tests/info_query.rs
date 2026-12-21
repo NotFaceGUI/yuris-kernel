@@ -1352,7 +1352,7 @@ fn copy2_rect_overrides_stale_explicit_size_and_yields_to_new_cg_size() {
             "CG",
             vec![
                 arg(&table, "CG", "ID", s("DST")),
-                // 任务书原场景:目标已有**资产图 + 显式 800×600**。
+                // 场景:目标已有**资产图 + 显式 800×600**。
                 arg(&table, "CG", "FILE", s("big")),
                 arg(&table, "CG", "SX", i(800)),
                 arg(&table, "CG", "SY", i(600)),

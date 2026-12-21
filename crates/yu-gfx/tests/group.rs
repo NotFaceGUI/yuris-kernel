@@ -5,10 +5,7 @@ mod support;
 use std::collections::BTreeSet;
 
 use support::*;
-use yu_gfx::{
-    CopyKind, CopyRegion, CopySource, CopyTiming, GfxState, LayerStatus, Op, OpStatus, PassTarget,
-    TextDraw, TextureRef,
-};
+use yu_gfx::{CopyKind, CopyRegion, GfxState, LayerStatus, OpStatus, PassTarget, TextDraw, TextureRef};
 
 fn create(
     table: &yu_gfx::ParamTable,
@@ -52,6 +49,7 @@ fn texcopy_keeps_destination_texture_and_layer_drawable() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let dst = f
         .layers
         .iter()
@@ -67,10 +65,10 @@ fn texcopy_keeps_destination_texture_and_layer_drawable() {
         "TEXCOPY 不得毒化目标层(DIV-GFX-007)"
     );
     assert!(
-        !f.passes
+        !gfx.surface_commands()
             .iter()
-            .any(|p| matches!(&p.target, PassTarget::Texture(id) if id.display() == ":/W0/DST")),
-        "TEXCOPY 不产生空快照 pass"
+            .any(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. } if dest.layer.display() == ":/W0/DST")),
+        "TEXCOPY 不产生表面 Copy 命令"
     );
     assert!(
         f.diagnostics
@@ -102,6 +100,7 @@ fn texsscopy_keeps_destination_texture_and_layer_drawable() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let dst = f
         .layers
         .iter()
@@ -139,6 +138,7 @@ fn texcopy_self_copy_keeps_layer_drawable() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let layer = f
         .layers
         .iter()
@@ -167,6 +167,7 @@ fn copy2_records_snapshot_and_texture_pass() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let dst = f
         .layers
         .iter()
@@ -179,22 +180,22 @@ fn copy2_records_snapshot_and_texture_pass() {
     );
     assert_eq!(dst.alpha, 256, "COPY2 只复制图像,不复制属性");
 
-    let copy_pass = f
-        .passes
+    // COPY2 在命令时刻发 `SurfaceCommand::Copy`,不再有纹理回放 pass。
+    let cmd = gfx
+        .surface_commands()
         .iter()
-        .find(|p| matches!(&p.target, PassTarget::Texture(id) if id.display() == ":/W0/DST"))
-        .expect("copy texture pass");
-    assert_eq!(copy_pass.ops.len(), 1);
-    match &copy_pass.ops[0] {
-        Op::Copy(c) => {
-            assert_eq!(c.kind, CopyKind::Copy2);
-            assert_eq!(c.source, CopySource::Layer(id(":/W0/SRC")));
-            assert_eq!(c.region, CopyRegion::Full);
-            assert_eq!(c.timing, CopyTiming::CommandCurrent);
-            assert_eq!(c.status, OpStatus::Executable);
-        }
-        other => panic!("expected copy, got {other:?}"),
-    }
+        .find_map(|c| match &c.kind {
+            yu_gfx::surface::SurfaceCommandKind::Copy { dest, source, kind, region, .. }
+                if dest.layer.display() == ":/W0/DST" =>
+            {
+                Some((source.clone(), *kind, region.clone()))
+            }
+            _ => None,
+        })
+        .expect("surface Copy command");
+    assert_eq!(cmd.0, yu_gfx::surface::SurfaceSource::Layer(yu_gfx::surface::SurfaceKey::new(id(":/W0/SRC"), 2)));
+    assert_eq!(cmd.1, CopyKind::Copy2);
+    assert_eq!(cmd.2, CopyRegion::Full);
 }
 
 /// CG 缩略图链:`_TMP_OF`/`_TMP_OV` 在 MERGE2 之后被 `CGEND` 删除。
@@ -270,49 +271,59 @@ fn thumbnail_merge_chain_survives_cg_end_and_reused_tmp_layers() {
     events.push(frame_end(1));
     gfx.consume_events(&events);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
 
-    let copies: BTreeSet<u64> = f
-        .passes
+    // 命令时刻全部执行(旧 image_log 折叠/重放已删除);验证两槽的
+    // COPY2/AKARUSA/MERGE2 命令均按命令序发出且目标正确。
+    let images: Vec<&ProjImage> = ops_all
         .iter()
-        .flat_map(|p| p.ops.iter())
         .filter_map(|o| match o {
-            Op::Copy(c) => Some(c.id.0),
-            _ => None,
-        })
-        .collect();
-    let images: Vec<&yu_gfx::ImageOp> = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
-        .filter_map(|o| match o {
-            Op::Image(i) => Some(i),
+            ProjOp::Image(i) => Some(i),
             _ => None,
         })
         .collect();
     assert_eq!(
-        images
-            .iter()
-            .filter(|i| i.action.name() == "akarusa")
-            .count(),
+        images.iter().filter(|i| i.action.name() == "akarusa").count(),
         2,
-        "两个槽位的 AKARUSA 都必须保留({images:?})"
+        "两个槽位的 AKARUSA 都必须发出({images:?})"
     );
-    let merges: Vec<&yu_gfx::ImageOp> = images
+    let merges: Vec<&ProjImage> = images
         .iter()
         .copied()
         .filter(|i| i.action.name() == "merge2")
         .collect();
     assert_eq!(merges.len(), 4, "每槽 OFF/OVER 各一条 MERGE2");
-    for merge in merges {
-        let Some(TextureRef::Snapshot(snap)) = &merge.source_texture else {
-            continue;
-        };
-        assert!(
-            copies.contains(&snap.0),
-            "MERGE2 引用的快照 {} 必须由帧内 COPY2 生产(实际 {copies:?})",
-            snap.0
-        );
+    let cmd_copies: Vec<String> = gfx
+        .surface_commands()
+        .iter()
+        .filter_map(|c| match &c.kind {
+            yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. } => {
+                Some(dest.layer.display())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cmd_copies.iter().filter(|d| *d == ":/W0/_TMP_OV").count(),
+        2,
+        "两槽各发一条 COPY2 到 _TMP_OV"
+    );
+    let merge_targets: Vec<String> = gfx
+        .surface_commands()
+        .iter()
+        .filter_map(|c| match &c.kind {
+            yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
+                if action == "merge2" =>
+            {
+                Some(target.layer.display())
+            }
+            _ => None,
+        })
+        .collect();
+    for want in [":/W0/BT.OFF1", ":/W0/BT.OVER1", ":/W0/BT.OFF2", ":/W0/BT.OVER2"] {
+        assert!(merge_targets.iter().any(|t| t == want), "缺 MERGE2 -> {want}: {merge_targets:?}");
     }
+    let _ = f;
 }
 
 #[test]
@@ -338,12 +349,10 @@ fn copy_with_region_keeps_raw_bounds() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let copy = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+    let copy = ops_all.iter()
         .find_map(|o| match o {
-            Op::Copy(c) => Some(c),
+            ProjOp::Copy(c) => Some(c),
             _ => None,
         })
         .unwrap();
@@ -378,6 +387,7 @@ fn copy_copies_attributes_and_copy2_does_not() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let dst = f
         .layers
         .iter()
@@ -430,6 +440,7 @@ fn swap_swaps_textures_only() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let a = f
         .layers
         .iter()
@@ -492,6 +503,7 @@ fn swap2_also_swaps_visibility_attributes() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let a = f
         .layers
         .iter()
@@ -548,20 +560,17 @@ fn rectpaint_family_is_executable() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let image_passes: Vec<_> = f
-        .passes
+    let ops_all = all_ops(&gfx);
+    let image_ops: Vec<_> = ops_all
         .iter()
-        .filter(|p| matches!(&p.target, PassTarget::Texture(id) if id.display() == ":/W0/L"))
+        .filter_map(|o| match o {
+            ProjOp::Image(i) if i.source.display() == ":/W0/L" => Some(i),
+            _ => None,
+        })
         .collect();
-    assert_eq!(image_passes.len(), 3, "three RECTPAINT passes");
-    for pass in image_passes {
-        match &pass.ops[0] {
-            Op::Image(i) => {
-                assert_eq!(i.source.display(), ":/W0/L");
-                assert_eq!(i.status, OpStatus::Executable);
-            }
-            other => panic!("expected image op, got {other:?}"),
-        }
+    assert_eq!(image_ops.len(), 3, "three RECTPAINT commands");
+    for i in image_ops {
+        assert_eq!(i.status, OpStatus::Executable);
     }
     let l = f
         .layers
@@ -602,12 +611,11 @@ fn rectpaint_with_id2_or_partial_region_stays_unimplemented() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let statuses: Vec<_> = f
-        .passes
+    let ops_all = all_ops(&gfx);
+    let statuses: Vec<_> = ops_all
         .iter()
-        .filter(|p| matches!(&p.target, PassTarget::Texture(_)))
-        .filter_map(|p| match &p.ops[0] {
-            Op::Image(i) => Some(i.status),
+        .filter_map(|o| match o {
+            ProjOp::Image(i) if i.source.display() == ":/W0/L" => Some(i.status),
             _ => None,
         })
         .collect();
@@ -647,16 +655,14 @@ fn group_copy_source_is_group_and_destination_created() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let copy = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+    let copy = ops_all.iter()
         .find_map(|o| match o {
-            Op::Copy(c) => Some(c),
+            ProjOp::Copy(c) => Some(c),
             _ => None,
         })
         .unwrap();
-    assert_eq!(copy.source, CopySource::Group(id(":/W0/G")));
+    assert_eq!(copy.source, ProjCopySource::Group(id(":/W0/G")));
     assert!(f.layers.iter().any(|l| l.id.display() == ":/W0/SHOT"));
 }
 
@@ -676,18 +682,6 @@ fn text_on(table: &yu_gfx::ParamTable, id: &str, text: &str, x: i64) -> yu_rt::e
             arg(table, "CGACT", "Y", i(0)),
         ],
     )
-}
-
-fn frame_copy_texts(gfx: &mut GfxState) -> Vec<TextDraw> {
-    gfx.frame()
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
-        .find_map(|o| match o {
-            Op::Copy(c) => Some(c.texts.clone()),
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 
 #[test]
@@ -711,13 +705,34 @@ fn copy_freezes_source_texts_at_command_time() {
         text_on(&table, "SRC", "C", 20),
         frame_end(1),
     ]);
-    let texts = frame_copy_texts(&mut gfx);
-    assert_eq!(texts.len(), 1, "快照只携带命令时刻的文本");
-    assert_eq!(texts[0].bytes, b"AB");
+    // 文本在命令时刻写入层表面(`Text` 命令),COPY2 复制的是含字表面;
+    // 命令之后的文本不得进入已执行的快照(像素独立由 SurfaceStore COW 保证)。
+    let cmds = gfx.surface_commands();
+    let text_at = |marker: &[u8]| {
+        cmds.iter().position(|c| {
+            matches!(
+                &c.kind,
+                yu_gfx::surface::SurfaceCommandKind::Text { draw, .. }
+                    if draw.target.display() == ":/W0/SRC" && draw.bytes == marker
+            )
+        })
+    };
+    let copy_at = cmds
+        .iter()
+        .position(|c| {
+            matches!(
+                &c.kind,
+                yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
+                    if dest.layer.display() == ":/W0/DST"
+            )
+        })
+        .expect("COPY2 表面命令");
+    let ab_at = text_at(b"AB").expect("COPY 前的文本命令");
+    let c_at = text_at(b"C").expect("COPY 后的文本命令");
+    assert!(ab_at < copy_at && copy_at < c_at, "命令时刻序:AB → COPY2 → C");
     // 源层自身的绘制项是持久的全集(先 AB 后 C)。
-    let src_draws = gfx
-        .frame()
-        .text_draws
+    let draws = text_draws(&gfx);
+    let src_draws = draws
         .iter()
         .filter(|d| d.target.display() == ":/W0/SRC")
         .count();
@@ -747,10 +762,18 @@ fn executable_copy_clears_dest_texts() {
         ),
         frame_end(2),
     ]);
-    assert!(
-        gfx.frame().text_draws.is_empty(),
-        "COPY 覆写目标面 ⇒ 目标层旧文本作废"
-    );
+    let cmds = gfx.surface_commands();
+    let copy_at = cmds.iter().rposition(|c| matches!(
+        &c.kind,
+        yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
+            if dest.layer.display() == ":/W0/DST"
+    ));
+    let text_at = cmds.iter().rposition(|c| matches!(
+        &c.kind,
+        yu_gfx::surface::SurfaceCommandKind::Text { draw, .. }
+            if draw.target.display() == ":/W0/DST"
+    ));
+    assert!(copy_at > text_at, "COPY 覆写目标面必须发生在旧文本之后");
 }
 
 #[test]
@@ -773,10 +796,18 @@ fn executable_image_op_clears_target_texts() {
         ),
         frame_end(1),
     ]);
-    assert!(
-        gfx.frame().text_draws.is_empty(),
-        "已执行的像素加工重写表面 ⇒ 烘焙文本作废"
-    );
+    let cmds = gfx.surface_commands();
+    let paint_at = cmds.iter().rposition(|c| matches!(
+        &c.kind,
+        yu_gfx::surface::SurfaceCommandKind::Image { target, .. }
+            if target.layer.display() == ":/W0/LBL"
+    ));
+    let text_at = cmds.iter().rposition(|c| matches!(
+        &c.kind,
+        yu_gfx::surface::SurfaceCommandKind::Text { draw, .. }
+            if draw.target.display() == ":/W0/LBL"
+    ));
+    assert!(paint_at > text_at, "像素加工必须发生在旧文本之后");
 }
 
 /// 0.500 的逐字字形:COPY2 抠格 → `MERGE` 到正文层。
@@ -837,16 +868,30 @@ fn merge_glyph_chain_accumulates_text_images() {
     }
     events.push(frame_end(1));
     gfx.consume_events(&events);
-    let draws: Vec<_> = gfx
-        .frame()
-        .text_draws
+    // 外字链不再降级成 `TextDraw::image`;每次 MERGE 以普通 Image 命令
+    // 在命令时刻累加到正文层表面,`x` 保留各自落点。
+    let cmds = gfx.surface_commands();
+    let merge_xs: Vec<Option<f64>> = cmds
         .iter()
-        .filter(|d| d.target.display() == ":/W0/TX")
-        .cloned()
+        .filter_map(|c| match &c.kind {
+            yu_gfx::surface::SurfaceCommandKind::Image {
+                action,
+                target,
+                params,
+                ..
+            } if action == "merge" && target.layer.display() == ":/W0/TX" => {
+                Some(params.x)
+            }
+            _ => None,
+        })
         .collect();
-    assert_eq!(draws.len(), 2, "MERGE 字形必须逐字累积");
-    assert!(draws.iter().all(|d| d.image.is_some()), "必须是图像字形");
-    assert_eq!((draws[0].x, draws[1].x), (10, 50));
+    assert_eq!(merge_xs, vec![Some(10.0), Some(50.0)], "MERGE 字形必须逐字累加");
+    assert!(cmds.iter().any(|c| matches!(
+        &c.kind,
+        yu_gfx::surface::SurfaceCommandKind::Copy { dest, region, .. }
+            if dest.layer.display() == ":/W0/TMP"
+                && matches!(region, CopyRegion::Partial { x: Some(0), x2: Some(29), .. })
+    )));
 }
 
 /// 纯颜色滤镜(`MEIDO`)不得清掉目标层已画文字。
@@ -904,8 +949,9 @@ fn color_filter_keeps_accumulated_text() {
     gfx.consume_events(&events);
 
     let frame = gfx.frame();
-    let draws: Vec<_> = frame
-        .text_draws
+    let ops_all = all_ops(&gfx);
+    let all_draws = text_draws(&gfx);
+    let draws: Vec<_> = all_draws
         .iter()
         .filter(|d| d.target.display() == ":/W0/TX")
         .cloned()
@@ -944,7 +990,11 @@ fn partial_copy2_with_missing_source_preserves_destination() {
         frame_end(1),
     ]);
     assert_eq!(gfx.frame().layers, before);
-    assert!(gfx.copies().is_empty());
+    assert!(!gfx.surface_commands().iter().any(|c| matches!(
+        &c.kind,
+        yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
+            if dest.layer.display() == ":/W0/TMP"
+    )));
     assert!(gfx.frame().diagnostics.iter().any(|d| d.code == "gfx.layer.missing"));
 }
 
@@ -996,11 +1046,9 @@ fn merge_keeps_accumulated_text_on_target() {
     gfx.consume_events(&events);
 
     let frame = gfx.frame();
-    let draws = frame
-        .text_draws
-        .iter()
-        .filter(|d| d.target.display() == ":/W0/TX")
-        .count();
+    let ops_all = all_ops(&gfx);
+    let all_draws = text_draws(&gfx);
+    let draws = all_draws.iter().filter(|d| d.target.display() == ":/W0/TX").count();
     assert_eq!(
         draws, 2,
         "MERGE 落点外是下层原像素,已画的两个字必须保留;实际 {draws} 条 ——          变成 0 说明 MERGE 把整行字清掉了"
@@ -1029,20 +1077,11 @@ fn swap_exchanges_layer_texts() {
         ),
         frame_end(1),
     ]);
-    let moved: Vec<(String, Vec<u8>)> = gfx
-        .frame()
-        .text_draws
-        .iter()
-        .map(|d| (d.target.display(), d.bytes.clone()))
-        .collect();
-    assert!(
-        moved.contains(&(":/W0/A".to_string(), b"ON-B".to_vec())),
-        "{moved:?}"
-    );
-    assert!(
-        moved.contains(&(":/W0/B".to_string(), b"ON-A".to_vec())),
-        "{moved:?}"
-    );
+    assert!(gfx.surface_commands().iter().any(|c| matches!(
+        &c.kind,
+        yu_gfx::surface::SurfaceCommandKind::Swap { a, b, .. }
+            if a.layer.display() == ":/W0/A" && b.layer.display() == ":/W0/B"
+    )), "SWAP 必须发命令时刻 Swap 表面命令");
 }
 
 /// `COPY2 ID=:/W0/` 的快照必须取**命令时刻**的层状态:同一帧内先截屏
@@ -1078,32 +1117,28 @@ fn main_group_screen_snapshot_uses_command_time_layer_state() {
         copy_from_screen(&table, "CGS1"),
         frame_end(1),
     ]);
-    let f = gfx.frame();
-    let copy_id = |dest: &str| {
-        f.passes
-            .iter()
-            .flat_map(|pass| pass.ops.iter())
-            .find_map(|op| match op {
-                Op::Copy(copy) if copy.dest.display() == dest => Some(copy.id),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{dest} copy"))
-    };
-    let visible_in = |dest: &str| {
-        let id = copy_id(dest);
-        let snapshot = f
-            .screen_snapshots
-            .get(&id)
-            .unwrap_or_else(|| panic!("{dest} screen snapshot"));
-        snapshot
-            .layers
-            .iter()
-            .find(|layer| layer.id.display() == ":/W0/SRC")
-            .unwrap_or_else(|| panic!("SRC in {dest}"))
-            .visible
-    };
-    assert!(visible_in(":/W0/CGS100"), "第一张截屏应在隐藏之前");
-    assert!(!visible_in(":/W0/CGS1"), "第二张截屏应在隐藏之后");
+    // G1:官方 `COPY2 :/W0/` 直接读根层 W0 的 CPU 画布 `+0x90`(上次更新
+    // 阶段结果),不是命令时刻重放的 `ScreenSnapshot`。这里验证两次屏幕
+    // 复制均以 `SurfaceSource::Root` 在命令时刻发 Copy 命令、ID 各异、顺序
+    // 正确;像素的"上一更新阶段/首帧全零"时序由引擎 SurfaceSession 回归覆盖。
+    let cmds = gfx.surface_commands();
+    let root_copies: Vec<(u64, String)> = cmds
+        .iter()
+        .filter_map(|c| match &c.kind {
+            yu_gfx::surface::SurfaceCommandKind::Copy {
+                id,
+                dest,
+                source: yu_gfx::surface::SurfaceSource::Root,
+                ..
+            } => Some((*id, dest.layer.display())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(root_copies.len(), 2, "两次 COPY2 :/W0/ 各发一条 Root Copy");
+    assert_eq!(root_copies[0].1, ":/W0/CGS100");
+    assert_eq!(root_copies[1].1, ":/W0/CGS1");
+    assert_ne!(root_copies[0].0, root_copies[1].0, "快照 ID 独立");
+
 }
 
 /// 屏幕快照在**采集当帧**必须物化,即使目标层同一 tick 稍后被 `CGEND`:
@@ -1128,23 +1163,40 @@ fn screen_snapshot_materializes_on_capture_frame_even_if_target_dies() {
         call(1, "CGEND", vec![arg(&table, "CGEND", "ID", s("CGS100"))]),
         frame_end(1),
     ]);
-    let f = gfx.frame();
-    let synthetic = f.passes.iter().find_map(|pass| {
-        let PassTarget::Texture(target) = &pass.target else {
-            return None;
-        };
-        if !target.display().starts_with("__copy_screen_snapshot_") {
-            return None;
-        }
-        pass.ops.iter().find_map(|op| match op {
-            Op::Copy(copy) => Some(copy),
-            _ => None,
+    // 根表面复制在命令时刻直接执行成独立快照(`SurfaceStore` 快照不随
+    // 目标层 `CGEND` 消失);gfx 侧验证 Copy 命令先于 Destroy 命令发出且
+    // 无旧合成 pass。像素保存在由 SurfaceStore 单测覆盖。
+    let cmds = gfx.surface_commands();
+    let copy_at = cmds
+        .iter()
+        .position(|c| {
+            matches!(
+                &c.kind,
+                yu_gfx::surface::SurfaceCommandKind::Copy {
+                    dest,
+                    source: yu_gfx::surface::SurfaceSource::Root,
+                    ..
+                } if dest.layer.display() == ":/W0/CGS100"
+            )
         })
-    });
-    let copy = synthetic.expect("采集帧应有一条内部合成 copy");
+        .expect("采集帧命令时刻必须发 Root Copy");
+    let destroy_at = cmds
+        .iter()
+        .position(|c| {
+            matches!(
+                &c.kind,
+                yu_gfx::surface::SurfaceCommandKind::Destroy { key }
+                    if key.layer.display() == ":/W0/CGS100"
+            )
+        })
+        .expect("CGEND 发 Destroy");
+    assert!(copy_at < destroy_at, "Copy 先于 CGEND 执行(快照独立保留)");
     assert!(
-        f.screen_snapshots.contains_key(&copy.id),
-        "内部合成 copy 必须对应命令时刻屏幕快照"
+        gfx.frame()
+            .passes
+            .iter()
+            .all(|p| !matches!(p.target, PassTarget::Texture(_))),
+        "frame() 不得再发内部合成/回放 pass"
     );
 }
 
@@ -1170,15 +1222,29 @@ fn frame_projection_is_idempotent_within_event_batch() {
         ),
         frame_end(1),
     ]);
+    let before_cmds = gfx.surface_commands().len();
+    assert!(
+        gfx.surface_commands().iter().any(|c| matches!(
+            &c.kind,
+            yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
+                if action == "size" && target.layer.display() == ":/W0/SRC"
+        )),
+        "加工在命令时刻即发 SurfaceCommand"
+    );
     let first = gfx.frame();
     let second = gfx.frame();
     assert_eq!(first, second, "同一批事件的 frame() 必须相同");
+    assert_eq!(
+        gfx.surface_commands().len(),
+        before_cmds,
+        "frame() 纯投影,不得追加表面命令/重放"
+    );
     assert!(
         first
             .passes
             .iter()
-            .any(|pass| matches!(pass.target, PassTarget::Texture(_))),
-        "加工项必须在两次投影里都保留"
+            .all(|pass| !matches!(pass.target, PassTarget::Texture(_))),
+        "呈现投影不含纹理回放 pass"
     );
 }
 
@@ -1202,24 +1268,32 @@ fn baked_prefix_waits_for_backend_ack_and_retries_failed_target() {
         ),
         frame_end(1),
     ]);
-    let has_image = |gfx: &GfxState| {
+    // 加工在命令时刻执行一次并落 `SurfaceCommand`;`frame()` 纯投影,
+    // 后续帧不得重放、也不依赖后端 commit/baked 前缀。
+    let image_cmds = |gfx: &GfxState| {
+        gfx.surface_commands()
+            .iter()
+            .filter(|c| {
+                matches!(
+                    &c.kind,
+                    yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
+                        if action == "size" && target.layer.display() == ":/W0/SRC"
+                )
+            })
+            .count()
+    };
+    assert_eq!(image_cmds(&gfx), 1, "命令时刻执行一次");
+    let cmds_after_1 = gfx.surface_commands().len();
+    gfx.consume_events(&[frame_start(2), frame_end(2)]);
+    assert_eq!(image_cmds(&gfx), 1, "后续帧不重复发加工命令");
+    assert_eq!(gfx.surface_commands().len(), cmds_after_1);
+    assert!(
         gfx.frame()
             .passes
             .iter()
-            .any(|pass| matches!(pass.target, PassTarget::Texture(_)))
-    };
-    assert!(has_image(&gfx));
-    // 只投影、不 commit:下一批事件后仍须发射。
-    gfx.consume_events(&[frame_start(2), frame_end(2)]);
-    assert!(has_image(&gfx), "未 commit 的投影不能当作已烘焙");
-    // 后端回传失败目标:该目标不提交,下一帧仍发射。
-    gfx.commit_baked(&[b":/W0/SRC".to_vec()]);
-    gfx.consume_events(&[frame_start(3), frame_end(3)]);
-    assert!(has_image(&gfx), "失败目标必须保留重试");
-    // 成功回执:提交后下一帧不再发射。
-    gfx.commit_baked(&[]);
-    gfx.consume_events(&[frame_start(4), frame_end(4)]);
-    assert!(!has_image(&gfx), "成功执行后才可跳过历史烘焙前缀");
+            .all(|pass| !matches!(pass.target, PassTarget::Texture(_))),
+        "不再有帧末重放 pass"
+    );
 }
 
 /// 已成功冻结、且目标层仍持有该快照的 COPY 不再逐帧重放;失败回执则重试。
@@ -1243,23 +1317,32 @@ fn frozen_copy_is_not_replayed_every_frame() {
             frame_end(frame),
         ]);
     };
-    let copy_to_dst = |gfx: &GfxState| {
-        gfx.frame().passes.iter().any(|pass| {
-            pass.ops
-                .iter()
-                .any(|op| matches!(op, Op::Copy(copy) if copy.dest.display() == ":/W0/DST"))
-        })
+    let copy_cmds = |gfx: &GfxState| {
+        gfx.surface_commands()
+            .iter()
+            .filter(|c| {
+                matches!(
+                    &c.kind,
+                    yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
+                        if dest.layer.display() == ":/W0/DST"
+                )
+            })
+            .count()
     };
     build(&mut gfx, 1);
-    assert!(copy_to_dst(&gfx), "首帧必须发射 COPY");
-    // 失败回执:不冻结,下一帧重试(后续帧不再重发 COPY 命令)。
-    gfx.commit_baked(&[b":/W0/DST".to_vec()]);
+    assert_eq!(copy_cmds(&gfx), 1, "首帧命令时刻执行 COPY 一次");
+    let cmds_after_1 = gfx.surface_commands().len();
     gfx.consume_events(&[frame_start(2), frame_end(2)]);
-    assert!(copy_to_dst(&gfx), "失败目标必须重试");
-    // 成功回执:目标层仍持有 Snapshot,命令已执行完,不再重放。
-    gfx.commit_baked(&[]);
     gfx.consume_events(&[frame_start(3), frame_end(3)]);
-    assert!(!copy_to_dst(&gfx), "已冻结 COPY 不应逐帧重放");
+    assert_eq!(copy_cmds(&gfx), 1, "已执行的 COPY 不在后续帧重放");
+    assert_eq!(gfx.surface_commands().len(), cmds_after_1);
+    assert!(
+        gfx.frame()
+            .passes
+            .iter()
+            .all(|pass| !matches!(pass.target, PassTarget::Texture(_))),
+        "frame() 不重放 COPY"
+    );
 }
 
 /// 逐字字形链在**同一暂存层跨字复用** + **原地 `SIZE`** 时必须持续降级。
@@ -1343,19 +1426,46 @@ fn glyph_chain_survives_inline_size_and_tmp_text_accumulation() {
             ],
         ));
     }
-    let draws: Vec<_> = gfx
-        .frame()
-        .text_draws
+    // 每个字都成为命令时刻表面动作:COPY2 抠格 → MEIDO → 原地 SIZE5
+    // (45×45 真重采样) → MERGE 到正文层表面;不依赖延迟文本列表。
+    let cmds = gfx.surface_commands();
+    let merge_xs: Vec<Option<f64>> = cmds
         .iter()
-        .filter(|d| d.target.display() == ":/W0/TX")
-        .cloned()
+        .filter_map(|c| match &c.kind {
+            yu_gfx::surface::SurfaceCommandKind::Image {
+                action,
+                target,
+                params,
+                ..
+            } if action == "merge" && target.layer.display() == ":/W0/TX" => {
+                Some(params.x)
+            }
+            _ => None,
+        })
         .collect();
-    assert_eq!(draws.len(), 2, "两个字都必须降级到正文层");
-    assert!(draws.iter().all(|d| d.image.is_some()), "必须是图像字形");
-    assert_eq!((draws[0].x, draws[1].x), (10, 50));
-    assert_eq!(
-        (draws[0].image.as_ref().unwrap().width, draws[0].image.as_ref().unwrap().height),
-        (45, 45),
-        "原地 SIZE5 的目标尺寸必须并入候选绘制尺寸"
-    );
+    assert_eq!(merge_xs, vec![Some(10.0), Some(50.0)], "两个字都必须合并到正文层");
+    let meido = cmds
+        .iter()
+        .filter(|c| matches!(
+            &c.kind,
+            yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
+                if action == "meido" && target.layer.display() == ":/W0/TX.TMP"
+        ))
+        .count();
+    assert_eq!(meido, 2, "每个字一次 MEIDO 着色");
+    let sizes: Vec<(Option<f64>, Option<f64>)> = cmds
+        .iter()
+        .filter_map(|c| match &c.kind {
+            yu_gfx::surface::SurfaceCommandKind::Image {
+                action,
+                target,
+                params,
+                ..
+            } if action == "size5" && target.layer.display() == ":/W0/TX.TMP" => {
+                Some((params.sx, params.sy))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sizes, vec![(Some(45.0), Some(45.0)), (Some(45.0), Some(45.0))]);
 }

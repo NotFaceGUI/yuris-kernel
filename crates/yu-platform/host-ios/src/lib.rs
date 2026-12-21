@@ -3,23 +3,17 @@
 //! # 定位
 //!
 //! 与 Android / 桌面共用同一份 `yu-engine` 装配:本 crate 不解释游戏语义,
-//! 只做「会话管理 + 平台出口」。会话核心复用 `yu-host-android` 的公开 Rust
-//! API —— 该 crate 的 JNI 导出(`jni_entry`)只是薄壳,`init_session` /
-//! `tick` / `frame_rgba` / `set_input` / `suspend` / `pending_dialogs_json`
-//! 等与目标架构无关,开发机上的 `tests/session.rs` 就是直接跑这条链路。
+//! 只做「会话管理 + 平台出口」。会话核心复用 `yu-host-mobile`(平台中立
+//! 的 `init_session` / `tick` / `frame_rgba` / `set_input` / `suspend` /
+//! `pending_dialogs_json` 等 API),开发机上的测试直接跑这条链路。
 //!
-//! **这是临时桥**:等 `host-android` 把平台中立会话抽成 `yu-host-mobile`
-//! 后,本 crate 改为依赖公共核心;C ABI 与 Swift 壳不受影响。
+//! # 现状(未完成骨架,非产品)
 //!
-//! # 现状(骨架)
-//!
-//! - **可用**:`soft` 后端完整会话(启动 / tick / RGBA 帧拉取 / 输入 /
-//!   DIALOG / 挂起恢复 / 存档);C ABI 见 `include/yu_ios.h`。
-//! - **未接**:Metal 零拷贝上屏。`attach_layer` 固定返回 `UNSUPPORTED`;
-//!   接线需要先给 `host-android` 抽 `Presenter` 端口(现在的
-//!   `attach_surface` 直接收 `present::NativePresenter`),iOS 侧再用
-//!   `wgpu::SurfaceTargetUnsafe::CoreAnimationLayer` 建 surface
-//!   (wgpu 30 `src/api/surface.rs:430`,Metal backend 默认开启)。
+//! - 本 crate 保留 C ABI 骨架;Metal 零拷贝上屏尚未实现
+//!   (`attach_layer` 返回 `UNSUPPORTED`),当前只通过 `frame_rgba` 提供
+//!   RGBA 帧回退,不能作为产品渲染路径。会话/输入/存档逻辑复用
+//!   `yu-host-mobile`,待补 `wgpu::SurfaceTargetUnsafe::CoreAnimationLayer`
+//!   上屏后再验收。
 //!
 //! # 线程模型
 //!
@@ -74,16 +68,15 @@ pub fn last_error() -> Option<String> {
 /// 按 JSON 配置启动会话(与 Android `nativeInitJson` 同一套键)。
 ///
 /// `data_root` / `save_root` 由 iOS 壳给 app 容器内的路径;`backend` 缺省
-/// `soft`。返回启动摘要(含数据包数量、后端、日志路径等)。
+/// wgpu(非产品骨架)。返回启动摘要(含数据包数量、后端、日志路径等)。
 pub fn init_json(json: &str) -> Result<String, String> {
-    // `host-android` 的 `init_logcat` / `init_file_logging` 只在 Android
-    // 目标生效;iOS 上先装同一个平台无关日志器(stderr → Xcode console,
-    // 可选文件),否则引擎内部 `log::info!/warn!` 全部被丢弃。
+    // 先装平台无关日志器(stderr → Xcode console,可选文件),否则引擎内部
+    // `log::info!/warn!` 全部被丢弃。
     if let Err(error) = init_logging(json) {
         set_error(error.clone());
         return Err(error);
     }
-    match yu_host_android::start_session_json(json) {
+    match yu_host_mobile::start_session_json(json) {
         Ok(summary) => {
             clear_error();
             log::info!(target: "yu-ios", "[boot] {summary}");
@@ -102,8 +95,8 @@ pub fn init_json(json: &str) -> Result<String, String> {
 /// 出口写 stderr)。`log_file` 的相对路径与 `start_engine` 同口径:相对
 /// `data_root` 解析。
 fn init_logging(json: &str) -> Result<(), String> {
-    let config = yu_host_android::RunConfig::from_json(json)?;
-    yu_host_android::logging::init(if config.quiet {
+    let config = yu_host_mobile::RunConfig::from_json(json)?;
+    yu_host_mobile::logging::init(if config.quiet {
         log::Level::Warn
     } else {
         log::Level::Info
@@ -116,9 +109,9 @@ fn init_logging(json: &str) -> Result<(), String> {
         };
         // 与 Android 宿主同口径:文件门槛取 `log_level`,不受 `quiet` 影响
         // —— 否则 iOS 侧也会出现「开了调试日志却只有 warn」。
-        yu_host_android::logging::set_file(
+        yu_host_mobile::logging::set_file(
             &resolved,
-            yu_host_android::logging::to_log_level(config.log_level),
+            yu_host_mobile::logging::to_log_level(config.log_level),
         )
         .map_err(|error| format!("创建日志文件 {} 失败: {error}", resolved.display()))?;
     }
@@ -128,7 +121,7 @@ fn init_logging(json: &str) -> Result<(), String> {
 /// 推进一帧。返回码与 `host-android` 一致:
 /// `0` 继续 / `1` 游戏结束 / `4` 宿主销毁请求 / `-1` 未初始化 / `-2` 失败。
 pub fn tick() -> i32 {
-    let code = yu_host_android::tick();
+    let code = yu_host_mobile::tick();
     if code < 0 {
         set_error(format!("tick 返回 {code}(详细原因看 status)"));
     }
@@ -138,34 +131,34 @@ pub fn tick() -> i32 {
 /// 当前帧尺寸 `(w, h)`;`(0, 0)` = 还没有帧。
 #[must_use]
 pub fn frame_size() -> (u32, u32) {
-    yu_host_android::frame_size()
+    yu_host_mobile::frame_size()
 }
 
 /// 当前帧 RGBA 副本;空 = 还没有帧。
 #[must_use]
 pub fn frame_rgba() -> Vec<u8> {
-    yu_host_android::frame_rgba()
+    yu_host_mobile::frame_rgba()
 }
 
 /// 注入按钮(`MOUSE_L` / `MOUSE_R` / `KEY_ENTER` …)。
 pub fn set_input(button: &str, pressed: bool) -> i32 {
-    yu_host_android::set_input(button, pressed)
+    yu_host_mobile::set_input(button, pressed)
 }
 
 /// 注入光标(游戏视口像素坐标)。
 pub fn set_cursor(x: i64, y: i64) -> i32 {
-    yu_host_android::set_cursor(x, y)
+    yu_host_mobile::set_cursor(x, y)
 }
 
 /// 当前待回答 DIALOG 的 JSON;**空串 = 没有**。
 #[must_use]
 pub fn pending_dialogs_json() -> String {
-    yu_host_android::pending_dialogs_json()
+    yu_host_mobile::pending_dialogs_json()
 }
 
 /// 回答一条 DIALOG(可从任意线程调用)。
 pub fn answer_dialog(id: u64, button: u8, text: Option<&str>) -> Result<(), String> {
-    match yu_host_android::answer_dialog(id, button, text) {
+    match yu_host_mobile::answer_dialog(id, button, text) {
         Ok(()) => Ok(()),
         Err(error) => {
             set_error(error.clone());
@@ -176,50 +169,50 @@ pub fn answer_dialog(id: u64, button: u8, text: Option<&str>) -> Result<(), Stri
 
 /// 生命周期挂起(停时钟/停泵;可从任意线程调用)。
 pub fn suspend() -> i32 {
-    yu_host_android::suspend()
+    yu_host_mobile::suspend()
 }
 
 /// 生命周期恢复(可从任意线程调用)。
 pub fn resume() -> i32 {
-    yu_host_android::resume()
+    yu_host_mobile::resume()
 }
 
 /// 退出细分:1 主脚本走完 / 2 脚本 `END` / 3 `END`+RESTART / 0 运行中。
 pub fn lifecycle() -> i32 {
-    yu_host_android::lifecycle_code()
+    yu_host_mobile::lifecycle_code()
 }
 
 /// 取走并清除关窗请求。
 pub fn take_shutdown_request() -> i32 {
-    yu_host_android::take_shutdown_request()
+    yu_host_mobile::take_shutdown_request()
 }
 
 /// 登记视口尺寸变化(渲染线程下一帧执行)。
 pub fn request_resize(width: u32, height: u32) -> i32 {
-    yu_host_android::request_resize(width, height)
+    yu_host_mobile::request_resize(width, height)
 }
 
 /// 释放会话;返回是否真的销毁了一个会话。
 pub fn shutdown() -> bool {
-    yu_host_android::shutdown()
+    yu_host_mobile::shutdown()
 }
 
 /// 诊断摘要(状态、帧号、fps、对账数字、最近错误)。
 #[must_use]
 pub fn status_text() -> String {
-    yu_host_android::status_text()
+    yu_host_mobile::status_text()
 }
 
 /// 探测一个路径是不是引擎认得的数据入口(`Project::discover` 同一判据)。
 #[must_use]
 pub fn probe_root(path: &str) -> String {
-    yu_host_android::probe_game_root(path)
+    yu_host_mobile::probe_game_root(path)
 }
 
 /// 系统字体族名单(每行一个)。
 #[must_use]
 pub fn list_fonts() -> String {
-    yu_host_android::list_font_families().join("\n")
+    yu_host_mobile::list_font_families().join("\n")
 }
 
 /// 构建目标标记。
@@ -228,7 +221,7 @@ pub fn version_tag() -> String {
     format!(
         "yu-host-ios {} / {}",
         env!("CARGO_PKG_VERSION"),
-        yu_host_android::version_tag()
+        yu_host_mobile::version_tag()
     )
 }
 
@@ -484,7 +477,7 @@ mod c_entry {
     const VERSION: &[u8] = concat!(
         "yu-host-ios ",
         env!("CARGO_PKG_VERSION"),
-        " (soft; metal pending)\0"
+        " (unimplemented; metal pending)\0"
     )
     .as_bytes();
 

@@ -1,8 +1,8 @@
-//! 故障快照演示(P5/H-P5-01):合成 panic → `dump_on_fault` → 离线重演到故障帧。
+//! 故障快照演示:合成 panic → `dump_on_fault` → 离线重演到故障帧。
 //!
 //! 这是宿主接线的参考实现:真实宿主在启动时挂 ring,在 panic hook /
 //! `catch_unwind` / Fatal Diag 处调用 `EventRecorder::dump_on_fault`。
-//! 桌面宿主(winit)的接线归 P1/P4,见交接件 H-P5-01。
+//! 桌面宿主(winit)可在 panic hook 中接入同一 dump/replay 流程。
 //!
 //! 用法:
 //! ```text

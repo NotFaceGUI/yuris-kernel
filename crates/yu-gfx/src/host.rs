@@ -68,6 +68,29 @@ pub trait PsbProbe {
     ) -> Option<crate::SizeU32>;
 }
 
+/// 表面命令执行驱动(Engine 装配层注入)。
+///
+/// `GfxState` 在命令处理体内同步发 `SurfaceCommand`;宿主在每次同步回调结束
+/// 前按序驱动本端口执行,保证同一命令之后的 `CGINFO/ONMOUSE/COPY` 看到
+/// 命令时刻像素(官方 `+0x90` 同步读写)。
+pub trait SurfaceDriver {
+    fn apply_surface(
+        &mut self,
+        cmd: &crate::surface::SurfaceCommand,
+        state: &GfxState,
+    ) -> Result<crate::surface::SurfaceAck, Diag>;
+
+    /// 命令执行后的实际表面尺寸(目前用于 `TRIM` 等会改变表面宽高的动作,
+    /// 让 GfxState 的层矩形 `+0x78/+0x7c` 与官方命令内同步更新)。
+    fn applied_surface_size(
+        &mut self,
+        cmd: &crate::surface::SurfaceCommand,
+    ) -> Option<crate::SizeU32> {
+        let _ = cmd;
+        None
+    }
+}
+
 /// `GfxState` 的共享句柄(宿主与调用方共用同一状态)。
 pub struct GfxHost {
     state: Rc<RefCell<GfxState>>,
@@ -75,6 +98,8 @@ pub struct GfxHost {
     sampler: Option<Box<dyn TextureSampler>>,
     /// `SAVE[ID]/LOAD[ID]` 的像素通道;未注入时两条命令按 Unimplemented。
     capture: Option<Box<dyn LayerCapture>>,
+    /// 表面命令执行驱动(Engine 注入;独立 GfxState 测试为 `None`)。
+    surface: Option<Box<dyn SurfaceDriver>>,
 }
 
 impl GfxHost {
@@ -83,6 +108,35 @@ impl GfxHost {
             state,
             sampler: None,
             capture: None,
+            surface: None,
+        }
+    }
+
+    /// 注入表面命令执行驱动(产品路径)。
+    pub fn set_surface_driver(&mut self, driver: Box<dyn SurfaceDriver>) {
+        self.surface = Some(driver);
+    }
+
+    fn drain_surface_commands(&mut self) {
+        if self.surface.is_none() {
+            return;
+        }
+        let GfxHost { state, surface, .. } = self;
+        let cmds = state.borrow_mut().drain_surface_commands();
+        if cmds.is_empty() {
+            return;
+        }
+        let driver = surface.as_mut().expect("checked above");
+        let mut state = state.borrow_mut();
+        for cmd in &cmds {
+            match driver.apply_surface(cmd, &state) {
+                Ok(_) => {
+                    if let Some(size) = driver.applied_surface_size(cmd) {
+                        state.note_surface_size(cmd, size);
+                    }
+                }
+                Err(diag) => state.push_surface_error(diag),
+            }
         }
     }
 
@@ -105,6 +159,7 @@ impl GfxHost {
 impl GraphicsHost for GfxHost {
     fn apply_event(&mut self, ev: &VmEvent) {
         self.state.borrow_mut().on_event(ev);
+        self.drain_surface_commands();
     }
 
     /// 零拷贝消费借用参数(C-02):`emit_domain_borrowed` 传进来的
@@ -122,6 +177,7 @@ impl GraphicsHost for GfxHost {
         self.state
             .borrow_mut()
             .on_domain(domain, name, args, frame, script, pc);
+        self.drain_surface_commands();
     }
 
     fn query(&mut self, command: &str, args: &[ArgValue]) -> Result<Value, Diag> {
@@ -158,13 +214,17 @@ impl GraphicsHost for GfxHost {
     }
 
     fn restore_layer(&mut self, id: &[u8], image: &CapturedImage) -> Result<bool, Diag> {
-        let GfxHost { state, capture, .. } = self;
-        match capture {
-            Some(capture) => {
-                let mut state = state.borrow_mut();
-                capture.restore(&mut state, id, image)
+        let restored = {
+            let GfxHost { state, capture, .. } = self;
+            match capture {
+                Some(capture) => {
+                    let mut state = state.borrow_mut();
+                    capture.restore(&mut state, id, image)
+                }
+                None => Ok(false),
             }
-            None => Ok(false),
-        }
+        };
+        self.drain_surface_commands();
+        restored
     }
 }

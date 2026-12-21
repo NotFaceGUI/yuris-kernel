@@ -186,8 +186,11 @@ for abi in "${ABIS[@]}"; do
   printf '==> cargo build %s (%s)\n' "$target" "$abi"
   # cpal 在 Android 上走 oboe(C++ 实现):so 必须链 libc++_shared,否则
   # 运行时 dlopen 报 `cannot locate symbol "__cxa_pure_virtual"`。
-  RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-lc++_shared" \
-    cargo build -p yu-host-android --release --target "$target" \
+  # 16 KiB page size(Android 15+ 设备):未压缩 so 的 PT_LOAD 必须按 16384
+  # 对齐;NDK 链接器默认可能仍是 4096(实测旧产物为 4096),发布前用
+  # `readelf -l` 检查 PT_LOAD 的 Align 为 0x4000。
+  RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-lc++_shared -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384" \
+    cargo build -p yu-host-android --release --target "$target" --locked \
       --manifest-path "$REPO_ROOT/Cargo.toml"
 done
 

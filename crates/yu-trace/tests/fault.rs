@@ -1,4 +1,4 @@
-//! P5 验收:故障快照(ring buffer / dump / 离线重演)与帧描述投影。
+//! 故障快照(ring buffer / dump / 离线重演)与帧描述投影回归。
 //!
 //! 覆盖:
 //! 1. ring 捕获命令摘要、Diag(含 Unimplemented 挂号)、输入、frame_description;
@@ -182,7 +182,7 @@ fn ring_dump_captures_diags_input_and_frame_description_and_replays() {
 
 #[test]
 fn catch_unwind_fault_is_dumpable_and_replayable() {
-    // H-P5-01 的 catch_unwind 路径:宿主捕获 panic 后调用 dump_on_fault,
+    // catch_unwind 路径:宿主捕获 panic 后调用 dump_on_fault,
     // 故障 tick 的现场仍完整(不需要全局 panic hook)。
     let dir = fresh_dir("fault-catch-unwind");
     let mut trace = boot_ring(yu_trace::RingConfig::default());

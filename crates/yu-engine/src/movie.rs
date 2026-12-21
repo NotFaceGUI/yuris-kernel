@@ -22,7 +22,10 @@ use crate::engine::EngineOptions;
 /// 保证新会话没有上一部影片的残留状态。
 #[must_use]
 pub fn build_movie_host(opts: &EngineOptions) -> Box<dyn MovieHost> {
+    #[cfg(feature = "movie")]
     let builtin = || -> Box<dyn MovieHost> { Box::new(yu_movie_plmpeg::PlmMovieHost::new()) };
+    #[cfg(not(feature = "movie"))]
+    let builtin = || -> Box<dyn MovieHost> { Box::new(UnavailableMovieHost) };
     match opts.movie_backend {
         MovieBackend::Builtin => builtin(),
         MovieBackend::External => match &opts.movie_external_factory {

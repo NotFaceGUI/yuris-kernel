@@ -10,10 +10,9 @@
 | `surface` | `Surface`(RGBA8 + 尺寸)、`blit` / `blit_rgba` |
 | `report` | `RenderReport`、`SkippedOp`(按 kind/reason/target 聚合)、`RenderPhases`(阶段微秒) |
 | `texture` | `TextureStore` 资产解码与探测序、`Texture`、`AssetIssue` |
-| `text` | `TextComposer` 与两条文本路径共用的栅格化/合成,`ComposedLayer`、增量脏区 |
+| `text` | `TextComposer`:字体解析/缓存、`CGACT[TEXT]` 与自动文本布局贴合绘制(像素由 `SurfaceSession` 命令时刻写入) |
 | `scale` | 共享区域重采样原语(GPU 后端只在 CPU 读回路径使用) |
 | `png` | RGBA8 → PNG 确定性编码;`png_libpng` 仅 Android |
-| `cache` | 图像加工缓存键(与后端无关的纯数据) |
 | `tuning` | `RenderTuning` / `PngBackend`:预取、缓存预算、文本 GPU、PNG 后端等运行参数 |
 
 关键契约:

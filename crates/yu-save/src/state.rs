@@ -1,19 +1,19 @@
-//! `SaveState`:存档/文件域的宿主状态机(B1 存档闭环)。
+//! `SaveState`:存档/文件域的宿主状态机。
 //!
 //! # 真值边界
 //!
 //! 1. **容器字节级闭环**:`yu-format::yssd` 对官方 0.495 产物 parse →
 //!    rebuild **逐字节一致**(269 块全量,`yu-format/tests/yssd_roundtrip.rs`)。
-//! 2. **块内容 = 预约时刻的值快照**(B1,REA 取证):`SAVE[DNO]` 处理体
+//! 2. **块内容 = 预约时刻的值快照**(REA 取证):`SAVE[DNO]` 处理体
 //!    `0x44c45c` → `0x44d73d` 在预约时刻写 btype/strict/var/clen/ulen 并
 //!    取当前值压缩入表;`SAVE[FILE]`(`0x44cd5a..`)只写文件头 + 偏移表,
 //!    按 DNO 升序流出**预约时**的字节;预约表**不被 flush 清空**
 //!    (SAVEEND `0x44e1a0` 才清;语料 es_GSD 每次刷盘后显式 SAVEEND)。
 //!    本状态机同型:`reserve` 快照、`flush` 写盘不清、`save_end` 清。
-//! 3. `FILEACT`/SAVE 刷盘**默认可写**(2026-10-24 主人令;官方原版已备份
+//! 3. `FILEACT`/SAVE 刷盘**默认可写**(官方原版已备份
 //!    `save-backup-20261024/`);显式构造只读状态机(单测)才拒绝。
 //! 4. 事件是**事实记录**;SAVE/LOAD/SAVEEND 的语义经 `yu-rt` 的
-//!    `SaveHost` 同步契约(B1 裁 1-A/裁 2-A)进入本状态机,事件流里的
+//!    `SaveHost` 同步契约进入本状态机,事件流里的
 //!    这三条不再重复消费(`apply_event` 只剩 FILEACT/SAVEINFO/FILEINFO)。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,7 +40,7 @@ pub struct SlotFile {
     pub dnos: BTreeMap<u32, u16>,
 }
 
-/// 一次 `SAVE[DNO]` 预约(**值快照**,B1)。
+/// 一次 `SAVE[DNO]` 预约(**值快照**)。
 ///
 /// 形态 = 官方预约表(`0x7fad1c`/`0x7fbe1c` 按 DNO 索引)的内核投影:
 /// 块类型 0 = 单变量(整组快照);块类型 2 = 多变量组(逐子块,顺序 =
@@ -448,7 +448,7 @@ impl SaveState {
         let command = name.as_str();
         match command {
             "SAVE" | "LOAD" | "SAVEEND" => {
-                // B1:这三条经 `SaveHost` 同步契约处理(预约/刷盘/拉取都在
+                // 这三条经 `SaveHost` 同步契约处理(预约/刷盘/拉取都在
                 // 命令时刻),事件流里不再重复消费(计数走同步路径)。
             }
             "FILEACT" => {
@@ -483,7 +483,7 @@ impl SaveState {
         }
     }
 
-    // ---------------------------------------------------- 同步契约(B1)
+    // ---------------------------------------------------- 同步契约
 
     /// `SAVE[DNO=n SET=@x]`:预约一块(块类型 0),**快照当前值**
     /// (REA `0x44d73d`)。同 DNO 语义分代:0.495/0.479 替换(`0x44c740`),
@@ -1368,7 +1368,7 @@ impl SaveState {
     ///
     /// 块类型 0 → 单项(`var = None`,写调用方 `LET` 目标);块类型 2 →
     /// 逐子块按块内 var_id 恢复(REA `0x447460..`,不读 `LET`/`G_*`);
-    /// 块类型 1 = 配置块,段内语义未逆向 ⇒ 不解释(DIV-RT-012/B13)。
+    /// 块类型 1 = 配置块,段内语义未逆向 ⇒ 不解释(DIV-RT-012)。
     pub fn load_block(&mut self, file: &str, dno: u32) -> Result<LoadedBlock, Diag> {
         self.load_calls += 1;
         let path = self.confined_path(file)?;
@@ -1468,7 +1468,7 @@ impl SaveState {
             }
             1 => Err(error::recoverable(
                 code::COMMAND_UNIMPLEMENTED,
-                format!("{source} DNO={dno}] 配置块(btype 1)不解释(DIV-RT-012/B13)"),
+                format!("{source} DNO={dno}] 配置块(btype 1)不解释(DIV-RT-012)"),
             )),
             other => Err(error::recoverable(
                 code::CONTAINER,
@@ -1935,7 +1935,7 @@ impl SaveState {
 
 /// 快照 → YSSD 值载荷(容器 `ty u32 + dims + dlen + data`;布局事实见
 /// `yu-format/src/yssd.rs` `YssdValue`)。INT/FLT 每元素 8 字节,STR 逐
-/// 元素 `{u32 长 + 字节}`——与官方产物一致(P4 roundtrip 自证)。
+/// 元素 `{u32 长 + 字节}`——与官方产物一致(roundtrip 自证)。
 fn snapshot_payload(snap: &VarSnapshot) -> Result<yu_format::yssd::YssdValue, Diag> {
     let ty = match snap.ty {
         ElemType::Int => yu_format::yssd::YssdValueType::Int,
@@ -2226,7 +2226,7 @@ mod tests {
 
     /// `SAVE[FILE]` 写完必须释放块快照:否则主存档的全局块会泄漏进
     /// 下一次 `SAVE[FILE=kidoku.sd]`,官方 LOAD 时目标变量维数不符
-    /// (hajiron v555 第 475 行)。
+    /// `<v555-sample-sl>` 第 475 行(真名见 AGENTS.md)。
     #[test]
     fn flush_releases_blocks_before_next_file() {
         let root = temp_root("sv-flush-scope");

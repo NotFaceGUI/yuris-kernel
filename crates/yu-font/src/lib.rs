@@ -5,7 +5,7 @@
 //!
 //! * font discovery/loading (`FontSource`, `FaceId`, engine default family
 //!   fallback);
-//! * glyph rasterization through swash into 8-bit coverage;
+//! * glyph rasterization port (`GlyphRasterizer`) backed by an explicitly injected crate (FreeType backend in this workspace);
 //! * the complete style pipeline (SX/SY, BOLD, ANTIALIASING, COLOR/COLOR2,
 //!   GRADATION, DRAWMODE, outline, shadow, ROTATION, italic, kerning);
 //! * a bounded deterministic glyph cache;
@@ -32,7 +32,11 @@
 //! # fn main() -> Result<(), yu_log::Diag> {
 //! let source = FontSource::load_system_fonts()?;
 //! let face = source.default_face()?;
-//! let mut renderer = FontRenderer::new(source, CacheLimits::default());
+//! let mut renderer = FontRenderer::new(
+//!     source,
+//!     CacheLimits::default(),
+//!     Box::new(yu_font_freetype::FreeTypeRasterizer::new()),
+//! );
 //! let style = TextStyle::engine_default(face);
 //! let image = renderer.render_glyph('あ', &style, StylePolicy::Strict)?;
 //! assert_eq!(image.rgba.len(), (image.width * image.height * 4) as usize);
@@ -62,7 +66,7 @@ pub use color::{Rgb, Rgba};
 pub use config::{FontCommand, FontSlot};
 pub use image::{GlyphBitmap, GlyphImage, GlyphRun};
 pub use layout::{HorizontalLayout, PlacedGlyph, TextLayout};
-pub use raster::{RasterParams, Rasterizer};
+pub use raster::{GlyphRasterizer, RasterParams};
 pub use render::{compose_glyph, render_glyph_once, FontRenderer};
 pub use source::{
     families_from_bytes, FaceId, FaceInfo, FaceOrigin, FaceStyle, FamilyEntry, FontSource,

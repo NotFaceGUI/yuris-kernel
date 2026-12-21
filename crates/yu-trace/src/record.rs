@@ -22,7 +22,7 @@ use crate::json::{self, FieldError, Fields, Json};
 /// 当前协议版本。任何字段增删或语义变化都必须递增,并在 `SCHEMA.md` 留痕。
 ///
 /// - v1:2026-10-19 初版(边界①②)。
-/// - v2:2026-10-19 审查修订 —— header 补全启动配置(script_key/debug_mode/argv 摘要),
+/// - 2026-10-19 审查修订 —— header 补全启动配置(script_key/debug_mode/argv 摘要),
 ///   否则"用 header 重跑"无法闭合;`trace.length` 单列记录数不等。
 /// - v3:2026-10-20 producer-neutral —— header 增加 `producer`(kernel/official/
 ///   采集器版本/样本 hash)与 `clock`(tick_at 的 now_ms 序列);③
@@ -657,6 +657,7 @@ impl BootSummary {
         }
         Ok(yu_rt::BootConfig {
             entry_label: self.entry.clone(),
+            plan_ir: false,
             fps: self.fps,
             start_ms: self.start_ms,
             // trace 回放保持确定性注入时钟;`@_TIME` 不引入墙钟(DIV-RT-009)。
@@ -788,7 +789,7 @@ impl TraceValue {
     }
 }
 
-/// 引用槽携带的变量身份(`ArgValue::reference`;DIV-RT-042,B1)。
+/// 引用槽携带的变量身份(`ArgValue::reference`;DIV-RT-042)。
 ///
 /// `prefix` = 工程源码的空间前缀字节(`@`=0x40 / `$`=0x24 / 旧式 0x60/0x23,
 /// DIV-RT-017);`id` = 变量 id(u16)。
@@ -1357,8 +1358,8 @@ fn take_args(fields: &mut Fields<'_>, line: u64, key: &str) -> Result<Vec<TraceA
             .map_err(|_| error::parse(line, format!("slot out of u8 range: {slot}")))?;
         let value = arg_fields.take("value").map_err(|e| field_error(line, e))?;
         let value = parse_trace_value(line, value)?;
-        // 引用身份:B1 起携带;旧 trace 无该字段(或显式 null)按 None 读,
-        // 向后兼容(任务书 B1 §2.2)。
+        // 引用身份:新 trace 携带;旧 trace 无该字段(或显式 null)按 None 读,
+        // 保持向后兼容。
         let reference = match arg_fields.take("reference") {
             Ok(Json::Null) => None,
             Ok(other) => {

@@ -13,7 +13,7 @@ use crate::layer::{
     BlendMode, EngineValue, ImageFormat, Layer, LayerId, LayerKind, LayerStatus, RectI, SizeU32,
     StageArg, StageOp, TextureFactorRule, TextureRef, Transform, Transition,
 };
-use crate::op::{CopyRegion, CopySource, CopyTiming, ImageAction, Op, OpStatus};
+use crate::op::Op;
 use crate::pass::{Pass, PassTarget};
 
 fn esc_str(out: &mut String, s: &str) {
@@ -379,52 +379,8 @@ pub fn layer(out: &mut String, l: &Layer) {
     out.push_str("]}");
 }
 
-fn op_status(out: &mut String, s: OpStatus) {
-    match s {
-        OpStatus::Executable => out.push_str("{\"executable\":true}"),
-        OpStatus::Unimplemented(why) => {
-            out.push_str("{\"executable\":false,\"reason\":");
-            esc_str(out, why);
-            out.push('}');
-        }
-    }
-}
-
-fn copy_region(out: &mut String, r: &CopyRegion) {
-    match r {
-        CopyRegion::Full => out.push_str("{\"kind\":\"full\"}"),
-        CopyRegion::Partial { x, y, x2, y2 } => {
-            out.push_str("{\"kind\":\"partial\",\"x\":");
-            opt_i64(out, *x);
-            out.push_str(",\"y\":");
-            opt_i64(out, *y);
-            out.push_str(",\"x2\":");
-            opt_i64(out, *x2);
-            out.push_str(",\"y2\":");
-            opt_i64(out, *y2);
-            out.push('}');
-        }
-    }
-}
-
-fn opt_i64(out: &mut String, v: Option<i64>) {
-    match v {
-        Some(n) => out.push_str(&n.to_string()),
-        None => out.push_str("null"),
-    }
-}
 
 /// `SIZE/SIZE2` 的目标尺寸是浮点(实测 `SY=825.5`),保留小数。
-fn opt_f64(out: &mut String, v: Option<f64>) {
-    match v {
-        Some(n) => out.push_str(&n.to_string()),
-        None => out.push_str("null"),
-    }
-}
-
-fn image_action(out: &mut String, a: &ImageAction) {
-    esc_str(out, a.name());
-}
 
 pub fn op(out: &mut String, o: &Op) {
     match o {
@@ -457,94 +413,6 @@ pub fn op(out: &mut String, o: &Op) {
             }
             out.push_str(",\"layer\":");
             layer(out, &t.layer);
-            out.push('}');
-        }
-        Op::Mask(m) => {
-            out.push_str("{\"op\":\"mask\",\"mask\":");
-            wid(out, &m.mask);
-            out.push_str(",\"layer\":");
-            layer(out, &m.layer);
-            out.push('}');
-        }
-        Op::Copy(c) => {
-            out.push_str("{\"op\":\"copy\",\"copy\":");
-            out.push_str(&c.id.0.to_string());
-            out.push_str(",\"kind\":");
-            esc_str(out, c.kind.name());
-            out.push_str(",\"source\":");
-            match &c.source {
-                CopySource::Layer(x) => {
-                    out.push_str("{\"kind\":\"layer\",\"id\":");
-                    wid(out, x);
-                    out.push('}');
-                }
-                CopySource::Group(x) => {
-                    out.push_str("{\"kind\":\"group\",\"id\":");
-                    wid(out, x);
-                    out.push('}');
-                }
-                // 与历史输出逐字节一致：屏幕源序列化为主窗口组。
-                // （类型在 Rust 侧区分，JSON 只是诊断投影。）
-                CopySource::Screen(x) => {
-                    out.push_str("{\"kind\":\"group\",\"id\":");
-                    wid(out, x);
-                    out.push('}');
-                }
-            }
-            out.push_str(",\"dest\":");
-            wid(out, &c.dest);
-            out.push_str(",\"region\":");
-            copy_region(out, &c.region);
-            out.push_str(",\"timing\":");
-            esc_str(
-                out,
-                match c.timing {
-                    CopyTiming::CommandCurrent => "command_current",
-                },
-            );
-            out.push_str(",\"status\":");
-            op_status(out, c.status);
-            out.push('}');
-        }
-        Op::Image(i) => {
-            out.push_str("{\"op\":\"image\",\"source\":");
-            wid(out, &i.source);
-            out.push_str(",\"target\":");
-            match &i.target {
-                Some(t) => wid(out, t),
-                None => out.push_str("null"),
-            }
-            out.push_str(",\"action\":");
-            image_action(out, &i.action);
-            out.push_str(",\"set\":");
-            match &i.set {
-                Some(v) => engine_value(out, v),
-                None => out.push_str("null"),
-            }
-            out.push_str(",\"set2\":");
-            match &i.set2 {
-                Some(v) => engine_value(out, v),
-                None => out.push_str("null"),
-            }
-            out.push_str(",\"setstr\":");
-            match &i.set_str {
-                Some(v) => esc_bytes(out, v),
-                None => out.push_str("null"),
-            }
-            out.push_str(",\"sx\":");
-            opt_f64(out, i.sx);
-            out.push_str(",\"sy\":");
-            opt_f64(out, i.sy);
-            out.push_str(",\"x\":");
-            opt_f64(out, i.x);
-            out.push_str(",\"y\":");
-            opt_f64(out, i.y);
-            out.push_str(",\"x2\":");
-            opt_f64(out, i.x2);
-            out.push_str(",\"y2\":");
-            opt_f64(out, i.y2);
-            out.push_str(",\"status\":");
-            op_status(out, i.status);
             out.push('}');
         }
     }
@@ -672,15 +540,8 @@ fn text(out: &mut String, t: &crate::text::TextRun) {
 fn text_frame_extras(out: &mut String, f: &crate::frame::CompositorFrame) {
     if let Some(l) = &f.text_layout {
         out.push_str(",\"text_layout\":{\"target\":");
-        match &l.target {
-            Some(t) => wid(out, t),
-            None => out.push_str("null"),
-        }
-        out.push_str(",\"origin\":[");
-        out.push_str(&l.origin.0.to_string());
-        out.push(',');
-        out.push_str(&l.origin.1.to_string());
-        out.push_str("],\"style\":{\"color\":");
+        wid(out, &l.target);
+        out.push_str(",\"style\":{\"color\":");
         out.push_str(&l.style.color.to_string());
         out.push_str(",\"size_x\":");
         out.push_str(&l.style.size_x.to_string());
@@ -722,47 +583,6 @@ fn text_frame_extras(out: &mut String, f: &crate::frame::CompositorFrame) {
             out.push('}');
         }
         out.push_str("]}");
-    }
-    if !f.text_draws.is_empty() {
-        out.push_str(",\"text_draws\":[");
-        for (i, d) in f.text_draws.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"target\":");
-            wid(out, &d.target);
-            out.push_str(",\"bytes\":");
-            esc_bytes(out, &d.bytes);
-            out.push_str(",\"x\":");
-            out.push_str(&d.x.to_string());
-            out.push_str(",\"y\":");
-            out.push_str(&d.y.to_string());
-            out.push_str(",\"set\":");
-            out.push_str(&d.set.to_string());
-            out.push_str(",\"bno\":");
-            match d.bno {
-                Some(v) => out.push_str(&v.to_string()),
-                None => out.push_str("null"),
-            }
-            // 非图像字形的 JSON 逐字节保持旧格式(既有 golden 的
-            // `display_json_sha256` 不因新增字段变化);只有外字项带 `image`。
-            if let Some(img) = &d.image {
-                out.push_str(",\"image\":{\"asset\":");
-                esc_bytes(out, &img.asset);
-                out.push_str(",\"width\":");
-                out.push_str(&img.width.to_string());
-                out.push_str(",\"height\":");
-                out.push_str(&img.height.to_string());
-                out.push_str(",\"tint\":");
-                match img.tint {
-                    Some(v) => out.push_str(&v.to_string()),
-                    None => out.push_str("null"),
-                }
-                out.push('}');
-            }
-            out.push('}');
-        }
-        out.push(']');
     }
 }
 
@@ -893,7 +713,7 @@ pub fn to_json(f: &CompositorFrame) -> String {
         text(&mut out, t);
     }
     out.push(']');
-    // `text_layout`/`text_draws` 是帧级兄弟成员(每个 extra 自带前导逗号);
+    // `text_layout` 是帧级成员(每个 extra 自带前导逗号);
     // 在 `"text":[...]` 数组**闭合之后**追加,空 text + 非空 extras 也合法。
     text_frame_extras(&mut out, f);
     out.push_str(",\"diagnostics\":");
@@ -923,7 +743,7 @@ pub fn to_display_json(f: &CompositorFrame) -> String {
         text(&mut out, t);
     }
     out.push(']');
-    // 与 `to_json` 同口径:`text_layout`/`text_draws` 是帧级兄弟成员,
+    // 与 `to_json` 同口径:`text_layout` 是帧级成员,
     // 不在 `"text"` 数组内部(旧写法在空 text 时产出非法 JSON)。
     text_frame_extras(&mut out, f);
     out.push_str(",\"diagnostics\":");

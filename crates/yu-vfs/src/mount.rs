@@ -4,7 +4,7 @@
 //! 精确匹配;上层存在文件时,下层同路径的目录整体被遮蔽。
 //!
 //! 接线在 `yu-cli/src/project.rs`(`Project::update_packs` 枚举增量包,
-//! `open_source` / `mount` 按序 push;批次 B5)。
+//! `open_source` / `mount` 按序 push)。
 
 use crate::{missing, not_dir, Codec, DataSource, Entry, LookupKey};
 use yu_log::Diag;

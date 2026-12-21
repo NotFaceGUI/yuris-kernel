@@ -1,6 +1,6 @@
 //! 终端产品输出。
 //!
-//! 任务书 K2 §0.1:`src/` 零 `println!/eprintln!/dbg!`;`yu-cli` 作为终端
+//! `src/` 零 `println!/eprintln!/dbg!`;`yu-cli` 作为终端
 //! 工具的产品输出**只**经过本模块。其它模块一律返回 `Result`/字符串,
 //! 由 `main`/`serve` 的边界决定打印到哪里。
 

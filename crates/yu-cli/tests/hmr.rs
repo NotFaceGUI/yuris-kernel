@@ -5,7 +5,7 @@
 //!   cargo test -p yu-cli --test hmr -- --ignored --nocapture
 //! ```
 //!
-//! 验收点(任务书 K2 §3):
+//! 验收点:
 //! 1. 改 `crates/yu-cli/src/build_info.rs` 的标记 → 子进程重建,
 //!    `/api/status.marker` 发生变化(引擎新版本);
 //! 2. 端到端 ≤ 15 s;

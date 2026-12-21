@@ -138,7 +138,7 @@ fn main() -> Result<(), Failure> {
         backend: if wgpu {
             yu_engine::engine::Backend::Wgpu
         } else {
-            yu_engine::engine::Backend::Soft
+            yu_engine::engine::Backend::Wgpu
         },
         ..EngineOptions::default()
     };
@@ -221,21 +221,7 @@ fn main() -> Result<(), Failure> {
                         layer.z, layer.alpha, layer.visible, layer.texture
                     );
                     if let yu_gfx::TextureRef::Snapshot(id) = &layer.texture {
-                        if let Some(snap) = f.screen_snapshots.get(id) {
-                            println!(
-                                "    SNAP id={} frame={} layers={} passes={} texts={}",
-                                id.0,
-                                snap.frame,
-                                snap.layer_ids.len(),
-                                snap.passes.len(),
-                                snap.text_draws.len()
-                            );
-                            for lid in &snap.layer_ids {
-                                println!("      SL-{}", lid.display());
-                            }
-                        } else {
-                            println!("    SNAP id={} (not in frame table)", id.0);
-                        }
+                        println!("    SNAP id={} (命令时刻表面)", id.0);
                     }
                 }
             }
@@ -265,31 +251,34 @@ fn main() -> Result<(), Failure> {
             // 图像日志里所有命中 SPL21/22 的项原样列出(含 SET/区域/状态),
             // 用于定位光照层表面是怎么被写成「白色 RGB + alpha 形状」的。
             if let Some(state) = engine.gfx_state() {
-                for op in state.images() {
-                    let src = op.source.display();
-                    let tgt = op
-                        .target
-                        .as_ref()
-                        .map(|t| t.display())
-                        .unwrap_or_else(|| "(in-place)".into());
+                for cmd in state.surface_commands() {
+                    let yu_gfx::surface::SurfaceCommandKind::Image {
+                        source, target, action, params, ..
+                    } = &cmd.kind
+                    else { continue; };
+                    let src = match source {
+                        yu_gfx::surface::SurfaceSource::Layer(k) => k.layer.display(),
+                        _ => "(non-layer)".into(),
+                    };
+                    let tgt = target.layer.display();
                     if !(src.contains("SPL21") || tgt.contains("SPL21")) {
                         continue;
                     }
                     println!(
-                        "  IALL seq={} {}->{} action={} set={:?} set2={:?} sx={:?} sy={:?} region=({:?},{:?},{:?},{:?}) status={:?}",
-                        op.seq,
+                        "  IALL seq={} {}->{} action={} set={:?} set2={:?} sx={:?} sy={:?} region=({:?},{:?},{:?},{:?}) executable={}",
+                        cmd.seq,
                         src,
                         tgt,
-                        op.action.name(),
-                        op.set.as_ref().and_then(|v| v.as_int()),
-                        op.set2.as_ref().and_then(|v| v.as_int()),
-                        op.sx,
-                        op.sy,
-                        op.x,
-                        op.y,
-                        op.x2,
-                        op.y2,
-                        op.status
+                        action,
+                        params.set,
+                        params.set2,
+                        params.sx,
+                        params.sy,
+                        params.x,
+                        params.y,
+                        params.x2,
+                        params.y2,
+                        params.executable
                     );
                 }
             }
@@ -298,35 +287,38 @@ fn main() -> Result<(), Failure> {
         if flare_trace {
             use std::io::Write as _;
             if let Some(state) = engine.gfx_state() {
-                for op in state.images() {
-                    if flare_seen.contains(&op.seq) {
+                for cmd in state.surface_commands() {
+                    let yu_gfx::surface::SurfaceCommandKind::Image {
+                        source, target, action, params, ..
+                    } = &cmd.kind
+                    else { continue; };
+                    if flare_seen.contains(&cmd.seq) {
                         continue;
                     }
-                    let src = op.source.display();
-                    let tgt = op
-                        .target
-                        .as_ref()
-                        .map(|t| t.display())
-                        .unwrap_or_else(|| "(in-place)".into());
+                    let src = match source {
+                        yu_gfx::surface::SurfaceSource::Layer(k) => k.layer.display(),
+                        _ => "(non-layer)".into(),
+                    };
+                    let tgt = target.layer.display();
                     if !(src.contains("SPL21") || src.contains("SPL22") || tgt.contains("SPL21") || tgt.contains("SPL22")) {
                         continue;
                     }
-                    flare_seen.insert(op.seq);
+                    flare_seen.insert(cmd.seq);
                     println!(
-                        "FLARE f{frame} seq={} {}->{} {} set={:?} set2={:?} sx={:?} sy={:?} region=({:?},{:?},{:?},{:?}) status={:?}",
-                        op.seq,
+                        "FLARE f{frame} seq={} {}->{} {} set={:?} set2={:?} sx={:?} sy={:?} region=({:?},{:?},{:?},{:?}) executable={}",
+                        cmd.seq,
                         src,
                         tgt,
-                        op.action.name(),
-                        op.set.as_ref().and_then(|v| v.as_int()),
-                        op.set2.as_ref().and_then(|v| v.as_int()),
-                        op.sx,
-                        op.sy,
-                        op.x,
-                        op.y,
-                        op.x2,
-                        op.y2,
-                        op.status
+                        action,
+                        params.set,
+                        params.set2,
+                        params.sx,
+                        params.sy,
+                        params.x,
+                        params.y,
+                        params.x2,
+                        params.y2,
+                        params.executable
                     );
                 }
             }
@@ -412,17 +404,21 @@ fn main() -> Result<(), Failure> {
                             }
                             println!("  V {name}[0..8] {vals:?}");
                         }
-                        for op in state.images().iter().rev().take(12) {
+                        for cmd in state.surface_commands().iter().rev().take(12) {
+                            let yu_gfx::surface::SurfaceCommandKind::Image {
+                                source, target, action, params, ..
+                            } = &cmd.kind
+                            else { continue; };
                             println!(
-                                "  I seq={} action={} src={} target={:?} x={:?} y={:?} sx={:?} sy={:?}",
-                                op.seq,
-                                op.action.name(),
-                                op.source.display(),
-                                op.target.as_ref().map(|t| t.display()),
-                                op.x,
-                                op.y,
-                                op.sx,
-                                op.sy
+                                "  I seq={} action={} src={:?} target={} x={:?} y={:?} sx={:?} sy={:?}",
+                                cmd.seq,
+                                action,
+                                source,
+                                target.layer.display(),
+                                params.x,
+                                params.y,
+                                params.sx,
+                                params.sy
                             );
                         }
                     }
@@ -445,7 +441,17 @@ fn main() -> Result<(), Failure> {
                         if let Some(layout) = &frame.text_layout {
                             println!("  T layout chars={}", layout.chars);
                         }
-                        for draw in frame.text_draws.iter().take(8) {
+                    }
+                    if let Some(state) = engine.gfx_state() {
+                        let mut shown = 0;
+                        for draw in state.surface_commands().iter().rev().filter_map(|c| match &c.kind {
+                            yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => Some(&**draw),
+                            _ => None,
+                        }) {
+                            if shown >= 8 {
+                                break;
+                            }
+                            shown += 1;
                             println!(
                                 "  T draw x={} y={} set={} bytes={:?} size=({},{})",
                                 draw.x,

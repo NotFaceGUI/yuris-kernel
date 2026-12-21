@@ -1,5 +1,14 @@
 # 渲染语义 1:1 证据表与后端执行契约(M3-GFX)
 
+> **v2 取证更正(2026-12-20)**:官方 0.495 表面模型见 `docs/v2-rewrite-report-2026-12-20.md`
+> §2.0:每层一张 CPU BGRA8 `+0x90` 表面,`+0x21c..+0x61c` 为 256 个派生 D3D tile
+> 纹理,`+0x61c` 为 E-mote 实时对象(不是组 RT);根层 `W0` 也是普通 Layer,
+> 由 `0x408b1d` 每帧 CPU 合成 kind=0,GDI `0x4178c4` 呈现,D3D `0x413dc8` 跳过
+> kind=0;`SAVE[ID]` 读取端是 `0x44c45c→0x44d73d→0x44db7c`(`0x4477c0` 是 LOAD
+> 反序列化器);`SIZE/SIZE2/SIZE3..` 是 CPU 重采样(`0x43772c`),`TRANSITION` 是
+> 命令内 CPU 原地混合;`CG[FILE=""]` 经 `0x40c748` 归一化为 `0x00808080` 透明灰。
+> 下文“主组直绘/组 RT/后缓冲”等旧表述按此更正,旧回放模型仅在历史文档保留。
+
 > 状态:2026-10-20,会话 M3-GFX。范围 = `yu-gfx` 语义层 + 可序列化
 > `CompositorFrame` + 证据表 + 回归。**不包含** wgpu/wasm/窗口实现。
 >
@@ -635,7 +644,7 @@ soft 已修,soft/wgpu 半透明像素逐通道差 0(测试
 | 审查 B11/§2“1 个可执行复制” | **J2 已更新**:`Op::Copy`(COPY/COPY2)现在全部可执行;`TEXCOPY`=PASTESPRITE、`TEXSSCOPY`=GETSS,不发射空快照、目标层保留原纹理(DIV-GFX-007) | `state.rs::cgact_copy`;EVID-T-11/12;REA `0x42e67f/0x42e68a` |
 | 手册“SX/SY 仅图层组有效” | **与引擎/真实脚本冲突**:图像层同样保存层矩形;`FILE=""+SX/SY` 是黑幕标准写法 | `FUN_00465730/0043772c/00408724`;`es_ERIS.yst:579` |
 | 旧线“COPY 复制上一帧已渲染目标” | **Refuted(至少 group 源)**:受控微场景显示 `COPY2 ID=":/W0/"` 取命令执行时的当前状态;命令后再改图层不影响快照 | `target/tmp/fidelity-micro6h-ref/frame_0005.png`;EVID-J-11 |
-| “主组 W0 按普通组离屏合成” | **错**:官方主组 W0 的子层直接画到屏幕;子组离屏 alpha 不参与父级合成 | `target/tmp/fidelity-micro5-ref/frame_0004.png`;EVID-J-08 |
+| “主组 W0 按普通组离屏合成” | **错(旧归因已按 §2.0 更正)**:根层 W0 是普通 Layer 的 CPU 表面,`0x408b1d` 每帧 CPU 合成 kind=0 子层到根 `+0x90`;D3D `0x413dc8` 跳过 kind=0;不是 GPU 组 RT | 报告 §2.0;`target/tmp/fidelity-micro5-ref/frame_0004.png`(像素观测保留) |
 
 ---
 

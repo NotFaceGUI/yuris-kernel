@@ -42,7 +42,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     let no_open = args.switch("no-open");
     let backend = match args.flag("backend") {
         Some(value) => Backend::parse(&value)?,
-        None => Backend::Soft,
+        None => Backend::Wgpu,
     };
     // 默认 release:实测 debug 的 ERIS 初始化帧 ~14 s,页面首帧不可接受。
     // `--debug` 显式换回 debug(要符号/断点时用)。

@@ -44,7 +44,6 @@ class SettingsState(
     var showHud by mutableStateOf(false)
     var versionBadge by mutableStateOf(true)
     var prefetch by mutableStateOf(false)
-    var snapshotDefer by mutableStateOf(false)
     var bilinearScale by mutableStateOf(true)
     var fontFallback by mutableStateOf(false)
     var vmProfile by mutableStateOf(false)
@@ -110,7 +109,6 @@ class SettingsState(
         showHud = showHud,
         versionBadge = versionBadge,
         prefetch = prefetch,
-        snapshotDefer = snapshotDefer,
         bilinearScale = bilinearScale,
         fontFallback = fontFallback,
         vmProfile = vmProfile,
@@ -157,7 +155,6 @@ class SettingsState(
         showHud = settings.showHud
         versionBadge = settings.versionBadge
         prefetch = settings.prefetch
-        snapshotDefer = settings.snapshotDefer
         bilinearScale = settings.bilinearScale
         fontFallback = settings.fontFallback
         vmProfile = settings.vmProfile

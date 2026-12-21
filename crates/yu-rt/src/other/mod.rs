@@ -26,7 +26,6 @@ pub(crate) struct State {
     /// 官方宽度/符号未逐位取证,读写两侧共用本字段。
     pub(crate) drop_file_num: i32,
     pub(crate) last_text_lines: usize,
-    pub(crate) gosub_frames: std::collections::BTreeMap<String, Vec<gosub::GosubFrame>>,
     /// 已执行装载期静态声明的脚本(避免重复 reset)。
     pub(crate) statics_applied: std::collections::BTreeSet<u32>,
     /// `PRODUCT[COM=22]` 的跨行词法状态(`/* ... */` 块注释)。
@@ -44,7 +43,6 @@ impl State {
             drop_files: Vec::new(),
             drop_file_num: 0,
             last_text_lines: 0,
-            gosub_frames: std::collections::BTreeMap::new(),
             statics_applied: std::collections::BTreeSet::new(),
             scenario_lex: scenario::LexState::default(),
             read_diags: std::cell::RefCell::new(Vec::new()),

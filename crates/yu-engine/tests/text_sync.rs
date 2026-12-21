@@ -1,4 +1,4 @@
-//! H-P2-04 · Engine 级文本同步回归(合成工程,无真实语料依赖)。
+//! Engine 级文本同步回归(合成工程,无真实语料依赖)。
 //!
 //! 证据:
 //! - 手册 `text/text.html`(`TEXT[ID]` = 自动输出层;`CLEAR` 清内部缓冲);
@@ -112,7 +112,7 @@ fn engine_for(builder: &ProjectBuilder, name: &str) -> (Engine, PathBuf) {
         project,
         EngineOptions {
             entry: "SYSTEM_START".to_string(),
-            backend: Backend::Soft,
+            backend: Backend::Wgpu,
             os_sound: false,
             save_root: Some(root.join("save")),
             ..EngineOptions::default()
@@ -167,7 +167,7 @@ fn engine_auto_mode_advances_one_line_per_page() {
         .expect("layout 2");
     assert_eq!(
         layout.target,
-        Some(yu_gfx::path::normalize(b"MSG", None, false).path),
+        yu_gfx::path::normalize(b"MSG", None, false).path,
         "TEXT[ID] 必须命中 CG 建的规范化图层"
     );
     assert_eq!(layout.glyphs.len(), 1, "A 已提交");

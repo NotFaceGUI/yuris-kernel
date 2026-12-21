@@ -20,21 +20,17 @@ pub(crate) fn read(
     indices: &[i64],
 ) -> Option<Result<Value, yu_log::Diag>> {
     let name = vm.sysvars().get(var.id)?.name.as_str();
-    let frames = state
-        .gosub_frames
-        .get(vm.current_task())
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let frame = st.frames.last().and_then(|f| f.v555.as_deref());
     match name {
-        "_PINT" | "_PFLT" | "_PSTR" => Some(read_pint(frames, st, name, indices)),
-        "_RINT" | "_RFLT" | "_RSTR" => Some(read_rint(frames, st, name, indices)),
+        "_PINT" | "_PFLT" | "_PSTR" => Some(read_pint(frame, name, indices)),
+        "_RINT" | "_RFLT" | "_RSTR" => Some(read_rint(frame, name, indices)),
         "_PFLG" => Some(
             param_index(indices)
-                .map(|n| Value::Int(frames.last().map(|f| f.arg_flags[n] as i64).unwrap_or(0))),
+                .map(|n| Value::Int(frame.map(|f| f.arg_flag(n) as i64).unwrap_or(0))),
         ),
         "_RFLG" => Some(
             param_index(indices)
-                .map(|n| Value::Int(frames.last().map(|f| f.ret_flags[n] as i64).unwrap_or(0))),
+                .map(|n| Value::Int(frame.map(|f| f.ret_flag(n) as i64).unwrap_or(0))),
         ),
         "_DROPFILE_NUM" => Some(Ok(Value::Int(i64::from(state.drop_file_num)))),
         "_DROPFILE" => {
@@ -57,51 +53,46 @@ pub(crate) fn read(
 }
 
 fn read_pint(
-    frames: &[super::gosub::GosubFrame],
-    _st: &ExecState,
+    frame: Option<&crate::vm::V555Frame>,
     name: &str,
     indices: &[i64],
 ) -> Result<Value, yu_log::Diag> {
     let n = param_index(indices)?;
-    let frame = frames.last();
     let out = match name {
         "_PINT" => Ok(frame
-            .and_then(|f| f.args_int[n].clone())
+            .and_then(|f| f.arg(n, 0).cloned())
             .unwrap_or(Value::Int(0))),
         "_PFLT" => Ok(Value::Float(
             frame
-                .and_then(|f| f.args_flt[n].as_ref())
+                .and_then(|f| f.arg(n, 1))
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0),
         )),
         _ => Ok(frame
-            .and_then(|f| f.args_str[n].clone())
+            .and_then(|f| f.arg(n, 2).cloned())
             .unwrap_or_else(|| Value::Str(Vec::new()))),
     };
     out
 }
 
 fn read_rint(
-    frames: &[super::gosub::GosubFrame],
-    _st: &ExecState,
+    frame: Option<&crate::vm::V555Frame>,
     name: &str,
     indices: &[i64],
 ) -> Result<Value, yu_log::Diag> {
     let n = param_index(indices)?;
-    // 任务基帧 = 空帧(与共享 `st.frames.last()` 的默认值一致)。
-    let frame = frames.last();
     let out = match name {
         "_RINT" => Ok(frame
-            .and_then(|f| f.ret_int[n].clone())
+            .and_then(|f| f.ret(n, 0).cloned())
             .unwrap_or(Value::Int(0))),
         "_RFLT" => Ok(Value::Float(
             frame
-                .and_then(|f| f.ret_flt[n].as_ref())
+                .and_then(|f| f.ret(n, 1))
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0),
         )),
         _ => Ok(frame
-            .and_then(|f| f.ret_str[n].clone())
+            .and_then(|f| f.ret(n, 2).cloned())
             .unwrap_or_else(|| Value::Str(Vec::new()))),
     };
     out

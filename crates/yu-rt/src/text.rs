@@ -208,6 +208,13 @@ pub struct TextGlyphDraw {
     pub draw_mode: u8,
     /// 绘制时刻的状态级 `BNO`(引擎 `+0x34`,不快照)。
     pub bno: u8,
+    /// 绘制时刻的字体名快照(`FONT[NAME]`;`None` = 未指定/默认)。
+    ///
+    /// 逐字快照而不是“页末当前字体”:页内 `FONT[NAME]` 切换后,已提交
+    /// 字形仍按各自提交时的字体保留像素。
+    pub font_name: Option<Vec<u8>>,
+    /// 绘制时刻的字体序号快照(`FONT[NO]`;`font_name` 非空时 NAME 优先)。
+    pub font_no: Option<i64>,
 }
 
 /// 一页内已提交的布局步骤。
@@ -243,6 +250,13 @@ pub struct TextState {
     pub cells: Vec<TextCell>,
     /// 文本状态里的当前 FONT 子集(引擎 `+0x20..+0x34`)。
     pub font: TextFontState,
+    /// 当前字体身份名(`FONT[NAME]`;`None` = 未指定)。
+    ///
+    /// 官方字体身份属于字体对象,不在 `+0x20..+0x34` 文本子集里;VM 在
+    /// `FONT` 处理体同步维护,供自动文本逐字快照(页内换字体不重投影旧字)。
+    pub font_name: Option<Vec<u8>>,
+    /// 当前字体身份序号(`FONT[NO]`;NAME 优先于 NO)。
+    pub font_no: Option<i64>,
     /// `TEXT[OUTPUTMODE]`(引擎 `+0x1c`,字节;0=手动,非 0=自动)。
     pub output_mode: u8,
     /// `TEXT[WAIT]`(毫秒;引擎 `+0x04`)。
@@ -296,6 +310,8 @@ impl Default for TextState {
             flags: Vec::new(),
             cells: Vec::new(),
             font: TextFontState::default(),
+            font_name: None,
+            font_no: None,
             // FUN_0045fcb4:OUTPUTMODE=1,AUTO*=1。
             output_mode: 1,
             wait_ms: 0,
@@ -688,6 +704,8 @@ impl TextState {
             style: Self::glyph_style(&cell),
             draw_mode: self.font.draw_mode,
             bno: self.font.bno,
+            font_name: self.font_name.clone(),
+            font_no: self.font_no,
         }));
         self.cursor_x += Self::advance(&cell, full);
         self.reveal_bytes = end;
@@ -861,6 +879,8 @@ pub struct TextSnapshot {
     pub flags: Vec<u8>,
     pub cells: Vec<TextCell>,
     pub font: TextFontState,
+    pub font_name: Option<Vec<u8>>,
+    pub font_no: Option<i64>,
     /// 显示 codec(全局;官方 CHS 同构)。
     pub codec: yu_format::Codec,
     pub output_mode: u8,
@@ -893,6 +913,8 @@ impl From<&TextState> for TextSnapshot {
             flags: s.flags.clone(),
             cells: s.cells.clone(),
             font: s.font,
+            font_name: s.font_name.clone(),
+            font_no: s.font_no,
             codec: s.codec,
             output_mode: s.output_mode,
             wait_ms: s.wait_ms,
@@ -951,6 +973,39 @@ mod tests {
             (t.cells[2].antialias, t.cells[2].gradation, t.cells[2].bold),
             (1, 3, 1)
         );
+    }
+
+    #[test]
+    fn glyph_steps_snapshot_font_identity_per_character() {
+        let mut t = with_window(800, 600);
+        t.wait_ms = 15;
+        t.font_name = Some(b"Alpha".to_vec());
+        t.append_text(b"A");
+        t.advance_reveal(100, false, true);
+        assert_eq!(t.steps.len(), 1);
+        let TextStep::Glyph(first) = &t.steps[0] else {
+            panic!("expected glyph step");
+        };
+        assert_eq!(first.font_name.as_deref(), Some(b"Alpha".as_slice()));
+        assert_eq!(first.font_no, None);
+
+        // 页内换字体:已提交的字形保留旧字体快照,新字形使用新字体。
+        t.font_name = Some(b"Beta".to_vec());
+        t.font_no = Some(3);
+        t.append_text(b"B");
+        t.advance_reveal(200, false, true);
+        let glyphs: Vec<_> = t
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                TextStep::Glyph(glyph) => Some(glyph),
+                TextStep::PageClear => None,
+            })
+            .collect();
+        assert_eq!(glyphs.len(), 2);
+        assert_eq!(glyphs[0].font_name.as_deref(), Some(b"Alpha".as_slice()));
+        assert_eq!(glyphs[1].font_name.as_deref(), Some(b"Beta".as_slice()));
+        assert_eq!(glyphs[1].font_no, Some(3));
     }
 
     #[test]

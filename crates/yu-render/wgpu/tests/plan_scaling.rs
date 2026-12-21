@@ -29,6 +29,11 @@ use yu_vfs::{Codec, MemSource};
 
 static SKIPPED: AtomicUsize = AtomicUsize::new(0);
 
+
+fn freetype_factory() -> yu_render_core::text::RasterizerFactory {
+    Box::new(|| Box::new(yu_font_freetype::FreeTypeRasterizer::new()))
+}
+
 fn command(name: &str, params: &[&str]) -> FmtCommand {
     FmtCommand {
         name: name.into(),
@@ -147,7 +152,7 @@ fn renderer_or_skip() -> Option<WgpuRenderer> {
         Codec::Cp932,
         vec![ImageFormat::Png],
     );
-    match WgpuRenderer::new(store) {
+    match WgpuRenderer::new(store, freetype_factory()) {
         Ok(renderer) => Some(renderer),
         Err(diag) if diag.code == code::ADAPTER_UNAVAILABLE => {
             SKIPPED.fetch_add(1, Ordering::Relaxed);

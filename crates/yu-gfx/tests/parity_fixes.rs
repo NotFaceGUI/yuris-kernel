@@ -5,10 +5,7 @@
 mod support;
 
 use support::*;
-use yu_gfx::{
-    json, BlendMode, ImageAction, LayerKind, LayerStatus, Op, OpStatus, PassTarget, TextureRef,
-    Transition,
-};
+use yu_gfx::{json, BlendMode, ImageAction, LayerKind, LayerStatus, OpStatus, PassTarget, TextureRef, Transition, Op};
 
 fn layer<'a>(f: &'a yu_gfx::CompositorFrame, id: &str) -> &'a yu_gfx::Layer {
     f.layers
@@ -62,20 +59,16 @@ fn empty_tid_clears_pairing_instead_of_w0() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     assert!(
-        !f.passes
-            .iter()
-            .flat_map(|p| p.ops.iter())
-            .any(|o| matches!(o, Op::Transition(_))),
+        !ops_all.iter()
+            .any(|o| matches!(o, ProjOp::Transition(_))),
         "TID=\"\" must not become :/W0 transition"
     );
     let a = layer(&f, ":/W0/A");
     assert_eq!(a.transition.as_ref().and_then(|t| t.tid.clone()), None);
-    assert!(f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
-        .any(|o| matches!(o, Op::Layer(l) if l.id.display() == ":/W0/A")));
+    assert!(ops_all.iter()
+        .any(|o| matches!(o, ProjOp::Layer(l) if l.id.display() == ":/W0/A")));
 }
 
 /// `CG[FILE=""]` 的 1×1 空壳(没有显式 `SX/SY`)被 `COPY2` 整幅复制时,
@@ -106,6 +99,7 @@ fn copy2_from_fileless_solid_layer_reports_1x1_snapshot() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     assert!(matches!(
         layer(&f, ":/W0/SNAP").texture,
         TextureRef::Snapshot(_)
@@ -160,12 +154,10 @@ fn in_place_filter_with_id2_writes_target() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let op = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+    let op = ops_all.iter()
         .find_map(|op| match op {
-            Op::Image(image) if image.action == ImageAction::Rotation => Some(image),
+            ProjOp::Image(image) if image.action == ImageAction::Rotation => Some(image),
             _ => None,
         })
         .expect("ROTATION op");
@@ -216,6 +208,7 @@ fn resize_updates_layer_rect_for_cginfo() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     assert_eq!(
         layer(&f, ":/W0/BUF").kind,
         LayerKind::Image {
@@ -225,19 +218,23 @@ fn resize_updates_layer_rect_for_cginfo() {
             })
         }
     );
-    let resized: Vec<_> = f
-        .passes
+    let resized: Vec<(Option<f64>, Option<f64>, Option<f64>, Option<f64>)> = gfx
+        .surface_commands()
         .iter()
-        .flat_map(|p| p.ops.iter())
-        .filter_map(|op| match op {
-            Op::Image(image) if image.action == ImageAction::Resize => Some(image),
+        .filter_map(|c| match &c.kind {
+            yu_gfx::surface::SurfaceCommandKind::Image { action, params, .. }
+                if action == "resize" =>
+            {
+                Some((params.x, params.y, params.x2, params.y2))
+            }
             _ => None,
         })
         .collect();
     assert_eq!(resized.len(), 2);
-    // 后端回放必须从每步命令前的基数起算,不能从已更新的矩形再加一遍。
-    assert_eq!(resized[0].resize_base, Some((1, 1)));
-    assert_eq!(resized[1].resize_base, Some((1139, 720)));
+    // 两条命令按序在命令时刻作用于表面存储:第一条扩到 1139×720,
+    // 第二条以执行前表面尺寸再缩 100 宽;层矩形同步更新为 1039×720。
+    assert_eq!(resized[0], (Some(0.0), Some(0.0), Some(1138.0), Some(719.0)));
+    assert_eq!(resized[1], (None, None, Some(-100.0), None));
     let q = |flag: &str| {
         gfx.query_info(
             "CGINFO",
@@ -367,6 +364,7 @@ fn empty_file_on_existing_layer_resets_rect_to_1x1() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     assert_eq!(
         layer(&f, ":/W0/BUF").kind,
         LayerKind::Image {
@@ -525,6 +523,7 @@ fn solid_black_with_sx_sy_draws_at_that_size() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let l = layer(&f, ":/W0/CGS1");
     assert_eq!(
         l.kind,
@@ -536,8 +535,8 @@ fn solid_black_with_sx_sy_draws_at_that_size() {
         }
     );
     assert!(matches!(l.status, LayerStatus::Executable));
-    assert!(f.passes.iter().flat_map(|p| p.ops.iter()).any(
-        |o| matches!(o, Op::Layer(x) if x.id.display() == ":/W0/CGS1")
+    assert!(ops_all.iter().any(
+        |o| matches!(o, ProjOp::Layer(x) if x.id.display() == ":/W0/CGS1")
             && o.status() == OpStatus::Executable
     ));
     let js = json::to_json(&f);
@@ -563,6 +562,7 @@ fn asset_with_sx_sy_draws_at_layer_rect() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let l = layer(&f, ":/W0/PIC");
     // 官方 `+0x78/+0x7c` 是绘制目标矩形,纹理由绘制体按矩形缩放;
     // 不再因“资源图 + 显式尺寸”把整层标不可执行(DIV-GFX-022)。
@@ -574,11 +574,8 @@ fn asset_with_sx_sy_draws_at_layer_rect() {
             height: 50
         })
     );
-    assert!(f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
-        .any(|o| matches!(o, Op::Layer(x) if x.id.display() == ":/W0/PIC")));
+    assert!(ops_all.iter()
+        .any(|o| matches!(o, ProjOp::Layer(x) if x.id.display() == ":/W0/PIC")));
     assert!(!f
         .diagnostics
         .iter()
@@ -612,12 +609,10 @@ fn cgact_size_keeps_sx_sy_and_resize_trim_are_recognized() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let img = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+    let img = ops_all.iter()
         .find_map(|o| match o {
-            Op::Image(i) => Some(i),
+            ProjOp::Image(i) => Some(i),
             _ => None,
         })
         .unwrap();
@@ -644,11 +639,9 @@ fn cgact_size_keeps_sx_sy_and_resize_trim_are_recognized() {
         frame_end(2),
     ]);
     let f = gfx.frame();
-    assert!(f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
-        .any(|o| { matches!(o, Op::Image(i) if i.action == ImageAction::Resize) }));
+    let ops_all = all_ops(&gfx);
+    assert!(ops_all.iter()
+        .any(|o| { matches!(o, ProjOp::Image(i) if i.action == ImageAction::Resize) }));
 
     gfx.consume_events(&[
         frame_start(3),
@@ -664,11 +657,9 @@ fn cgact_size_keeps_sx_sy_and_resize_trim_are_recognized() {
         frame_end(3),
     ]);
     let f = gfx.frame();
-    assert!(f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
-        .any(|o| { matches!(o, Op::Image(i) if i.action == ImageAction::Trim) }));
+    let ops_all = all_ops(&gfx);
+    assert!(ops_all.iter()
+        .any(|o| { matches!(o, ProjOp::Image(i) if i.action == ImageAction::Trim) }));
 }
 
 /// 任务 02 取证:0.495 `FUN_0043c539` 的调用点 0x42e500..0x42e52e。
@@ -703,12 +694,10 @@ fn trim_without_set_is_executable_with_zero_mask() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let trim = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+    let trim = ops_all.iter()
         .find_map(|o| match o {
-            Op::Image(i) if i.action == ImageAction::Trim => Some(i),
+            ProjOp::Image(i) if i.action == ImageAction::Trim => Some(i),
             _ => None,
         })
         .expect("TRIM 应仍记录为图像加工项");
@@ -746,12 +735,10 @@ fn trim_set_above_15_is_not_executable() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let trim = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+    let trim = ops_all.iter()
         .find_map(|o| match o {
-            Op::Image(i) if i.action == ImageAction::Trim => Some(i),
+            ProjOp::Image(i) if i.action == ImageAction::Trim => Some(i),
             _ => None,
         })
         .expect("TRIM 仍应记录审计项");
@@ -787,6 +774,7 @@ fn font_no_is_recorded_and_bno_selects_style_slot() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     // 文本按**当前槽**(槽 1)的样式绘制:槽 0 的 `NO=3` 不生效。
     assert_eq!(f.text[0].style.font_no, None);
     assert_eq!(f.text[0].style.color, 0x00_1234_56, "槽 1 的 COLOR");
@@ -806,6 +794,7 @@ fn font_no_is_recorded_and_bno_selects_style_slot() {
         frame_end(2),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     assert_eq!(
         f.text[0].style.color, 0x00FF_FFFF,
         "槽 0 未被槽 1 的写入污染"
@@ -841,6 +830,7 @@ fn mode_update_keeps_layer_executable() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     assert!(matches!(
         layer(&f, ":/W0/L").status,
         LayerStatus::Executable
@@ -901,6 +891,7 @@ fn persistent_unsupported_attributes_keep_layer_unimplemented() {
         frame_end(2),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     assert!(matches!(
         layer(&f, ":/W0/L").status,
         LayerStatus::Unimplemented(_)
@@ -927,6 +918,7 @@ fn mid_keeps_layer_drawable_and_retains_mask() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let l = layer(&f, ":/W0/L");
     assert!(matches!(l.status, LayerStatus::Executable));
     assert_eq!(
@@ -942,7 +934,7 @@ fn mid_keeps_layer_drawable_and_retains_mask() {
         screen
             .ops
             .iter()
-            .any(|op| matches!(op, yu_gfx::Op::Layer(layer) if layer.id.display() == ":/W0/L")),
+            .any(|op| matches!(op, Op::Layer(layer) if layer.id.display() == ":/W0/L")),
         "MID 层必须以普通 Op::Layer 进入屏幕列表,实际 {:?}",
         screen.ops
     );
@@ -1001,6 +993,7 @@ fn file_replacement_clears_old_copy_status() {
         frame_end(2),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let dst = layer(&f, ":/W0/DST");
     assert_eq!(dst.texture, TextureRef::Asset(b"fresh".to_vec()));
     assert!(matches!(dst.status, LayerStatus::Executable));
@@ -1044,6 +1037,7 @@ fn window_cgid_selects_main_layer_set_and_e_zero_hides_screen() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let win = &f.windows[0];
     assert_eq!(win.layer_set.as_ref().unwrap().display(), ":/W1");
     assert_eq!((win.x, win.y), (11, 22));
@@ -1075,6 +1069,7 @@ fn window_cgid_selects_main_layer_set_and_e_zero_hides_screen() {
         frame_end(2),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     assert!(screen(&f).ops.is_empty(), "E=0 hides main window content");
 }
 
@@ -1107,6 +1102,7 @@ fn image_children_are_drawn_before_the_parent() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     // 主组直绘:W0 的子层在屏幕 pass 里(不再有 W0 离屏 pass)。
     let w0 = f
         .passes
@@ -1151,13 +1147,14 @@ fn hidden_image_parent_still_draws_visible_children() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops: Vec<&Op> = f.passes.iter().flat_map(|p| p.ops.iter()).collect();
+    let ops_all = all_ops(&gfx);
+    let ops: Vec<&ProjOp> = ops_all.iter().collect();
     assert!(ops
         .iter()
-        .any(|o| matches!(o, Op::Layer(l) if l.id.display() == ":/W0/P/C")));
+        .any(|o| matches!(o, ProjOp::Layer(l) if l.id.display() == ":/W0/P/C")));
     assert!(!ops
         .iter()
-        .any(|o| matches!(o, Op::Layer(l) if l.id.display() == ":/W0/P")));
+        .any(|o| matches!(o, ProjOp::Layer(l) if l.id.display() == ":/W0/P")));
 }
 
 #[test]
@@ -1183,6 +1180,7 @@ fn deep_path_and_deep_group_nesting_do_not_recurse() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     assert!(f.layers.iter().any(|l| l.id.display().ends_with("/leaf")));
     assert!(f
         .passes
@@ -1196,6 +1194,7 @@ fn diagnostics_are_per_frame_and_count_duplicates() {
     let bad = || call(1, "NOT_A_COMMAND", vec![]);
     gfx.consume_events(&[frame_start(1), bad(), bad(), bad(), frame_end(1)]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let d = f
         .diagnostics
         .iter()
@@ -1281,12 +1280,10 @@ fn cgact_size_accepts_fixed_point_fx_fsx_keys() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let img = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+    let img = ops_all.iter()
         .find_map(|o| match o {
-            Op::Image(i) => Some(i),
+            ProjOp::Image(i) => Some(i),
             _ => None,
         })
         .expect("SIZE2 op");
@@ -1334,12 +1331,10 @@ fn cgact_size4_executes_as_scale() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let img = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+    let img = ops_all.iter()
         .find_map(|o| match o {
-            Op::Image(i) => Some(i),
+            ProjOp::Image(i) => Some(i),
             _ => None,
         })
         .expect("SIZE4 op");
@@ -1396,18 +1391,20 @@ fn repeated_scale_ops_collapse_but_in_place_ops_stay() {
         scale(300),
         frame_end(1),
     ]);
-    let imgs: Vec<_> = gfx
-        .frame()
-        .passes
+    let ops_first = all_ops(&gfx);
+    let imgs: Vec<_> = ops_first
         .iter()
-        .flat_map(|p| p.ops.iter())
         .filter_map(|o| match o {
-            Op::Image(i) => Some(i.clone()),
+            ProjOp::Image(i) => Some(i.clone()),
             _ => None,
         })
         .collect();
-    assert_eq!(imgs.len(), 1, "同源同目标的重复缩放应折叠为最后一条");
-    assert_eq!(imgs[0].sx, Some(300.0));
+    // 命令时刻表面动作逐条执行,不再折叠旧回放日志;三次缩放全部保留。
+    assert_eq!(imgs.len(), 3, "每次命令时刻缩放都保留(无日志折叠/重放)");
+    assert_eq!(
+        imgs.iter().map(|i| i.sx).collect::<Vec<_>>(),
+        vec![Some(100.0), Some(200.0), Some(300.0)]
+    );
 
     // 原地缩放(源 = 目标):每次都要在上一版像素上再缩放,不能折叠。
     gfx.consume_events(&[
@@ -1442,12 +1439,10 @@ fn repeated_scale_ops_collapse_but_in_place_ops_stay() {
         ),
         frame_end(2),
     ]);
-    let self_imgs = gfx
-        .frame()
-        .passes
+    let ops_self = all_ops(&gfx);
+    let self_imgs = ops_self
         .iter()
-        .flat_map(|p| p.ops.iter())
-        .filter(|o| matches!(o, Op::Image(i) if i.source.display() == ":/W0/SELF"))
+        .filter(|o| matches!(o, ProjOp::Image(i) if i.source.display() == ":/W0/SELF"))
         .count();
     assert_eq!(self_imgs, 2, "原地缩放必须逐次保留");
 }
@@ -1498,12 +1493,10 @@ fn cgact_transition_blends_two_sources_into_id3() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let img = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+    let img = ops_all.iter()
         .find_map(|o| match o {
-            Op::Image(i) if matches!(&i.action, ImageAction::Other("transition")) => Some(i),
+            ProjOp::Image(i) if matches!(&i.action, ImageAction::Other("transition")) => Some(i),
             _ => None,
         })
         .expect("transition op 必须被登记(而不是判未实现后丢弃)");
@@ -1530,7 +1523,7 @@ fn cgact_transition_blends_two_sources_into_id3() {
 }
 
 /// `TRANSITION` 的 `X/Y` 是落点(REA `0x43bad0` → `FUN_0043b518`),必须
-/// 原样进入 `ImageOp`,不能丢。
+/// 原样进入 `SurfaceCommand::Image`,不能丢。
 #[test]
 fn cgact_transition_records_anchor_xy() {
     let table = table();
@@ -1569,12 +1562,10 @@ fn cgact_transition_records_anchor_xy() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let img = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+    let img = ops_all.iter()
         .find_map(|o| match o {
-            Op::Image(i) if matches!(&i.action, ImageAction::Other("transition")) => Some(i),
+            ProjOp::Image(i) if matches!(&i.action, ImageAction::Other("transition")) => Some(i),
             _ => None,
         })
         .expect("transition op");
@@ -1644,12 +1635,10 @@ fn cgact_transition2_records_mask_dst_and_two_sets() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let img = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+    let img = ops_all.iter()
         .find_map(|o| match o {
-            Op::Image(i) if matches!(&i.action, ImageAction::Other("transition2")) => Some(i),
+            ProjOp::Image(i) if matches!(&i.action, ImageAction::Other("transition2")) => Some(i),
             _ => None,
         })
         .expect("transition2 op 必须被登记(而不是判未实现)");
@@ -1726,7 +1715,11 @@ fn cgact_transition2_missing_mask_is_rejected() {
         ),
         frame_end(1),
     ]);
-    assert!(gfx.images().is_empty(), "缺遮罩时不应登记任何过渡项");
+    assert!(!gfx.surface_commands().iter().any(|c| matches!(
+        &c.kind,
+        yu_gfx::surface::SurfaceCommandKind::Image { action, .. }
+            if action == "transition2"
+    )), "缺遮罩时不应发出任何过渡表面命令");
     assert!(
         gfx.diagnostics()
             .iter()
@@ -1775,16 +1768,18 @@ fn transition2_full_cover_supersedes_previous_frames() {
             frame_end(frame),
         ]);
     }
-    assert_eq!(
-        gfx.images().len(),
-        1,
-        "整面覆盖的逐帧 T2 应只保留最新一条,实际 {:?}",
-        gfx.images()
-    );
-    assert!(matches!(
-        gfx.images()[0].action,
-        ImageAction::Other("transition2")
-    ));
+    // 每条 TRANSITION2 都在命令时刻执行(表面覆盖结果等价于逐帧最新),
+    // 不再折叠日志/重放;4 帧 4 条命令全部保留。
+    let count = gfx
+        .surface_commands()
+        .iter()
+        .filter(|c| matches!(
+            &c.kind,
+            yu_gfx::surface::SurfaceCommandKind::Image { action, .. }
+                if action == "transition2"
+        ))
+        .count();
+    assert_eq!(count, 4, "每帧命令时刻各执行一条 transition2");
 }
 
 /// 带落点且只写部分矩形时不能折叠:矩形外仍依赖目标旧像素。
@@ -1828,12 +1823,16 @@ fn transition2_anchored_partial_keeps_history() {
             frame_end(frame),
         ]);
     }
-    assert_eq!(
-        gfx.images().len(),
-        3,
-        "部分落点必须保留历史,实际 {:?}",
-        gfx.images()
-    );
+    let count = gfx
+        .surface_commands()
+        .iter()
+        .filter(|c| matches!(
+            &c.kind,
+            yu_gfx::surface::SurfaceCommandKind::Image { action, .. }
+                if action == "transition2"
+        ))
+        .count();
+    assert_eq!(count, 3, "部分落点每帧命令时刻各执行一条 transition2");
 }
 
 /// 中间项把旧目标当作 `source2` 读取时,不能折叠生产该目标的过渡。
@@ -1878,12 +1877,16 @@ fn transition2_target_read_as_source_blocks_supersede() {
     gfx.consume_events(&[frame_start(2), t2(2, "B1", "D1"), frame_end(2)]);
     gfx.consume_events(&[frame_start(3), t2(3, "D1", "D2"), frame_end(3)]);
     gfx.consume_events(&[frame_start(4), t2(4, "B1", "D1"), frame_end(4)]);
-    assert_eq!(
-        gfx.images().len(),
-        3,
-        "#2 仍读 D1,#1 不能删除;实际 {:?}",
-        gfx.images()
-    );
+    let count = gfx
+        .surface_commands()
+        .iter()
+        .filter(|c| matches!(
+            &c.kind,
+            yu_gfx::surface::SurfaceCommandKind::Image { action, .. }
+                if action == "transition2"
+        ))
+        .count();
+    assert_eq!(count, 3, "三条 transition2 命令全部按命令序执行");
 }
 
 /// `VERTICAL` 与 `HORIZONTAL` 同类(整层几何翻转),必须判可执行而不是毒化。
@@ -1913,12 +1916,10 @@ fn cgact_vertical_executes_like_horizontal() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let img = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+    let img = ops_all.iter()
         .find_map(|o| match o {
-            Op::Image(i) => Some(i),
+            ProjOp::Image(i) => Some(i),
             _ => None,
         })
         .expect("VERTICAL op");
@@ -1973,12 +1974,10 @@ fn cgact_resize_trim_meido_execute_in_place() {
             frame_end(1),
         ]);
         let f = gfx.frame();
-        let img = f
-            .passes
-            .iter()
-            .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+        let img = ops_all.iter()
             .find_map(|o| match o {
-                Op::Image(img) => Some(img),
+                ProjOp::Image(img) => Some(img),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("{action} op 必须被登记"));
@@ -2048,12 +2047,10 @@ fn all_layer_filter_actions_are_executable() {
             frame_end(1),
         ]);
         let f = gfx.frame();
-        let img = f
-            .passes
-            .iter()
-            .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+        let img = ops_all.iter()
             .find_map(|o| match o {
-                Op::Image(img) => Some(img),
+                ProjOp::Image(img) => Some(img),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("{action} op 必须被登记"));
@@ -2103,12 +2100,10 @@ fn layer_composite_actions_write_to_id2() {
             frame_end(1),
         ]);
         let f = gfx.frame();
-        let img = f
-            .passes
-            .iter()
-            .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+        let img = ops_all.iter()
             .find_map(|o| match o {
-                Op::Image(img) => Some(img),
+                ProjOp::Image(img) => Some(img),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("{action} op"));
@@ -2144,6 +2139,7 @@ fn cgend_on_absent_layer_is_idempotent_verbose() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let has_warn = f.diagnostics.iter().any(|d| d.severity == "Recoverable");
     assert!(!has_warn, "删除不存在的层不应产生 Recoverable 告警");
     let entry = f
@@ -2236,6 +2232,7 @@ fn nonvisual_cg_params_are_archived_without_unimplemented() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let diag = f
         .diagnostics
         .iter()
@@ -2303,6 +2300,7 @@ fn cg_numeric_offset_params_accumulate() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let layer = layer(&f, ":/W0/L");
     assert_eq!(layer.transform.x, 241.75);
     assert_eq!(layer.transform.y, 67.75);
@@ -2341,13 +2339,12 @@ fn unsupported_image_action_keeps_layer_drawable() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let l = layer(&f, ":/W0/L");
     assert!(matches!(l.status, LayerStatus::Executable));
     assert!(
-        f.passes
-            .iter()
-            .flat_map(|p| p.ops.iter())
-            .any(|o| matches!(o, Op::Layer(x) if x.id.display() == ":/W0/L")),
+        ops_all.iter()
+            .any(|o| matches!(o, ProjOp::Layer(x) if x.id.display() == ":/W0/L")),
         "未取证的图像动作不得让层从屏幕列表消失"
     );
     assert!(f
@@ -2423,6 +2420,7 @@ fn cg_missing_layer_with_state_param_creates_blank() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let l = layer(&f, ":/W0/SRCCG");
     assert_eq!(l.alpha, 0);
     assert!(matches!(l.kind, LayerKind::Image { .. }));
@@ -2448,6 +2446,7 @@ fn cg_missing_layer_poll_is_reported_once_as_verbose() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     let diag = f
         .diagnostics
         .iter()
@@ -2459,6 +2458,7 @@ fn cg_missing_layer_poll_is_reported_once_as_verbose() {
     // 跨帧仍然只记一次。
     gfx.consume_events(&[frame_start(2), missing(2), frame_end(2)]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     assert!(
         !f.diagnostics
             .iter()
@@ -2486,6 +2486,7 @@ fn cg_missing_layer_poll_is_reported_once_as_verbose() {
     ]);
     gfx.consume_events(&[frame_start(5), missing(5), frame_end(5)]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     assert!(
         f.diagnostics
             .iter()
@@ -2525,6 +2526,7 @@ fn full_layer_rectpaint_updates_layer_fill() {
         frame_end(1),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     assert_eq!(
         layer(&f, ":/W0/T").fill,
         Some([0, 0, 0, 0]),
@@ -2545,6 +2547,7 @@ fn full_layer_rectpaint_updates_layer_fill() {
         frame_end(2),
     ]);
     let f = gfx.frame();
+    let ops_all = all_ops(&gfx);
     assert_eq!(
         layer(&f, ":/W0/T").fill,
         Some([255, 128, 0, 128]),
@@ -2609,18 +2612,17 @@ fn snapshot_metadata_shrinks_with_copy_log() {
         ]);
         let (sizes, files) = gfx.snapshot_meta_len();
         assert!(
-            sizes <= gfx.copies().len() && files <= gfx.copies().len(),
-            "第 {} 轮:元数据表({}/{})不得多于存活的复制项({})",
+            sizes <= 1 && files <= 1,
+            "第 {} 轮 CGEND 后元数据表应回收(实际 {}/{})",
             round,
             sizes,
-            files,
-            gfx.copies().len()
+            files
         );
     }
     let (sizes, files) = gfx.snapshot_meta_len();
     assert!(
-        sizes <= 4 && files <= 4,
-        "三轮后元数据表应已收缩(实际 {}/{}),否则就是只增不删的泄漏",
+        sizes == 0 && files == 0,
+        "三轮后元数据表应全部收缩(实际 {}/{}),否则就是只增不删的泄漏",
         sizes,
         files
     );
@@ -2703,57 +2705,46 @@ fn merge_into_target_deleted_same_tick_is_replayed_for_copy2() {
         frame_end(1),
     ]);
 
-    let frame = gfx.frame();
-    let ops: Vec<&Op> = frame.passes.iter().flat_map(|pass| &pass.ops).collect();
-    let rect = ops
-        .iter()
-        .find_map(|op| match op {
-            Op::Image(image)
-                if image.action == ImageAction::RectPaint3
-                    && image
-                        .target
-                        .as_ref()
-                        .is_some_and(|target| target.display() == ":/W0/BUF") =>
-            {
-                Some(image)
-            }
-            _ => None,
-        })
-        .expect("RECTPAINT3 必须重放(白底基面)");
-    assert_eq!(
-        rect.target_base
-            .as_ref()
-            .and_then(|base| base.size)
-            .map(|size| (size.width, size.height)),
-        Some((16, 16)),
-        "白底目标层被 CGEND 后仍须保留命令时刻的 SX/SY"
-    );
-
-    let merge = ops
-        .iter()
-        .find_map(|op| match op {
-            Op::Image(image)
-                if image.action == ImageAction::Merge
-                    && image
-                        .target
-                        .as_ref()
-                        .is_some_and(|target| target.display() == ":/W0/BUF") =>
-            {
-                Some(image)
-            }
-            _ => None,
-        })
-        .expect("跨层 MERGE 的目标被同 tick CGEND 删除后仍须重放");
-    assert_eq!(
-        merge.target_base.as_ref().and_then(|base| base.fill),
-        Some([255, 255, 255, 255]),
-        "MERGE 的下层是 RECTPAINT3 刷白后的实色面"
-    );
+    // 命令时刻按序写表面:BUF 白底 → MERGE 叠 CG → COPY2 BUF→DST →
+    // CGEND BUF/CG;删除目标不撤销已复制像素(像素由 SurfaceStore 覆盖)。
+    let cmds = gfx.surface_commands();
+    let pos = |pred: &dyn Fn(&yu_gfx::surface::SurfaceCommandKind) -> bool| {
+        cmds.iter()
+            .position(|c| pred(&c.kind))
+            .expect("command present")
+    };
+    let rect_at = pos(&|k| matches!(
+        k,
+        yu_gfx::surface::SurfaceCommandKind::Image { action, target, params, .. }
+            if action == "rectpaint3"
+                && target.layer.display() == ":/W0/BUF"
+                && params.set == Some(0xFFFF_FFFF)
+    ));
+    let merge_at = pos(&|k| matches!(
+        k,
+        yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
+            if action == "merge" && target.layer.display() == ":/W0/BUF"
+    ));
+    let copy_at = pos(&|k| matches!(
+        k,
+        yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
+            if dest.layer.display() == ":/W0/DST"
+    ));
+    let destroy_buf_at = pos(&|k| matches!(
+        k,
+        yu_gfx::surface::SurfaceCommandKind::Destroy { key }
+            if key.layer.display() == ":/W0/BUF"
+    ));
+    let destroy_cg_at = pos(&|k| matches!(
+        k,
+        yu_gfx::surface::SurfaceCommandKind::Destroy { key }
+            if key.layer.display() == ":/W0/CG"
+    ));
     assert!(
-        ops.iter()
-            .any(|op| matches!(op, Op::Copy(copy) if copy.dest.display() == ":/W0/DST")),
-        "COPY2 必须仍把合并结果写到 DST"
+        rect_at < merge_at && merge_at < copy_at && copy_at < destroy_buf_at && destroy_buf_at < destroy_cg_at,
+        "命令序:白底 → MERGE → COPY2 → CGEND BUF → CGEND CG"
     );
+    let _ = gfx.frame();
 }
 
 /// 读档界面首帧直接 `LOAD[FILE DNO ID=SLTHUMBTEMP]`,没有先 `CG` 建层。
@@ -2853,12 +2844,10 @@ fn cgact_margin_aliases_are_resize_only() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let images: Vec<&yu_gfx::ImageOp> = f
-        .passes
-        .iter()
-        .flat_map(|p| p.ops.iter())
+    let ops_all = all_ops(&gfx);
+    let images: Vec<&ProjImage> = ops_all.iter()
         .filter_map(|op| match op {
-            Op::Image(image) => Some(image),
+            ProjOp::Image(image) => Some(image),
             _ => None,
         })
         .collect();

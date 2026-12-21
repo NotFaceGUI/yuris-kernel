@@ -3,7 +3,7 @@
 mod support;
 
 use support::*;
-use yu_gfx::{json, GfxState, LayerId, Op, PassTarget};
+use yu_gfx::{json, GfxState, LayerId, PassTarget, Op};
 
 fn cg(
     table: &yu_gfx::ParamTable,
@@ -369,15 +369,38 @@ fn hidden_group_child_ops_are_lazy_until_group_is_visible() {
             ],
         )
     };
-    let texture_targets = |gfx: &GfxState| -> Vec<String> {
+    // 像素加工在命令时刻直接执行(`Image` SurfaceCommand 立即发出),
+    // 与可见性无关;可见性只决定呈现投影是否把该子层合成进父组。
+    let has_image_cmd = |gfx: &GfxState, name: &str| {
+        gfx.surface_commands().iter().any(|c| matches!(
+            &c.kind,
+            yu_gfx::surface::SurfaceCommandKind::Image { target, .. }
+                if target.layer.display() == name
+        ))
+    };
+    let screen_has_group = |gfx: &GfxState, name: &str| {
         gfx.frame()
             .passes
             .iter()
-            .filter_map(|p| match &p.target {
-                PassTarget::Texture(id) => Some(id.display()),
-                _ => None,
+            .find(|p| matches!(p.target, PassTarget::Screen))
+            .is_some_and(|p| {
+                p.ops.iter().any(|op| match op {
+                    Op::Group(g) => g.offscreen.display() == name,
+                    Op::Layer(l) => l.id.display().starts_with(name),
+                    _ => false,
+                })
             })
-            .collect()
+    };
+    let screen_has_child = |gfx: &GfxState, name: &str| {
+        gfx.frame()
+            .passes
+            .iter()
+            .find(|p| matches!(p.target, PassTarget::Screen))
+            .is_some_and(|p| {
+                p.ops
+                    .iter()
+                    .any(|op| matches!(op, Op::Layer(l) if l.id.display() == name))
+            })
     };
     gfx.consume_events(&[
         frame_start(1),
@@ -386,9 +409,10 @@ fn hidden_group_child_ops_are_lazy_until_group_is_visible() {
         paint(":/W0/G/C"),
         frame_end(1),
     ]);
+    assert!(has_image_cmd(&gfx, ":/W0/G/C"), "隐藏组子层加工仍命令时刻执行");
     assert!(
-        !texture_targets(&gfx).iter().any(|id| id == ":/W0/G/C"),
-        "父组隐藏时子层加工不得进入本帧计划"
+        !screen_has_group(&gfx, ":/W0/G") && !screen_has_child(&gfx, ":/W0/G/C"),
+        "父组隐藏时组与子层都不得进入屏幕投影"
     );
 
     gfx.consume_events(&[
@@ -397,8 +421,8 @@ fn hidden_group_child_ops_are_lazy_until_group_is_visible() {
         frame_end(2),
     ]);
     assert!(
-        texture_targets(&gfx).iter().any(|id| id == ":/W0/G/C"),
-        "组变可见后必须补放未烘焙的加工链"
+        screen_has_group(&gfx, ":/W0/G"),
+        "组变可见后(含已写好的子层表面)必须进入屏幕投影"
     );
 }
 
@@ -433,20 +457,31 @@ fn hidden_source_ops_replay_when_a_copy_reads_them() {
         paint,
         frame_end(1),
     ]);
-    let src_ops = |gfx: &GfxState| {
-        gfx.frame()
-            .passes
+    // 加工在命令时刻执行到 SRC 层表面(`Image` 命令已发出),隐藏层也
+    // 有自己的当前表面;后续 COPY2 直接复制该表面像素。
+    let src_image_cmds = |gfx: &GfxState| {
+        gfx.surface_commands()
             .iter()
-            .flat_map(|p| p.ops.iter())
-            .filter(|op| matches!(op, Op::Image(image) if image.source.display() == ":/W0/SRC"))
+            .filter(|c| matches!(
+                &c.kind,
+                yu_gfx::surface::SurfaceCommandKind::Image { source, .. }
+                    if matches!(source, yu_gfx::surface::SurfaceSource::Layer(k) if k.layer.display() == ":/W0/SRC")
+            ))
             .count()
     };
-    assert_eq!(src_ops(&gfx), 0, "隐藏且无人读的源层不发射加工链");
+    assert_eq!(src_image_cmds(&gfx), 1, "隐藏源层加工在命令时刻执行一次");
 
     gfx.consume_events(&[frame_start(2), copy, frame_end(2)]);
     assert!(
-        src_ops(&gfx) > 0,
-        "复制读取隐藏源层时,源层加工链必须按命令序补放"
+        gfx.surface_commands().iter().any(|c| matches!(
+            &c.kind,
+            yu_gfx::surface::SurfaceCommandKind::Copy {
+                source: yu_gfx::surface::SurfaceSource::Layer(k),
+                dest,
+                ..
+            } if k.layer.display() == ":/W0/SRC" && dest.layer.display() == ":/W0/DST"
+        )),
+        "COPY2 命令时刻读取隐藏源层当前表面"
     );
     assert!(
         gfx.frame()
@@ -480,19 +515,37 @@ fn screen_snapshot_layer_ids_exclude_hidden_layers() {
         ),
         frame_end(1),
     ]);
+    // 没有旧 `ScreenSnapshot` 契约;`COPY2 :/W0/` 读根表面,而根合成只
+    // 投影可见层(隐藏层不进入屏幕 pass),因此隐藏层不污染根画布。
     let f = gfx.frame();
-    let snap = f
-        .screen_snapshots
-        .values()
-        .max_by_key(|snap| snap.layer_ids.len())
-        .expect("屏幕快照");
-    let ids: Vec<String> = snap.layer_ids.iter().map(|id| id.display()).collect();
     assert!(
-        ids.iter().any(|id| id == ":/W0/BG"),
-        "可见层必须出现在快照依赖集: {ids:?}"
+        gfx.surface_commands().iter().any(|c| matches!(
+            &c.kind,
+            yu_gfx::surface::SurfaceCommandKind::Copy {
+                source: yu_gfx::surface::SurfaceSource::Root,
+                dest,
+                ..
+            } if dest.layer.display() == ":/W0/CGS100"
+        )),
+        "COPY2 :/W0/ 发 Root Copy 命令"
+    );
+
+    let screen_ops = &f
+        .passes
+        .iter()
+        .find(|p| matches!(p.target, PassTarget::Screen))
+        .expect("screen pass")
+        .ops;
+    assert!(
+        screen_ops
+            .iter()
+            .any(|op| matches!(op, Op::Layer(l) if l.id.display() == ":/W0/BG")),
+        "可见层必须进入根合成"
     );
     assert!(
-        !ids.iter().any(|id| id == ":/W0/HID"),
-        "隐藏层不属于快照画面,不得进入依赖集: {ids:?}"
+        !screen_ops
+            .iter()
+            .any(|op| matches!(op, Op::Layer(l) if l.id.display() == ":/W0/HID")),
+        "隐藏层不得进入根合成/屏幕快照"
     );
 }

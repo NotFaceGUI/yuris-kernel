@@ -26,7 +26,7 @@ fn main() {
     let mut engine = Engine::new(
         project,
         EngineOptions {
-            backend: Backend::Soft,
+            backend: Backend::Wgpu,
             entry: std::env::var("PROBE_ENTRY").unwrap_or_else(|_| "SYSTEM_START".into()),
             record_events: false,
             patch,

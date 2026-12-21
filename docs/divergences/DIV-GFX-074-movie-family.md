@@ -156,7 +156,7 @@ swscale/swresample;C 封装 `shim.c` 隔离 FFmpeg 结构体布局)。宿主用�
    失败,回退系统 MediaCodec/内置 pl_mpeg,二者都没有 MP2 → 静音。
    实测:只开 `mpegps` 必失败;补 `mpegvideo` 后同一份 shim 解出 96.05s
    音频。
-2. **hajiron(`pac/op.ypf`/`op_c.ypf`)** 是 **MP4 + H.264 High 1080p60 +
+2. **`<v555-sample-sl>`(`pac/op.ypf`/`op_c.ypf`)** 是 **MP4 + H.264 High 1080p60 +
    MP3(mp4a/esds 0x6B)**。文件本身在标准 Android 10 的 MediaExtractor/
    MediaCodec 上可完整解出 99.4s 音频,libav 也可;但部分机型/厂商栈会
    在系统栈成功出画面后卡住音轨。旧 `AndroidMovieHosts` 只在系统 `open`

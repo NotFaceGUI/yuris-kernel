@@ -2,12 +2,12 @@
 
 - 状态:**fixed(2026-11-29)**
 - 影响面:`crates/yu-save/src/state.rs`(`flush` / `save_mem` 的预约表生命周期)
-- 样本:`D:\HGame\games\Test\hajironR18`(v555)
+- 样本:`<v555-sample-sl>`(v555;真名见 AGENTS.md)
 - 关联:`DIV-RT-063`(带下标左值)、`DIV-RT-075`(DNO=1024 内存包)
 
 ## 1. 现象
 
-官方引擎读取本内核写出的 hajiron 存档时,在脚本
+官方引擎读取本内核写出的 `<v555-sample-sl>` 存档时,在脚本
 `e5871875e8266bcf8ba053740dc91815`(s194)第 475 行报:
 
 ```text
@@ -63,5 +63,5 @@ LOAD 类型/维数不符:目标 @6687 = INT[800],块 = INT[16,256]
 
 - 修复前写出的 `kidoku.sd`(200 块)本身仍是不合法的;需要让游戏重新
   触发一次 kidoku 保存,或删除旧文件后由本内核重写。
-- 官方 hajiron 的 `kidoku.sd` 逐块内容仍缺样本;当前按“释放块缓冲、
+- 官方 `<v555-sample-sl>` 的 `kidoku.sd` 逐块内容仍缺样本;当前按“释放块缓冲、
   下一个文件只写新预约”的 REA 事实修复。

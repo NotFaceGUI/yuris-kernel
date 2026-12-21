@@ -1,0 +1,17 @@
+[package]
+name = "yu-font-freetype"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FreeType glyph rasterizer backend for yu-font (explicit compile-time backend; unsafe isolated to this crate)"
+
+[dependencies]
+log = "0.4"
+yu-font = { path = "../yu-font" }
+yu-log = { path = "../yu-log" }
+# Bundled FreeType 2 via freetype-sys: no system library assumption on Windows/Android/Linux.
+freetype-sys = { path = "../../third_party/freetype-sys", features = ["bundled"] }
+
+[lib]
+name = "yu_font_freetype"
+path = "src/lib.rs"

@@ -1,4 +1,4 @@
-//! Acceptance against the compiled ERIS FONT commands (Phase 0 evidence).
+//! Acceptance against the compiled ERIS FONT commands (official evidence).
 //!
 //! Requires `YURIS_SAMPLE_ERIS_YSBIN`; when absent the test is skipped and
 //! counted, and `YURIS_REQUIRE_SAMPLES=1` turns that into a hard failure.

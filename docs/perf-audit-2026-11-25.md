@@ -340,7 +340,7 @@ if let Ok(texture) = textures.resolve(&image.asset) {
 ### 5.1 复测命令
 
 ```bash
-export TEMP="D:/Art/ai/projects/YurisDroid/workbench/tmp" TMP="$TEMP"
+export TEMP="<tmp>" TMP="$TEMP"
 cargo build --release -p yu-cli
 
 # 0.495 主语料（回归）

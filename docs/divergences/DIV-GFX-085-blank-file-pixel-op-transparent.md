@@ -1,5 +1,14 @@
 # DIV-GFX-085 · `CG[FILE=""]` 的 1×1 空白面:像素运算读四零透明,直接绘制呈黑
 
+> **v2 更正(2026-12-20)**:空 `FILE=""` 建 1×1 表面先写四零字节,随后
+> `0x40c748` 将 alpha=0 像素归一化为 `0x00808080`(BGRA `80 80 80 00`,
+> 透明灰),不是最终四字节全零。直接绘制/像素运算双口径仍需按官方两路径测试。
+
+> **v2 实现注记(2026-12-21)**:`SurfaceMeta.blank` 标记未加工空白面;像素运算读
+> `SurfaceStore` 中透明灰像素,直接绘制/过渡由 `SessionLookup`/wgpu `present` 走
+> `SOLID_BLACK_PX`;`rewrite_pixels` 同步 `SurfaceTex.meta`,加工/文本/复制后清 blank。
+> 该双口径已由 `v2_surfaces` 的空白面与 blank↔asset 切换测试覆盖。
+
 - 状态:**fixed**(2026-11-15)
 - 取证对象:官方 0.495 `yu-ris.exe`(sha256 `4f5eefa3…`)`FUN_0040c5f8`;
   v474 商业样本实机逐帧捕获

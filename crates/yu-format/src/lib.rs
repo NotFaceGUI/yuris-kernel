@@ -1,6 +1,6 @@
 //! `yu-format` · ybn 家族容器与结构解码(纯字节进出,不碰 IO)。
 //!
-//! 边界(任务书 B):容器与结构解码;**ypf 包布局归 `yu-vfs`,本 crate
+//! 边界:容器与结构解码;**ypf 包布局归 `yu-vfs`,本 crate
 //! 不实现 ypf**;执行语义(窗口字节求值、表达式)归 `yu-rt`。
 //! 依赖仅 [`yu-log`](yu_log)(错误 + 日志契约)。
 //!
@@ -21,7 +21,7 @@
 //! | [`yser`] | yse.ybn | id ↔ 名字表 |
 //! | [`codec`] | — | CP932/GBK 静态码表 + auto 评分器 |
 //!
-//! # 与 yu-rt 的接口契约(冻结,任务书 §4)
+//! # 与 yu-rt 的接口契约(冻结)
 //!
 //! ```text
 //! pub struct DecodedScript { pub script_id: u32, pub groups: Vec<Group>, pub labels: LabelTable }

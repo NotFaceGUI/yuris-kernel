@@ -112,8 +112,18 @@ def render(metadata: dict) -> str:
     out.append("| 组件 | 位置 | 许可 | 许可文本 |")
     out.append("| --- | --- | --- | --- |")
     out.append(
-        "| swash（本地 fork） | `third_party/swash/` | Apache-2.0 OR MIT | "
-        "`third_party/swash/LICENSE-APACHE`、`LICENSE-MIT` |"
+        "| FreeType 2（经 `freetype-sys` 0.23.0 本地补丁 bundled 构建） | "
+        "`third_party/freetype-sys/freetype2/`（随仓源码，`yu-font-freetype` "
+        "编译并静态链接） | FreeType License (FTL-1.1) 或 GPL-2.0-or-later；"
+        "本项目按 FTL-1.1 使用 | `third_party/licenses/FTL.txt`、"
+        "`third_party/licenses/FreeType-LICENSE.TXT`；上游 "
+        "`third_party/freetype-sys/freetype2/LICENSE.TXT`、`docs/FTL.TXT` |"
+    )
+    out.append(
+        "| `freetype-sys` 0.23.0（本地补丁） | `third_party/freetype-sys/` | "
+        "MIT；捆绑 libpng 为 Libpng | `third_party/freetype-sys/LICENSE`、"
+        "`third_party/freetype-sys/libpng/LICENSE`；汇总 "
+        "`third_party/licenses/MIT.txt`、`Libpng.txt` |"
     )
     out.append(
         "| egui 默认字体（`epaint_default_fonts`） | crate 依赖 | "

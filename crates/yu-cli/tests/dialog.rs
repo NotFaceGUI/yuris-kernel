@@ -1,12 +1,12 @@
-//! S5 销账证据(B2):窗口关闭的原生 DIALOG 在 Engine 层呈现并可回答。
+//! 窗口关闭的原生 DIALOG 在 Engine 层呈现并可回答。
 //!
 //! 语料事实(ERIS,save/data/script):
 //! - 菜单「終了する」按钮 = **脚本自绘**确认框(`ES_ENDCONF.yst` 的
-//!   `ES.ENDCONF.LOOP`,はい/いいえ 是精灵按钮;P1 S3b 同族,无需 DIALOG);
+//!   `ES.ENDCONF.LOOP`,はい/いいえ 是精灵按钮;无需 DIALOG);
 //! - **窗口关闭**(WM_CLOSE → `@_WINDOW_EXEC_CLOSE=1`)→ `es_Scenario.yst:481/
 //!   1461` → `GOSUB[#=ES.ENDCONF.DIALOG]` → `DIALOG[… YESNO=1 LET=@Chk]`
 //!   (门:`@es.GSD(114,01)==1` 終了確認あり;`ES_ENDCONF.yst:114`)。
-//!   P1 台账 S5 观测的静默挂起就是这一条:VM 挂起在原生 DIALOG 上,
+//!   窗口关闭的静默挂起就是这一条:VM 挂起在原生 DIALOG 上,
 //!   Engine 未透出 ⇒ 宿主无法呈现/回答。
 //!
 //! 本测试在 Engine 层(与桌面宿主同装配)驱动关闭→呈现→回答全链:
@@ -150,11 +150,11 @@ fn title_close_dialog_presents_and_answers() {
         "はい 应驱动 ES.ENDCONF.DIALOG → \\es.END → GSD.SAVE(副档重新落盘)"
     );
     eprintln!(
-        "S5 证据: DIALOG#{id}(いいえ→继续)/ #{}(はい→\\es.END→GSD.SAVE 落盘)全链通 @{}",
+        "DIALOG 证据: DIALOG#{id}(いいえ→继续)/ #{}(はい→\\es.END→GSD.SAVE 落盘)全链通 @{}",
         ids[0],
         engine.frame()
     );
     // 注:main_finished 不在此断言 —— `END` 由非 main 任务(es.IDSubTask)
     // 执行时,内核只 Finish 该任务,主循环(SYSTEM)不退 ⇒ 程序退出链是
-    // END 语义问题(REA 0x441334;另立台账,归 B10)。
+    // END 语义问题(REA 0x441334;另立台账)。
 }

@@ -1,4 +1,4 @@
-//! Glyph rasterization determinism, golden hashes and diagnostics.
+//! Glyph rasterization determinism, FreeType golden hashes and diagnostics.
 
 mod support;
 
@@ -15,8 +15,8 @@ fn determinism_across_fresh_renderers() {
     };
     let face = f1.face;
     let style = yu_font::TextStyle::engine_default(face);
-    let mut a = FontRenderer::new(f1.source, CacheLimits::default());
-    let mut b = FontRenderer::new(f2.source, CacheLimits::default());
+    let mut a = FontRenderer::new(f1.source, CacheLimits::default(), Box::new(yu_font_freetype::FreeTypeRasterizer::new()));
+    let mut b = FontRenderer::new(f2.source, CacheLimits::default(), Box::new(yu_font_freetype::FreeTypeRasterizer::new()));
     let ia = a.render_glyph('A', &style, StylePolicy::Strict).unwrap();
     let ib = b.render_glyph('A', &style, StylePolicy::Strict).unwrap();
     assert_eq!(ia.hash64(), ib.hash64());
@@ -30,7 +30,7 @@ fn glyph_metrics_and_mass() {
         return;
     };
     let face = font.face;
-    let mut r = FontRenderer::new(font.source, CacheLimits::default());
+    let mut r = FontRenderer::new(font.source, CacheLimits::default(), Box::new(yu_font_freetype::FreeTypeRasterizer::new()));
     let style = yu_font::TextStyle::engine_default(face);
     let a = r.render_glyph('A', &style, StylePolicy::Strict).unwrap();
     assert!(a.width > 0 && a.height > 0, "A must have ink at 20px");
@@ -47,7 +47,7 @@ fn golden_hashes_ascii_kana_kanji_punct() {
         return;
     };
     let face = font.face;
-    let mut r = FontRenderer::new(font.source, CacheLimits::default());
+    let mut r = FontRenderer::new(font.source, CacheLimits::default(), Box::new(yu_font_freetype::FreeTypeRasterizer::new()));
     let cases = [('A', 20u16), ('あ', 20), ('漢', 20), ('。', 20), ('、', 12)];
     let mut lines = Vec::new();
     for (ch, px) in cases {
@@ -83,7 +83,7 @@ fn missing_glyph_is_a_diag_not_a_panic() {
         return;
     };
     let face = font.face;
-    let mut r = FontRenderer::new(font.source, CacheLimits::default());
+    let mut r = FontRenderer::new(font.source, CacheLimits::default(), Box::new(yu_font_freetype::FreeTypeRasterizer::new()));
     let style = yu_font::TextStyle::engine_default(face);
     let err = r
         .render_glyph('\u{10FFFF}', &style, StylePolicy::Strict)
@@ -141,7 +141,7 @@ fn font_fallback_completes_missing_glyph_only_when_enabled() {
         fallback_face.index()
     );
     let style = yu_font::TextStyle::engine_default(font.face);
-    let mut r = FontRenderer::new(font.source, CacheLimits::default());
+    let mut r = FontRenderer::new(font.source, CacheLimits::default(), Box::new(yu_font_freetype::FreeTypeRasterizer::new()));
     let err = r.render_glyph(ch, &style, StylePolicy::Strict).unwrap_err();
     assert_eq!(
         err.code,
@@ -169,7 +169,7 @@ fn font_fallback_still_reports_uncodable_characters() {
         return;
     };
     let style = yu_font::TextStyle::engine_default(font.face);
-    let mut r = FontRenderer::new(font.source, CacheLimits::default());
+    let mut r = FontRenderer::new(font.source, CacheLimits::default(), Box::new(yu_font_freetype::FreeTypeRasterizer::new()));
     r.set_fallback(true);
     // U+10FFFF 不在任何 Unicode 平面内分配;任何 face 都不应有它。
     let err = r

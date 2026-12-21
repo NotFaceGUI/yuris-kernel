@@ -23,22 +23,25 @@ path = "src/engine_main.rs"
 
 [features]
 # 桌面窗口模式(`yu-cli run --mode desktop`)默认可用;纯 headless/CI
-# 构建用 `--no-default-features`(不依赖声卡,不链 winit/egui)。
+# 构建用 `--no-default-features`(不依赖声卡,不链 winit/egui;也不链
+# 不要求的 emote/movie/工具导出,渲染后端仅 wgpu(soft 仅 tests-only 参考))。
 # `mimalloc` 默认开启(全局分配器,VM/渲染大量小对象);需要 A/B 时用
 # `--no-default-features --features desktop` 关掉。
-default = ["desktop", "mimalloc"]
+default = ["desktop", "mimalloc", "emote", "movie", "tools-export"]
 desktop = ["dep:yu-host-desktop", "dep:yu-movie-ffmpeg"]
 mimalloc = ["dep:mimalloc"]
+emote = ["yu-engine/emote"]
+movie = ["yu-engine/movie"]
+tools-export = ["yu-engine/tools-export"]
 
 [dependencies]
 log = "0.4"
 # 全局分配器(默认 feature `mimalloc`;入口在 main.rs / engine_main.rs)。
 mimalloc = { version = "0.1", default-features = false, optional = true }
 wgpu = "30.0.1"
-yu-backend-soft = { path = "../yu-render/soft" }
 yu-render-core = { path = "../yu-render/core" }
 yu-backend-wgpu = { path = "../yu-render/wgpu" }
-yu-engine = { path = "../yu-engine" }
+yu-engine = { path = "../yu-engine", default-features = false, features = ["backend-wgpu"] }
 yu-format = { path = "../yu-format" }
 yu-gfx = { path = "../yu-gfx" }
 yu-host-desktop = { path = "../yu-platform/host-desktop", optional = true }
