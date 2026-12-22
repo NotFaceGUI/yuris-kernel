@@ -859,7 +859,11 @@ impl SurfaceStore {
 
     fn base_texture(&self, base: &SurfaceBase, size: Option<SizeU32>) -> Option<Arc<Texture>> {
         match base {
-            SurfaceBase::Asset { key, .. } => self.assets.get(key).cloned(),
+            SurfaceBase::Asset { key, .. } => self
+                .assets
+                .get(key)
+                .cloned()
+                .map(normalize_loaded_asset_alpha_zero),
             SurfaceBase::Solid { fill, size: bsize } => {
                 let s = size
                     .or(*bsize)
@@ -893,7 +897,11 @@ impl SurfaceStore {
                 .get(id)
                 .and_then(|t| t.pixels.clone()),
             SurfaceSource::Base(base) => match base {
-                SurfaceBase::Asset { key, .. } => self.assets.get(key).cloned(),
+                SurfaceBase::Asset { key, .. } => self
+                    .assets
+                    .get(key)
+                    .cloned()
+                    .map(normalize_loaded_asset_alpha_zero),
                 SurfaceBase::Movie { .. } => None,
                 SurfaceBase::Screen => self.root_texture(),
                 SurfaceBase::Solid { .. } | SurfaceBase::Empty => self.base_texture(base, None),
@@ -922,6 +930,32 @@ fn target_old_or_source(
     } else {
         Arc::clone(source_arc.as_ref().expect("source_arc checked"))
     }
+}
+
+/// 官方 `CG[FILE]` 装载成功后的透明灰归一化(0.495 `FUN_0040c748`;
+/// 0.479 同形 `0x428468`,调用点 `0x423fbb`):遍历层表面 `+0x90`,
+/// 凡 alpha 字节为 0 的像素写入 `0x00808080`(BGRA `80 80 80 00`)。
+///
+/// 这一步对全部成功装载的图像资产生效(不只是 `FILE=""`),因此
+/// `CGINFO[ONMOUSE]`/`COLOR`/`COPY`/像素运算读到的透明像素 RGB 是
+/// `0x808080` 而不是 0。0.479 存/读档面板的全透明占位 mask 依赖它
+/// 使 `ONMOUSE >= 1` 命中;不透明的黑 mask(koto 锁图标)alpha 非 0,
+/// 保持黑色未命中。
+fn normalize_loaded_asset_alpha_zero(tex: Arc<Texture>) -> Arc<Texture> {
+    if !tex.rgba.chunks_exact(4).any(|px| px[3] == 0) {
+        return tex;
+    }
+    let mut rgba = tex.rgba.clone();
+    for px in rgba.chunks_exact_mut(4) {
+        if px[3] == 0 {
+            px.copy_from_slice(&TRANSPARENT_GRAY_RGBA);
+        }
+    }
+    Arc::new(Texture {
+        width: tex.width,
+        height: tex.height,
+        rgba,
+    })
 }
 
 fn filled_texture(width: u32, height: u32, rgba: [u8; 4]) -> Texture {

@@ -245,10 +245,11 @@ fn same_tick_copy_then_save_uses_source_chain() {
     assert_eq!(again.rgba, image.rgba);
 }
 
-/// G1:`COPY2 :/W0/` 读根层 W0 上次更新阶段合成画布;同 tick 后续命令
-/// 不改变已冻结的复制结果。
+/// 官方 `CGACT` 的 `ID=":/W0/"`(组/根,0.495 `0x42c5cf..0x42c61d` /
+/// 0.479 `0x4289be..0x428a0c`)在执行 COPY2 前先按当前层树重算根表面;
+/// 同 tick 的屏幕复制不读上一更新阶段的旧根画布。
 #[test]
-fn same_tick_root_copy_then_save_uses_last_update_stage() {
+fn cgact_root_copy_refreshes_root_from_current_layers() {
     let table = table();
     let mut source = MemSource::new(Codec::Cp932);
     source
@@ -284,6 +285,8 @@ fn same_tick_root_copy_then_save_uses_last_update_stage() {
                 arg(&table, "CG", "FILE", Value::Str(Vec::new())),
                 arg(&table, "CG", "SX", Value::Int(4)),
                 arg(&table, "CG", "SY", Value::Int(4)),
+                arg(&table, "CG", "E", Value::Int(0)),
+                arg(&table, "CG", "A", Value::Int(0)),
             ],
         ),
         call(
@@ -306,10 +309,11 @@ fn same_tick_root_copy_then_save_uses_last_update_stage() {
     assert_eq!(&image.rgba[..4], [9, 8, 7, 255]);
 }
 
-/// 首帧更新阶段之前 `W0+0x90` 由 `0x42bfc4` 清零(全零 alpha=0);
-/// `COPY2 :/W0/` 读到透明面,不是黑屏也不是当前脚本层。
+/// 即使尚未经历帧末更新阶段,`CGACT[ID=":/W0/"]` 也会先按当前层树合成根
+/// 表面再 COPY2(官方 `0x408b1d(W0,1)`);因此当前可见层进入截屏,而不是
+/// 一直读 `0x42bfc4` 的初始透明占位面。
 #[test]
-fn first_frame_screen_copy_before_update_is_transparent_zero() {
+fn cgact_root_copy_before_first_update_composes_current_layers() {
     let table = table();
     let mut source = MemSource::new(Codec::Cp932);
     source
@@ -337,6 +341,8 @@ fn first_frame_screen_copy_before_update_is_transparent_zero() {
                 arg(&table, "CG", "FILE", Value::Str(Vec::new())),
                 arg(&table, "CG", "SX", Value::Int(4)),
                 arg(&table, "CG", "SY", Value::Int(4)),
+                arg(&table, "CG", "E", Value::Int(0)),
+                arg(&table, "CG", "A", Value::Int(0)),
             ],
         ),
         call(
@@ -356,9 +362,10 @@ fn first_frame_screen_copy_before_update_is_transparent_zero() {
         .expect("capture")
         .expect("first frame root copy");
     assert_eq!((image.width, image.height), (4, 4));
-    assert!(
-        image.rgba.iter().all(|b| *b == 0),
-        "首帧更新前 W0 表面全零 alpha=0"
+    assert_eq!(
+        &image.rgba[..4],
+        &[9, 8, 7, 255],
+        "CGACT 组 ID 先按当前层树重算根,可见 BG 进入截屏"
     );
 }
 

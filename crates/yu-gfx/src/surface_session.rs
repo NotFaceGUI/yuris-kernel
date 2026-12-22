@@ -2,7 +2,8 @@
 //!
 //! 职责:
 //! - 同步解码资产并注入 `SurfaceStore`(`CG[FILE]` 命令时刻像素);
-//! - 命令时刻合成组/根表面(`COPY2 :/W0/` / 组源复制);
+//! - 命令内组/根合成(`CGACT` 组 `ID` 时按官方 `0x408b1d(group,1)` 重算;
+//!   普通 `COPY2 :/W0/` 读根 `+0x90` 当前表面);
 //! - 用 `TextComposer` 把 `CGACT[TEXT]` / 自动文本字形直接写进层表面;
 //! - 保存更新阶段场景快照,供 `:/W0/` 根画布按 G1「上一更新阶段结果」读回;
 //! - 向 `GfxCapture`/`ONMOUSE` 提供命令时刻像素读回。
@@ -359,6 +360,23 @@ fn freeze_scene(
     }
 }
 
+/// 组没有离屏 pass(无可见内容/为空)时的透明表面:尺寸取组声明尺寸,
+/// 未声明时取帧视口(与 `materialize_pending` 历史行为逐像素一致)。
+fn fallback_group_texture(frame: &CompositorFrame, layer: &yu_gfx::Layer) -> Arc<Texture> {
+    let (w, h) = layer
+        .group_size()
+        .map(|s| (s.width.max(1), s.height.max(1)))
+        .unwrap_or((
+            frame.viewport.width.max(1),
+            frame.viewport.height.max(1),
+        ));
+    Arc::new(Texture {
+        width: w,
+        height: h,
+        rgba: vec![0u8; w as usize * h as usize * 4],
+    })
+}
+
 /// 引擎持有的表面会话(命令时刻执行 + 读回 + 文本合成)。
 pub struct SurfaceSession {
     store: Rc<RefCell<SurfaceStore>>,
@@ -536,6 +554,159 @@ impl SurfaceSession {
         true
     }
 
+    /// 官方 `0x42c400`(同形 `0x4285ec`)应用 pending E/A + `0x408b1d(layer,1)`
+    /// 命令内组合成的等价:CGACT 解析出带 `/` 的组/根 `ID` 后,先用当前层树
+    /// 立刻重算该组/根表面并写回 `SurfaceStore`,供紧随其后的动作(尤其
+    /// `CGACT[COPY2=1 ID=":/W0/" ID2=...]`)读取。
+    ///
+    /// 不是命令时刻通用屏幕快照:仅有 CGACT 的 `ID` 为组/根时走这里;
+    /// 普通图层目标与更新阶段的「上一更新阶段」读法都不受影响。
+    pub fn compose_group_current(
+        &mut self,
+        frame: &CompositorFrame,
+        group: &LayerId,
+    ) -> Result<(), Diag> {
+        let started = self.perf_enabled.then(Instant::now);
+        let root_id = LayerId::new(ROOT_LAYER.to_vec());
+        if group == &root_id {
+            // 根 `0x408b1d(W0,1)` 递归重算根与全部组:旧的延迟场景整帧都会
+            // 被这次当前状态合成覆盖,直接丢弃即可。
+            if let Some(old) = self.pending.take() {
+                self.recycle_scene_buffers(old);
+            }
+        } else {
+            // 其他组的上一更新阶段结果仍需保留;先物化,再覆盖目标子树。
+            self.materialize_pending();
+        }
+        let (pixels, groups, compose_stats) = {
+            let mut lookup = SessionLookup {
+                store: &self.store,
+                textures: &mut self.textures,
+            };
+            if self.perf_enabled {
+                let mut stats = ComposeStats {
+                    enabled: true,
+                    ..ComposeStats::default()
+                };
+                match compose::compose_frame_with_stats(frame, &mut lookup, &mut stats) {
+                    Ok((root, groups)) => (root, groups, stats),
+                    Err(diag) => return Err(diag),
+                }
+            } else {
+                match compose::compose_frame(frame, &mut lookup) {
+                    Ok((root, groups)) => (root, groups, ComposeStats::default()),
+                    Err(diag) => return Err(diag),
+                }
+            }
+        };
+        if let Some(started) = started {
+            self.perf.materialize_calls += 1;
+            self.perf.materialize_us += started.elapsed().as_micros() as u64;
+            let total = &mut self.perf.compose;
+            total.enabled = true;
+            total.offscreen_us += compose_stats.offscreen_us;
+            total.screen_us += compose_stats.screen_us;
+            total.offscreen_passes += compose_stats.offscreen_passes;
+            total.offscreen_bytes += compose_stats.offscreen_bytes;
+            total.root_bytes += compose_stats.root_bytes;
+            total.layer_ops += compose_stats.layer_ops;
+            total.group_ops += compose_stats.group_ops;
+            total.transition_ops += compose_stats.transition_ops;
+            total.layer_us += compose_stats.layer_us;
+            total.group_us += compose_stats.group_us;
+            total.transition_us += compose_stats.transition_us;
+            total.fast_ops += compose_stats.fast_ops;
+            total.general_ops += compose_stats.general_ops;
+        }
+        if group == &root_id {
+            self.install_composed_root_and_groups(frame, pixels, &groups);
+        } else {
+            self.install_composed_group_subtree(frame, group, &groups);
+        }
+        Ok(())
+    }
+
+    /// 安装一次根/全部组合成结果(更新阶段物化与命令内根重算共用)。
+    fn install_composed_root_and_groups(
+        &mut self,
+        frame: &CompositorFrame,
+        pixels: Texture,
+        groups: &BTreeMap<LayerId, Arc<Texture>>,
+    ) {
+        let root_id = LayerId::new(ROOT_LAYER.to_vec());
+        let root_meta = SurfaceMeta {
+            width: pixels.width,
+            height: pixels.height,
+            display_size: Some(SizeU32 {
+                width: pixels.width,
+                height: pixels.height,
+            }),
+            ..SurfaceMeta::default()
+        };
+        let frame_no = frame.frame;
+        let mut store = self.store.borrow_mut();
+        store.install_surface_arc(&root_id, root_meta, Arc::new(pixels), frame_no);
+        for layer in &frame.layers {
+            if !layer.is_group() || layer.id == root_id {
+                continue;
+            }
+            let pixels = groups
+                .get(&layer.id)
+                .cloned()
+                .unwrap_or_else(|| fallback_group_texture(frame, layer));
+            let meta = SurfaceMeta {
+                width: pixels.width,
+                height: pixels.height,
+                display_size: Some(SizeU32 {
+                    width: pixels.width,
+                    height: pixels.height,
+                }),
+                ..SurfaceMeta::default()
+            };
+            store.install_surface_arc(&layer.id, meta, pixels, frame_no);
+        }
+    }
+
+    /// 安装单个组及其后代的命令内合成结果(官方 `0x408b1d(group,1)` 只递归
+    /// 重算目标子树,兄弟组仍保持上一更新阶段表面)。
+    fn install_composed_group_subtree(
+        &mut self,
+        frame: &CompositorFrame,
+        group: &LayerId,
+        groups: &BTreeMap<LayerId, Arc<Texture>>,
+    ) {
+        let frame_no = frame.frame;
+        let prefix = group.as_bytes();
+        let mut store = self.store.borrow_mut();
+        for layer in &frame.layers {
+            if !layer.is_group() {
+                continue;
+            }
+            let id = layer.id.as_bytes();
+            let in_subtree = id == prefix
+                || (id.len() > prefix.len()
+                    && id.starts_with(prefix)
+                    && id[prefix.len()] == b'/');
+            if !in_subtree {
+                continue;
+            }
+            let pixels = groups
+                .get(&layer.id)
+                .cloned()
+                .unwrap_or_else(|| fallback_group_texture(frame, layer));
+            let meta = SurfaceMeta {
+                width: pixels.width,
+                height: pixels.height,
+                display_size: Some(SizeU32 {
+                    width: pixels.width,
+                    height: pixels.height,
+                }),
+                ..SurfaceMeta::default()
+            };
+            store.install_surface_arc(&layer.id, meta, pixels, frame_no);
+        }
+    }
+
     /// CPU 参考合成当前帧(诊断/测试;与服务端 GPU 呈现同一套合成规则)。
     pub fn compose_screen_now(&mut self, frame: &CompositorFrame) -> Result<Texture, Diag> {
         self.materialize_pending();
@@ -660,7 +831,7 @@ impl SurfaceSession {
         let w = self.viewport.width.max(1);
         let h = self.viewport.height.max(1);
         // 官方 `0x42bfc4` 创建 W0 时把 `+0x90` 清零(全零 alpha=0);
-        // 首个更新阶段前的 `COPY2 :/W0/` 读到的就是这份透明面。
+        // 首次写入/更新阶段合成前 `+0x90` 就是这份透明面。
         let _ = self.clear;
         Texture {
             width: w,
@@ -781,60 +952,7 @@ impl SurfaceSession {
             total.fast_ops += compose_stats.fast_ops;
             total.general_ops += compose_stats.general_ops;
         }
-        let root_meta = SurfaceMeta {
-            width: pixels.width,
-            height: pixels.height,
-            display_size: Some(SizeU32 {
-                width: pixels.width,
-                height: pixels.height,
-            }),
-            ..SurfaceMeta::default()
-        };
-        let root_id = LayerId::new(ROOT_LAYER.to_vec());
-        let frame_no = scene.frame.frame;
-        {
-            let mut store = self.store.borrow_mut();
-            store.install_surface_arc(
-                &root_id,
-                root_meta,
-                Arc::new(pixels),
-                frame_no,
-            );
-            for layer in &scene.frame.layers {
-                if !layer.is_group() || layer.id == root_id {
-                    continue;
-                }
-                let pixels = groups.get(&layer.id).cloned().unwrap_or_else(|| {
-                    let (w, h) = layer
-                        .group_size()
-                        .map(|s| (s.width.max(1), s.height.max(1)))
-                        .unwrap_or((
-                            scene.frame.viewport.width.max(1),
-                            scene.frame.viewport.height.max(1),
-                        ));
-                    Arc::new(Texture {
-                        width: w,
-                        height: h,
-                        rgba: vec![0u8; w as usize * h as usize * 4],
-                    })
-                });
-                let meta = SurfaceMeta {
-                    width: pixels.width,
-                    height: pixels.height,
-                    display_size: Some(SizeU32 {
-                        width: pixels.width,
-                        height: pixels.height,
-                    }),
-                    ..SurfaceMeta::default()
-                };
-                store.install_surface_arc(
-                    &layer.id,
-                    meta,
-                    pixels,
-                    frame_no,
-                );
-            }
-        }
+        self.install_composed_root_and_groups(&scene.frame, pixels, &groups);
         self.recycle_scene_buffers(scene);
     }
 

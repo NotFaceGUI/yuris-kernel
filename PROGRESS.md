@@ -22547,3 +22547,80 @@ cargo test -p yu-engine --tests --offline --no-fail-fast       全绿（lib 107 
   快进 frame-stats 专项优化。
 - 原始日志：`target/tmp/vm_round5_unionism.log`、`vm_round5_{dorei2,kuro2,shikisho,eris}.log`、
   `release-build-vm5.txt`。
+
+## 成果 ONMOUSE-MASK-GRAY (2026-12-22) · `CG[FILE]` 透明像素归一化恢复 0.479 存档槽位命中
+
+### 改动
+
+- `crates/yu-gfx/src/surface_store.rs`:新增 `normalize_loaded_asset_alpha_zero`,
+  在 `base_texture` / `resolve_source_arc` 的 `SurfaceBase::Asset` 分支应用:
+  `CG[FILE]` 成功装载后把层表面 alpha==0 像素写为透明灰 `[0x80,0x80,0x80,0]`
+  (官方 0.495 `0x40c748` / 0.479 `0x428468`,`[0x595738]=0x00808080`);
+  alpha!=0 像素不变。删除此前 ONMOUSE 穿透/纯黑 alpha 回退错误近似后的
+  0.479 全透明占位 mask 命中间隙由此闭合。
+- `crates/yu-gfx/tests/info_query.rs`:新增
+  `cg_file_load_normalizes_transparent_pixels_to_official_gray`(3×1 透明/半透明黑
+  /不透明黑资产断言层表面与 ONMOUSE 结果);旧 `invisible_mask_onmouse_*`
+  测试的透明 mask 期望改为透明灰 `0x00808080`(仍不穿透下层)。
+- `crates/yu-gfx/tests/parity_fixes.rs`:`TRANSITION2` 遮罩期望改用装载后归一化
+  的 mask 像素。
+- `docs/divergences/DIV-GFX-109-cg-file-transparent-gray-normalize.md`:取证归档;
+  DIV-GFX-106/107 顶部标注 superseded by 109。
+
+### 证据
+
+- 0.495 `FUN_0040c748` / 0.479 `0x428468`:装载成功路径把 `+0x90` 中 alpha==0
+  像素写成 `[0x595738]=0x00808080`;`CGINFO[ONMOUSE]` 仍只读自身 `+0x90`。
+- `<v479-x>` 实机探针(`target/debug/examples/input_probe.exe`,不写原存档):
+  帧 950 读档页 → 帧 1000 点槽位 1 → 帧 1010 出现 `BT.OFFES.LOADCONF.*`
+  确认框 → 帧 1040 点 YES → 帧 1350 加载 `save00001.sd` 进入 `GAMEMAIN`。
+
+### 验证
+
+```text
+cargo test -p yu-gfx --test info_query   → 34 passed; 0 failed; 1 ignored
+cargo test -p yu-gfx                     → 全部集成套件通过(含 parity_fixes 53 passed)
+cargo test -p yu-engine --tests          → lib 107 passed + 集成全绿
+cargo test -p yu-render-core -p yu-backend-soft → 全绿
+```
+
+## 成果 CGACT-GROUP-COMPOSE (2026-12-23) · CGACT 组/根 ID 命令内前置重算(对齐更新阶段与脚本时序)
+
+### 改动
+
+- 删除工作区在 `surface_copy` 中对 `COPY/COPY2 :/W0/` 的命令时刻通用屏幕重投影
+  （`compose_screen_current` / `root_ever_updated` / `SurfaceStore::copy_with_root`）：
+  `COPY` 本体只读源表面 `+0x90`，不再按当前帧重算屏幕。
+- `crates/yu-gfx/src/state.rs`: `apply_cgact` 在动作分派前，对 `ID`（槽 0）以 `/`
+  结尾且解析为已有组/根的目标调用 `compose_cgact_group_if_needed`：按当前帧投影
+  重算该组/根表面并安装到 `SurfaceStore`；普通图像层 ID 不触发。
+- `crates/yu-gfx/src/surface_session.rs`: 新增 `compose_group_current`（根目标等价
+  `0x408b1d(W0,1)` 重算根+全部组；子组目标先物化上一更新阶段其余表面，再覆盖目标
+  子树），与 `materialize_pending` 共用根/组安装逻辑；`update_root_shared` 的延迟
+  物化/G1 上一更新阶段读法保持。
+- `crates/yu-gfx/tests/{group,frame_cost}.rs`、`crates/yu-engine/tests/capture_snapshot.rs`:
+  回归调整/新增，覆盖同 tick 隐藏后截屏、首帧前组重算、历史缩略图仍取旧游戏画面。
+- `docs/divergences/DIV-GFX-110-cgact-group-id-immediate-compose.md`: 0.495/0.479
+  帧循环、`CGACT` 组 ID 前置 `0x42c400→0x408b1d`（v479 `0x4285ec→0x433ac1→0x4228c1`）
+  证据归档；DIV-GFX-108 G1 加交叉引用。
+
+### 证据
+
+- 0.495 `FUN_004040f8`: 脚本泵 `0x40416a` → `0x42c400` (`0x40419c`) → 更新阶段
+  `0x408a1c` (`0x4042dd`) → 呈现 `0x4177b0` (`0x40432f`)。
+- 0.495 `CGACT` `0x42c4a4`: `0x4141e4` 仅路径以 `/` 结尾返回 1；`0x42c5cf` 分支整面
+  标脏 → `0x42c400` (`0x42c60c`) → `0x42c3ed→0x408b1d(layer,1)` (`0x42c61d`)，
+  发生在 COPY2 等动作之前。
+- v479 `<v479-x>` `CGACT` `0x428908`: `0x40d264` 返回组标志；`0x4289be` 分支整面
+  标脏 → `0x4285ec` (`0x4289fb`) → `0x433ac1→0x4228c1` (`0x428a0c`)。
+- 结论: G1 帧末更新阶段与 `CGACT` 组前置重算并存；`COPY2 :/W0/` 本体不重算屏幕。
+
+### 验证
+
+```text
+cargo test -p yu-gfx --tests --locked --offline --no-fail-fast
+  → 全部套件通过(lib 115;frame_cost 4 passed/1 ignored;group 26 passed;
+    info_query 34 passed/1 ignored;parity_fixes 53 passed;text_pipeline 24 等)
+cargo test -p yu-engine --tests --locked --offline --no-fail-fast
+  → lib 107 passed;capture_snapshot 7 passed;其余集成全绿
+```

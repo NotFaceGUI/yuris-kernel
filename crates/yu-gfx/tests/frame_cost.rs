@@ -160,10 +160,13 @@ fn every_screen_snapshot_has_its_producer_in_copy_log() {
     }
     assert_eq!(ids.len(), 2, "两次 COPY2 :/W0/ 各一条 Root Copy");
     assert_ne!(ids[0], ids[1], "每次 COPY2 必须产生独立快照 ID");
+    let first = snapshot_pixels(&gfx, ids[0]).expect("snapshot pixels present");
     for id in &ids {
         let px = snapshot_pixels(&gfx, *id).expect("snapshot pixels present");
         assert_eq!((px.width, px.height), (800, 600));
-        assert!(px.rgba.chunks_exact(4).all(|p| p == [0, 0, 0, 0]));
+        // 每次 CGACT[ID=:/W0/] 都先按当前层树重算根表面;两次之间没有状态
+        // 变化,快照内容必须一致(不是旧的 `0x42bfc4` 透明占位面)。
+        assert_eq!(px.rgba, first.rgba);
     }
     let _ = TextureRef::None;
 }

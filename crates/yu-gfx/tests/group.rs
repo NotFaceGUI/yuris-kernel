@@ -1294,16 +1294,19 @@ fn swap_exchanges_layer_texts() {
     );
 }
 
-/// `COPY2 ID=:/W0/` 的快照必须取**命令时刻**的层状态:同一帧内先截屏
-/// (SRC 可见)、隐藏 SRC、再截屏(CGS1 里 SRC 不可见)。ERIS 的旧屏 →
-/// 隐藏 UI → 新屏交叉叠化依赖这个差异;取上一帧会让两张完全相同。
+/// 官方 CGACT 的 `ID` 以 `/` 结尾时先按当前层树重算该组/根表面
+/// (`0.495 0x42c5cf..0x42c61d` + `0x42c3ed→0x408b1d`;`0.479 0x4289be..
+/// 0x428a0c` + `0x433ac1→0x4228c1`):同一帧内先截屏(SRC 可见)、隐藏 SRC、
+/// 再截屏(CGS1 里 SRC 不可见)。不是通用命令时刻屏幕快照:只有 CGACT 组 ID
+/// 触发,普通图层 ID 不触发;旧实现用通用屏幕重算近似,已删。
 #[test]
 fn main_group_screen_snapshot_uses_command_time_layer_state() {
     let table = table();
     let mut gfx = state();
+    seed_asset(&gfx, b"src", 2, 2, vec![255, 0, 0, 255].repeat(4));
     let copy_from_screen = |table: &yu_gfx::ParamTable, to: &str| {
         call(
-            1,
+            2,
             "CGACT",
             vec![
                 arg(table, "CGACT", "ID", s(":/W0/")),
@@ -1315,9 +1318,44 @@ fn main_group_screen_snapshot_uses_command_time_layer_state() {
     gfx.consume_events(&[
         frame_start(1),
         create(&table, "SRC", "src", 1, 256),
+        frame_end(1),
+    ]);
+    // 先经历一次更新阶段(生产每 tick 帧末都会 update_root):之后 CGACT 组 ID
+    // 在动作前按当前层树重算根表面,再 COPY2。
+    let frame1 = gfx.frame();
+    gfx.surface_session()
+        .expect("test session")
+        .borrow_mut()
+        .update_root(&frame1);
+    gfx.consume_events(&[
+        frame_start(2),
+        // 截屏目标层按脚本形态先建为不可见占位(E=0/A=0),否则第一次快照
+        // 会作为可见层参与第二次 `:/W0/` 合成(自包含)。
+        call(
+            2,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("CGS100")),
+                arg(&table, "CG", "FILE", s("")),
+                arg(&table, "CG", "Z", i(10)),
+                arg(&table, "CG", "E", i(0)),
+                arg(&table, "CG", "A", i(0)),
+            ],
+        ),
+        call(
+            2,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("CGS1")),
+                arg(&table, "CG", "FILE", s("")),
+                arg(&table, "CG", "Z", i(10)),
+                arg(&table, "CG", "E", i(0)),
+                arg(&table, "CG", "A", i(0)),
+            ],
+        ),
         copy_from_screen(&table, "CGS100"),
         call(
-            1,
+            2,
             "CG",
             vec![
                 arg(&table, "CG", "ID", s("SRC")),
@@ -1325,11 +1363,13 @@ fn main_group_screen_snapshot_uses_command_time_layer_state() {
             ],
         ),
         copy_from_screen(&table, "CGS1"),
-        frame_end(1),
+        frame_end(2),
     ]);
-    // G1:官方 `COPY2 :/W0/` 直接读根层 W0 的 CPU 画布 `+0x90`(上次更新
-    // 阶段结果),不是命令时刻重放的 `ScreenSnapshot`。两次屏幕复制各自
-    // 直接落成独立快照,目标层 CGS100/CGS1 指向各自快照。
+    // 官方 CGACT 组 ID 在动作前重算根表面:第一次截屏 SRC 可见,第二次已在
+    // 同帧 `CG[E=0]` 隐藏 SRC(触发重算前应用 pending E/A)。两次屏幕复制
+    // 各自落成独立快照,目标层 CGS100/CGS1 指向各自快照;若不在 CGACT 组 ID
+    // 处重算、直接读上一更新阶段根画布,两张会相同(koto SAVE 旧对话残留在
+    // CGS1 / SLTEMP 缩略图的回归根因)。
     let frame = gfx.frame();
     let snap_of = |name: &str| {
         let layer = frame
@@ -1345,9 +1385,14 @@ fn main_group_screen_snapshot_uses_command_time_layer_state() {
     let id1 = snap_of(":/W0/CGS100");
     let id2 = snap_of(":/W0/CGS1");
     assert_ne!(id1, id2, "快照 ID 独立");
-    for id in [id1, id2] {
+    let has_red = |px: &[u8]| px.chunks_exact(4).any(|p| p == [255, 0, 0, 255]);
+    for (label, id) in [("CGS100", id1), ("CGS1", id2)] {
         let px = snapshot_pixels(&gfx, id).expect("root snapshot pixels");
         assert_eq!((px.width, px.height), (800, 600));
+        match label {
+            "CGS100" => assert!(has_red(&px.rgba), "隐藏前截屏应含 SRC 红色像素"),
+            _ => assert!(!has_red(&px.rgba), "隐藏后同帧截屏不得再含隐藏层像素"),
+        }
     }
 }
 

@@ -1645,10 +1645,11 @@ impl Vm {
                 // ID/E/Z/#/SCRIPTPOS,**无此参数页** ⇒ 按 REA + 语料实现并标注
                 // (DIV-RT-015)。
                 Some("RESTART") => {
-                    let on = self.eval_window(st, w)?.as_int().unwrap_or(0) != 0;
-                    if on {
-                        request_restart = true;
-                    }
+                    // 官方只检查槽 37 的**存在标志** `[0x684185]`:参数存在即
+                    // 置 `[0x801944]=1`,不读取/不判断取值(0.495 `0x450c46..0x450c55`)。
+                    // 因此 `TASK[RESTART=0]` 也会请求续帧;只有不带该参数才不续帧。
+                    let _ = self.eval_window(st, w)?;
+                    request_restart = true;
                 }
                 // 0.495 TASK 处理体**没有** TEXTPOS(槽 36)分支(只检查
                 // `0x684160/161/162/163/182/183/185`);官方忽略该参数。
@@ -1732,7 +1733,6 @@ impl Vm {
                     main: false,
                 });
                 self.push_effect(Effect::SpawnTask(seed));
-                self.push_effect(Effect::RequestExtraFrame);
             }
             None => {
                 // SCRIPTPOS 无 # 形态(手册例 4:对既有任务做「位置ロード」)。

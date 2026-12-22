@@ -1186,6 +1186,10 @@ impl GfxState {
             self.surface_pending_layer(dest) || self.surface_pending_source(&source);
         self.surface_materialize_if(needed);
         self.surface_resolve_source_asset(&source);
+        // `COPY/COPY2` 严格读 `SurfaceStore` 里源表面当前内容(根 `:/W0/` 即
+        // `+0x90`);官方没有「COPY 时按当前层状态重建屏幕」。需要当前屏幕的
+        // 脚本以 `CGACT[ID=":/W0/"]` 调用,该命令在动作前已按官方
+        // `0x42c400→0x408b1d(ID,1)` 重算了组/根表面(见 `apply_cgact`)。
         let ack = self
             .surface_store
             .borrow_mut()
@@ -2280,7 +2284,7 @@ impl GfxState {
             let ty = ly * i64::from(size.height) / i64::from(display.height);
             sampler.sample_layer(&layer.id, tx, ty)
         });
-        let mut px = if let Some(px) = surface_px {
+        let px = if let Some(px) = surface_px {
             px
         } else {
             let (tx, ty) = match (snapshot, asset_snapshot) {
@@ -2311,142 +2315,21 @@ impl GfxState {
                 None => return Ok(Value::Int(-1)),
             }
         };
-        // 隐形层(`E=0`)全透明像素 → 穿透到下方可见内容(DIV-GFX-107)。
-        // `COLOR` 有语料钉值(es_Button pc2020 `0x00808080`),不走此路径。
-        if px == [0, 0, 0, 0] && !layer.visible && flag != "COLOR" {
-            if let Some(below) = self.sample_beneath(layer, mx, my, sampler) {
-                px = below;
-            }
-        }
+        // 官方 `CGINFO[ONMOUSE*]`(0.495 `0x43de01`/`0x43dec8`/`0x43df7f`)直接
+        // 取被查询层当前 CPU 表面 `+0x90` 的原始像素:
+        // - 不判断 `E`/visible(E=0 的 mask 层照样采样自身表面);
+        // - 不采样下层/不做屏幕合成穿透;
+        // - 没有"不透明纯黑用 alpha 代替"的回退。
+        // 例如 koto 的 `btn_plate_back_mask.png`/`btn_plate_mask.png` 是
+        // alpha=255 的黑白 mask:黑像素(RGB=0)= 未命中,亮像素 = 命中。
         let rgb = i64::from(px[0]) | (i64::from(px[1]) << 8) | (i64::from(px[2]) << 16);
         let result = match flag {
             "ONMOUSE2" => i64::from(px[3]),
             "ONMOUSE3" => i64::from((rgb as i32) | (i64::from(px[3]) as i32) << 24),
-            // 0.479 存/读档槽位：`BT.MASK` 为 E=0 的全透明占位图，鼠标命中
-            // 判定用 `CGINFO[ONMOUSE]` 的返回值与 `MAP.A=1` 比较。下方可见层
-            // 若是纯黑不透明（back_load 槽位底图），RGB 为 0 会被脚本当成
-            // 未命中；此时用 alpha 作为命中值（非透明即有像素），保留真彩色
-            // 像素原值。窗口缩放/工作区 5xx 改动均与此无关。
-            _ if flag == "ONMOUSE" && rgb == 0 && px[3] != 0 && !layer.visible => i64::from(px[3]),
             // `rgb` 是 24 位无符号;引擎的 32 位结果对 ONMOUSE 不会溢出符号位。
             _ => rgb,
         };
         Ok(Value::Int(result))
-    }
-
-    /// `CGINFO[ONMOUSE*]` 隐形层全透明像素的**穿透采样**(DIV-GFX-107)。
-    ///
-    /// 背景:官方手册(cg/cginfo.html 例[8])称 ONMOUSE 返回"该坐标图层
-    /// 的 RGB 值";但 0.479 两个商业样本的按钮 MASK(`cgsys/saveload/
-    /// btn_plate*_mask`)是 **100% 全透明占位图**(两段 zlib 解出 544×133×4
-    /// 全零,逐像素核验),而游戏脚本(`s99` pc83/84 等)仍设
-    /// `es.BT.MAP.CG.SET <全零mask>` + `es.BT.MAP.A.SET 1`,hover 判定
-    /// `@over=(@col>=1)`。官方实机该界面 hover 正常 ⇒ 官方对这块全零
-    /// mask 读到的 `@col ≥ 1` —— 非零的唯一来源是它下方合成出的可见
-    /// 内容(槽位边框由 `back_save` 背景层绘制;`btn_plate_off` 同为全零
-    /// 占位)。即官方对隐形层读到的是**穿透后的合成结果**。
-    ///
-    /// 本内核没有屏幕合成采样面,用逐层近似:取同坐标
-    /// 命中、`z ≤ 查询层` 的**可见**图层,按 `(z, seq)` 降序(最近在下者
-    /// 先),返回首个非零像素;`RECTPAINT` 实色层(`fill`)直接取实色。
-    /// 可见层自身像素语义不变;全语料核验无回归:旧版样本 mask 全不透明、
-    /// v555-2 号样本 mask 为 RGB 无 alpha,均不触发本路径。
-    fn sample_beneath(
-        &self,
-        top: &Layer,
-        mx: i64,
-        my: i64,
-        sampler: &mut dyn TextureSampler,
-    ) -> Option<[u8; 4]> {
-        let mut beneath: Vec<&Layer> = self
-            .nodes
-            .values()
-            .map(|n| n.layer.as_ref())
-            .filter(|l| {
-                // 只取**绘制序在查询层之前**(= 其下方)的可见图像层:
-                // `frame()` 按 `(z, seq, id)` 升序绘制,大 z 在前(上面)。
-                l.visible
-                    && (l.z, l.seq) < (top.z, top.seq)
-                    && l.id != top.id
-                    && matches!(l.kind, LayerKind::Image { .. })
-            })
-            .collect();
-        beneath.sort_by(|a, b| (b.z, b.seq).cmp(&(a.z, a.seq)));
-        for l in beneath {
-            let x0 = l.transform.x.floor() as i64;
-            let y0 = l.transform.y.floor() as i64;
-            // `RECTPAINT` 实色层:命中且非全零才取实色(零填色不遮挡下层)。
-            if let Some(fill) = l.fill {
-                if fill != [0, 0, 0, 0] && mx >= x0 && my >= y0 {
-                    if let Some(size) = l.image_size() {
-                        if mx < x0 + i64::from(size.width) && my < y0 + i64::from(size.height) {
-                            return Some(fill);
-                        }
-                    }
-                }
-                continue;
-            }
-            // 快照层按源资产采样(与 query_onmouse 主路径同口径)。
-            let snapshot_file = match &l.texture {
-                TextureRef::Snapshot(id) => self
-                    .snapshot_meta
-                    .get(id)
-                    .and_then(|meta| meta.file.clone()),
-                _ => None,
-            };
-            let asset_snapshot = snapshot_file.is_some();
-            let texture = match snapshot_file {
-                Some(key) => TextureRef::Asset(key),
-                None => l.texture.clone(),
-            };
-            let texture_size = sampler.size(&texture);
-            let display = l
-                .display_rect
-                .and_then(|id| self.snapshot_display_size(id))
-                .or_else(|| l.image_size())
-                .or(texture_size)
-                .or_else(|| match &texture {
-                    TextureRef::Asset(key) => self.asset_sizes.get(key).copied(),
-                    _ => None,
-                });
-            let Some(display) = display else { continue };
-            if display.width == 0 || display.height == 0 {
-                continue;
-            }
-            let lx = mx - x0;
-            let ly = my - y0;
-            if lx < 0 || ly < 0 || lx >= i64::from(display.width) || ly >= i64::from(display.height)
-            {
-                continue;
-            }
-            let (tx, ty) = match (&l.texture, asset_snapshot) {
-                (TextureRef::Snapshot(id), true) => {
-                    let (region, origin) = self
-                        .snapshot_meta
-                        .get(id)
-                        .map(|meta| (meta.size.unwrap_or(display), meta.origin.unwrap_or((0, 0))))
-                        .unwrap_or((display, (0, 0)));
-                    let (ox, oy) = origin;
-                    (
-                        ox + lx * i64::from(region.width) / i64::from(display.width),
-                        oy + ly * i64::from(region.height) / i64::from(display.height),
-                    )
-                }
-                _ => match texture_size {
-                    Some(size) if size.width > 0 && size.height > 0 => (
-                        lx * i64::from(size.width) / i64::from(display.width),
-                        ly * i64::from(size.height) / i64::from(display.height),
-                    ),
-                    _ => (lx, ly),
-                },
-            };
-            if let Some(px) = sampler.sample(&texture, tx, ty) {
-                if px != [0, 0, 0, 0] {
-                    return Some(px);
-                }
-            }
-        }
-        None
     }
 
     fn query_layer_size(&self, layer: &Layer, width: bool) -> Result<i64, Diag> {
@@ -4049,6 +3932,34 @@ impl GfxState {
 
     // ------------------------------------------------------------ CGACT
 
+    /// CGACT 组/根 `ID` 的命令内重算(官方 `0x42c400→0x408b1d(group,1)`)。
+    ///
+    /// 只对 `ID` 解析为已有组/根时执行;普通图像层、缺层、无会话时不触发,
+    /// 也不改更新阶段 deferred pending 的「上一更新阶段结果」语义。
+    fn compose_cgact_group_if_needed(&mut self, source: &LayerId, source_is_dir: bool) {
+        if !source_is_dir {
+            return;
+        }
+        let Some(session) = self.surface_session.clone() else {
+            return;
+        };
+        if !self
+            .nodes
+            .get(source)
+            .is_some_and(|node| node.layer.is_group())
+        {
+            return;
+        }
+        let frame = self.frame();
+        // 本次投影携带当前层状态;重算完立刻释放帧缓存,后续动作改写目标层
+        // 及帧末投影必须重新构建。
+        self.invalidate_frame();
+        let result = session.borrow_mut().compose_group_current(&frame, source);
+        if let Err(diag) = result {
+            self.push_diag("surface", diag);
+        }
+    }
+
     fn apply_cgact(&mut self, args: &[ArgValue]) {
         // #7:与 `CGEND` 同型:名字查启动期表,值只借用,不再 `resolved_owned`
         // 的逐值克隆。`ID/ID2/ID3/ID4` 直接借用事件字节。
@@ -4103,6 +4014,15 @@ impl GfxState {
             return;
         };
         let dest = paths[1].clone().unwrap_or_else(|| source.clone());
+        // 官方 CGACT 参数解析后、动作分派前(`0.495 0x42c5cf..0x42c61d`,
+        // `0.479 0x4289be..0x428a0c`):`ID`(槽 0)以 `/` 结尾解析为组/根时,
+        // 先把该组整面标脏、应用 pending E/A(`0x42c400`/`0x4285ec`),
+        // 再立即 `0x408b1d(group,1)`(经 `0x42c3ed`/`0x433ac1`)重算组表面。
+        // 因此 `CGACT[COPY2=1 ID=":/W0/" ID2=...]` 在动作执行瞬间读到的
+        // W0 `+0x90` 已包含同 tick 之前的 `CG[E=0]`/`CG[A]` 等修改;普通层 ID
+        // 不触发(官方返回 0 跳过此块),其他命令也不做命令时刻屏幕合成。
+        let source_is_dir = ids[0].is_some_and(|b| b.ends_with(b"/"));
+        self.compose_cgact_group_if_needed(&source, source_is_dir);
         // `ID/ID2/ID3/ID4` 在引擎里是**四个并列的图层引用**:命令处理器对
         // 每个存在的 ID 做「拷 ID 到缓冲 + 若有同名 `IDNO` 则 `__itoa`
         // 追加十进制」(`0x42c4ed`/`0x42c622`/`0x42c6df`/`0x42c798`),

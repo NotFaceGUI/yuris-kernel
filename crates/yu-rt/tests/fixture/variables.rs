@@ -397,6 +397,67 @@ fn taskend_without_id_ends_only_self_and_main_continues() {
     assert!(vm.scheduler().find_by_id("SUB").is_none(), "子任务已摘链");
 }
 
+/// 官方 0.495 `TASK` 处理体 (`0x4506f4`) 只在槽 37(`RESTART`)**存在**时
+/// 写 `[0x801944]=1`(0x450c46/0x450c55);新建任务本身不请求续帧。
+/// 内核旧实现在 `SpawnTask` 后无条件 `RequestExtraFrame`,会让一次 spawn
+/// 在同一 host tick 多跑一个逻辑帧(提前推进所有任务/脚本相位)。
+#[test]
+fn task_spawn_requests_extra_frame_only_when_restart_slot_is_present() {
+    const OP_TASK: u8 = 93;
+    const OP_TASKEND: u8 = 94;
+    fn build(with_restart: Option<i8>) -> yu_rt::Vm {
+        let mut b = ProjectBuilder::new();
+        let v = with_int_var(&mut b, 0, 0);
+        b.labels = vec![("SYSTEM_START", 0, 0, 0), ("SUB.BODY", 3, 0, 0)];
+        b.entry(0, 0);
+        let mut task = GroupSpec::new(OP_TASK)
+            .window(0, ex::s("SUB"))
+            .window(34, ex::s("SUB.BODY"));
+        if let Some(restart) = with_restart {
+            // 槽 37=RESTART(存在即请求续帧,值不参与判定)。
+            task = task.window(37, ex::i8_(restart));
+        }
+        b.scripts = vec![vec![
+            task,
+            GroupSpec::new(OP_WAIT).window(0, ex::i8_(10)),
+            GroupSpec::new(OP_END),
+            // 3: SUB.BODY
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x40, v.id))
+                .window(0, ex::i8_(1)),
+            GroupSpec::new(OP_TASKEND),
+        ]];
+        boot(b)
+    }
+
+    // 无 RESTART:首次 tick 只跑一个逻辑帧;子任务下个 host tick 才启动。
+    let mut vm = build(None);
+    let r1 = vm.tick_at(0, &no_input());
+    assert_eq!(r1.logical_frames, 1, "TASK spawn 不得请求同 vsync 续帧");
+    assert_eq!(
+        vm.store().read(user_var(&vm, 0), &[]).unwrap(),
+        Value::Int(0),
+        "新任务未在本逻辑帧执行"
+    );
+    let r2 = vm.tick_at(16, &no_input());
+    assert_eq!(r2.logical_frames, 1);
+    assert_eq!(
+        vm.store().read(user_var(&vm, 0), &[]).unwrap(),
+        Value::Int(1),
+        "新任务下个逻辑帧启动"
+    );
+
+    // RESTART=0:槽存在 ⇒ 官方仍置续帧标志;同一次 tick 逻辑帧数 = 2。
+    let mut vm = build(Some(0));
+    let r = vm.tick_at(0, &no_input());
+    assert_eq!(r.logical_frames, 2, "RESTART 槽存在即请求续帧(不判取值)");
+    assert_eq!(
+        vm.store().read(user_var(&vm, 0), &[]).unwrap(),
+        Value::Int(1),
+        "续帧内新任务已执行"
+    );
+}
+
 /// `TASKINFO[TEXTLINE/NEXTVOICE]`:引擎 `0x44c390`(RETURNCODE)把当前指令
 /// 首窗口记录的两个 dword 抄进 `task+0xc/+0x10`,TASKINFO 分支
 /// `0x45272a/0x452708` 原样读回。夹具窗口 `id` = 文本行(3)、

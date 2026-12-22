@@ -1623,9 +1623,14 @@ fn cgact_transition2_records_mask_dst_and_two_sets() {
     let from_px = vec![200, 0, 0, 255].repeat(4);
     let to_px = vec![0, 0, 200, 255].repeat(4);
     let mask_px = vec![255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0];
+    // 官方 `CG[FILE]` 装载把 alpha=0 像素归一化为透明灰 0x00808080
+    // (`0x40c748` / v479 `0x428468`),MASK 层表面按归一化后像素参与过渡。
+    let mask_px_loaded = vec![
+        255, 255, 255, 255, 128, 128, 128, 0, 255, 255, 255, 255, 128, 128, 128, 0,
+    ];
     seed_asset(&gfx, b"from", 2, 2, from_px.clone());
     seed_asset(&gfx, b"to", 2, 2, to_px.clone());
-    seed_asset(&gfx, b"mask", 2, 2, mask_px.clone());
+    seed_asset(&gfx, b"mask", 2, 2, mask_px);
     gfx.consume_events(&[
         frame_start(1),
         call(
@@ -1699,7 +1704,7 @@ fn cgact_transition2_records_mask_dst_and_two_sets() {
         &Texture {
             width: 2,
             height: 2,
-            rgba: mask_px,
+            rgba: mask_px_loaded,
         },
         3,
         4,

@@ -1993,71 +1993,188 @@ fn cginfo_lint2_reads_layer_button_number() {
     assert_eq!(query("NO.SUCH.LAYER"), Value::Int(0), "缺层 = 没有按钮");
 }
 
-/// 0.479 存/读档槽位:隐形 `E=0` 的全透明 `BT.MASK` 层压在不透明纯黑
-/// 背景层上时,`CGINFO[ONMOUSE]` 不能返回 0(脚本 `@col>=MAP.A=1`
-/// 会判未命中,只剩 overlay 少量彩色像素可点);按命中像素的 alpha
-/// 返回非 0 值,使整块槽位恢复可点击。
-#[test]
-fn invisible_mask_onmouse_hits_over_opaque_black_underlay() {
-    struct Probe;
-    impl yu_gfx::TextureSampler for Probe {
-        fn size(&mut self, _t: &yu_gfx::TextureRef) -> Option<yu_gfx::SizeU32> {
-            Some(yu_gfx::SizeU32 {
-                width: 100,
-                height: 100,
-            })
-        }
-        fn sample(
-            &mut self,
-            t: &yu_gfx::TextureRef,
-            _x: i64,
-            _y: i64,
-        ) -> Option<[u8; 4]> {
-            match t {
-                yu_gfx::TextureRef::Asset(k) if k == b"back" => Some([0, 0, 0, 255]),
-                yu_gfx::TextureRef::Asset(k) if k == b"mask" => Some([0, 0, 0, 0]),
-                _ => None,
+    /// 官方 `CGINFO[ONMOUSE*]`(0.495 `0x43de01/0x43dec8/0x43df7f`):直接采样
+    /// 被查询层自身 CPU 表面 `+0x90`,不读下层合成、不检查 `E`、没有纯黑
+    /// alpha 回退。mask 层的黑像素就是未命中,亮像素才是命中。
+    #[test]
+    fn invisible_mask_onmouse_samples_own_surface_like_official() {
+        struct Probe;
+        impl yu_gfx::TextureSampler for Probe {
+            fn size(&mut self, _t: &yu_gfx::TextureRef) -> Option<yu_gfx::SizeU32> {
+                Some(yu_gfx::SizeU32 {
+                    width: 100,
+                    height: 100,
+                })
+            }
+            fn sample(
+                &mut self,
+                t: &yu_gfx::TextureRef,
+                x: i64,
+                _y: i64,
+            ) -> Option<[u8; 4]> {
+                match t {
+                    // 不透明纯黑下层:官方 ONMOUSE 不看它。
+                    yu_gfx::TextureRef::Asset(k) if k == b"back" => Some([0, 0, 0, 255]),
+                    // 不透明黑白 mask:官方按 mask 自身 RGB 判定。
+                    yu_gfx::TextureRef::Asset(k) if k == b"mask" => {
+                        if x >= 50 {
+                            Some([255, 255, 255, 255])
+                        } else {
+                            Some([0, 0, 0, 255])
+                        }
+                    }
+                    // 装载后的全透明像素经官方 0x40c748 归一化为透明灰
+                    // BGRA 80 80 80 00(ONMOUSE 读到 0x808080),不穿透下层。
+                    yu_gfx::TextureRef::Asset(k) if k == b"empty_mask" => {
+                        Some([0x80, 0x80, 0x80, 0])
+                    }
+                    _ => None,
+                }
             }
         }
+
+        let table = table();
+        let mut gfx = state();
+        gfx.consume_events(&[
+            frame_start(1),
+            call(
+                1,
+                "CG",
+                vec![
+                    arg(&table, "CG", "ID", s("BG")),
+                    arg(&table, "CG", "FILE", s("back")),
+                    arg(&table, "CG", "E", i(1)),
+                ],
+            ),
+            call(
+                1,
+                "CG",
+                vec![
+                    arg(&table, "CG", "ID", s("BT.MASK")),
+                    arg(&table, "CG", "FILE", s("mask")),
+                    arg(&table, "CG", "E", i(0)),
+                    arg(&table, "CG", "X", i(10)),
+                    arg(&table, "CG", "Y", i(20)),
+                ],
+            ),
+            call(
+                1,
+                "CG",
+                vec![
+                    arg(&table, "CG", "ID", s("BT.EMPTY")),
+                    arg(&table, "CG", "FILE", s("empty_mask")),
+                    arg(&table, "CG", "E", i(0)),
+                    arg(&table, "CG", "X", i(10)),
+                    arg(&table, "CG", "Y", i(20)),
+                ],
+            ),
+            frame_end(1),
+        ]);
+        let ask = |gfx: &mut yu_gfx::GfxState, id: &str, x: i64, y: i64| {
+            gfx.set_pointer(x, y);
+            let mut probe = Probe;
+            gfx.query_info_with(
+                "CGINFO",
+                &[
+                    arg(&table, "CGINFO", "ID", s(id)),
+                    arg(&table, "CGINFO", "ONMOUSE", i(1)),
+                ],
+                Some(&mut probe),
+            )
+            .expect("CGINFO[ONMOUSE]")
+        };
+        // mask 黑像素(还在不透明纯黑 BG 上):未命中 0。
+        assert_eq!(ask(&mut gfx, "BT.MASK", 20, 30), Value::Int(0));
+        // mask 亮像素:命中 RGB 0xFFFFFF。
+        assert_eq!(ask(&mut gfx, "BT.MASK", 70, 30), Value::Int(0xFFFFFF));
+        // 全透明 mask 归一化为透明灰后不穿透下方 BG(不是下层黑色 0)。
+        assert_eq!(ask(&mut gfx, "BT.EMPTY", 20, 30), Value::Int(0x0080_8080));
     }
 
-    let table = table();
-    let mut gfx = state();
-    gfx.consume_events(&[
-        frame_start(1),
-        call(
+    /// 官方 `CG[FILE]` 装载成功后调用 `0x40c748`(0.495;0.479 同形
+    /// `0x428468`,调用点 `0x423fbb`):层表面 `+0x90` 中所有 alpha==0
+    /// 像素写 `0x00808080`(BGRA `80 80 80 00`);alpha!=0 像素保持不变。
+    /// 0.479 存/读档槽位的全透明 mask 依赖该归一化满足 `ONMOUSE >= 1`。
+    #[test]
+    fn cg_file_load_normalizes_transparent_pixels_to_official_gray() {
+        struct StoreSampler(std::rc::Rc<std::cell::RefCell<yu_gfx::SurfaceStore>>);
+        impl yu_gfx::TextureSampler for StoreSampler {
+            fn size(&mut self, _t: &yu_gfx::TextureRef) -> Option<yu_gfx::SizeU32> {
+                None
+            }
+            fn sample(
+                &mut self,
+                _t: &yu_gfx::TextureRef,
+                _x: i64,
+                _y: i64,
+            ) -> Option<[u8; 4]> {
+                None
+            }
+            fn layer_size(&mut self, id: &yu_gfx::LayerId) -> Option<yu_gfx::SizeU32> {
+                let store = self.0.borrow();
+                let view = store.layer_by_id(id)?;
+                Some(yu_gfx::SizeU32 {
+                    width: view.meta.width,
+                    height: view.meta.height,
+                })
+            }
+            fn sample_layer(
+                &mut self,
+                id: &yu_gfx::LayerId,
+                x: i64,
+                y: i64,
+            ) -> Option<[u8; 4]> {
+                self.0.borrow_mut().sample_layer_by_id(id, x, y)
+            }
+        }
+
+        let table = table();
+        let mut gfx = state();
+        // 3×1 资产:全零透明 / RGB 非零但 alpha=0 / 不透明纯黑。
+        seed_asset(
+            &gfx,
+            b"zero_mask",
+            3,
             1,
-            "CG",
-            vec![
-                arg(&table, "CG", "ID", s("BG")),
-                arg(&table, "CG", "FILE", s("back")),
-                arg(&table, "CG", "E", i(1)),
-            ],
-        ),
-        call(
-            1,
-            "CG",
-            vec![
-                arg(&table, "CG", "ID", s("BT.MASK")),
-                arg(&table, "CG", "FILE", s("mask")),
-                arg(&table, "CG", "E", i(0)),
-                arg(&table, "CG", "X", i(10)),
-                arg(&table, "CG", "Y", i(20)),
-            ],
-        ),
-        frame_end(1),
-    ]);
-    gfx.set_pointer(20, 30);
-    let mut probe = Probe;
-    let out = gfx
-        .query_info_with(
-            "CGINFO",
-            &[
-                arg(&table, "CGINFO", "ID", s("BT.MASK")),
-                arg(&table, "CGINFO", "ONMOUSE", i(1)),
-            ],
-            Some(&mut probe),
-        )
-        .expect("CGINFO[ONMOUSE]");
-    assert_eq!(out, Value::Int(255), "不透明纯黑下层上应按 alpha 命中");
-}
+            vec![0, 0, 0, 0, 10, 20, 30, 0, 0, 0, 0, 255],
+        );
+        gfx.consume_events(&[
+            frame_start(1),
+            call(
+                1,
+                "CG",
+                vec![
+                    arg(&table, "CG", "ID", s("BT.MASK")),
+                    arg(&table, "CG", "FILE", s("zero_mask")),
+                    arg(&table, "CG", "E", i(0)),
+                    arg(&table, "CG", "X", i(10)),
+                    arg(&table, "CG", "Y", i(20)),
+                ],
+            ),
+            frame_end(1),
+        ]);
+        let px = layer_pixels(&gfx, ":/W0/BT.MASK").expect("CG[FILE] layer surface");
+        assert_eq!(px.width, 3);
+        assert_eq!(px.height, 1);
+        assert_eq!(&px.rgba[0..4], &[0x80, 0x80, 0x80, 0]);
+        assert_eq!(&px.rgba[4..8], &[0x80, 0x80, 0x80, 0]);
+        assert_eq!(&px.rgba[8..12], &[0, 0, 0, 255]);
+
+        let store = gfx.surface_store_handle();
+        let ask = |gfx: &mut yu_gfx::GfxState, x: i64, y: i64| {
+            gfx.set_pointer(x, y);
+            let mut sampler = StoreSampler(store.clone());
+            gfx.query_info_with(
+                "CGINFO",
+                &[
+                    arg(&table, "CGINFO", "ID", s("BT.MASK")),
+                    arg(&table, "CGINFO", "ONMOUSE", i(1)),
+                ],
+                Some(&mut sampler),
+            )
+            .expect("CGINFO[ONMOUSE]")
+        };
+        assert_eq!(ask(&mut gfx, 10, 20), Value::Int(0x0080_8080));
+        assert_eq!(ask(&mut gfx, 11, 20), Value::Int(0x0080_8080));
+        assert_eq!(ask(&mut gfx, 12, 20), Value::Int(0));
+    }

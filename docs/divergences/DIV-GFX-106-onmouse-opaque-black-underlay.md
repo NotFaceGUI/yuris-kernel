@@ -1,8 +1,14 @@
 # DIV-GFX-106 · `E=0` 全透明 `BT.MASK` 层压在不透明纯黑底图上时 `ONMOUSE` 返回 0，槽位只剩少量 overlay 像素可点
 
-- 状态:**fixed(2026-12-17;回归 `yu-gfx/tests/info_query.rs::invisible_mask_onmouse_hits_over_opaque_black_underlay`)**
+> **已由 [DIV-GFX-109](DIV-GFX-109-cg-file-transparent-gray-normalize.md) 更正(2026-12-22)**:
+> 官方 `ONMOUSE`(0.495 `0x43de01` / 0.479 `0x437f24`)只采样被查询层自身 `+0x90`,
+> 不穿透下层、无“纯黑 alpha 回退”。本档旧根因/修法(穿透 + alpha 回退)是错误近似;
+> 真实根因是 `CG[FILE]` 成功后 `0x40c748`(0.479 `0x428468`)把 alpha=0 像素归一化为
+> `0x00808080` 透明灰,使全透明占位 mask 满足 `ONMOUSE >= 1`。下文仅留历史记录。
+
+- 状态:**superseded by DIV-GFX-109**
 - 优先级:高(0.479 `<v479-x>` 存/读档槽位几乎不可点)
-- 关联:`DIV-GFX-107`(透明层穿透采样)
+- 关联:`DIV-GFX-107`(透明层穿透采样)、`DIV-GFX-109`(正确根因)
 
 ## 复现
 
