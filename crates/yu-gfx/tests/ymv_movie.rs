@@ -12,7 +12,10 @@
 
 mod support;
 
-use support::{arg, call, frame_end, frame_start, i, s, state, table, ProjCopy, ProjCopySource, ProjImage, ProjOp};
+use support::{
+    arg, call, frame_end, frame_start, i, layer_pixels, s, snapshot_pixels, state,
+    surface_version, table, ProjCopy, ProjCopySource, ProjImage, ProjOp,
+};
 use yu_gfx::{MovieInfo, PassTarget, TextureRef, Op};
 use yu_rt::event::Domain;
 use yu_rt::value::Value;
@@ -415,18 +418,25 @@ fn movie_overlay_exit_replays_baked_copy_snapshots() {
     ]);
     // COPY2 已在命令时刻写入独立快照(DST 层表面);影片模式只切换
     // `frame()` 投影,不撤销/不重放命令。退出影片后 DST 仍按快照层绘制。
-    let copy_cmds = |gfx: &yu_gfx::GfxState| {
-        gfx.surface_commands()
+    let snapshot_id = {
+        let frame = gfx.frame();
+        let layer = frame
+            .layers
             .iter()
-            .filter(|c| matches!(
-                &c.kind,
-                yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
-                    if dest.layer.display() == ":/W0/DST"
-            ))
-            .count()
+            .find(|l| l.id.display() == ":/W0/DST")
+            .expect("DST layer");
+        match layer.texture {
+            TextureRef::Snapshot(id) => id.0,
+            ref other => panic!("DST expected snapshot texture, got {other:?}"),
+        }
     };
-    assert_eq!(copy_cmds(&gfx), 1, "命令时刻 COPY2 执行一次");
-    let _ = &gfx.frame();
+    let copied_version = surface_version(&gfx, ":/W0/DST").expect("DST surface");
+    let copied_pixels = layer_pixels(&gfx, ":/W0/DST").expect("DST pixels");
+    assert_eq!(
+        snapshot_pixels(&gfx, snapshot_id).expect("snapshot pixels").rgba,
+        copied_pixels.rgba,
+        "命令时刻 COPY2 执行一次"
+    );
     let _ = PassTarget::Screen;
 
     gfx.set_movie_overlay(Some(yu_gfx::MovieOverlay {
@@ -440,14 +450,24 @@ fn movie_overlay_exit_replays_baked_copy_snapshots() {
     }));
     let movie_frame = gfx.frame();
     assert_eq!(movie_frame.passes.len(), 1, "影片帧只投影全屏影片层");
-    assert_eq!(copy_cmds(&gfx), 1, "影片帧不追加/重放命令");
+    assert_eq!(
+        surface_version(&gfx, ":/W0/DST"),
+        Some(copied_version),
+        "影片帧不追加/重放命令"
+    );
+    assert_eq!(layer_pixels(&gfx, ":/W0/DST"), Some(copied_pixels.clone()));
 
     gfx.set_movie_overlay(None);
     let f = gfx.frame();
-    assert_eq!(copy_cmds(&gfx), 1, "MOVIEEND 不重发 COPY(已命令时刻执行)");
+    assert_eq!(
+        surface_version(&gfx, ":/W0/DST"),
+        Some(copied_version),
+        "MOVIEEND 不重发 COPY(已命令时刻执行)"
+    );
+    assert_eq!(layer_pixels(&gfx, ":/W0/DST"), Some(copied_pixels));
     assert!(
         f.layers.iter().any(|l| l.id.display() == ":/W0/DST"
-            && matches!(l.texture, TextureRef::Snapshot(_))),
+            && matches!(l.texture, TextureRef::Snapshot(id) if id.0 == snapshot_id)),
         "目标层仍引用快照"
     );
     assert!(

@@ -3,13 +3,14 @@
 //! 不再重放 COPY/IMAGE/TEXT 命令,也不冻结快照/前缀:所有像素动作已在
 //! 命令处理体内完成;呈现只做可见层/组/过渡的 GPU 合成。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use yu_gfx::{Clear, CompositorFrame, LayerId, Op, TextureRef};
+use rustc_hash::{FxHashMap, FxHashSet};
+use yu_gfx::{Clear, CompositorFrame, Layer, LayerId, Op, TextureRef};
 use yu_log::Diag;
 use yu_render_core::surface_store::SurfaceStore;
-use yu_render_core::{RenderPhases, RenderReport, TextureStore, SOLID_BLACK_PX};
+use yu_render_core::{RenderPhases, RenderReport, Texture, TextureStore, SOLID_BLACK_PX};
 
 use crate::device::GpuContext;
 use crate::passes::{
@@ -19,12 +20,91 @@ use crate::pipelines::PipelineCache;
 use crate::surfaces::{Content, Contents, TexRef};
 use crate::textures::{TargetSet, TextureCache, Vertex};
 
+/// 持久 GPU 层表面条目:版本 + 命令时刻基面(用于判定是否需要重传/重建内容)。
+#[derive(Clone)]
+pub(crate) struct UploadedSurface {
+    pub version: u64,
+    pub tex: Rc<TexRef>,
+    pub base: TextureRef,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_layer(
+    ctx: &GpuContext,
+    gpu: &mut TextureCache,
+    pipelines: &mut PipelineCache,
+    layer: &Layer,
+    version: u64,
+    pixels: &Texture,
+    meta_blank: bool,
+    surface_uploads: &mut FxHashMap<LayerId, UploadedSurface>,
+    contents: &mut Contents,
+) -> Result<(u64, u64), Diag> {
+    let blank = meta_blank && matches!(layer.texture, TextureRef::SolidBlack1x1);
+    if let Some(cached) = surface_uploads.get(&layer.id) {
+        if cached.version == version && cached.base == layer.texture {
+            contents.set_base(&layer.id, layer.texture.clone());
+            return Ok((0, 0));
+        }
+    }
+    let (tex_id, width, height, uploaded_bytes) = if blank {
+        // 未加工空白面直接绘制按手册黑;像素运算仍读存储透明灰。
+        let solid = gpu.ensure_solid_color(ctx, layer.fill.unwrap_or(SOLID_BLACK_PX))?;
+        let t = gpu.get(solid).expect("solid texture exists");
+        (solid, t.width, t.height, 0u64)
+    } else {
+        let id = gpu.upload(
+            ctx,
+            pixels.width,
+            pixels.height,
+            &pixels.rgba,
+            "layer surface",
+        )?;
+        (id, pixels.width, pixels.height, pixels.rgba.len() as u64)
+    };
+    let gpu_tex = gpu.get(tex_id).expect("uploaded layer surface exists");
+    let tex_ref = Rc::new(TexRef {
+        id: tex_id,
+        width,
+        height,
+        texture: gpu_tex.texture.clone(),
+        view: gpu_tex.view.clone(),
+    });
+    if let Some(old) = surface_uploads.insert(
+        layer.id.clone(),
+        UploadedSurface {
+            version,
+            tex: Rc::clone(&tex_ref),
+            base: layer.texture.clone(),
+        },
+    ) {
+        if old.tex.id != tex_id {
+            gpu.remove(old.tex.id, pipelines);
+        }
+    }
+    contents.insert(
+        layer.id.clone(),
+        Content {
+            tex: tex_ref,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            width,
+            height,
+            bilinear: false,
+            display: None,
+            hash: version,
+        },
+    );
+    contents.set_base(&layer.id, layer.texture.clone());
+    Ok((if blank { 0 } else { 1 }, uploaded_bytes))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_surfaces(
     ctx: &GpuContext,
     frame: &CompositorFrame,
-    surface_store: Option<&SurfaceStore>,
-    surface_uploads: &mut BTreeMap<LayerId, (u64, Rc<TexRef>)>,
+    surface_store: Option<&mut SurfaceStore>,
+    surface_uploads: &mut FxHashMap<LayerId, UploadedSurface>,
+    contents: &mut Contents,
     textures: &mut TextureStore,
     gpu: &mut TextureCache,
     pipelines: &mut PipelineCache,
@@ -33,19 +113,18 @@ pub(crate) fn plan_surfaces(
     force_bilinear_scale: bool,
     tuning: yu_render_core::RenderTuning,
     externals: Option<&crate::ExternalTextures>,
+    // 桌面直出:screen pass 写入宿主目标,不创建内部 screen texture。
+    skip_screen_target: bool,
 ) -> Result<(crate::passes::FramePlan, RenderReport, RenderPhases), Diag> {
     let started = std::time::Instant::now();
     surfaces.begin_frame(frame.frame);
     let timing = tuning.render_timing;
     let trace_geometry = tuning.render_trace_geometry;
 
-    let live_ids: rustc_hash::FxHashSet<&LayerId> =
-        frame.layers.iter().map(|layer| &layer.id).collect();
-    // 只上传本帧 pass/op 实际引用的层(含过渡源/掩码层;`active_layers`
-    // 若是手工构造帧则可能为全量,这里按 op 引用精确收敛)。隐藏/未引用层
-    // 不参与 GPU 同步与上传,避免 500–1000 层场景每帧整面重传。
-    let mut referenced_ids: rustc_hash::FxHashSet<&LayerId> =
-        rustc_hash::FxHashSet::default();
+    let live_ids: FxHashSet<&LayerId> = frame.layers.iter().map(|layer| &layer.id).collect();
+    // 只上传本帧 pass/op 实际引用的层(含过渡源/掩码层);隐藏/未引用层
+    // 不参与 GPU 同步,避免 500–1000 层场景每帧全量扫描。
+    let mut referenced_ids: FxHashSet<&LayerId> = FxHashSet::default();
     for pass in &frame.passes {
         for op in &pass.ops {
             match op {
@@ -68,92 +147,90 @@ pub(crate) fn plan_surfaces(
         }
     }
 
-    // 1. 同步图层表面 → GPU 纹理(按 `(layer, version)` 缓存;版本变才重传)。
-    let mut contents = Contents::new();
-    let mut live_upload_ids: BTreeSet<LayerId> = BTreeSet::new();
+    let layer_index: std::collections::HashMap<&LayerId, &Layer> = frame
+        .active_layers
+        .as_deref()
+        .unwrap_or(frame.layers.as_slice())
+        .iter()
+        .map(|layer| (&layer.id, layer.as_ref()))
+        .collect();
+
+    // 1. 增量同步图层表面 → GPU 纹理:只处理脏层 + 未缓存的引用层。
+    let mut live_upload_ids: FxHashSet<LayerId> = FxHashSet::default();
     let mut layer_uploads = 0u64;
     let mut layer_upload_bytes = 0u64;
     if let Some(store) = surface_store {
-        for layer in &frame.layers {
+        let dirty_ids = store.take_dirty_layers();
+        for id in dirty_ids {
+            if !referenced_ids.contains(&id) {
+                // 本帧未引用:保留脏标记,等首次被引用时再上传。
+                store.mark_dirty(id);
+                continue;
+            }
+            let Some(layer) = layer_index.get(&id).copied() else {
+                continue;
+            };
             if layer.is_group()
                 || layer.emote
                 || matches!(layer.texture, TextureRef::Movie { .. })
             {
                 continue;
             }
-            if !referenced_ids.contains(&layer.id) {
-                continue;
-            }
-            let Some((version, pixels, meta)) = store.pixels_by_id(&layer.id) else {
+            let Some((version, pixels, meta)) = store.pixels_by_id(&id) else {
                 continue;
             };
-            live_upload_ids.insert(layer.id.clone());
-            let blank = meta.blank && matches!(layer.texture, TextureRef::SolidBlack1x1);
-            let same = surface_uploads
-                .get(&layer.id)
-                .is_some_and(|(cached, _)| *cached == version.0);
-            if !same {
-                let (tex_id, width, height) = if blank {
-                    // 未加工空白面直接绘制按手册黑;像素运算仍读存储透明灰。
-                    let solid = gpu.ensure_solid_color(ctx, layer.fill.unwrap_or(SOLID_BLACK_PX))?;
-                    let t = gpu.get(solid).expect("solid texture exists");
-                    (solid, t.width, t.height)
-                } else {
-                    let id = gpu.upload(
-                        ctx,
-                        pixels.width,
-                        pixels.height,
-                        &pixels.rgba,
-                        "layer surface",
-                    )?;
-                    layer_uploads += 1;
-                    layer_upload_bytes += pixels.rgba.len() as u64;
-                    (id, pixels.width, pixels.height)
-                };
-                let gpu_tex = gpu.get(tex_id).expect("uploaded layer surface exists");
-                let tex_ref = Rc::new(TexRef {
-                    id: tex_id,
-                    width,
-                    height,
-                    texture: gpu_tex.texture.clone(),
-                    view: gpu_tex.view.clone(),
-                });
-                if let Some((_, old)) =
-                    surface_uploads.insert(layer.id.clone(), (version.0, Rc::clone(&tex_ref)))
-                {
-                    if old.id != tex_id {
-                        gpu.remove(old.id, pipelines);
-                    }
-                }
-                contents.insert(
-                    layer.id.clone(),
-                    Content {
-                        tex: tex_ref,
-                        uv: [0.0, 0.0, 1.0, 1.0],
-                        width,
-                        height,
-                        bilinear: false,
-                        display: None,
-                        hash: version.0,
-                    },
-                );
-            } else if let Some((_, tex_ref)) = surface_uploads.get(&layer.id) {
-                let width = tex_ref.width;
-                let height = tex_ref.height;
-                contents.insert(
-                    layer.id.clone(),
-                    Content {
-                        tex: Rc::clone(tex_ref),
-                        uv: [0.0, 0.0, 1.0, 1.0],
-                        width,
-                        height,
-                        bilinear: false,
-                        display: None,
-                        hash: version.0,
-                    },
-                );
+            live_upload_ids.insert(id.clone());
+            let (u, b) = upload_layer(
+                ctx,
+                gpu,
+                pipelines,
+                layer,
+                version.0,
+                &pixels,
+                meta.blank,
+                surface_uploads,
+                contents,
+            )?;
+            layer_uploads += u;
+            layer_upload_bytes += b;
+        }
+        for id in referenced_ids.iter().copied() {
+            if live_upload_ids.contains(id) {
+                continue;
             }
-            contents.set_base(&layer.id, layer.texture.clone());
+            let Some(layer) = layer_index.get(id).copied() else {
+                continue;
+            };
+            if layer.is_group()
+                || layer.emote
+                || matches!(layer.texture, TextureRef::Movie { .. })
+            {
+                continue;
+            }
+            if let Some(cached) = surface_uploads.get(id) {
+                if cached.base == layer.texture && contents.get(id).is_some() {
+                    contents.set_base(id, layer.texture.clone());
+                    live_upload_ids.insert(id.clone());
+                    continue;
+                }
+            }
+            let Some((version, pixels, meta)) = store.pixels_by_id(id) else {
+                continue;
+            };
+            live_upload_ids.insert(id.clone());
+            let (u, b) = upload_layer(
+                ctx,
+                gpu,
+                pipelines,
+                layer,
+                version.0,
+                &pixels,
+                meta.blank,
+                surface_uploads,
+                contents,
+            )?;
+            layer_uploads += u;
+            layer_upload_bytes += b;
         }
     }
     // 清掉本帧不再有表面的旧上传(显存回收)。
@@ -163,18 +240,11 @@ pub(crate) fn plan_surfaces(
         .cloned()
         .collect();
     for id in stale {
-        if let Some((_, old)) = surface_uploads.remove(&id) {
-            gpu.remove(old.id, pipelines);
+        if let Some(old) = surface_uploads.remove(&id) {
+            gpu.remove(old.tex.id, pipelines);
         }
+        contents.remove(&id);
     }
-
-    let layer_index: std::collections::HashMap<&LayerId, &yu_gfx::Layer> = frame
-        .active_layers
-        .as_deref()
-        .unwrap_or(frame.layers.as_slice())
-        .iter()
-        .map(|layer| (&layer.id, layer.as_ref()))
-        .collect();
 
     // 2. 组/屏幕 pass 规划(与旧呈现同一条 Planner;层内容来自表面存储)。
     let mut acc = Accum::new(frame);
@@ -185,7 +255,8 @@ pub(crate) fn plan_surfaces(
     let mut bases: BTreeMap<(LayerId, u64), Rc<TexRef>> = BTreeMap::new();
     let mut group_content_hash = 1u64;
 
-    let mut live_offscreen: BTreeSet<LayerId> = BTreeSet::new();
+    let mut live_offscreen: std::collections::BTreeSet<LayerId> =
+        std::collections::BTreeSet::new();
     for pass in &frame.passes {
         let yu_gfx::PassTarget::Offscreen(id) = &pass.target else {
             continue;
@@ -218,7 +289,7 @@ pub(crate) fn plan_surfaces(
                 targets,
                 vertices: &mut vertices,
                 acc: &mut acc,
-                contents: &contents,
+                contents: &*contents,
                 bases: &mut bases,
                 transition_bind_groups: &mut transition_bind_groups,
                 transition_buffers: &mut transition_buffers,
@@ -261,7 +332,9 @@ pub(crate) fn plan_surfaces(
         }
         acc.passes += 1;
         let (width, height) = (frame.viewport.width, frame.viewport.height);
-        targets.ensure_screen(ctx, width, height, pipelines)?;
+        if !skip_screen_target {
+            targets.ensure_screen(ctx, width, height, pipelines)?;
+        }
         let mut planned = PlannedPass {
             target: Some(PlannedTarget::Screen),
             clear: clear_color(frame.clear),
@@ -279,7 +352,7 @@ pub(crate) fn plan_surfaces(
                 targets,
                 vertices: &mut vertices,
                 acc: &mut acc,
-                contents: &contents,
+                contents: &*contents,
                 bases: &mut bases,
                 transition_bind_groups: &mut transition_bind_groups,
                 transition_buffers: &mut transition_buffers,
@@ -298,7 +371,9 @@ pub(crate) fn plan_surfaces(
     }
     if !screen_planned {
         let (width, height) = (frame.viewport.width, frame.viewport.height);
-        targets.ensure_screen(ctx, width, height, pipelines)?;
+        if !skip_screen_target {
+            targets.ensure_screen(ctx, width, height, pipelines)?;
+        }
         planned_passes.push(PlannedPass {
             target: Some(PlannedTarget::Screen),
             clear: clear_color(frame.clear),
@@ -309,9 +384,17 @@ pub(crate) fn plan_surfaces(
 
     targets.prune_composites(&live_ids, pipelines);
     targets.prune_offscreen(&live_offscreen, pipelines);
+    let stale_contents: Vec<LayerId> = contents
+        .keys()
+        .filter(|id| !live_upload_ids.contains(*id) && !live_offscreen.contains(*id))
+        .cloned()
+        .collect();
+    for id in stale_contents {
+        contents.remove(&id);
+    }
     let live_layer_bytes: usize = surface_uploads
         .values()
-        .map(|(_, tex)| tex.bytes())
+        .map(|entry| entry.tex.bytes())
         .sum();
     surfaces.end_frame(surface_uploads.len(), live_layer_bytes);
 

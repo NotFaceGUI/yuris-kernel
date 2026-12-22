@@ -233,6 +233,27 @@ struct MenuEntry {
 }
 
 /// 图形域状态机。
+/// 单个 `COPY/COPY2` 快照的 gfx 侧元数据(像素仍在 `SurfaceStore`)。
+#[derive(Clone, Debug, Default)]
+struct SnapshotMeta {
+    /// 快照显示矩形尺寸(局部区域 = 复制块,整幅 = 源尺寸)。
+    size: Option<SizeU32>,
+    /// 复制区域在源纹理上的原点 `(x0, y0)`。
+    origin: Option<(i64, i64)>,
+    /// 快照对应的源资产键(`CGINFO[MFILE]` 透传)。
+    file: Option<Vec<u8>>,
+    /// 快照若复制自另一个快照,记录源快照 id(尺寸晚到时按链换算)。
+    source: Option<CopyId>,
+    /// 快照的复制区域(区域尺寸 = 显示矩形;缺省 = 整幅)。
+    region: Option<CopyRegion>,
+}
+
+impl SnapshotMeta {
+    fn region(&self) -> CopyRegion {
+        self.region.unwrap_or(CopyRegion::Full)
+    }
+}
+
 pub struct GfxState {
     params: ParamTable,
     config: GfxConfig,
@@ -375,42 +396,27 @@ pub struct GfxState {
     sorted_cache: std::cell::RefCell<
         rustc_hash::FxHashMap<Option<LayerId>, (u64, std::rc::Rc<[LayerId]>)>,
     >,
-    /// `COPY/COPY2` 生成的快照显示矩形尺寸(局部区域 = 复制块,整幅 = 源尺寸)。
+    /// `COPY/COPY2` 快照元数据(单一表,按 `CopyId` 索引)。
     ///
-    /// **不是源表面尺寸**:`COPY/COPY2` 的局部区域把复制块写到目标 `(0,0)`,
-    /// 目标显示矩形 = 区域尺寸(官方 `FUN_0042f809` 动作后写
+    /// 旧实现把同一快照的尺寸/原点/源资产/派生源链/复制区域拆成五张
+    /// `BTreeMap<CopyId, _>`,每次创建设置五次、清理五次、查询要跨表拼装。
+    /// 合并为一条 [`SnapshotMeta`] 后生命周期与查询都只走一次索引。
+    ///
+    /// **显示矩形不是源表面尺寸**:`COPY/COPY2` 的局部区域把复制块写到目标
+    /// `(0,0)`,目标显示矩形 = 区域尺寸(官方 `FUN_0042f809` 动作后写
     /// `+0x78/+0x7c`;ERIS 按钮切片靠 `CGINFO[ID=$off SX]` 取回按钮宽,
     /// 见 `es_Button.yst:2657`);表面本身仍保持源尺寸(DIV-GFX-077 的
     /// `SIZE` 语义)。本表只供 `CGINFO[SX/SY]`/`ONMOUSE*` 使用,绘制仍按
     /// 源尺寸快照。
-    snapshot_sizes: BTreeMap<CopyId, SizeU32>,
-    /// 快照复制区域在源纹理上的原点 `(x0, y0)`。
-    ///
-    /// 局部 `COPY/COPY2` 的块被写到目标 `(0,0)`,而 `CGINFO[ONMOUSE*]` 的
-    /// 像素采样回落到源资产时,资产坐标 = 区域原点 + 层内坐标。
-    snapshot_origins: BTreeMap<CopyId, (i64, i64)>,
-    /// 快照对应的源资产键(`CGINFO[MFILE]` 透传)。
-    snapshot_files: BTreeMap<CopyId, Vec<u8>>,
-    /// 快照若复制自**另一个快照**,记录源快照 id;尺寸晚到时按链换算。
-    ///
-    /// `COPY2` 自尺寸尚未回填的快照时,派生快照既没有资产键也没有尺寸;
-    /// 只靠 `snapshot_files` 无法回填,故保留源链供查询期递归解析。
-    snapshot_sources: BTreeMap<CopyId, CopyId>,
-    /// 快照的复制区域(区域尺寸 = 显示矩形)。
-    ///
-    /// `COPY` 前源资产头尚未注入时,`snapshot_sizes` 当时算不出来;保存区域
-    /// 供 [`Self::set_asset_size`] 晚到回填与 `CGINFO[SX/SY]` 查询时换算。
-    /// 证据:`es_sprite.yst@6519/6520` 的 `CGINFO` 曾在实跑中报
-    /// 「快照纹理 76/80 尺寸未记录」。
-    snapshot_regions: BTreeMap<CopyId, CopyRegion>,
+    snapshot_meta: BTreeMap<CopyId, SnapshotMeta>,
     /// 当前光标逻辑坐标(`CGINFO[ONMOUSE*]` 的缺省查询点;VM 每帧推入)。
     pointer: (i64, i64),
-    surface_commands: Vec<crate::surface::SurfaceCommand>,
-    surface_seq: u64,
-    surface_epochs: FxHashMap<LayerId, u64>,
-    surface_sink: Option<Box<dyn crate::surface::SurfaceSink>>,
-    surface_versions: FxHashMap<LayerId, crate::surface::SurfaceVersionId>,
-    surface_version_seq: u64,
+    /// 共享 CPU 表面存储(GfxState 与 SurfaceSession/呈现共用同一份像素)。
+    surface_store: std::rc::Rc<std::cell::RefCell<crate::surface_store::SurfaceStore>>,
+    /// 生产路径的表面会话(资产/文字/根组物化);命令时刻直接调用其能力。
+    surface_session:
+        Option<std::rc::Rc<std::cell::RefCell<crate::surface_session::SurfaceSession>>>,
+    surface_perf: bool,
     /// `CG[FILE]` 在命令时刻登记、等待宿主预热的资产 key(官方在 CG
     /// 处理体内同步装载纹理;gfx 不做 I/O,由引擎在同一 tick 末尾解码/上传)。
     preload_pending: BTreeSet<Vec<u8>>,
@@ -634,11 +640,7 @@ impl GfxState {
             diags_cache: std::cell::RefCell::new(None),
             frame_cache: std::cell::RefCell::new(None),
             sorted_cache: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
-            snapshot_sizes: BTreeMap::new(),
-            snapshot_origins: BTreeMap::new(),
-            snapshot_files: BTreeMap::new(),
-            snapshot_sources: BTreeMap::new(),
-            snapshot_regions: BTreeMap::new(),
+            snapshot_meta: BTreeMap::new(),
             preload_pending: BTreeSet::new(),
             preloaded: BTreeSet::new(),
             missing_cg_reported: BTreeSet::new(),
@@ -646,12 +648,11 @@ impl GfxState {
             emote_assets: BTreeSet::new(),
             external_rev: 0,
             pointer: (0, 0),
-            surface_commands: Vec::new(),
-            surface_seq: 0,
-            surface_epochs: FxHashMap::default(),
-            surface_sink: None,
-            surface_versions: FxHashMap::default(),
-            surface_version_seq: 0,
+            surface_store: std::rc::Rc::new(std::cell::RefCell::new(
+                crate::surface_store::SurfaceStore::new(),
+            )),
+            surface_session: None,
+            surface_perf: false,
         };
         s.ensure_w0();
         s
@@ -699,26 +700,20 @@ impl GfxState {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        // 先收集再改表:借用 `snapshot_files` 的同时要写 `snapshot_sizes`。
+        // 先收集再改表:借用 `snapshot_meta` 的同时要写回同一张表。
         let pending: Vec<(CopyId, CopyRegion)> = self
-            .snapshot_files
+            .snapshot_meta
             .iter()
-            .filter(|(id, file)| file.as_slice() == key && !self.snapshot_sizes.contains_key(id))
-            .map(|(id, _)| {
-                (
-                    *id,
-                    self.snapshot_regions
-                        .get(id)
-                        .copied()
-                        .unwrap_or(CopyRegion::Full),
-                )
-            })
+            .filter(|(_, meta)| meta.file.as_deref() == Some(key) && meta.size.is_none())
+            .map(|(id, meta)| (*id, meta.region()))
             .collect();
         for (id, region) in pending {
             if let Some((display, origin)) = snapshot_region_display(size, region) {
-                self.snapshot_sizes.insert(id, display);
-                if let Some(origin) = origin {
-                    self.snapshot_origins.insert(id, origin);
+                if let Some(meta) = self.snapshot_meta.get_mut(&id) {
+                    meta.size = Some(display);
+                    if let Some(origin) = origin {
+                        meta.origin = Some(origin);
+                    }
                 }
             }
         }
@@ -784,17 +779,14 @@ impl GfxState {
         let mut current = id;
         let mut regions: Vec<CopyRegion> = Vec::new();
         for _ in 0..64 {
+            let meta = self.snapshot_meta.get(&current)?;
             let mut base = None;
-            if let Some(size) = self.snapshot_sizes.get(&current) {
-                base = Some(*size);
-            } else if let Some(file) = self.snapshot_files.get(&current) {
+            if let Some(size) = meta.size {
+                base = Some(size);
+            } else if let Some(file) = &meta.file {
                 if let Some(size) = self.asset_sizes.get(file) {
-                    let region = self
-                        .snapshot_regions
-                        .get(&current)
-                        .copied()
-                        .unwrap_or(CopyRegion::Full);
-                    base = snapshot_region_display(*size, region).map(|(display, _)| display);
+                    base = snapshot_region_display(*size, meta.region())
+                        .map(|(display, _)| display);
                 }
             }
             if let Some(mut size) = base {
@@ -803,14 +795,9 @@ impl GfxState {
                 }
                 return Some(size);
             }
-            let source = self.snapshot_sources.get(&current)?;
-            regions.push(
-                self.snapshot_regions
-                    .get(&current)
-                    .copied()
-                    .unwrap_or(CopyRegion::Full),
-            );
-            current = *source;
+            let source = meta.source?;
+            regions.push(meta.region());
+            current = source;
         }
         None
     }
@@ -903,16 +890,15 @@ impl GfxState {
         layer.alpha = 256;
         layer.visible = true;
         layer.reset_status();
-        let skey = self.bump_surface_epoch(id);
-        self.emit_surface(crate::surface::SurfaceCommandKind::Load {
-            key: skey,
-            source: crate::surface::SurfaceSource::Base(crate::surface::SurfaceBase::Asset {
+        self.surface_load(
+            id,
+            crate::surface::SurfaceSource::Base(crate::surface::SurfaceBase::Asset {
                 key: asset_key,
                 format: ImageFormat::Png,
             }),
-            size: Some(size),
-            fill: None,
-        });
+            Some(size),
+            None,
+        );
         true
     }
 
@@ -979,134 +965,341 @@ impl GfxState {
         self.diags.values().cloned().collect()
     }
 
-    /// 纹理复制日志(状态生产;`frame()` 只输出仍被现存图层引用的项)。
-    fn surface_key(&self, id: &LayerId) -> crate::surface::SurfaceKey {
-        let epoch = self.surface_epochs.get(id).copied().unwrap_or(1);
-        crate::surface::SurfaceKey::new(id.clone(), epoch)
+    /// 共享 CPU 表面存储句柄(GfxState/SurfaceSession/呈现共用同一份像素)。
+    pub fn surface_store_handle(
+        &self,
+    ) -> std::rc::Rc<std::cell::RefCell<crate::surface_store::SurfaceStore>> {
+        std::rc::Rc::clone(&self.surface_store)
     }
 
-    fn bump_surface_epoch(&mut self, id: &LayerId) -> crate::surface::SurfaceKey {
-        let next = self.surface_epochs.get(id).copied().unwrap_or(1).wrapping_add(1);
-        self.surface_epochs.insert(id.clone(), next);
-        crate::surface::SurfaceKey::new(id.clone(), next)
-    }
-
-    fn surface_view(&self, id: &LayerId) -> crate::surface::SurfaceView {
-        let key = self.surface_key(id);
-        let version = self
-            .surface_versions
-            .get(id)
-            .copied()
-            .unwrap_or(crate::surface::SurfaceVersionId(0));
-        let (width, height, file) = self
-            .nodes
-            .get(id)
-            .map(|node| {
-                let size = node.layer.image_size().unwrap_or(SizeU32 {
-                    width: self.config.viewport.width,
-                    height: self.config.viewport.height,
-                });
-                let file = match &node.layer.texture {
-                    TextureRef::Asset(k) => Some(k.clone()),
-                    _ => None,
-                };
-                (size.width, size.height, file)
-            })
-            .unwrap_or((0, 0, None));
-        crate::surface::SurfaceView {
-            key,
-            version,
-            meta: crate::surface::SurfaceMeta {
-                width,
-                height,
-                file,
-                ..crate::surface::SurfaceMeta::default()
-            },
-        }
-    }
-
-    fn emit_surface(&mut self, kind: crate::surface::SurfaceCommandKind) {
-        let seq = self.surface_seq;
-        self.surface_seq = seq.wrapping_add(1);
-        self.surface_version_seq = self.surface_version_seq.wrapping_add(1);
-        let version = crate::surface::SurfaceVersionId(self.surface_version_seq);
-        if let Some(key) = surface_command_key(&kind) {
-            self.surface_versions.insert(key.layer.clone(), version);
-        }
-        let cmd = crate::surface::SurfaceCommand { frame: self.frame, seq, kind };
-        if let Some(sink) = self.surface_sink.as_mut() {
-            if let Err(diag) = sink.apply(&cmd) {
-                self.push_diag("surface", diag);
-            }
-        }
-        self.surface_commands.push(cmd);
-    }
-
-    pub fn set_surface_sink(&mut self, sink: Box<dyn crate::surface::SurfaceSink>) {
-        self.surface_sink = Some(sink);
-    }
-
-    /// 表面执行器回报命令后的实际宽高(同步 `+0x78/+0x7c` 层矩形)。
-    ///
-    /// `TRIM` 会裁掉透明边缘并改变表面尺寸;GfxState 不持有像素,由驱动回报
-    /// 结果后更新层 `Image.size`,保证紧随其后的 `CGINFO[SX/SY]` 与官方
-    /// 命令内更新一致。
-    pub(crate) fn note_surface_size(
+    /// 安装具体表面会话(生产路径):命令时刻直接执行 store 方法并由会话提供
+    /// 资产解码/文字/根组物化能力。
+    pub fn set_surface_session(
         &mut self,
-        cmd: &crate::surface::SurfaceCommand,
-        size: crate::SizeU32,
+        session: std::rc::Rc<std::cell::RefCell<crate::surface_session::SurfaceSession>>,
     ) {
-        use crate::surface::SurfaceCommandKind as K;
-        let K::Image { target, action, params, .. } = &cmd.kind else {
-            return;
-        };
-        if !params.executable || !action.eq_ignore_ascii_case("trim") {
-            return;
-        }
-        if let Some(node) = self.nodes.get_mut(&target.layer) {
-            if node.layer.is_group() {
-                return;
+        self.surface_perf = session.borrow().perf_enabled();
+        self.surface_session = Some(session);
+    }
+
+    /// 当前表面会话句柄(测试/诊断读取)。
+    pub fn surface_session(
+        &self,
+    ) -> Option<std::rc::Rc<std::cell::RefCell<crate::surface_session::SurfaceSession>>> {
+        self.surface_session.clone()
+    }
+
+    fn surface_pending_layer(&self, layer: &LayerId) -> bool {
+        self.surface_session
+            .as_ref()
+            .is_some_and(|session| session.borrow().pending_touches(layer))
+    }
+
+    fn surface_pending_root(&self) -> bool {
+        self.surface_session
+            .as_ref()
+            .is_some_and(|session| session.borrow().has_pending())
+    }
+
+    fn surface_pending_source(&self, source: &crate::surface::SurfaceSource) -> bool {
+        use crate::surface::{SurfaceBase, SurfaceSource};
+        match source {
+            SurfaceSource::Root | SurfaceSource::Base(SurfaceBase::Screen) => {
+                self.surface_pending_root()
             }
-            let layer = Arc::make_mut(&mut node.layer);
-            layer.kind = LayerKind::Image {
-                size: Some(size),
-            };
-            layer.display_rect = None;
-            self.invalidate_frame();
+            SurfaceSource::Layer(layer)
+            | SurfaceSource::Group(layer)
+            | SurfaceSource::Screen(layer) => self.surface_pending_layer(layer),
+            SurfaceSource::Base(_) | SurfaceSource::Snapshot(_) => false,
         }
     }
 
-    pub fn surface_commands(&self) -> &[crate::surface::SurfaceCommand] {
-        &self.surface_commands
+    fn surface_materialize_if(&mut self, needed: bool) {
+        if !needed {
+            return;
+        }
+        if let Some(session) = &self.surface_session {
+            session.borrow_mut().materialize_pending();
+        }
     }
 
-    pub fn copy_command_count(&self) -> usize {
-        self.surface_commands
-            .iter()
-            .filter(|c| matches!(c.kind, crate::surface::SurfaceCommandKind::Copy { .. }))
-            .count()
+    fn surface_resolve_asset(&mut self, key: &[u8]) {
+        if let Some(session) = &self.surface_session {
+            let _ = session.borrow_mut().ensure_asset_shared(key);
+        }
     }
 
-    pub fn image_command_count(&self) -> usize {
-        self.surface_commands
-            .iter()
-            .filter(|c| matches!(c.kind, crate::surface::SurfaceCommandKind::Image { .. }))
-            .count()
+    fn surface_resolve_source_asset(&mut self, source: &crate::surface::SurfaceSource) {
+        use crate::surface::{SurfaceBase, SurfaceSource};
+        if let SurfaceSource::Base(SurfaceBase::Asset { key, .. }) = source {
+            self.surface_resolve_asset(key);
+        }
     }
 
-    /// 诊断:发往某层的 COPY/COPY2 命令数(不暴露 `SurfaceCommandKind` 类型)。
-    pub fn copy_count_to(&self, dest: &LayerId) -> usize {
-        self.surface_commands
-            .iter()
-            .filter(|c| matches!(
-                &c.kind,
-                crate::surface::SurfaceCommandKind::Copy { dest: d, .. } if d.layer == *dest
-            ))
-            .count()
+    fn surface_resolve_base(&mut self, base: &mut crate::surface::SurfaceBase) -> Result<(), Diag> {
+        use crate::surface::SurfaceBase;
+        match base {
+            SurfaceBase::Asset { key, .. } => {
+                self.surface_resolve_asset(key);
+                Ok(())
+            }
+            SurfaceBase::Movie { asset, frame } => {
+                let Some(session) = &self.surface_session else {
+                    return Ok(());
+                };
+                let tex = session.borrow_mut().resolve_movie_shared(asset, *frame)?;
+                let movie_key = crate::surface::movie_surface_key(asset);
+                self.surface_store
+                    .borrow_mut()
+                    .provide_asset_arc(movie_key.clone(), tex);
+                *base = SurfaceBase::Asset {
+                    key: movie_key,
+                    format: ImageFormat::Png,
+                };
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
-    pub fn drain_surface_commands(&mut self) -> Vec<crate::surface::SurfaceCommand> {
-        std::mem::take(&mut self.surface_commands)
+    fn surface_resolve_source(
+        &mut self,
+        source: &mut crate::surface::SurfaceSource,
+    ) -> Result<(), Diag> {
+        use crate::surface::SurfaceSource;
+        match source {
+            SurfaceSource::Base(base) => self.surface_resolve_base(base),
+            _ => Ok(()),
+        }
+    }
+
+    fn surface_finish(
+        &mut self,
+        kind: usize,
+        started: Option<std::time::Instant>,
+        result: Result<crate::surface::SurfaceAck, Diag>,
+    ) {
+        let us = started
+            .map(|started| u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        self.surface_store.borrow_mut().record_apply(kind, us);
+        if let Err(diag) = result {
+            self.push_diag("surface", diag);
+        }
+    }
+
+    fn surface_create(
+        &mut self,
+        layer: &LayerId,
+        mut base: crate::surface::SurfaceBase,
+        size: Option<SizeU32>,
+        fill: Option<[u8; 4]>,
+    ) {
+        use crate::surface::{kind, SurfaceBase};
+        let started = self.surface_perf.then(std::time::Instant::now);
+        let needed = self.surface_pending_layer(layer)
+            || (matches!(base, SurfaceBase::Screen) && self.surface_pending_root());
+        self.surface_materialize_if(needed);
+        let result = (|| -> Result<crate::surface::SurfaceAck, Diag> {
+            self.surface_resolve_base(&mut base)?;
+            Ok(self
+                .surface_store
+                .borrow_mut()
+                .create(layer, &base, size, fill, self.frame))
+        })();
+        self.surface_finish(kind::CREATE, started, result);
+    }
+
+    fn surface_reset_base(
+        &mut self,
+        layer: &LayerId,
+        mut base: crate::surface::SurfaceBase,
+        size: Option<SizeU32>,
+        fill: Option<[u8; 4]>,
+    ) {
+        use crate::surface::{kind, SurfaceBase};
+        let started = self.surface_perf.then(std::time::Instant::now);
+        let needed = self.surface_pending_layer(layer)
+            || (matches!(base, SurfaceBase::Screen) && self.surface_pending_root());
+        self.surface_materialize_if(needed);
+        let result = (|| -> Result<crate::surface::SurfaceAck, Diag> {
+            self.surface_resolve_base(&mut base)?;
+            Ok(self
+                .surface_store
+                .borrow_mut()
+                .reset_base(layer, &base, size, fill, self.frame))
+        })();
+        self.surface_finish(kind::RESET_BASE, started, result);
+    }
+
+    fn surface_load(
+        &mut self,
+        layer: &LayerId,
+        mut source: crate::surface::SurfaceSource,
+        size: Option<SizeU32>,
+        fill: Option<[u8; 4]>,
+    ) {
+        use crate::surface::kind;
+        let started = self.surface_perf.then(std::time::Instant::now);
+        let needed =
+            self.surface_pending_layer(layer) || self.surface_pending_source(&source);
+        self.surface_materialize_if(needed);
+        let result = (|| -> Result<crate::surface::SurfaceAck, Diag> {
+            self.surface_resolve_source(&mut source)?;
+            Ok(self
+                .surface_store
+                .borrow_mut()
+                .load(layer, &source, size, fill, self.frame))
+        })();
+        self.surface_finish(kind::LOAD, started, result);
+    }
+
+    fn surface_clear(&mut self, layer: &LayerId) {
+        use crate::surface::kind;
+        let started = self.surface_perf.then(std::time::Instant::now);
+        let needed = self.surface_pending_layer(layer);
+        self.surface_materialize_if(needed);
+        let ack = self.surface_store.borrow_mut().clear(layer, self.frame);
+        self.surface_finish(kind::CLEAR, started, Ok(ack));
+    }
+
+    fn surface_destroy(&mut self, layer: &LayerId) {
+        use crate::surface::kind;
+        let started = self.surface_perf.then(std::time::Instant::now);
+        let needed = self.surface_pending_layer(layer);
+        self.surface_materialize_if(needed);
+        let ack = self.surface_store.borrow_mut().destroy(layer, self.frame);
+        self.surface_finish(kind::DESTROY, started, Ok(ack));
+    }
+
+    fn surface_copy(
+        &mut self,
+        id: u64,
+        dest: &LayerId,
+        source: crate::surface::SurfaceSource,
+        region: CopyRegion,
+        kind: CopyKind,
+    ) {
+        use crate::surface::kind as surf_kind;
+        let started = self.surface_perf.then(std::time::Instant::now);
+        let needed =
+            self.surface_pending_layer(dest) || self.surface_pending_source(&source);
+        self.surface_materialize_if(needed);
+        self.surface_resolve_source_asset(&source);
+        let ack = self
+            .surface_store
+            .borrow_mut()
+            .copy(id, dest, &source, region, kind, self.frame);
+        self.surface_finish(surf_kind::COPY, started, Ok(ack));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn surface_image(
+        &mut self,
+        target: &LayerId,
+        source: crate::surface::SurfaceSource,
+        source2: Option<crate::surface::SurfaceSource>,
+        source3: Option<crate::surface::SurfaceSource>,
+        action: &str,
+        params: crate::surface::ImageParams,
+    ) {
+        use crate::surface::kind;
+        let started = self.surface_perf.then(std::time::Instant::now);
+        let needed = self.surface_pending_layer(target)
+            || self.surface_pending_source(&source)
+            || source2
+                .as_ref()
+                .is_some_and(|source| self.surface_pending_source(source))
+            || source3
+                .as_ref()
+                .is_some_and(|source| self.surface_pending_source(source));
+        self.surface_materialize_if(needed);
+        let result = (|| -> Result<crate::surface::SurfaceAck, Diag> {
+            self.surface_resolve_source_asset(&source);
+            if let Some(source) = &source2 {
+                self.surface_resolve_source_asset(source);
+            }
+            if let Some(source) = &source3 {
+                self.surface_resolve_source_asset(source);
+            }
+            self.surface_store.borrow_mut().image(
+                self.frame,
+                target,
+                &source,
+                source2.as_ref(),
+                source3.as_ref(),
+                action,
+                &params,
+            )
+        })();
+        // TRIM 等改变表面宽高的动作同步回层矩形(+0x78/+0x7c)。
+        if result.is_ok() && params.executable && action.eq_ignore_ascii_case("trim") {
+            let size = self
+                .surface_store
+                .borrow()
+                .pixels_by_id(target)
+                .map(|(_, _, meta)| SizeU32 {
+                    width: meta.width,
+                    height: meta.height,
+                });
+            if let Some(size) = size {
+                if let Some(node) = self.nodes.get_mut(target) {
+                    if !node.layer.is_group() {
+                        let layer = Arc::make_mut(&mut node.layer);
+                        layer.kind = LayerKind::Image {
+                            size: Some(size),
+                        };
+                        layer.display_rect = None;
+                        self.invalidate_frame();
+                    }
+                }
+            }
+        }
+        self.surface_finish(kind::IMAGE, started, result);
+    }
+
+    fn surface_text(&mut self, target: &LayerId, draw: &TextDraw) {
+        use crate::surface::kind;
+        let started = self.surface_perf.then(std::time::Instant::now);
+        let needed = self.surface_pending_layer(target);
+        self.surface_materialize_if(needed);
+        let result = match &self.surface_session {
+            Some(session) => session.borrow_mut().paint_text(target, self.frame, draw),
+            None => Ok(self
+                .surface_store
+                .borrow_mut()
+                .text_fallback(target, self.frame)),
+        };
+        self.surface_finish(kind::TEXT, started, result);
+    }
+
+    fn surface_text_glyph(&mut self, target: &LayerId, glyph: &TextGlyph, style: &TextStyle) {
+        use crate::surface::kind;
+        let started = self.surface_perf.then(std::time::Instant::now);
+        let needed = self.surface_pending_layer(target);
+        self.surface_materialize_if(needed);
+        let result = match &self.surface_session {
+            Some(session) => session
+                .borrow_mut()
+                .paint_text_glyph(target, self.frame, glyph, style),
+            None => Ok(self
+                .surface_store
+                .borrow_mut()
+                .text_fallback(target, self.frame)),
+        };
+        self.surface_finish(kind::TEXT_GLYPH, started, result);
+    }
+
+    fn surface_swap(&mut self, a: &LayerId, b: &LayerId, mode: i64) {
+        use crate::surface::kind;
+        let started = self.surface_perf.then(std::time::Instant::now);
+        let needed = self.surface_pending_layer(a) || self.surface_pending_layer(b);
+        self.surface_materialize_if(needed);
+        let ack = self
+            .surface_store
+            .borrow_mut()
+            .swap(a, b, self.frame, mode);
+        self.surface_finish(kind::SWAP, started, Ok(ack));
     }
 
     /// 当前逻辑帧号(`frame()` 投影的 `CompositorFrame::frame`)。
@@ -1135,7 +1328,17 @@ impl GfxState {
     /// 会让内存随轮次线性增长。
     #[must_use]
     pub fn snapshot_meta_len(&self) -> (usize, usize) {
-        (self.snapshot_sizes.len(), self.snapshot_files.len())
+        let sizes = self
+            .snapshot_meta
+            .values()
+            .filter(|meta| meta.size.is_some())
+            .count();
+        let files = self
+            .snapshot_meta
+            .values()
+            .filter(|meta| meta.file.is_some())
+            .count();
+        (sizes, files)
     }
 
     /// 回收不再被任何活层/快照派生链引用的快照元数据。
@@ -1160,10 +1363,11 @@ impl GfxState {
         loop {
             let before = live.len();
             let derived: Vec<CopyId> = self
-                .snapshot_sources
+                .snapshot_meta
                 .iter()
-                .filter(|(from, src)| live.contains(from) && !live.contains(*src))
-                .map(|(_, src)| *src)
+                .filter_map(|(from, meta)| meta.source.map(|src| (*from, src)))
+                .filter(|(from, src)| live.contains(from) && !live.contains(src))
+                .map(|(_, src)| src)
                 .collect();
             live.extend(derived);
             if live.len() == before {
@@ -1175,11 +1379,7 @@ impl GfxState {
 
     fn prune_snapshot_meta(&mut self) {
         let live = self.live_snapshot_ids();
-        self.snapshot_sizes.retain(|id, _| live.contains(id));
-        self.snapshot_origins.retain(|id, _| live.contains(id));
-        self.snapshot_files.retain(|id, _| live.contains(id));
-        self.snapshot_sources.retain(|id, _| live.contains(id));
-        self.snapshot_regions.retain(|id, _| live.contains(id));
+        self.snapshot_meta.retain(|id, _| live.contains(id));
     }
 
     /// `SETSTR` 载荷的显示 codec:当前显示 codec(与官方 CHS 同构)。
@@ -1252,12 +1452,8 @@ impl GfxState {
                     let glyph = text_glyph_from_draw(g);
                     self.text_surface.glyphs.push(glyph.clone());
                     if self.text_surface.layer.as_ref() == Some(&id) {
-                        let key = self.surface_key(&id);
-                        self.emit_surface(crate::surface::SurfaceCommandKind::TextGlyph {
-                            target: key,
-                            glyph: Box::new(glyph),
-                            style: Box::new(self.style.clone()),
-                        });
+                        let style = self.style.clone();
+                        self.surface_text_glyph(&id, &glyph, &style);
                     }
                 }
                 yu_rt::text::TextStep::PageClear => {
@@ -1268,8 +1464,7 @@ impl GfxState {
                     let layer = self.text_surface.layer.clone();
                     if let Some(layer) = layer {
                         self.clear_auto_text_glyphs(&layer);
-                        let key = self.surface_key(&layer);
-                        self.emit_surface(crate::surface::SurfaceCommandKind::Clear { key });
+                        self.surface_clear(&layer);
                     }
                 }
             }
@@ -1887,11 +2082,11 @@ impl GfxState {
             ),
             "MFILE" => Value::Str(match &layer.texture {
                 TextureRef::Asset(key) => key.clone(),
-                TextureRef::Snapshot(id) => {
-                    // 快照没有源文件名(不是资产载入):`MFILE` 回空串,
-                    // 与官方「无文件名 = 零初始化」一致,不是吞错误。
-                    self.snapshot_files.get(id).cloned().unwrap_or_default() // silent-ok: 快照无源文件名
-                }
+                TextureRef::Snapshot(id) => self
+                    .snapshot_meta
+                    .get(id)
+                    .and_then(|meta| meta.file.clone())
+                    .unwrap_or_default(), // silent-ok: 快照无源文件名(不是资产载入),官方零初始化回空串
                 _ => Vec::new(),
             }),
             "SX" | "SY" => Value::Int(self.query_layer_size(layer, flag == "SX")?),
@@ -1989,7 +2184,9 @@ impl GfxState {
         };
         // 命令时刻层表面(`+0x90`):优先按图层表面采样/定尺寸。
         let surface_size = sampler.layer_size(&layer.id);
-        let snapshot_file = snapshot.and_then(|id| self.snapshot_files.get(&id));
+        let snapshot_file = snapshot
+            .and_then(|id| self.snapshot_meta.get(&id))
+            .and_then(|meta| meta.file.as_ref());
         let asset_snapshot = snapshot_file.is_some();
         let texture = match snapshot_file {
             Some(key) => TextureRef::Asset(key.clone()),
@@ -2011,7 +2208,11 @@ impl GfxState {
                     // 直接源资产尺寸尚未注入:走 DIV-GFX-024 的 VM 解析重试,
                     // 而不是把权威矩形当成“无尺寸”。0×0 资产已在
                     // `asset_sizes` 里时不会走到这里(见 `set_asset_size`)。
-                    if self.snapshot_files.contains_key(&id) {
+                    if self
+                        .snapshot_meta
+                        .get(&id)
+                        .is_some_and(|meta| meta.file.is_some())
+                    {
                         if surface_size.is_some() {
                             surface_size
                         } else {
@@ -2028,7 +2229,7 @@ impl GfxState {
         } else {
             layer
                 .image_size()
-                .or_else(|| snapshot.and_then(|id| self.snapshot_sizes.get(&id).copied()))
+                .or_else(|| snapshot.and_then(|id| self.snapshot_meta.get(&id)).and_then(|m| m.size))
                 .or(surface_size)
                 .or(texture_size)
                 .or_else(|| match &texture {
@@ -2086,8 +2287,12 @@ impl GfxState {
                 (Some(id), true) => {
                     // 采样源资产:快照表面 = 源表面,复制块在 `(0,0)`;
                     // 资产坐标 = 区域原点 + 层内坐标(层矩形缩放时按比例)。
-                    let region = self.snapshot_sizes.get(&id).copied().unwrap_or(display);
-                    let (ox, oy) = self.snapshot_origins.get(&id).copied().unwrap_or((0, 0));
+                    let (region, origin) = self
+                        .snapshot_meta
+                        .get(&id)
+                        .map(|meta| (meta.size.unwrap_or(display), meta.origin.unwrap_or((0, 0))))
+                        .unwrap_or((display, (0, 0)));
+                    let (ox, oy) = origin;
                     let tx = ox + lx * i64::from(region.width) / i64::from(display.width);
                     let ty = oy + ly * i64::from(region.height) / i64::from(display.height);
                     (tx, ty)
@@ -2183,7 +2388,10 @@ impl GfxState {
             }
             // 快照层按源资产采样(与 query_onmouse 主路径同口径)。
             let snapshot_file = match &l.texture {
-                TextureRef::Snapshot(id) => self.snapshot_files.get(id).cloned(),
+                TextureRef::Snapshot(id) => self
+                    .snapshot_meta
+                    .get(id)
+                    .and_then(|meta| meta.file.clone()),
                 _ => None,
             };
             let asset_snapshot = snapshot_file.is_some();
@@ -2213,8 +2421,12 @@ impl GfxState {
             }
             let (tx, ty) = match (&l.texture, asset_snapshot) {
                 (TextureRef::Snapshot(id), true) => {
-                    let region = self.snapshot_sizes.get(id).copied().unwrap_or(display);
-                    let (ox, oy) = self.snapshot_origins.get(id).copied().unwrap_or((0, 0));
+                    let (region, origin) = self
+                        .snapshot_meta
+                        .get(id)
+                        .map(|meta| (meta.size.unwrap_or(display), meta.origin.unwrap_or((0, 0))))
+                        .unwrap_or((display, (0, 0)));
+                    let (ox, oy) = origin;
                     (
                         ox + lx * i64::from(region.width) / i64::from(display.width),
                         oy + ly * i64::from(region.height) / i64::from(display.height),
@@ -2260,7 +2472,7 @@ impl GfxState {
                     // (DIV-GFX-024 的同一回退链);否则一次 COPY 后的
                     // `CGINFO[SX/SY]` 会在真实资产可读时仍返回 0。
                     // 0×0 资产已在 `asset_sizes` 时不会走到这里。
-                    if let Some(file) = self.snapshot_files.get(&id) {
+                    if let Some(file) = self.snapshot_meta.get(&id).and_then(|m| m.file.as_ref()) {
                         Err(error::unimplemented(
                             error::code::INFO_ASSET_SIZE,
                             format!(
@@ -2898,13 +3110,12 @@ impl GfxState {
             self.reset_movie_surface(&path);
             // 官方 `0x4593f4` 把整帧解码进目标层 `+0x90`;命令时刻路径
             // 用 SurfaceBase::Movie 触发表面会话解码并替换该层表面。
-            let skey = self.surface_key(&path);
-            self.emit_surface(crate::surface::SurfaceCommandKind::ResetBase {
-                key: skey,
-                base: crate::surface::SurfaceBase::Movie { asset, frame: frame_idx },
-                size: None,
-                fill: None,
-            });
+            self.surface_reset_base(
+                &path,
+                crate::surface::SurfaceBase::Movie { asset, frame: frame_idx },
+                None,
+                None,
+            );
             return;
         }
 
@@ -2939,13 +3150,12 @@ impl GfxState {
         layer.display_rect = None;
         layer.alpha_aware = has_alpha;
         self.reset_movie_surface(&path);
-        let skey = self.surface_key(&path);
-        self.emit_surface(crate::surface::SurfaceCommandKind::ResetBase {
-            key: skey,
-            base: crate::surface::SurfaceBase::Movie { asset, frame: idx },
-            size: None,
-            fill: None,
-        });
+        self.surface_reset_base(
+            &path,
+            crate::surface::SurfaceBase::Movie { asset, frame: idx },
+            None,
+            None,
+        );
     }
 
     /// `YMVEND[ID, IDNO]`(官方 `0x459a64`):释放影片结构,保留图层本身。
@@ -2978,8 +3188,7 @@ impl GfxState {
         layer.display_rect = None;
         layer.reset_status();
         self.reset_movie_surface(&path);
-        let skey = self.surface_key(&path);
-        self.emit_surface(crate::surface::SurfaceCommandKind::Destroy { key: skey });
+        self.surface_destroy(&path);
     }
 
     fn apply_window(&mut self, args: &[ArgValue]) {
@@ -3522,7 +3731,6 @@ impl GfxState {
                 _ => None,
             };
             let resets_size = empty_file || matches!(&texture, TextureRef::Asset(_));
-            let skey = self.bump_surface_epoch(&parsed.path);
             let blank_fill = if dir_shaped_file {
                 [0, 0, 0, 0]
             } else {
@@ -3543,14 +3751,7 @@ impl GfxState {
                 },
                 _ => crate::surface::SurfaceBase::Empty,
             };
-            self.emit_surface(crate::surface::SurfaceCommandKind::ResetBase {
-                key: skey,
-                base: surface_base,
-                size: replacement_size,
-                fill: None,
-            });
-            let probe = self.config.cg_timing;
-            let t0 = std::time::Instant::now();
+            self.surface_reset_base(&parsed.path, surface_base, replacement_size, None);
             if let Some(node) = self.nodes.get_mut(&parsed.path) {
                 let layer = Arc::make_mut(&mut node.layer);
                 layer.texture = texture;
@@ -3571,21 +3772,6 @@ impl GfxState {
             }
             // 新纹理 = 干净像素面:之前 `CGACT[TEXT]` 的绘制项随之作废。
             self.clear_auto_text_glyphs(&parsed.path);
-            if probe {
-                // `yu-gfx` 没有 `log` 依赖,诊断一律走 `push_diag` 由宿主导出。
-                self.push_diag(
-                    "CG",
-                    error::verbose(
-                        error::code::PERF,
-                        format!(
-                            "[cgdiff] id={} total={}us nodes={}",
-                            parsed.path.display(),
-                            t0.elapsed().as_micros(),
-                            self.nodes.len()
-                        ),
-                    ),
-                );
-            }
         }
 
         // 单轴 `SX/SY` 的缺省轴要取 COPY 区域矩形(官方读 `+0x78/+0x7c`
@@ -3623,35 +3809,38 @@ impl GfxState {
         // `FILE=""`/无图像层:`CG SX/SY` 把层矩形写成显示尺寸(官方参数
         // 写在装载分支之后),透明/实色符号表面随之铺到该尺寸。旧模型在
         // 绘制期按 `layer.image_size()` 铺开;命令时刻表面必须同步尺寸。
-        if existing.is_none() || had_file {
-            if let Some(node) = self.nodes.get(&parsed.path) {
+        let solid_reset = if existing.is_none() || had_file {
+            self.nodes.get(&parsed.path).and_then(|node| {
                 if matches!(
                     node.layer.texture,
                     TextureRef::SolidBlack1x1 | TextureRef::None
                 ) {
-                    if let Some(size) = node.layer.image_size() {
-                        if size.width > 1 || size.height > 1 {
-                            let key = self.surface_key(&parsed.path);
-                            let fill = if dir_shaped_file {
-                                [0, 0, 0, 0]
-                            } else {
-                                crate::surface::TRANSPARENT_GRAY_RGBA
-                            };
-                            self.emit_surface(
-                                crate::surface::SurfaceCommandKind::ResetBase {
-                                    key,
-                                    base: crate::surface::SurfaceBase::Solid {
-                                        fill: Some(fill),
-                                        size: Some(size),
-                                    },
-                                    size: Some(size),
-                                    fill: node.layer.fill,
-                                },
-                            );
-                        }
-                    }
+                    node.layer.image_size().and_then(|size| {
+                        (size.width > 1 || size.height > 1)
+                            .then_some((size, node.layer.fill))
+                    })
+                } else {
+                    None
                 }
-            }
+            })
+        } else {
+            None
+        };
+        if let Some((size, layer_fill)) = solid_reset {
+            let fill = if dir_shaped_file {
+                [0, 0, 0, 0]
+            } else {
+                crate::surface::TRANSPARENT_GRAY_RGBA
+            };
+            self.surface_reset_base(
+                &parsed.path,
+                crate::surface::SurfaceBase::Solid {
+                    fill: Some(fill),
+                    size: Some(size),
+                },
+                Some(size),
+                layer_fill,
+            );
         }
         self.record_mask_op(&parsed.path, &params);
         // `.psb` 识别必须在本命令返回前完成(同一 tick 的 CGINFO[TEX])。
@@ -3834,9 +4023,8 @@ impl GfxState {
             return;
         }
         let removed = self.remove_subtree(&parsed.path);
-        let destroyed: Vec<_> = removed.iter().map(|id| self.surface_key(id)).collect();
-        for key in destroyed {
-            self.emit_surface(crate::surface::SurfaceCommandKind::Destroy { key });
+        for id in &removed {
+            self.surface_destroy(id);
         }
         // 文本层被删除 ⇒ 已提交字形一并清(层表面消失)。
         if self
@@ -3987,7 +4175,7 @@ impl GfxState {
         // 被量化成阶梯抖动,越慢越明显。
         let fixed_px = |name: &str| find_f64(&params, name).map(|v| v / 100.0);
         // 只要区域来自定点键(`FX/FY/FX2/FY2`),就是「相对屏幕位置的偏移」,
-        // 需要在输出时加上目标层最终位置(见 SurfaceCommand 图像参数)。
+        // 需要在输出时加上目标层最终位置(见 直接表面命令 图像参数)。
         let uses_fixed_region = ["FX", "FY", "FX2", "FY2"]
             .iter()
             .any(|n| find_f64(&params, n).is_some());
@@ -4299,18 +4487,11 @@ impl GfxState {
             let surface_source = if source_is_screen {
                 crate::surface::SurfaceSource::Root
             } else if source_is_group {
-                crate::surface::SurfaceSource::Group(Box::new(self.surface_view(source)))
+                crate::surface::SurfaceSource::Group(source.clone())
             } else {
-                crate::surface::SurfaceSource::Layer(self.surface_key(source))
+                crate::surface::SurfaceSource::Layer(source.clone())
             };
-            self.emit_surface(crate::surface::SurfaceCommandKind::Copy {
-                id: copy_id.0,
-                dest: self.surface_key(dest),
-                source: surface_source,
-                region,
-                kind,
-                blank_if_source_missing,
-            });
+            self.surface_copy(copy_id.0, dest, surface_source, region, kind);
         }
         if texture_copy {
             // 目标层保持原纹理/状态:官方会写表面,内核未实现时至少不丢层。
@@ -4452,19 +4633,22 @@ impl GfxState {
                 None => snap_size = None,
             }
         }
-        if let Some(size) = snap_size {
-            self.snapshot_sizes.insert(copy_id, size);
-        }
-        if let Some(origin) = snap_origin {
-            self.snapshot_origins.insert(copy_id, origin);
-        }
-        // 区域即使源尺寸未知也要留下:资产头晚到时按它换算显示矩形。
-        self.snapshot_regions.insert(copy_id, region);
-        if let Some(source) = snap_source {
-            self.snapshot_sources.insert(copy_id, source);
-        }
-        if let Some(file) = snap_file {
-            self.snapshot_files.insert(copy_id, file);
+        {
+            let meta = self.snapshot_meta.entry(copy_id).or_default();
+            if let Some(size) = snap_size {
+                meta.size = Some(size);
+            }
+            if let Some(origin) = snap_origin {
+                meta.origin = Some(origin);
+            }
+            // 区域即使源尺寸未知也要留下:资产头晚到时按它换算显示矩形。
+            meta.region = Some(region);
+            if let Some(source) = snap_source {
+                meta.source = Some(source);
+            }
+            if let Some(file) = snap_file {
+                meta.file = Some(file);
+            }
         }
         if let Some(node) = self.nodes.get_mut(dest) {
             let layer = Arc::make_mut(&mut node.layer);
@@ -4782,10 +4966,8 @@ impl GfxState {
             swap_attrs(Arc::make_mut(&mut d.layer), &src);
         }
         // SWAP/SWAP2 交换层身份/表面;文本投影随后续层交换。
-        let a = self.surface_key(source);
-        let b = self.surface_key(dest);
         let mode = if image_only { 1 } else { 2 };
-        self.emit_surface(crate::surface::SurfaceCommandKind::Swap { a, b, mode });
+        self.surface_swap(source, dest, mode);
     }
 
     /// `CGACT[TEXT=1]`:把一段字符串登记为图层的**持久**绘制项。
@@ -4861,14 +5043,10 @@ impl GfxState {
         self.push_text_draw(target, draw);
     }
 
-    /// 把一条文本绘制项登记到目标层并派发命令时刻表面写入。
+    /// 把一条文本绘制项在命令时刻直接写入目标层表面。
     fn push_text_draw(&mut self, target: &LayerId, draw: TextDraw) {
         self.cleared_layers.remove(target);
-        let key = self.surface_key(target);
-        self.emit_surface(crate::surface::SurfaceCommandKind::Text {
-            target: key,
-            draw: Box::new(draw),
-        });
+        self.surface_text(target, &draw);
     }
 
     fn cgact_image(
@@ -5662,7 +5840,6 @@ impl GfxState {
             return;
         }
         self.missing_cg_reported.remove(path);
-        let skey = self.bump_surface_epoch(path);
         let base = match &texture {
             TextureRef::Asset(k) => crate::surface::SurfaceBase::Asset {
                 key: k.clone(),
@@ -5678,12 +5855,7 @@ impl GfxState {
             },
             _ => crate::surface::SurfaceBase::Empty,
         };
-        self.emit_surface(crate::surface::SurfaceCommandKind::Create {
-            key: skey,
-            base,
-            size,
-            fill: None,
-        });
+        self.surface_create(path, base, size, None);
         self.ensure_parents(path);
         let layer = Layer {
             id: path.clone(),
@@ -6072,7 +6244,25 @@ impl GfxState {
                     // `es_SPExec.yst` 的动画帧层(基图 None、像素来自
                     // `SIZE2` 加工)整层不上屏 ⇒ 立绘眨眼/换表情闪空白。
                     let has_surface = !matches!(node.layer.texture, TextureRef::None);
-                    if node.layer.visible && has_surface {
+                    // `A<=0` + Normal + 无过渡在软合成器里本来就跳过
+                    // (`compose.rs draw_image`);同样条件在这里直接不进
+                    // 呈现 op,避免 ERIS 精灵池按脚本建立的数百个 A=0
+                    // 缓冲层(`es.SP.DRAW` 每批 100 个 `CG[ID=... A=0]`)
+                    // 每帧占用投影/规划/绘制。保持 status/parts 检查可执行,
+                    // 不吞掉未实现字段的诊断。
+                    let transparent_normal = node.layer.alpha <= 0
+                        && node.layer.transition.is_none()
+                        && node.layer.blend.engine_effective() == BlendMode::Normal
+                        && node.layer.parts.is_empty()
+                        && matches!(
+                            node.layer.status,
+                            crate::layer::LayerStatus::Executable
+                        )
+                        && matches!(
+                            node.layer.texture_status,
+                            crate::layer::LayerStatus::Executable
+                        );
+                    if node.layer.visible && has_surface && !transparent_normal {
                         out.push(self.op_for_layer(&node.layer, cache));
                     }
                 }
@@ -6253,10 +6443,9 @@ impl GfxState {
         target_alpha: i16,
         status: OpStatus,
     ) {
-        let target_key = self.surface_key(target);
-        let source_key = crate::surface::SurfaceSource::Layer(self.surface_key(source));
-        let source2 = source2.map(|id| crate::surface::SurfaceSource::Layer(self.surface_key(id)));
-        let source3 = source3.map(|id| crate::surface::SurfaceSource::Layer(self.surface_key(id)));
+        let source = crate::surface::SurfaceSource::Layer(source.clone());
+        let source2 = source2.map(|id| crate::surface::SurfaceSource::Layer(id.clone()));
+        let source3 = source3.map(|id| crate::surface::SurfaceSource::Layer(id.clone()));
         let executable = status == OpStatus::Executable;
         // `FX/FY/FX2/FY2` 是「源坐标 − 位置小数部分」的定点补偿;命令时刻
         // 按目标层当前位置还原绝对源坐标再交给表面存储。
@@ -6288,14 +6477,7 @@ impl GfxState {
                 OpStatus::Executable => None,
             },
         };
-        self.emit_surface(crate::surface::SurfaceCommandKind::Image {
-            target: target_key,
-            source: source_key,
-            source2,
-            source3,
-            action: action.to_string(),
-            params,
-        });
+        self.surface_image(target, source, source2, source3, action, params);
     }
 
     fn arg_slot_missing(&mut self, command: &str, slot: u8) {
@@ -7323,22 +7505,4 @@ fn text_layer_path(raw: &[u8]) -> LayerId {
         return LayerId::new(Vec::new());
     }
     crate::path::normalize(raw, None, raw.ends_with(b"/")).path
-}
-
-
-fn surface_command_key(kind: &crate::surface::SurfaceCommandKind) -> Option<&crate::surface::SurfaceKey> {
-    use crate::surface::SurfaceCommandKind as K;
-    match kind {
-        K::Create { key, .. }
-        | K::ResetBase { key, .. }
-        | K::Clear { key }
-        | K::Destroy { key }
-        | K::Load { key, .. } => Some(key),
-        K::Copy { dest, .. } => Some(dest),
-        K::Image { target, .. } | K::Text { target, .. } | K::TextGlyph { target, .. } => {
-            Some(target)
-        }
-        K::Swap { a, .. } => Some(a),
-        K::Present { screen } => Some(&screen.key),
-    }
 }

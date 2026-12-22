@@ -23,6 +23,8 @@
 
 use std::collections::BTreeMap;
 
+use rustc_hash::FxHashMap;
+
 use yu_gfx::{BlendMode, FilterMode};
 use yu_log::Diag;
 
@@ -166,16 +168,20 @@ pub struct PipelineCache {
     shader: wgpu::ShaderModule,
     samplers: [wgpu::Sampler; 2],
     pipelines: BTreeMap<(BlendMode, bool), wgpu::RenderPipeline>,
+    /// 非离屏固定格式(桌面直出 swapchain 等)的目标格式管线。
+    extra_pipelines: FxHashMap<(wgpu::TextureFormat, BlendMode, bool), wgpu::RenderPipeline>,
+    /// 直出清屏/内容矩形替换写管线(quad shader,无 blend;按目标格式缓冲)。
+    replace_pipelines: FxHashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     bind_groups: BTreeMap<(u64, FilterKind), wgpu::BindGroup>,
     /// 双纹理过渡(纹理 + mask + fade uniform)。
     transition_layout: wgpu::BindGroupLayout,
     transition_pipeline_layout: wgpu::PipelineLayout,
     /// 引擎 effect Pass1(psC,mask R;配对 + `TA>=1`)。
     transition_psc_shader: wgpu::ShaderModule,
-    transition_psc_pipelines: BTreeMap<BlendMode, wgpu::RenderPipeline>,
+    transition_psc_pipelines: FxHashMap<(wgpu::TextureFormat, BlendMode), wgpu::RenderPipeline>,
     /// 引擎 effect Pass0(psD,交叉淡化;`TA<1`,当前 gfx 不生成该 op)。
     transition_psd_shader: wgpu::ShaderModule,
-    transition_psd_pipelines: BTreeMap<BlendMode, wgpu::RenderPipeline>,
+    transition_psd_pipelines: FxHashMap<(wgpu::TextureFormat, BlendMode), wgpu::RenderPipeline>,
     /// 引擎显示缩放 effect Pass2/Pass3(`DAT_00801334` 2/3)。
     scale_layout: wgpu::BindGroupLayout,
     scale_pipeline_layout: wgpu::PipelineLayout,
@@ -668,13 +674,15 @@ impl PipelineCache {
             shader,
             samplers,
             pipelines: BTreeMap::new(),
+            extra_pipelines: FxHashMap::default(),
+            replace_pipelines: FxHashMap::default(),
             bind_groups: BTreeMap::new(),
             transition_layout,
             transition_pipeline_layout,
             transition_psc_shader,
-            transition_psc_pipelines: BTreeMap::new(),
+            transition_psc_pipelines: FxHashMap::default(),
             transition_psd_shader,
-            transition_psd_pipelines: BTreeMap::new(),
+            transition_psd_pipelines: FxHashMap::default(),
             scale_layout,
             scale_pipeline_layout,
             scale_shaders: [scale_psb_shader, scale_psa_shader],
@@ -726,15 +734,30 @@ impl PipelineCache {
     }
 
     pub fn pipelines(&self) -> usize {
-        self.pipelines.len()
+        self.pipelines.len() + self.extra_pipelines.len()
     }
 
     pub fn bind_groups(&self) -> usize {
         self.bind_groups.len()
     }
 
+    /// 离屏/读回路径的固定目标格式管线。
     pub fn pipeline(&self, mode: BlendMode, opaque_tex: bool) -> Option<&wgpu::RenderPipeline> {
-        self.pipelines.get(&(mode, opaque_tex))
+        self.pipeline_for(TARGET_FORMAT, mode, opaque_tex)
+    }
+
+    /// 按目标格式取 quad 管线(桌面直出 swapchain 格式可能与 TARGET_FORMAT 不同)。
+    pub fn pipeline_for(
+        &self,
+        format: wgpu::TextureFormat,
+        mode: BlendMode,
+        opaque_tex: bool,
+    ) -> Option<&wgpu::RenderPipeline> {
+        if format == TARGET_FORMAT {
+            self.pipelines.get(&(mode, opaque_tex))
+        } else {
+            self.extra_pipelines.get(&(format, mode, opaque_tex))
+        }
     }
 
     pub fn bind_group(&self, texture_id: u64, filter: FilterKind) -> Option<&wgpu::BindGroup> {
@@ -751,7 +774,24 @@ impl PipelineCache {
         mode: BlendMode,
         opaque_tex: bool,
     ) -> Result<bool, Diag> {
-        if self.pipelines.contains_key(&(mode, opaque_tex)) {
+        self.ensure_pipeline_for(ctx, TARGET_FORMAT, mode, opaque_tex)
+    }
+
+    /// 同 [`Self::ensure_pipeline`],但显式指定颜色目标格式。
+    pub fn ensure_pipeline_for(
+        &mut self,
+        ctx: &GpuContext,
+        format: wgpu::TextureFormat,
+        mode: BlendMode,
+        opaque_tex: bool,
+    ) -> Result<bool, Diag> {
+        let cached = if format == TARGET_FORMAT {
+            self.pipelines.contains_key(&(mode, opaque_tex))
+        } else {
+            self.extra_pipelines
+                .contains_key(&(format, mode, opaque_tex))
+        };
+        if cached {
             return Ok(true);
         }
         let Some(blend) = blend_state(mode) else {
@@ -781,37 +821,9 @@ impl PipelineCache {
                             constants: &constants,
                             ..Default::default()
                         },
-                        buffers: &[Some(wgpu::VertexBufferLayout {
-                            array_stride: Vertex::SIZE,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &[
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32x2,
-                                    offset: 0,
-                                    shader_location: 0,
-                                },
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32x2,
-                                    offset: 8,
-                                    shader_location: 1,
-                                },
-                                wgpu::VertexAttribute {
-                                    format: wgpu::VertexFormat::Float32,
-                                    offset: 16,
-                                    shader_location: 2,
-                                },
-                            ],
-                        })],
+                        buffers: &[Some(quad_vertex_buffer_layout())],
                     },
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: None,
-                        unclipped_depth: false,
-                        polygon_mode: wgpu::PolygonMode::Fill,
-                        conservative: false,
-                    },
+                    primitive: quad_primitive_state(),
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     fragment: Some(wgpu::FragmentState {
@@ -822,7 +834,7 @@ impl PipelineCache {
                             ..Default::default()
                         },
                         targets: &[Some(wgpu::ColorTargetState {
-                            format: TARGET_FORMAT,
+                            format,
                             blend: Some(blend),
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
@@ -831,19 +843,101 @@ impl PipelineCache {
                     cache: self.pipeline_cache.as_ref(),
                 })
         })?;
-        self.pipelines.insert((mode, opaque_tex), pipeline);
+        if format == TARGET_FORMAT {
+            self.pipelines.insert((mode, opaque_tex), pipeline);
+        } else {
+            self.extra_pipelines
+                .insert((format, mode, opaque_tex), pipeline);
+        }
         self.total_pipelines_created += 1;
         Ok(true)
     }
 
+    /// 清除/内容矩形替换写管线(精确写回 quad 贴图颜色,无混合;按目标格式缓存)。
+    pub fn ensure_replace_pipeline(
+        &mut self,
+        ctx: &GpuContext,
+        format: wgpu::TextureFormat,
+    ) -> Result<bool, Diag> {
+        if self.replace_pipelines.contains_key(&format) {
+            return Ok(true);
+        }
+        let constants = [("SRC_MODE", 0.0), ("OPAQUE_TEX", 0.0)];
+        let label = format!("yu-backend-wgpu replace {format:?}");
+        let pipeline = ctx.checked(code::TARGET, "替换写管线", || {
+            ctx.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(&label),
+                    layout: Some(&self.layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &constants,
+                            ..Default::default()
+                        },
+                        buffers: &[Some(quad_vertex_buffer_layout())],
+                    },
+                    primitive: quad_primitive_state(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.shader,
+                        entry_point: Some("fs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &constants,
+                            ..Default::default()
+                        },
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: self.pipeline_cache.as_ref(),
+                })
+        })?;
+        self.replace_pipelines.insert(format, pipeline);
+        self.total_pipelines_created += 1;
+        Ok(true)
+    }
+
+    pub fn replace_pipeline(
+        &self,
+        format: wgpu::TextureFormat,
+    ) -> Option<&wgpu::RenderPipeline> {
+        self.replace_pipelines.get(&format)
+    }
+
     /// 引擎 psC(mask R)过渡管线。
     pub fn ensure_psc_pipeline(&mut self, ctx: &GpuContext, mode: BlendMode) -> Result<bool, Diag> {
-        self.ensure_transition_variant(ctx, TransitionVariant::PsC, mode)
+        self.ensure_transition_variant(ctx, TransitionVariant::PsC, mode, TARGET_FORMAT)
     }
 
     /// 引擎 psD(交叉淡化)过渡管线。
     pub fn ensure_psd_pipeline(&mut self, ctx: &GpuContext, mode: BlendMode) -> Result<bool, Diag> {
-        self.ensure_transition_variant(ctx, TransitionVariant::PsD, mode)
+        self.ensure_transition_variant(ctx, TransitionVariant::PsD, mode, TARGET_FORMAT)
+    }
+
+    /// 按目标格式建 psC 过渡管线。
+    pub fn ensure_psc_pipeline_for(
+        &mut self,
+        ctx: &GpuContext,
+        format: wgpu::TextureFormat,
+        mode: BlendMode,
+    ) -> Result<bool, Diag> {
+        self.ensure_transition_variant(ctx, TransitionVariant::PsC, mode, format)
+    }
+
+    /// 按目标格式建 psD 过渡管线。
+    pub fn ensure_psd_pipeline_for(
+        &mut self,
+        ctx: &GpuContext,
+        format: wgpu::TextureFormat,
+        mode: BlendMode,
+    ) -> Result<bool, Diag> {
+        self.ensure_transition_variant(ctx, TransitionVariant::PsD, mode, format)
     }
 
     fn ensure_transition_variant(
@@ -851,10 +945,15 @@ impl PipelineCache {
         ctx: &GpuContext,
         variant: TransitionVariant,
         mode: BlendMode,
+        format: wgpu::TextureFormat,
     ) -> Result<bool, Diag> {
         let cached = match variant {
-            TransitionVariant::PsC => self.transition_psc_pipelines.contains_key(&mode),
-            TransitionVariant::PsD => self.transition_psd_pipelines.contains_key(&mode),
+            TransitionVariant::PsC => self
+                .transition_psc_pipelines
+                .contains_key(&(format, mode)),
+            TransitionVariant::PsD => self
+                .transition_psd_pipelines
+                .contains_key(&(format, mode)),
         };
         if cached {
             return Ok(true);
@@ -881,7 +980,7 @@ impl PipelineCache {
                         entry_point: Some("fs_main"),
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                         targets: &[Some(wgpu::ColorTargetState {
-                            format: TARGET_FORMAT,
+                            format,
                             blend: Some(blend),
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
@@ -892,10 +991,10 @@ impl PipelineCache {
         })?;
         match variant {
             TransitionVariant::PsC => {
-                self.transition_psc_pipelines.insert(mode, pipeline);
+                self.transition_psc_pipelines.insert((format, mode), pipeline);
             }
             TransitionVariant::PsD => {
-                self.transition_psd_pipelines.insert(mode, pipeline);
+                self.transition_psd_pipelines.insert((format, mode), pipeline);
             }
         }
         self.total_pipelines_created += 1;
@@ -903,11 +1002,27 @@ impl PipelineCache {
     }
 
     pub fn psc_pipeline(&self, mode: BlendMode) -> Option<&wgpu::RenderPipeline> {
-        self.transition_psc_pipelines.get(&mode)
+        self.psc_pipeline_for(TARGET_FORMAT, mode)
     }
 
     pub fn psd_pipeline(&self, mode: BlendMode) -> Option<&wgpu::RenderPipeline> {
-        self.transition_psd_pipelines.get(&mode)
+        self.psd_pipeline_for(TARGET_FORMAT, mode)
+    }
+
+    pub fn psc_pipeline_for(
+        &self,
+        format: wgpu::TextureFormat,
+        mode: BlendMode,
+    ) -> Option<&wgpu::RenderPipeline> {
+        self.transition_psc_pipelines.get(&(format, mode))
+    }
+
+    pub fn psd_pipeline_for(
+        &self,
+        format: wgpu::TextureFormat,
+        mode: BlendMode,
+    ) -> Option<&wgpu::RenderPipeline> {
+        self.transition_psd_pipelines.get(&(format, mode))
     }
 
     /// 为显示缩放变体建管线(替换写,无 blend;全屏顶点由 shader 生成)。
@@ -1848,6 +1963,34 @@ fn vertex_state(shader: &wgpu::ShaderModule) -> wgpu::VertexState<'_> {
             ],
         })],
     }
+}
+
+fn quad_vertex_buffer_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: Vertex::SIZE,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 8,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: 16,
+                shader_location: 2,
+            },
+        ],
+    }
+}
+
+fn quad_primitive_state() -> wgpu::PrimitiveState {
+    primitive_state()
 }
 
 fn primitive_state() -> wgpu::PrimitiveState {

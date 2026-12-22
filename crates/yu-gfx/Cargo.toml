@@ -5,17 +5,26 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+log = "0.4"
+yu-font = { path = "../yu-font" }
 yu-log = { path = "../yu-log" }
 yu-rt = { path = "../yu-rt" }
 yu-format = { path = "../yu-format" }
+yu-vfs = { path = "../yu-vfs" }
 # 热路径集合/映射:prune 循环每帧反复建 `BTreeSet<CopyId>`(每个节点一次
 # 堆分配),`CGEND` 单次分配数直接由它决定。
 rustc-hash = "2"
 # #22:单字形 1–2 字节,内联存储免掉每字符一次堆分配(TextGlyph.bytes)。
 smallvec = "1"
 
+# PNG 解码后端 **仅 Android** 走官方 libpng(C 库);其它平台用 `image` crate。
+[target.'cfg(target_os = "android")'.dependencies]
+libpng-sys = { version = "1.1", default-features = false, features = ["build", "libz-sys"] }
+
 [dev-dependencies]
-yu-vfs = { path = "../yu-vfs" }
+# 语料/示例显式注入 FreeType 栅格器;产品由 engine 注入。
+yu-font-freetype = { path = "../yu-font-freetype" }
 
 [lib]
 name = "yu_gfx"

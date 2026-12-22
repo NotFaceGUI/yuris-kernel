@@ -120,24 +120,11 @@ fn script_dir(path: &Path) -> Vec<u8> {
 /// 官方是 win32 ANSI 程序,路径系统变量最终以系统代码页字节交给脚本;
 /// 这里保持同一口径,并保证输出始终是合法 CP932 字节流 —— 绝不把 UTF-8
 /// 字节伪装成 CP932(那会让存档/文件命令看到另一条不存在的路径)。
+///
+/// 具体编码统一委托 [`yu_format::Codec::encode_lossy`](yu_format::Codec)，
+/// 本层不再维护第二份逐字回退实现。
 fn script_text_bytes(text: &str) -> Vec<u8> {
-    use yu_format::Codec;
-    if let Ok(bytes) = Codec::Cp932.encode(text, b"host-path") {
-        return bytes;
-    }
-    let mut out = Vec::with_capacity(text.len());
-    for ch in text.chars() {
-        match Codec::Cp932.encode_char(ch) {
-            // `encode_char` 返回 `lead | trail << 8`(小端字节序)。
-            Some(code) if code <= 0xFF => out.push(code as u8),
-            Some(code) => {
-                out.push((code & 0xFF) as u8);
-                out.push((code >> 8) as u8);
-            }
-            None => out.push(b'?'),
-        }
-    }
-    out
+    yu_format::Codec::Cp932.encode_lossy(text, b"host-path")
 }
 
 /// `$_SYSTEM_PATH` 对应的**真实**宿主目录(工程根)。

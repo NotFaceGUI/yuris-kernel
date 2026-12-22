@@ -351,14 +351,25 @@ impl Vm {
                 diag::fatal(code::rt::CMD_WINDOWS, Boundary::Script, "WORD 缺文本窗口").into(),
             );
         };
+        self.run_word(st, cmd.pc, &w.payload)
+    }
+
+    /// `WORD` 的实际执行体(参考 handler 与 Plan FastOp 共用，避免两套
+    /// 翻译/缓冲上限/事件语义漂移)。
+    pub(crate) fn run_word(
+        &mut self,
+        st: &mut ExecState,
+        pc: u32,
+        window_payload: &[u8],
+    ) -> Result<StepOutcome, VmError> {
         // 运行时翻译:坐标与导出 `translate.json` 的 `word:s{sid}:pc{pc}`
         // 完全一致。译文已由宿主按显示 codec 编码(CP932 工程可带隧道码),
         // 所以下面的长度检查与 `_TEXT_FLAG` 重建都按译文实际字节走。
         let translated = self
             .translation
             .as_mut()
-            .and_then(|table| table.lookup_word(st.script_id, cmd.pc));
-        let payload = translated.unwrap_or_else(|| w.payload.clone());
+            .and_then(|table| table.lookup_word(st.script_id, pc));
+        let payload = translated.unwrap_or_else(|| window_payload.to_vec());
         if self.text.bytes.len() + payload.len() > 0x1FFE {
             self.report(diag::recoverable(
                 code::rt::TEXT_OUT_LIMIT,
@@ -414,7 +425,6 @@ impl Vm {
     ///
     /// 台账:`COV-M-02`。
     pub(super) fn op_returncode(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
-        use crate::text::flag as tflag;
         // 引擎 `0x44c390` 在进入文本模式分支前先把当前指令首窗口记录的两个
         // dword 抄进任务记录:`task+0xc` = 首 dword(窗口 `id | type<<16`),
         // `task+0x10` = 次 dword(窗口 `length`)。`TASKINFO[TEXTLINE/NEXTVOICE]`
@@ -428,6 +438,18 @@ impl Vm {
             }
             None => (0, 0, 0),
         };
+        self.run_returncode(st, line_id, packed_line, next_voice)
+    }
+
+    /// `RETURNCODE` 的实际执行体(参考 handler 与 Plan FastOp 共用)。
+    pub(crate) fn run_returncode(
+        &mut self,
+        st: &mut ExecState,
+        line_id: u32,
+        packed_line: u32,
+        next_voice: u32,
+    ) -> Result<StepOutcome, VmError> {
+        use crate::text::flag as tflag;
         st.text_line = i64::from(packed_line as i32);
         st.next_voice = i64::from(next_voice as i32);
 

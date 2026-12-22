@@ -1,6 +1,8 @@
 //! 宿主外部画面(`TextureRef::Asset` = `.psb`)在 wgpu 后端的真实 GPU 路径:
 //! 宿主 view 直接采样,与普通图层同一套 z/alpha/transform。
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -144,9 +146,13 @@ fn store() -> TextureStore {
     TextureStore::new(Box::new(source), Codec::Cp932, vec![ImageFormat::Png])
 }
 
-fn session(renderer: &mut WgpuRenderer) -> SurfaceSession {
+fn session(
+    renderer: &mut WgpuRenderer,
+    gfx: &mut GfxState,
+) -> Rc<RefCell<SurfaceSession>> {
     let source = MemSource::new(Codec::Cp932);
-    let session = SurfaceSession::new(
+    let session = Rc::new(RefCell::new(SurfaceSession::with_store(
+        gfx.surface_store_handle(),
         Box::new(source),
         Codec::Cp932,
         vec![ImageFormat::Png],
@@ -154,17 +160,17 @@ fn session(renderer: &mut WgpuRenderer) -> SurfaceSession {
         Viewport::new(8, 8),
         Clear::explicit([0, 0, 0, 255]),
         freetype_factory(),
-    );
-    renderer.set_surface_store(session.store_handle());
+    )));
+    renderer.set_surface_store(session.borrow().store_handle());
+    gfx.set_surface_session(Rc::clone(&session));
     session
 }
 
-fn drive(gfx: &mut GfxState, session: &mut SurfaceSession) {
+fn drive(gfx: &mut GfxState) {
     let frame = gfx.frame();
-    for cmd in gfx.drain_surface_commands() {
-        session.apply(&cmd, gfx).expect("surface command");
+    if let Some(session) = gfx.surface_session() {
+        session.borrow_mut().update_root(&frame);
     }
-    session.update_root(&frame);
 }
 
 fn renderer_or_skip() -> Option<WgpuRenderer> {
@@ -339,7 +345,7 @@ fn copy_from_external_texture_uses_live_canvas() {
 
     let table = table();
     let mut gfx = GfxState::new(table.clone(), GfxConfig::new(Viewport::new(8, 8)));
-    let mut session = self::session(&mut renderer);
+    let session = self::session(&mut renderer, &mut gfx);
     gfx.consume_events(&[
         VmEvent::FrameStart { frame: 1 },
         call(
@@ -366,10 +372,10 @@ fn copy_from_external_texture_uses_live_canvas() {
             ],
         ),
     ]);
-    drive(&mut gfx, &mut session);
+    drive(&mut gfx);
     // 外部画面按 epoch 注册为图层表面(红 2x2)。
     let src_id = LayerId::new(b":/W0/SRC".to_vec());
-    assert!(session.register_external_layer(&src_id, 2, 2, vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255], 1));
+    assert!(session.borrow_mut().register_external_layer(&src_id, 2, 2, vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255], 1));
     gfx.consume_events(&[
         call_named(
             1,
@@ -382,7 +388,7 @@ fn copy_from_external_texture_uses_live_canvas() {
         ),
         VmEvent::FrameEnd { frame: 1 },
     ]);
-    drive(&mut gfx, &mut session);
+    drive(&mut gfx);
     let mut frame = gfx.frame();
     frame.clear = Clear::explicit([255, 255, 255, 255]);
     let src = LayerId::new(b":/W0/SRC".to_vec());
@@ -441,7 +447,7 @@ fn external_frame_changes_reach_copied_display_layer_across_frames() {
 
     let table = table();
     let mut gfx = GfxState::new(table.clone(), GfxConfig::new(Viewport::new(8, 8)));
-    let mut session = self::session(&mut renderer);
+    let session = self::session(&mut renderer, &mut gfx);
     let src_cg = call(
         1,
         vec![
@@ -481,14 +487,14 @@ fn external_frame_changes_reach_copied_display_layer_across_frames() {
         src_cg,
         dst_cg,
     ]);
-    drive(&mut gfx, &mut session);
+    drive(&mut gfx);
     let src_id = LayerId::new(b":/W0/SRC".to_vec());
-    assert!(session.register_external_layer(&src_id, 2, 2, vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255], 1));
+    assert!(session.borrow_mut().register_external_layer(&src_id, 2, 2, vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255], 1));
     gfx.consume_events(&[
         copy2(1),
         VmEvent::FrameEnd { frame: 1 },
     ]);
-    drive(&mut gfx, &mut session);
+    drive(&mut gfx);
     let mut frame1 = gfx.frame();
     frame1.clear = Clear::explicit([255, 255, 255, 255]);
     Arc::make_mut(
@@ -504,13 +510,13 @@ fn external_frame_changes_reach_copied_display_layer_across_frames() {
         .expect("render frame 1");
     assert_eq!(pixel(&out1, 2, 2), [255, 0, 0, 255]);
 
-    assert!(session.register_external_layer(&src_id, 2, 2, vec![0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255], 2));
+    assert!(session.borrow_mut().register_external_layer(&src_id, 2, 2, vec![0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255], 2));
     gfx.consume_events(&[
         VmEvent::FrameStart { frame: 2 },
         copy2(2),
         VmEvent::FrameEnd { frame: 2 },
     ]);
-    drive(&mut gfx, &mut session);
+    drive(&mut gfx);
     let mut frame2 = gfx.frame();
     frame2.clear = Clear::explicit([255, 255, 255, 255]);
     Arc::make_mut(

@@ -472,6 +472,8 @@ fn run_case(
         if diag.profile_all {
             engine.set_command_profile_sample(1);
         }
+    } else if timing {
+        engine.set_command_hit_counters(true);
     }
     // 逐帧画面签名(`--trace-frames from..to`):诊断「只闪一帧」这类时序
     // 异常——软/硬两后端跑同一段剧情,对比逐帧变化率即可。

@@ -1,111 +1,65 @@
-//! CP932 字符边界工具 —— **所有按字符水平处理脚本字符串的操作必须走这里**。
+//! CP932 字符边界工具 —— **按字节字符水平**的脚本字符串操作唯一入口。
 //!
-//! 背景(2026-10-24,实测):
-//! 核内的脚本字符串一律是 **CP932 原始字节**(`Value::Str(Vec<u8>)`),不是
-//! UTF-8,也不是 `String`。凡是对它逐字节做 ASCII 大小写/取子串的实现,
-//! 都会把双字节字符的**尾字节**当成半角字母改写或切断:
-//!
-//! 本模块把「按 CP932 字符推进」收敛成唯一实现:lead byte 区间
-//! `0x81..=0x9F`(JIS X 0208 区)与 `0xE0..=0xFC`(外字/机种依存区),
-//! 与 `yu-format` 的码表构造口径一致。
+//! 官方脚本字符一律是 **CP932 原始字节**(`Value::Str(Vec<u8>)`),不是
+//! UTF-8 也不是 `String`。双字节字符由 lead byte 范围判定;具体边界规则
+//! 统一委托 [`yu_format::Codec::Cp932`](yu_format::Codec),本模块只保留
+//! 历史函数名与单元测试,不再维护第二份字符判定表。
+
+use yu_format::Codec;
+
+const CP932: Codec = Codec::Cp932;
 
 /// 是否为 CP932 双字节字符的 lead byte。
-///
-/// 区间按 CP932(Windows-31J)定义:
-/// - `0x81..=0x9F`:JIS X 0208 汉字/假名/符号;
-/// - `0xE0..=0xFC`:外字与机种依存区。
-///
-/// `0x80`/`0xA0`/`0xFD..=0xFF` 不是合法 lead(CP932 中未定义),按单字节处理。
 #[inline]
 pub fn is_lead(byte: u8) -> bool {
-    (0x81..=0x9F).contains(&byte) || (0xE0..=0xFC).contains(&byte)
+    CP932.is_lead(byte)
 }
 
-/// 从 `i` 开始的字符长度(字节数):lead + 有后续字节 ⇒ 2,否则 1。
+/// 从 `i` 开始的字符宽度(字节数):lead + 合法后继 ? 2,否则 1。
 ///
-/// 截断的尾 lead(位于字符串末尾、后面没有尾字节)按 1 处理,保证遍历一定
-/// 前进(不越界、不死循环)。这与官方引擎逐字节读缓冲、遇到流尾即停的行为
-/// 同型。
+/// 截断尾随 lead(位于字符串末尾、后面没有后继)按 1 字节处理,保证前进
+/// 不越界、不死循环。
 #[inline]
 pub fn char_len_at(bytes: &[u8], i: usize) -> usize {
-    if i < bytes.len() && is_lead(bytes[i]) && i + 1 < bytes.len() {
-        2
-    } else {
-        1
-    }
+    CP932.char_len_at(bytes, i)
 }
 
-/// 依次产出每个字符的 `(start, end)` 字节区间。
+/// 按字符切分返回每段 `(start, end)` 字节区间。
 pub fn spans(bytes: &[u8]) -> Vec<(usize, usize)> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let step = char_len_at(bytes, i);
-        out.push((i, i + step));
-        i += step;
-    }
-    out
+    CP932.char_spans(bytes)
 }
 
-/// 字符个数(CP932 计)。
+/// 字符总数(CP932 计数)。
 pub fn char_count(bytes: &[u8]) -> usize {
-    let mut n = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        i += char_len_at(bytes, i);
-        n += 1;
-    }
-    n
+    CP932.char_count(bytes)
 }
 
-/// 按**字符**位置取子串(0 起算,`end` 不含)。
-///
-/// 超界部分自动收敛;`start >= end` 或 `start` 越界 ⇒ 空。
+/// 按**字符**位置取子串(0 起,`end` 不含)。
 pub fn slice_chars(bytes: &[u8], start: usize, end: usize) -> Vec<u8> {
-    if start >= end {
-        return Vec::new();
-    }
-    let spans = spans(bytes);
-    let start = start.min(spans.len());
-    let end = end.min(spans.len());
-    if start >= end {
-        return Vec::new();
-    }
-    let begin = spans[start].0;
-    let stop = spans[end - 1].1;
-    bytes[begin..stop].to_vec()
+    CP932.slice_chars(bytes, start, end)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 片头 LOGO 真名:必须按 4 字符处理,不能被当成 8 个半角字节。
-    ///
-    /// 字节值来自**实测 CP932 编码**,不是源码里的 UTF-8(`"サークル"` 在
-    /// Rust 源码里 `as_bytes()` 得到的是 UTF-8,与引擎侧字节不同)。
     #[test]
     fn cp932_lead_bytes_are_two_byte_chars() {
         let s = vec![0x83, 0x54, 0x81, 0x5b, 0x83, 0x4e, 0x83, 0x8b];
-        assert_eq!(char_count(&s), 4, "「サークル」是 4 个 CP932 字符");
-        // 取前 4 字符 = 整个字符串(不是前 4 字节)。
+        assert_eq!(char_count(&s), 4, "「テスト」4 个 CP932 字符");
         assert_eq!(slice_chars(&s, 0, 4), s);
-        // 取前 1 字符 = サ(完整两字节)。
         assert_eq!(slice_chars(&s, 0, 1), vec![0x83, 0x54]);
         assert_eq!(slice_chars(&s, 1, 2), vec![0x81, 0x5b]);
     }
 
-    /// 混合 ASCII 与双字节:边界必须落在字符之间。
     #[test]
     fn mixed_ascii_and_double_byte() {
-        // 'a' + サ(0x83 0x54) + 'b'
         let s = vec![b'a', 0x83, 0x54, b'b'];
         assert_eq!(char_count(&s), 3);
         assert_eq!(slice_chars(&s, 0, 2), vec![b'a', 0x83, 0x54]);
         assert_eq!(slice_chars(&s, 1, 3), vec![0x83, 0x54, b'b']);
     }
 
-    /// 末尾截断的 lead byte 不得导致越界或死循环。
     #[test]
     fn truncated_trailing_lead_is_single() {
         let s = vec![b'A', 0x83];

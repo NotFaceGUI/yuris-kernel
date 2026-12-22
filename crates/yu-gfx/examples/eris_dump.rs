@@ -79,16 +79,11 @@ fn main() {
         let full = json::to_json(&frame);
         if let Ok(path) = std::env::var("GFX_DUMP") {
             std::fs::write(&path, &full).expect("write full json");
-            let cmds = gfx.surface_commands();
+            let store = gfx.surface_store_handle();
+            let stats = store.borrow().stats();
             println!(
-                "  surface commands ({}): copy={} image={}",
-                cmds.len(),
-                cmds.iter()
-                    .filter(|c| matches!(c.kind, yu_gfx::surface::SurfaceCommandKind::Copy { .. }))
-                    .count(),
-                cmds.iter()
-                    .filter(|c| matches!(c.kind, yu_gfx::surface::SurfaceCommandKind::Image { .. }))
-                    .count(),
+                "  surface store: created={} copied={} snapshots={}",
+                stats.created, stats.copied, stats.snapshots
             );
         }
         let mut diag_codes: BTreeMap<&str, usize> = BTreeMap::new();

@@ -211,6 +211,7 @@ fn main() {
         ..BootConfig::default()
     };
     let mut vm = Vm::boot_with_aux(src, Some(aux), cfg).expect("boot");
+    vm.set_command_hit_counters(true);
     let yscm = vm.tables().boot.yscm.clone();
     let timeline = InputTimeline::new();
 

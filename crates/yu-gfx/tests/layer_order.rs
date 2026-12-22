@@ -3,7 +3,7 @@
 mod support;
 
 use support::*;
-use yu_gfx::{json, GfxState, LayerId, PassTarget, Op};
+use yu_gfx::{json, GfxState, LayerId, Op, PassTarget, TextureRef};
 
 fn cg(
     table: &yu_gfx::ParamTable,
@@ -369,14 +369,10 @@ fn hidden_group_child_ops_are_lazy_until_group_is_visible() {
             ],
         )
     };
-    // 像素加工在命令时刻直接执行(`Image` SurfaceCommand 立即发出),
-    // 与可见性无关;可见性只决定呈现投影是否把该子层合成进父组。
-    let has_image_cmd = |gfx: &GfxState, name: &str| {
-        gfx.surface_commands().iter().any(|c| matches!(
-            &c.kind,
-            yu_gfx::surface::SurfaceCommandKind::Image { target, .. }
-                if target.layer.display() == name
-        ))
+    // 像素加工在命令时刻直接写入目标层表面,与可见性无关;可见性只决定
+    // 呈现投影是否把该子层合成进父组。
+    let painted = |gfx: &GfxState, name: &str| {
+        layer_pixel(gfx, name, 0, 0) == Some([255, 0, 0, 0])
     };
     let screen_has_group = |gfx: &GfxState, name: &str| {
         gfx.frame()
@@ -409,7 +405,7 @@ fn hidden_group_child_ops_are_lazy_until_group_is_visible() {
         paint(":/W0/G/C"),
         frame_end(1),
     ]);
-    assert!(has_image_cmd(&gfx, ":/W0/G/C"), "隐藏组子层加工仍命令时刻执行");
+    assert!(painted(&gfx, ":/W0/G/C"), "隐藏组子层加工仍命令时刻执行");
     assert!(
         !screen_has_group(&gfx, ":/W0/G") && !screen_has_child(&gfx, ":/W0/G/C"),
         "父组隐藏时组与子层都不得进入屏幕投影"
@@ -457,34 +453,39 @@ fn hidden_source_ops_replay_when_a_copy_reads_them() {
         paint,
         frame_end(1),
     ]);
-    // 加工在命令时刻执行到 SRC 层表面(`Image` 命令已发出),隐藏层也
-    // 有自己的当前表面;后续 COPY2 直接复制该表面像素。
-    let src_image_cmds = |gfx: &GfxState| {
-        gfx.surface_commands()
-            .iter()
-            .filter(|c| matches!(
-                &c.kind,
-                yu_gfx::surface::SurfaceCommandKind::Image { source, .. }
-                    if matches!(source, yu_gfx::surface::SurfaceSource::Layer(k) if k.layer.display() == ":/W0/SRC")
-            ))
-            .count()
-    };
-    assert_eq!(src_image_cmds(&gfx), 1, "隐藏源层加工在命令时刻执行一次");
+    // 加工在命令时刻执行并写入 SRC 层表面,隐藏层也有自己的当前表面;
+    // 后续 COPY2 直接复制该表面像素。
+    assert_eq!(
+        layer_pixel(&gfx, ":/W0/SRC", 0, 0),
+        Some([0, 255, 0, 0]),
+        "隐藏源层加工在命令时刻执行一次"
+    );
+    let src_before = surface_version(&gfx, ":/W0/SRC");
+    let src_pixels = layer_pixels(&gfx, ":/W0/SRC");
 
     gfx.consume_events(&[frame_start(2), copy, frame_end(2)]);
-    assert!(
-        gfx.surface_commands().iter().any(|c| matches!(
-            &c.kind,
-            yu_gfx::surface::SurfaceCommandKind::Copy {
-                source: yu_gfx::surface::SurfaceSource::Layer(k),
-                dest,
-                ..
-            } if k.layer.display() == ":/W0/SRC" && dest.layer.display() == ":/W0/DST"
-        )),
+    let dst_pixels = layer_pixels(&gfx, ":/W0/DST").expect("DST surface");
+    assert_eq!(
+        dst_pixels.rgba, src_pixels.expect("SRC pixels").rgba,
         "COPY2 命令时刻读取隐藏源层当前表面"
     );
+    assert_eq!(
+        surface_version(&gfx, ":/W0/SRC"),
+        src_before,
+        "COPY2 不重复执行源层加工"
+    );
+    let frame = gfx.frame();
+    let dst_layer = frame
+        .layers
+        .iter()
+        .find(|l| l.id.display() == ":/W0/DST")
+        .expect("DST layer");
+    let TextureRef::Snapshot(sid) = dst_layer.texture else {
+        panic!("DST expected Snapshot texture, got {:?}", dst_layer.texture);
+    };
+    assert_eq!(snapshot_pixels(&gfx, sid.0).expect("snapshot").rgba, dst_pixels.rgba);
     assert!(
-        gfx.frame()
+        frame
             .active_layers
             .as_ref()
             .expect("active")
@@ -518,17 +519,16 @@ fn screen_snapshot_layer_ids_exclude_hidden_layers() {
     // 没有旧 `ScreenSnapshot` 契约;`COPY2 :/W0/` 读根表面,而根合成只
     // 投影可见层(隐藏层不进入屏幕 pass),因此隐藏层不污染根画布。
     let f = gfx.frame();
-    assert!(
-        gfx.surface_commands().iter().any(|c| matches!(
-            &c.kind,
-            yu_gfx::surface::SurfaceCommandKind::Copy {
-                source: yu_gfx::surface::SurfaceSource::Root,
-                dest,
-                ..
-            } if dest.layer.display() == ":/W0/CGS100"
-        )),
-        "COPY2 :/W0/ 发 Root Copy 命令"
-    );
+    let dest = f
+        .layers
+        .iter()
+        .find(|l| l.id.display() == ":/W0/CGS100")
+        .expect("CGS100 layer");
+    let TextureRef::Snapshot(sid) = dest.texture else {
+        panic!("CGS100 expected snapshot texture, got {:?}", dest.texture);
+    };
+    let snap = snapshot_pixels(&gfx, sid.0).expect("root copy snapshot pixels");
+    assert_eq!((snap.width, snap.height), (800, 600), "COPY2 :/W0/ 发 Root Copy 命令");
 
     let screen_ops = &f
         .passes

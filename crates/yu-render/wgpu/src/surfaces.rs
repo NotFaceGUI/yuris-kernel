@@ -9,10 +9,10 @@
 //! 2. `TexRef` 为引用计数句柄,克隆共享同一张 GPU 纹理。
 //! 3. [`SurfaceStats`] 只统计呈现期资源;所有计数在 `begin_frame` 清零。
 
-use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
+use rustc_hash::FxHashMap;
 use yu_gfx::{LayerId, TextureRef};
 
 /// 一张可采样/可渲染的纹理句柄。`wgpu::Texture`/`TextureView` 内部是
@@ -91,8 +91,8 @@ impl Content {
 /// 层被 `CG[FILE]` 复用后旧内容被当作新层像素。
 #[derive(Clone, Default)]
 pub(crate) struct Contents {
-    map: BTreeMap<LayerId, Content>,
-    bases: BTreeMap<LayerId, TextureRef>,
+    map: FxHashMap<LayerId, Content>,
+    bases: FxHashMap<LayerId, TextureRef>,
 }
 
 impl Contents {
@@ -103,6 +103,12 @@ impl Contents {
     /// 记录内容对应的命令时刻基面。
     pub fn set_base(&mut self, id: &LayerId, base: TextureRef) {
         self.bases.insert(id.clone(), base);
+    }
+
+    /// 移除某层的内容与基底记录。
+    pub fn remove(&mut self, id: &LayerId) {
+        self.map.remove(id);
+        self.bases.remove(id);
     }
 
     /// 当前内容是否属于 `base` 这条基面。没有记录时按兼容口径视为匹配。
@@ -123,7 +129,7 @@ impl Contents {
 }
 
 impl Deref for Contents {
-    type Target = BTreeMap<LayerId, Content>;
+    type Target = FxHashMap<LayerId, Content>;
 
     fn deref(&self) -> &Self::Target {
         &self.map

@@ -96,6 +96,7 @@ fn eris_first_screen_display_list() {
     assert_eq!(viewport.height, 600);
 
     let mut gfx = GfxState::from_tables(vm.tables(), GfxConfig::new(viewport)).expect("gfx");
+    gfx.surface_store_handle().borrow_mut().set_perf_enabled(true);
     // C1:视口以工程 yscfg 为准,不被调用方的占位值覆盖。
     let probe = GfxState::from_tables(vm.tables(), GfxConfig::new(Viewport::new(1, 1)))
         .expect("gfx viewport probe");
@@ -123,7 +124,7 @@ fn eris_first_screen_display_list() {
             "debug visible"
         );
         // COPY/IMAGE 在命令时刻执行,`passes` 只含组离屏 + 屏幕投影;
-        // 原 90 条纹理回放 pass 改为命令时刻 SurfaceCommand(下方单独断言)。
+        // 原 90 条纹理回放 pass 改为命令时刻 直接表面命令(下方单独断言)。
         assert_eq!(f.passes.len(), 3, "debug presentation passes");
         let ops: usize = f.passes.iter().map(|p| p.ops.len()).sum();
         assert_eq!(ops, 14, "debug presentation ops");
@@ -133,15 +134,9 @@ fn eris_first_screen_display_list() {
             .filter(|p| matches!(p.target, yu_gfx::PassTarget::Texture(_)))
             .count();
         assert_eq!(texture_passes, 0, "debug no replay texture passes");
-        let commands = gfx.surface_commands();
-        let copy_cmds = commands
-            .iter()
-            .filter(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Copy { .. }))
-            .count();
-        let image_cmds = commands
-            .iter()
-            .filter(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Image { .. }))
-            .count();
+        let perf = gfx.surface_store_handle().borrow().perf_snapshot();
+        let copy_cmds = perf.apply_calls[yu_gfx::surface::kind::COPY] as usize;
+        let image_cmds = perf.apply_calls[yu_gfx::surface::kind::IMAGE] as usize;
         assert_eq!(
             copy_cmds + image_cmds,
             90,
@@ -199,7 +194,7 @@ fn eris_first_screen_display_list() {
     // 两条拷贝源同为 `:/W0`,像素路径不变。
     assert_eq!(f.layers.len(), 199, "layers");
     assert_eq!(f.layers.iter().filter(|l| l.visible).count(), 7, "visible");
-    // 81 条旧纹理回放 pass 全部改为命令时刻 `SurfaceCommand::Copy/Image`;
+    // 81 条旧纹理回放 pass 全部改为命令时刻 `直接表面命令::Copy/Image`;
     // 呈现投影只剩 W1 组离屏 + 屏幕 pass(2 passes / 5 ops)。
     assert_eq!(f.passes.len(), 2, "passes");
     let total_ops: usize = f.passes.iter().map(|p| p.ops.len()).sum();
@@ -210,15 +205,9 @@ fn eris_first_screen_display_list() {
         .filter(|p| matches!(p.target, yu_gfx::PassTarget::Texture(_)))
         .count();
     assert_eq!(texture_passes, 0, "no replay texture passes");
-    let commands = gfx.surface_commands();
-    let copy_cmds = commands
-        .iter()
-        .filter(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Copy { .. }))
-        .count();
-    let image_cmds = commands
-        .iter()
-        .filter(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Image { .. }))
-        .count();
+    let perf = gfx.surface_store_handle().borrow().perf_snapshot();
+    let copy_cmds = perf.apply_calls[yu_gfx::surface::kind::COPY] as usize;
+    let image_cmds = perf.apply_calls[yu_gfx::surface::kind::IMAGE] as usize;
     assert_eq!(
         (copy_cmds, image_cmds),
         (340, 13),
@@ -405,7 +394,7 @@ fn eris_first_screen_with_synchronous_info_queries() {
     let (layers, visible, passes, tex_passes, total_ops) = if debug_mode {
         (226, 17, 3, 0, 14)
     } else {
-        // 纹理回放 pass 改为命令时刻 SurfaceCommand;呈现投影仅组离屏+屏幕。
+        // 纹理回放 pass 改为命令时刻 直接表面命令;呈现投影仅组离屏+屏幕。
         (199, 7, 2, 0, 5)
     };
     assert_eq!(f.layers.len(), layers, "layers");
@@ -418,7 +407,7 @@ fn eris_first_screen_with_synchronous_info_queries() {
     //
     // false 模式 70 条 copy = 2 条主组 `CGS100`(copy1/copy3 两个命令时刻,
     // DIV-GFX-098)+ 68 条按钮状态快照;后者的源 `BT.OFF.TMP` 在同一帧末尾
-    // 源层被 `CGEND` 删除后仍读命令时刻快照(`SurfaceCommand::Copy`;DIV-GFX-053)。
+    // 源层被 `CGEND` 删除后仍读命令时刻快照(直接表面 Copy 命令;DIV-GFX-053)。
     // 旧实现在这里丢掉了 68 条。
     assert_eq!(f.passes.len(), passes, "passes");
     let texture_passes = f

@@ -448,6 +448,7 @@ mod variables;
 use helpers::{compose_window_arg, domain_of};
 /// `vm.rs` 的 `VARACT` 计划缓存入口(原 `handlers::build_varact_plan`)。
 pub(crate) use helpers::build_varact_plan;
+pub(crate) use variables::VarinfoNeedle;
 
 impl Vm {
     /// 引用型参数槽白名单(DIV-RT-042):该命令的哪些槽在引擎里
@@ -466,6 +467,19 @@ impl Vm {
     /// 把命令窗口逐条求值成 `(槽号, 值)`。跳转窗口与空窗口跳过;
     /// 求值失败省略该窗口(处理器/诊断会给出真正的失败原因)。
     pub(super) fn eval_arg_windows(&mut self, st: &mut ExecState, cmd: &Cmd) -> Vec<ArgValue> {
+        let mut args = Vec::with_capacity(cmd.windows.len());
+        self.eval_arg_windows_into(st, cmd, &mut args);
+        args
+    }
+
+    /// 把命令窗口求值进调用方缓冲(复用 `Vec` 容量;清空后追加)。
+    pub(super) fn eval_arg_windows_into(
+        &mut self,
+        st: &mut ExecState,
+        cmd: &Cmd,
+        args: &mut Vec<ArgValue>,
+    ) {
+        args.clear();
         // 引用槽号(有白名单时按工程 yscm 参数名解析;查不到表 = 无引用槽)。
         let ref_name = Self::reference_slot_names(&cmd.name);
         let ref_slots: Vec<u8> = ref_name
@@ -485,7 +499,6 @@ impl Vm {
                     .unwrap_or_default()
             })
             .unwrap_or_default();
-        let mut args = Vec::with_capacity(cmd.windows.len());
         // 参数增量标志在窗口 +2 的 u16 高字节(`slot`):官方参数序言把
         // `pbVar10[3]` 存进 `0x6835a0[i]`,低字节存进 `0x6830c0[i]` 当
         // 求值器 subtype。语料实测:`CG[… X=…]` 的 slot=1,
@@ -533,7 +546,6 @@ impl Vm {
                 args.push(arg);
             }
         }
-        args
     }
 
     /// `HandlerKind::Domain` 的通用域事件路径是否会复用顶部求值结果。
@@ -595,8 +607,10 @@ impl Vm {
                 args
             };
             self.record_command(st, cmd, for_command);
-        } else {
-            self.record_command(st, cmd, Vec::new());
+        } else if self.command_counters {
+            if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+                *hit = hit.saturating_add(1);
+            }
         }
 
         // 独立运行面(精确 555 安装):先拦截商业分支命令;None 交回共享旧路径。
@@ -743,7 +757,26 @@ impl Vm {
                 // 域命令的参数是宿主域状态机唯一能看到的输入;必须带上
                 // 求值结果(槽号 = 工程 ysc 表的参数序号)。`record_events`
                 // 只控制通用 Command 事件,不影响域事件。
-                // 事件记录开启时复用顶部已求值的同一份 args(#38)。
+                // 事件记录开启时复用顶部已求值的同一份 args(#38);
+                // 实时路径(不录事件) Graphics/Window 域直接同步喂给宿主，
+                // 参数 Vec 从复用缓冲取，不再每条命令堆分配/丢弃。
+                if domain_args.is_none()
+                    && !self.record_events
+                    && matches!(domain, Domain::Graphics | Domain::Window)
+                    && self.graphics_host.is_some()
+                {
+                    let mut args = std::mem::take(&mut self.domain_args_scratch);
+                    self.eval_arg_windows_into(st, cmd, &mut args);
+                    let frame = self.frame();
+                    let script = Some(self.cur_script);
+                    let pc = Some(self.cur_pc);
+                    if let Some(host) = self.graphics_host.as_mut() {
+                        host.apply_domain(domain, &cmd.name, &args, frame, script, pc);
+                    }
+                    args.clear();
+                    self.domain_args_scratch = args;
+                    return Ok(StepOutcome::Continue);
+                }
                 let args = domain_args
                     .take()
                     .unwrap_or_else(|| self.eval_arg_windows(st, cmd));

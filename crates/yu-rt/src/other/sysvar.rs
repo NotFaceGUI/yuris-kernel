@@ -8,6 +8,7 @@
 use crate::code;
 use crate::diag;
 use crate::other::State;
+use crate::sysvar::SysvarKind;
 use crate::value::{Value, VarRef, VarSpace};
 use crate::vm::{ExecState, Vm};
 use yu_log::Boundary;
@@ -18,22 +19,29 @@ pub(crate) fn read(
     st: &ExecState,
     var: VarRef,
     indices: &[i64],
+    kind: SysvarKind,
 ) -> Option<Result<Value, yu_log::Diag>> {
-    let name = vm.sysvars().get(var.id)?.name.as_str();
+    if vm.sysvars().get(var.id).is_none() {
+        return None;
+    }
     let frame = st.frames.last().and_then(|f| f.v555.as_deref());
-    match name {
-        "_PINT" | "_PFLT" | "_PSTR" => Some(read_pint(frame, name, indices)),
-        "_RINT" | "_RFLT" | "_RSTR" => Some(read_rint(frame, name, indices)),
-        "_PFLG" => Some(
+    match kind {
+        SysvarKind::Pint | SysvarKind::Pflt | SysvarKind::Pstr => {
+            Some(read_pint(frame, kind, indices))
+        }
+        SysvarKind::Rint | SysvarKind::Rflt | SysvarKind::Rstr => {
+            Some(read_rint(frame, kind, indices))
+        }
+        SysvarKind::Pflg => Some(
             param_index(indices)
                 .map(|n| Value::Int(frame.map(|f| f.arg_flag(n) as i64).unwrap_or(0))),
         ),
-        "_RFLG" => Some(
+        SysvarKind::Rflg => Some(
             param_index(indices)
                 .map(|n| Value::Int(frame.map(|f| f.ret_flag(n) as i64).unwrap_or(0))),
         ),
-        "_DROPFILE_NUM" => Some(Ok(Value::Int(i64::from(state.drop_file_num)))),
-        "_DROPFILE" => {
+        SysvarKind::DropFileNum => Some(Ok(Value::Int(i64::from(state.drop_file_num)))),
+        SysvarKind::DropFile => {
             let n = indices.first().copied().unwrap_or(0);
             if n < 0 {
                 return Some(Ok(Value::Str(Vec::new())));
@@ -46,23 +54,23 @@ pub(crate) fn read(
                     .unwrap_or_default(),
             )))
         }
-        "_STR" => Some(read_str(vm, state, st, indices)),
-        "_INT" => Some(read_int(vm, state, indices)),
+        SysvarKind::DynamicStr => Some(read_str(vm, state, st, indices)),
+        SysvarKind::DynamicInt => Some(read_int(vm, state, indices)),
         _ => None,
     }
 }
 
 fn read_pint(
     frame: Option<&crate::vm::V555Frame>,
-    name: &str,
+    kind: SysvarKind,
     indices: &[i64],
 ) -> Result<Value, yu_log::Diag> {
     let n = param_index(indices)?;
-    let out = match name {
-        "_PINT" => Ok(frame
+    let out = match kind {
+        SysvarKind::Pint => Ok(frame
             .and_then(|f| f.arg(n, 0).cloned())
             .unwrap_or(Value::Int(0))),
-        "_PFLT" => Ok(Value::Float(
+        SysvarKind::Pflt => Ok(Value::Float(
             frame
                 .and_then(|f| f.arg(n, 1))
                 .and_then(|v| v.as_f64())
@@ -77,15 +85,15 @@ fn read_pint(
 
 fn read_rint(
     frame: Option<&crate::vm::V555Frame>,
-    name: &str,
+    kind: SysvarKind,
     indices: &[i64],
 ) -> Result<Value, yu_log::Diag> {
     let n = param_index(indices)?;
-    let out = match name {
-        "_RINT" => Ok(frame
+    let out = match kind {
+        SysvarKind::Rint => Ok(frame
             .and_then(|f| f.ret(n, 0).cloned())
             .unwrap_or(Value::Int(0))),
-        "_RFLT" => Ok(Value::Float(
+        SysvarKind::Rflt => Ok(Value::Float(
             frame
                 .and_then(|f| f.ret(n, 1))
                 .and_then(|v| v.as_f64())
@@ -144,21 +152,6 @@ fn read_str(
         return Ok(Value::Str(Vec::new()));
     };
     if slot < 1000 {
-        const STRING_SYSVARS: &[&str] = &[
-            "_ARGV",
-            "_DROPFILE",
-            "_PSTR",
-            "_RSTR",
-            "_TSTR",
-            "_CHR",
-            "_SYSTEM_PATH",
-            "_SAVE_PATH",
-            "_APPDATA_PATH",
-            "_PERSONAL_PATH",
-            "_PROJECT_PATH",
-            "_TEXT",
-            "_TEXT_FLAG",
-        ];
         let Some(decl) = vm.sysvars().get(slot) else {
             note_read(
                 state,
@@ -170,7 +163,7 @@ fn read_str(
             );
             return Ok(Value::Str(Vec::new()));
         };
-        if !STRING_SYSVARS.contains(&decl.name.as_str()) {
+        if !vm.sysvar_kind(slot).is_string() {
             note_read(
                 state,
                 diag::verbose(

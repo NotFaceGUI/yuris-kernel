@@ -2,7 +2,7 @@
 //! 用法:`probe_text_flow <project-root> [frames]`
 //!
 //! 配合 `YU_CSEL_SKIP=1`(Engine 内置,1500 帧写 CSEL 槽)与固定点点击,
-//! 目标帧段进入正文后观察 `SurfaceCommandKind::Text` 绘制项的生命周期。
+//! 目标帧段进入正文后观察 `直接表面文本命令` 绘制项的生命周期。
 use std::path::Path;
 
 use yu_engine::engine::{Backend, Engine, EngineOptions};
@@ -77,18 +77,7 @@ fn main() {
         let Some(frame) = engine.last_frame() else {
             continue;
         };
-        let draw_refs: Vec<yu_gfx::TextDraw> = match engine.gfx_state() {
-            Some(g) => g
-                .surface_commands()
-                .iter()
-                .filter_map(|c| match &c.kind {
-                    yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => Some((**draw).clone()),
-                    _ => None,
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        let draws = draw_refs.len();
+        let runs = frame.text.len();
         let (buf_len, flags_len) = match engine.gfx_state() {
             Some(g) => {
                 let (b, fl, _, _) = g.text_state();
@@ -96,31 +85,17 @@ fn main() {
             }
             None => (0, None),
         };
-        let changed = draws != prev_draws;
+        let changed = runs != prev_draws;
         if changed || f % 60 == 0 {
             let layout = frame
                 .text_layout
                 .as_ref()
                 .map(|l| (l.chars, Some(yu_gfx::LayerId::display(&l.target))));
             println!(
-                "f{f} draws={draws} buf={buf_len} flags={flags_len:?} text_runs={} layout={layout:?}",
-                frame.text.len()
+                "f{f} text_runs={runs} buf={buf_len} flags={flags_len:?} layout={layout:?}"
             );
-            for d in draw_refs.iter().take(6) {
-                println!(
-                    "   draw target={} bytes={} x={} y={} set={}",
-                    d.target.display(),
-                    String::from_utf8_lossy(&d.bytes),
-                    d.x,
-                    d.y,
-                    d.set
-                );
-            }
-            if draws > 6 {
-                println!("   ... +{} draws", draws - 6);
-            }
         }
-        prev_draws = draws;
+        prev_draws = runs;
     }
     if let Some(stats) = engine.translation_stats() {
         println!(

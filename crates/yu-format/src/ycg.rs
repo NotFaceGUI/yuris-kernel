@@ -75,6 +75,18 @@ pub fn is_ycg(bytes: &[u8]) -> bool {
     bytes.starts_with(MAGIC)
 }
 
+/// 只解析头部尺寸(资产尺寸探测;与 `decode` 共用魔数/上限口径)。
+#[must_use]
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 12 || !is_ycg(bytes) {
+        return None;
+    }
+    let width = u32_at(bytes, 0x04);
+    let height = u32_at(bytes, 0x08);
+    (width > 0 && height > 0 && width <= MAX_DIMENSION && height <= MAX_DIMENSION)
+        .then_some((width, height))
+}
+
 /// 解码一个 YCG 容器。错误是 `Diag`(格式域),调用方按资产失败处理。
 pub fn decode(bytes: &[u8]) -> Result<YcgImage, Diag> {
     if bytes.len() < HEADER_BYTES {

@@ -22160,3 +22160,390 @@ headless 默认 3 轮 avg 2.44–2.75ms / p50 1.34–1.52ms；桌面 interval p5
    冻结/物化 + R2-2 `Arc` 共享/直接采样）；观测字段/输出默认不影响语义。
 6. PROGRESS 已记；未删/弱化证据测试；未做 R1 VM/Plan IR 或 R3 合成内核
    整数化（后续项，需另立小步 A/B）。
+
+### 成果 V2-SURFACE-DIRECT-1 — 表面命令直化与桌面 swapchain 直出（2026-12-22）
+
+本轮按 `<repo>/docs/tasks/v2-surface-direct-delete-task-book.md` 执行 Phase 1–3：
+删除表面命令 DTO/队列/Driver/Services 兼容层，命令时刻直接写共享 `SurfaceStore`，
+桌面呈现改为引擎 screen pass 直接写入当前 swapchain frame view。未执行任何 git 写操作；
+未新增 unsafe（`yu-gfx` 仅把 `forbid` 改为 `deny` 并对既有 Android `png_libpng` FFI 模块
+局部 allow）；未新增 `std::env` 调试开关；未改 `AGENTS.md`/游戏数据/样本；被跟踪文件只写占位符。
+
+#### 改动摘要
+
+- **模块归位**：`TextComposer`/`TextureStore`/`RenderTuning`/`SurfaceSession`/`png_libpng`
+  的真实实现移入 `yu-gfx`（依赖方向保持单向）；`yu-render-core` 对应模块只留 re-export shim。
+- **删除命令 DTO/队列/Driver/Services**：删除 `SurfaceCommand`/`SurfaceCommandKind`/
+  `SurfaceSink`/`MockSurfaceSink`/`SurfaceDriver`/`SurfaceServices`/`SessionServices`、
+  `emit_surface`/命令队列/`surface_versions`/`surface_epochs`；`GfxState` 直接持有
+  `Rc<RefCell<SurfaceSession>>`，命令处理体直接调用 `SurfaceStore` 具体 inherent 方法；
+  `record_apply` 统计直接写入共享 `SurfaceStorePerf`；`GfxHost::set_surface_session`。
+- **SurfaceStore 直连化**：按 `LayerId` 单表 `FxHashMap<LayerId, LayerSurface>` 定位，
+  删除 `latest`/`SurfaceKey` 双表与 epoch；`SurfaceSource::{Layer,Group,Screen}` 携带
+  `LayerId`；删除 `SurfaceSession::apply`/prepare/rewrite 兼容路径。
+- **测试迁移**：`yu-gfx`/`yu-render/{soft,wgpu}`/`yu-engine` 测试统一通过共享 store +
+  `SurfaceSession::with_store` 安装会话，断言命令时刻像素/版本/统计与 COW 语义；
+  `all_ops` 只保留 frame pass；删除 `surface_commands()` 断言；examples/probe 迁移或清理。
+- **桌面直出**：
+  - `yu-backend-wgpu` 新增 `DirectRenderTarget` + `render_frame_to_target`：
+    screen pass 直接编码进宿主 swapchain frame view（按目标格式 `Bgra8Unorm`/`Rgba8Unorm`
+    建管线；非全窗内容矩形先清黑边再在内容矩形内清游戏色并绘制；不创建内部 screen
+    texture、不读回 CPU、不提交队列）；同一 encoder 可追加 overlay 后一次 submit。
+  - `yu-engine` 新增 `tick_to_target`/`tick_realtime_to_target`/`encode_last_frame_to_target`，
+    `tick_inner` 支持离屏/直出两种渲染去向；直出正常帧 `last_surface = None`，
+    `refresh_screen_surface` 按需把最近一帧离屏重绘并读回（`--shot`/取证路径）。
+  - `host-desktop` 改为 acquire → 引擎直出 → 可选 egui（同 view `LoadOp::Load`）→
+    一次 `queue.submit` → `queue.present`；删除 `present.wgsl`、全屏 blit pipeline、
+    `bind_screen`/`upload` 与中间 screen texture 路径；暂停/冻结/重绘帧按需 acquire 后
+    用最近一帧直出重绘。
+  - wgpu 删除已无调用者的 `WgpuSnapshotSource`/`capture_screen_surface`/`screen_surface`
+    每帧 GPU 拷贝路径。
+- **清理**：全仓无旧表面命令符号/`present.wgsl`/`bind_screen` 残留；旧注释同步改写。
+
+#### 验证与原始结果（release/单测见文末 artifact）
+
+```text
+cargo check --workspace --all-targets --locked --offline             exit 0
+cargo test -p yu-gfx --offline --no-fail-fast                       全绿（lib 115 等；2 项 sample-gated ignored）
+cargo test -p yu-render-core --lib --offline                        0 passed; 0 failed（测试已随模块归位 yu-gfx）
+cargo test -p yu-rt --lib --offline                                 191 passed; 0 failed
+cargo test -p yu-engine --tests --offline --no-fail-fast            全绿（lib 107 + 集成全过）
+cargo test -p yu-backend-soft --tests --offline --no-fail-fast      10 + 2 passed; 0 failed
+cargo test -p yu-backend-wgpu --tests --offline --no-fail-fast      16/7/3/13/19/1 passed; 0 failed（1 sample-gated ignored）
+cargo test -p yu-cli --lib --offline                                13 passed; 0 failed
+新增 direct target 回归：Rgba8Unorm 与 headless 逐字节一致；Bgra8Unorm 宽目标内容矩形
+正确、黑边为黑；readback_bytes=0。
+```
+
+- **真实样本 case（expected 哈希逐字节一致）**：
+  - `<game-a>` case `unionism --bench --perf-probe=on`：多次 **PASS**；
+    wall 4.54 / 4.64s（基线 4.48s，p6-r3 重复范围 4.48–4.69s），
+    p50 1.74 / 1.79ms，p95 7.54 / 7.67ms（基线 p50 1.63 / p95 7.52），
+    `surface apply=1021.58 / 1041.80ms`（基线 1023.49ms）；
+    `png_sha256`/`display_json_sha256`/`save_state_sha256` 与删除前 expected 一致。
+  - 跨游戏样本：`<sample-v289>`（`shikisho`）、`<v555-1>`、`<v479-x>`、`<v479-kuro>`
+    对应 case **全部 PASS**。
+  - `<project-eris>` case `--all`：**9/9 PASS**。
+- **桌面 spike（release，前台聚焦）**：
+  - 1000 帧：frames=1000 elapsed=17.08s avg_fps=58.5；steady
+    avg=16.72ms / p50=16.66ms / p95=17.03ms / max=66.20ms；
+    全帧 `readback_bytes` 合计 **0**；无 host 游戏帧 blit（`present.wgsl` 已删）。
+  - 最终二进制 300 帧复测：avg=16.78ms / p50=16.67ms / p95=17.03ms / max=49.96ms；
+    `readback_bytes` 合计 0；`--shot` 经按需离屏重绘正常落盘。
+- 验收 grep：`SurfaceCommand|SurfaceDriver|SurfaceServices|surface_commands|emit_surface|
+  set_surface_driver|set_surface_services|SurfaceSink|MockSurfaceSink` 在 `crates/` 无命中；
+  `present.wgsl|bind_screen` 在 `crates/` 无命中（`host-mobile/present_blit.wgsl` 为移动端
+  独立 blit，不在桌面直出路径）。
+
+#### 边界与未完成项
+
+1. 本轮只做路径对齐与删除；Phase 5 性能攻坚（VM 预编译/热路径计数、CPU 图像动作
+   `SIZE2`/`TRANSITION` 优化、资产并行解码、渲染临时集合复用、文本缓存）尚未开始。
+2. P1 仍待收敛：渲染器 `TextureStore` 与会话 `TextureStore` 仍是两份缓存（目前仅通过
+   `Arc<Texture>` 互换桥接）；`GfxState` 5 张 `snapshot_*` 元数据表仍独立于 store 快照
+   元数据；wgpu 三份 `ReadbackCache` 与 `TargetSet` 快照登记尚未合并；统一像素容器
+   （`Surface`/`Texture`/`PixelSurface`/`CapturedImage`）未做。
+3. P2 层节点直接持有/索引 CPU 表面（`SurfaceStore` 退为共享视图）未做。
+4. 移动端/Android 仍走内部 screen texture + GPU 直采路径，未切换到直出 target；
+   本轮直出入口面向桌面 swapchain。
+5. 原始日志/CSV/JSON（均在未跟踪的 `target/tmp/`）：`all-tests-after-direct.txt`、
+   `final_unionism.log`、`final_{dorei2,kuro2,shikisho}.log`、`final_eris.log`、
+   `direct_1000.csv`/`direct_1000_spike.log`、`final_desktop_300.csv`、
+   `wgpu-direct-test2.txt`、`ws-check-locked.txt`、`direct_shot20.png`。
+
+### 成果 V2-VM-REDUNDANCY-1 — VM 热路径计数按需化/合并 + CP932/图片头入口归一（2026-12-22）
+
+按任务书 §1.5 继续删除通用冗余路径；本轮聚焦 VM 诊断计数、slow-op 批内切换、
+CP932 字符边界与 YCG/YDG 尺寸探测重复实现。未执行 git 写操作，未新增 unsafe 或
+`std::env` 调试开关，未改游戏数据/样本；被跟踪文件只写占位符。
+
+#### 改动摘要
+
+- **VM 诊断计数默认零写入、按需开启**：
+  - 新增 `Vm::command_counters`（默认 false）与 `Vm::set_command_hit_counters`；
+    `set_command_profile(true)` 同时开启计数与计时；`command_hits`、plan
+    `fast/slow/ref` 步数、VARACT 计数均只在开启时维护。
+  - `record_command` 在 `record_events=false` 且计数关闭时完全跳过调用；
+    `step_one_reference` 的计时/采样块整体只在 `prof_commands` 开启时进入。
+  - 删除独立 `prof_hits` 热路径计数表，改为窗口命中 = `command_hits - prof_hit_mark`，
+    消除每条命令第二份数组写入；`take_command_profile` 结束与原 `reset` 同步推进基线。
+  - `plan_exec` 快/慢/参考步数、`command_hits`、VARACT 调用/类型/INIT/恢复/字符串操作
+    统计均走条件分支；默认正常游玩不再为这些诊断写内存。
+- **slow-op 批内续跑**：
+  - `step_plan_batch` 不再只对 v555 GOSUB/RETURN 续跑；任何 Slow 返回 `Continue`
+    且 `pending_effects` 为空时留在批内继续执行后续 op，消除每条非控制命令回调度器
+    一轮的切换成本；让出/任务副作用/结束仍立即返回。
+- **CP932 字符边界单一真源**：
+  - `yu-format::Codec` 新增通用 `char_count`/`char_spans`/`slice_chars`；
+    `yu-rt::cp932_text` 改为薄封装委托 `Codec::Cp932`，删除第二份 lead/边界实现；
+    `yu-sound` 等既有调用方保持 API 不变。
+- **图片头尺寸探测归位**：
+  - `yu-format::ycg::dimensions` / `yu-format::ydg::dimensions` 提供单一口径；
+    `yu-rt::image::pixel_size` 删除 YCG/YDG 头解析副本并委托格式层。
+- **调用方同步**：
+  - `Engine::set_command_hit_counters` 暴露；CLI `case --bench/--bench-time`、
+    `bench`、coverage/text 示例按需要显式开启；desktop 在 `--spike-log`/
+    `YU_TEXT_TRACE` 时开启计数；`plan_ir` 测试显式开启计数（断言强度不变）。
+
+#### 验证（原始结果）
+
+```text
+cargo check --workspace --all-targets --locked --offline       exit 0
+cargo test -p yu-rt --tests --offline（带 ERIS 样本环境）      全绿：
+  lib 191 passed; consistency 4; corpus 11; plan_ir 4; 其余集成全过（7 项既有 ignored）
+cargo test -p yu-format --lib --offline                        95 passed; 0 failed
+cargo test -p yu-gfx --lib --offline                           115 passed; 0 failed
+cargo test -p yu-engine --tests --offline --no-fail-fast       全绿（lib 107 + 集成）
+```
+
+- release 真实样本回归（expected 哈希逐字节一致）：
+  - `<game-a>` `unionism`：**PASS**；跨游戏 `<sample-v289>`/`<v479-x>`/`<v479-kuro>`：**PASS**；
+  - `<project-eris>` `--all`：**9/9 PASS**。
+  - 说明：本轮测时机器上有其他高 CPU 进程（LoadPercentage 44%），unionism
+    用时 6.98–7.17s、render 2.58–2.84s，未形成干净的 A/B 加速结论；正确性/哈希已对拍，
+    性能结论留待空闲环境复测。
+
+#### 仍未完成（继续按任务书推进）
+
+- `yu-rt` 双执行路径：参考 handler 与 Plan IR 语义实现仅共享部分 helper；
+  `fill_cmd`/fast-op 覆盖面（IFBLEND/CG/CGACT/LOAD/VARACT/WORD/RETURNCODE/...)仍需
+  继续预编译/共享，`ExecState`/`TaskNode` 双 script_id/pc、`GosubFrame`/`V555Frame`、
+  `VarStore`/任务寄存器双存储未收敛。
+- `sysvar.rs` 仍按名字字符串 match，未做启动期枚举/预编译分派；`other/sysvar.rs`
+  仍与主 reader 并行。
+- 编码自动检测（`yu-vfs::encoding::detect` 与 `yu-format::codec::auto::detect`）、
+  命令/参数元数据（`yu-rt::tables::YscmTable` vs `yu-format::yscm`）、
+  `TextureStore`/`TextComposer`/`FontSource` 单实例等 P1 项仍待收敛。
+- 原始日志位于未跟踪 `target/tmp/`：`rt-tests2.txt`、`ws-check-vm-round.txt`、
+  `vm_round_unionism*.log`、`vm_round_{dorei2,kuro2,shikisho}.log`、`vm_round_eris.log`。
+
+### 成果 V2-VM-REDUNDANCY-2 — VM 预编译分派/Plan IR 扩展 + 跨模块像素/元数据去重（2026-12-22）
+
+按任务书 §1.5 继续收敛通用冗余路径；本轮覆盖 VM 热分派、Plan IR 预编译、
+GfxState 快照元数据、像素容器与编码/命令元数据。未执行 git 写操作，未新增
+unsafe 或 `std::env` 调试开关，未改游戏数据/样本；被跟踪文件只写占位符。
+
+#### 改动摘要
+
+- **系统变量启动期枚举分派**：
+  - `yu-rt::sysvar` 新增 `SysvarKind`（精确名/前缀族一次解析），`Vm` 启动时按
+    `tables.boot.sysvars` 构建 `sysvar_kinds`，读取热路径按 id O(1) 索引后
+    Rust `match` 跳转，不再对 `decl.name` 逐个字符串匹配；
+  - `sysvar.rs` 与 `other/sysvar.rs` 统一按 `SysvarKind` 分派（含 555 的
+    `_PINT/_RINT/_STR/_INT/_DROPFILE*` 拦截）；`_STR` 槽号校验删除
+    `STRING_SYSVARS` 名字数组扫描，改用 `SysvarKind::is_string()`；
+  - 独立运行面命令拦截改为启动期 opcode 表 `OtherHandler`（`GOSUB/RETURN/
+    PRODUCT/TEXT/TEXTINFO`），不再每条命令 `match cmd.name.as_str()`。
+- **Plan IR 扩大预编译覆盖**：
+  - `IFBLEND`、`WORD`、`RETURNCODE` 新增为 `FastOp`，参考 handler 与 FastOp
+    共用 `run_word`/`run_returncode` 执行体，避免两套翻译/缓冲上限/标志语义漂移；
+  - `IFBLEND` 快路径直接跳当前 IF 块出口（Plan 快路径仅用于 `record_events=false`）；
+  - unionism 覆盖统计中 `IFBLEND`(1052 站点)/`WORD`(283)/`RETURNCODE`(281) 的
+    slow 项消失（全部编译为 FastOp）；新增 `plan_ir` 差分测试覆盖 WORD/RETURNCODE。
+- **GfxState 快照元数据合并**：
+  - 删除 `snapshot_sizes/origins/files/sources/regions` 五张独立 `BTreeMap`，
+    合并为单一 `snapshot_meta: BTreeMap<CopyId, SnapshotMeta>`；创建/查询/回收
+    （`set_asset_size`/`snapshot_display_size`/`live_snapshot_ids`/`prune_snapshot_meta`/
+    `CGINFO[MFILE]`/`ONMOUSE` 路径）全部走一次索引。
+- **像素容器统一**：
+  - `yu-gfx::PixelSurface` 改为 `Texture` 别名；`yu-render-core::Surface` 改为
+    `yu_gfx::Texture` 别名（`new`/`set_pixel` 归入 `Texture`，删除重复段结构）；
+    `CapturedImage` 仍为跨层 DTO（`yu-rt` 不能依赖 `yu-gfx`），边界转换保留。
+- **编码/命令元数据去重**：
+  - `yu-vfs::codec::Codec` 改为 `yu_format::Codec` 再导出，删除 vfs 第二份
+    lead/trail 表；调用方 `.to_format()` 删除，直接调用 `Codec::encode`；
+    `yu-gfx::texture_store` 的 `codec_as_format` 映射删除；
+  - `yu-format::text::valid_tunnel_pair` 公开并由 `Codec::Cp932` 判定；
+    `yu-engine::translation` 删除本地 `valid_cp932_pair`/`valid_tunnel_pair` 与
+    硬编码 lead 判定，统一用 `Codec::Cp932::forms_two_byte` / `valid_tunnel_pair`；
+  - `yu-engine::host_paths::script_text_bytes` 改为薄调用
+    `Codec::Cp932.encode_lossy`，删除第二份逐字回退实现；
+  - `yu-rt::tables::YscmTable` 删除未使用的第二份 `format: CommandTable` 字段，
+    `from_format` 消费格式表并复用 `Box<str>` 分配，避免启动时命令表双份驻留；
+  - `yu-rt::vm::handlers::helpers` 的 `slice_chars_with`/`str_char_count_with` 删除
+    自写边界循环，改为委托 `Codec::slice_chars`/`Codec::char_count`；
+    `vm.rs::param_index_bytes` 与 `helpers::param_index_of` 合并为单一
+    零分配 `param_index_of_bytes`。
+
+#### 验证（原始结果）
+
+```text
+cargo check --workspace --all-targets --locked --offline       exit 0
+cargo test -p yu-rt --tests --offline（带 ERIS 样本环境）      全绿：
+  lib 192 passed; consistency 4; corpus 11; plan_ir 5; 其余集成全过（7 项既有 ignored）
+cargo test -p yu-gfx --lib --offline                           115 passed; 0 failed
+cargo test -p yu-gfx --offline --no-fail-fast                  全部集成全绿（含 parity_fixes 53/group 14 等）
+cargo test -p yu-format --lib --offline                        95 passed; 0 failed
+cargo test -p yu-vfs --lib --offline                           60 passed; 0 failed
+cargo test -p yu-render-core --lib --offline                   0; yu-backend-soft 12; yu-backend-wgpu 全绿
+cargo test -p yu-engine --tests --offline --no-fail-fast       全绿（lib 107 + 集成）
+cargo test -p yu-cli --lib --offline                           13 passed
+```
+
+- release 真实样本回归（expected 哈希逐字节一致）：
+  - `<game-a>` `unionism`（`--bench --perf-probe=on`）：**PASS**；
+    本轮中间一次测得 wall 3.80s / engine_tick 2749.7ms / render 1034.1ms /
+    p50 1.55ms / p95 6.40ms（Load 20%），最终二进制复测 4.48–4.63s /
+    engine_tick 3343–3435ms / render 1114–1172ms / p50 1.67–1.82ms /
+    p95 7.25–7.70ms、`apply=1008.50ms`（Load 11%）——与基线 4.48s/apply 1023ms
+    同量级，性能差异未超出波动范围，不宣称净加速；
+  - 跨游戏 `dorei2`/`kuro2`/`shikisho`（`<v479-x>`/`<v479-kuro>`/`<sample-v289>`）：**全部 PASS**；
+  - `<project-eris>` `--all`：**9/9 PASS**（最终二进制复测 9 passed / 0 failed）。
+- 说明：`yu-trace --test golden` 存在既有失败（golden 期望 `producer.version=0.2.0`，
+  当前 workspace 版本 `0.6.2`），`crates/yu-trace` 在本轮无改动，与本轮去重无关。
+
+#### 仍未完成（继续按任务书推进）
+
+- Plan IR slow 仍覆盖 `CG`/`CGACT`/`LOAD`/`VARACT`/`SAVE`/`END`/`CGINFO`/`LOOPBREAK` 等
+  复杂命令（需要逐项抽出共享 helper 与事件/副作用窗口）；
+- `ExecState`/`TaskNode` 双 script_id/pc、`GosubFrame`/`V555Frame`、`VarStore` 与任务
+  寄存器双存储、`Value`/错误搬运仍待收敛；
+- 编码自动检测入口（`yu-vfs::encoding::detect` vs `yu-format::codec::auto::detect`）、
+  `TextureStore`/`TextComposer`/`FontSource` 单实例、wgpu 三份 `ReadbackCache`/
+  多套快照登记仍待处理；
+- `CapturedImage` 与像素容器边界转换、`GfxState.frame_cache`/`sorted_cache` 投影缓存
+  待评估。
+- 原始日志位于未跟踪 `target/tmp/`：`rt-tests-vm3.txt`、`gfx-tests-vm3.txt`、
+  `wgpu-tests-vm3.txt`、`engine-tests-vm3.txt`、`ws-check-surface-unify.txt`、
+  `release-build-vm3b.txt`、`vm_round3_unionism.log`、`vm_round3b_unionism.log`、
+  `vm_round3b_eris.log`、`vm_round3_{dorei2,kuro2,shikisho,eris}.log`。
+
+### 成果 V2-VM-REDUNDANCY-3 — Plan IR 减少 Slow 往返/域命令预编译 + 批内游标（2026-12-22）
+
+按用户要求继续删除 VM 解释路径冗余；本轮直接优化 Plan IR 执行循环、
+Slow 站点取指、Graphics/Window 域命令的参考解释器往返与 LET 标量热路径。
+未执行 git 写操作，未新增 unsafe 或 `std::env` 调试开关，未改游戏数据/样本；
+被跟踪文件只写占位符。
+
+#### 改动摘要
+
+- **Slow 站点预编译命令随 Plan 携带**：
+  - `CompiledScript.commands: Vec<Option<Rc<Cmd>>>` 保存 Slow 站点的 `Cmd`
+    （编译时已 `fill_cmd`，不再丢弃；同时登记进 `cmd_cache` 供诊断
+    `current_cmd()` 使用）；
+  - 新增 `Vm::step_one_reference_cmd(&mut self, st, task, cmd: &Cmd)`：Plan
+    Slow 执行直接借用 Plan 里的 `&Cmd` 调 `dispatch`，删除每条 Slow 的
+    `cmd_cache` 查找、扩容检查与 `Rc::clone`；`step_one_reference` 仅在
+    `--plan-ir=off`/编译失败等 oracle 路径保留缓存取指。
+- **Plan 批量解释器收紧**：
+  - `step_plan_batch` 维护 IR 游标：顺序执行直接 `ir += 1`，只有跳转/切换
+    脚本/进入 Slow 后才回退 `ir_for_pc` 查表（旧实现每条 op 都查一次
+    `pc_to_ir`）；
+  - FastOp 路径删除每条命令的 `pending_effects.is_empty()` 检查（快路径
+    不产生调度器副作用；只有参考 handler 的 TASK/TASKEND push_effect）；
+  - 计数/采样需要的 opcode 只取一次；无计数/无 profile 时不再触碰
+    `plan.opcodes`。
+- **Graphics/Window 域命令预编译为 FastOp**：
+  - 新增 `FastOp::DomainCall { domain, name, args: Vec<DomainArgPlan> }`；
+    `CG`/`CGACT`/`CGEND` 等通用 Graphics/Window 域命令（`FONT` 除外）在
+    有图形宿主且表达式可编译时，把每个参数窗口编译成 `ExprProgram`，
+    执行时直接求值 → 复用参数缓冲 → 同步 `GraphicsHost::apply_domain`；
+    无宿主/编译失败保持 Slow（事件/诊断口径不变）；
+  - `compose_window_arg` 提升为 `pub(crate)` 共用一份 `+=`/`-=` 处理；
+    `eval_arg_windows_into` 支持复用 `Vec`，`Vm.domain_args_scratch`
+    消除实时路径每条域命令的 `Vec<ArgValue>` 分配；
+  - unionism 覆盖中 `CG`(978 站点)/`CGACT`(465)/`CGEND`(138) 全部退出
+    Slow 列表；运行期 Slow 步数从 **605,684 → 483,006**（Fast 21,265,859
+    → 21,388,537，Slow 步数减少 20.3%）。
+- **LET 标量整数复合赋值直算**：
+  - `plan_assign_scalar` 对 `@int += 常量` 等常见形态直接在 i64 上按
+    `Value::add/sub/...` 同口径（wrapping + 除零写 0）计算并
+    `write_scalar_int`，去掉每步 `Value::Int` 包装与 `compound` Result 对象。
+
+#### 验证（原始结果）
+
+```text
+cargo check --workspace --all-targets --locked --offline       exit 0
+cargo test -p yu-rt --tests --offline（带 ERIS 样本环境）      全绿：
+  lib 192 passed; consistency 4; corpus 11; plan_ir 5; 其余集成全过（7 项既有 ignored）
+```
+
+- release 真实样本回归（expected 哈希逐字节一致）：
+  - `<game-a>` `unionism`（`--bench --perf-probe=on`）：**PASS**；
+    本轮中间复测 wall 4.09s / tick 3063.3ms / render 1007.1ms / p50 1.57ms /
+    p95 6.96ms，最终二进制复测 wall 4.28s / tick 3174.2ms / render 1087.6ms /
+    p50 1.70ms / p95 7.58ms / p99 16.98ms（前基线 4.48s / tick 3343ms；
+    受机器负载波动影响，不宣称固定倍数）；
+    `plan_ir fast=21,388,537 slow=483,006 reference=0`；
+    `[caseperf] vm=1.75ms/frame`（前 1.87ms）；`IF=103ns`、`LET=73ns`、
+    `GOSUB=150ns`、`CG=827ns`、`CGINFO=574ns`（前 `IF=111`、`LET=79`、
+    `GOSUB=169`、`CG=979`、`CGINFO=649`）；
+  - 跨游戏 `dorei2`/`kuro2`/`shikisho`（`<v479-x>`/`<v479-kuro>`/`<sample-v289>`）：**全部 PASS**；
+  - `<project-eris>` `--all`：**9/9 PASS**。
+
+#### 仍未完成（继续按任务书推进）
+
+- Slow 剩余运行时大头：`CGINFO`(142k hits)、`VARINFO`(144k)、`VARACT`(106k)，
+  以及 `LOAD`/`SAVE`/`WAIT`/`END`/`LOOPBREAK`/`SOUND` 等；下一步把这些站点
+  也抽成预编译参数/helper 的 FastOp 或直接共享 `InfoPlan`/`VarPlan`；
+- 参考表达式 `eval_window` 与 Plan `ExprProgram` 仍是两套求值器；Slow
+  handler 的窗口仍走参考栈机，需要统一到一组编译后窗口计划；
+- `ExecState`/`TaskNode` 双 pc、`GosubFrame`/`V555Frame`、`VarStore`/任务
+  寄存器双存储、字符串 `Value` clone 未收口；
+- 图像/文本/资产尖峰（CGACT 173µs/次、surface apply、text_paint、资产 resolve）
+  需要单独用桌面快进 frame-stats 取证后继续优化；
+- 原始日志位于未跟踪 `target/tmp/`：`rt-tests-vm3.txt`、`vm_round4_unionism.log`、
+  `vm_round4b_unionism.log`、`vm_round4b_eris.log`、`release-build-vm4b.txt`。
+
+### 成果 V2-VM-REDUNDANCY-4 — VARINFO/VARACT/CGINFO/控制命令全部 Plan FastOp，Slow 步数再降 90%（2026-12-22）
+
+继续删除 VM 解释路径：把剩余高频参考 handler 迁入 Plan FastOp 并抽共享语义体，
+参考 `dispatch`/`eval_window` 路径只留 `LOAD/SAVE/FONT/SOUND/动态 GO/GOSUB/LET 复杂左值`
+等低频站点；未执行 git 写操作，未新增 unsafe/`std::env` 调试开关，未改游戏数据/样本。
+
+#### 改动摘要
+
+- **控制命令预编译为 FastOp**：
+  - `LOOPBREAK`/`LOOPCONTINUE` → `FastOp::LoopJump`（LV 缺省=1，表达式编译为
+    `ExprProgram`）；`loop_jump` 与 FastOp 共用 `loop_jump_at`。
+  - `END` → `FastOp::End`（所有窗口预编译按序求值，kind 0 写 restart；退出程序）。
+  - `WAIT` → `FastOp::Wait`（窗口预编译；参数解析/让出与 handler 共用
+    `parse_wait_arg`/`finish_wait`）。
+  - `exec_plan_op` 增加 `task` 参数（WAIT 需要设置任务等待）。
+- **`*INFO` 查询命令预编译**：
+  - `CGINFO/FONTINFO/WINDOWINFO/YMVINFO` → `FastOp::Info`（`InfoArgPlan`：
+    `LET` 左值用 `LValueRef`，提问窗口用 `ExprProgram`）；
+  - 抽出 `info_apply` 作为参考 `op_info` 与 FastOp 的唯一查询/写回语义体；
+  - `plan_eval_lvalue` 统一求值预编译左值（Plan 侧替代 `Evaluator::eval_lvalue_plan`）。
+- **`VARACT` 预编译**：
+  - `FastOp::Varact`：窗口按原顺序分类为 `Set/Let` 左值计划、`Flag` 表达式计划；
+    `VaractPlan` 随 FastOp 携带；抽出 `varact_apply` 为参考/Plan 唯一语义体。
+- **`VARINFO` 预编译**：
+  - `FastOp::Varinfo`：窗口预编译为 `VarinfoArgPlan`；`varinfo_record_flag` 统一旗标
+    分类/惰性对齐判断；抽出 `varinfo_apply` 为参考/Plan 唯一查询语义体；
+    `SEARCH` 针值用 `VarinfoNeedle::{Cmd,Plan}` 分别走原 `array_needle` 或 Plan 表达式。
+- **unionism 运行期结果**：
+  - `plan_ir fast=21,825,014 slow=46,529 reference=0`；
+  - Slow 步数自上轮 483,006 再降 **90.4%**（相对最初 605,684 降 **92.3%**）；
+  - `[planir-cov]` Slow 列表只剩 `LOAD`(409 站点)、`LET`(243，多 `let.lvalue`)、
+    `SAVE`(221)、`GOSUB`(78 动态标签)、`FONT`(57)、`SOUND`(51)、
+    `FILEINFO/FILEACT/SOUNDINFO/TASKINFO/GO(动态)/STR(数组声明)` 等低频项。
+
+#### 验证（原始结果）
+
+```text
+cargo check --workspace --all-targets --locked --offline       exit 0
+cargo test -p yu-rt --tests --offline（带 ERIS 样本环境）      全绿：
+  lib 192 passed; consistency 4; corpus 11; plan_ir 5; 其余集成全过（7 项既有 ignored）
+cargo test -p yu-engine --tests --offline --no-fail-fast       全绿（lib 107 + 集成）
+```
+
+- release 真实样本回归（expected 哈希逐字节一致）：
+  - `<game-a>` `unionism`（`--bench --perf-probe=on`）：**PASS**；
+    wall 4.51s / tick 3327.4ms / render 1160.9ms / p50 1.72ms / p95 7.44ms
+    （机器负载波动明显；本轮未以 wall 宣称净加速，以 slow 占比/覆盖率与哈希为准）；
+    `[caseperf] vm=1.85ms/frame`；`CGINFO 552ns`、`CG 818ns`、`VARACT 240ns`、
+    `VARINFO 136ns`；
+  - 跨游戏 `dorei2`/`kuro2`/`shikisho`：**全部 PASS**；
+  - `<project-eris>` `--all`：**9/9 PASS**。
+
+#### 仍未完成
+
+- 低频 Slow 站点（LOAD/SAVE/FONT/SOUND/动态 GOSUB/GO/LET 复杂左值）仍走参考
+  `dispatch`；参考表达式 `eval_window` 与 Plan `ExprProgram` 仍两套求值器；
+- `ExecState`/`TaskNode` 双 pc、`GosubFrame`/`V555Frame`、`VarStore`/任务寄存器；
+- 渲染器/会话 `TextureStore`、`TextComposer`/`FontSource` 仍是两份实例；
+- 图像/文本/资产尖峰（CGACT、surface apply、text_paint、asset resolve）需要桌面
+  快进 frame-stats 专项优化。
+- 原始日志：`target/tmp/vm_round5_unionism.log`、`vm_round5_{dorei2,kuro2,shikisho,eris}.log`、
+  `release-build-vm5.txt`。

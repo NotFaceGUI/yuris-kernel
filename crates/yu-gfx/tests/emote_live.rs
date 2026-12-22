@@ -83,6 +83,8 @@ fn copy2_into_live_emote_layer_preserves_binding() {
     let mut gfx = state_with_probe();
     cg_psb(&mut gfx, 1, "SPLBUF601", "cg/stand/emote_test.psb");
     cg_psb(&mut gfx, 1, "SPLBUFa601", "cg/stand/emote_test.psb");
+    let before_version = surface_version(&gfx, ":/W0/SPLBUF601");
+    let before_pixels = layer_pixels(&gfx, ":/W0/SPLBUF601");
     let t = table();
     gfx.consume_events(&[
         call(
@@ -110,20 +112,20 @@ fn copy2_into_live_emote_layer_preserves_binding() {
         Value::Int(2),
         "CGINFO[TEX] 必须继续返回 E-mote 种类码 2"
     );
-    assert!(
-        !gfx.surface_commands().iter().any(|c| matches!(
-            &c.kind,
-            yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
-                if dest.layer.display() == ":/W0/SPLBUF601"
-        )),
-        "E-mote 目标上的 COPY2 不应生成静态快照复制命令"
+    assert_eq!(
+        surface_version(&gfx, ":/W0/SPLBUF601"),
+        before_version,
+        "E-mote 目标上的 COPY2 不应写入静态表面复制"
     );
+    assert_eq!(layer_pixels(&gfx, ":/W0/SPLBUF601"), before_pixels);
 }
 
 #[test]
 fn meido_on_live_emote_layer_is_not_a_baked_image_op() {
     let mut gfx = state_with_probe();
     cg_psb(&mut gfx, 1, "SPLBUF601", "cg/stand/emote_test.psb");
+    let before_version = surface_version(&gfx, ":/W0/SPLBUF601");
+    let before_pixels = layer_pixels(&gfx, ":/W0/SPLBUF601");
     let t = table();
     gfx.consume_events(&[
         call(
@@ -138,14 +140,12 @@ fn meido_on_live_emote_layer_is_not_a_baked_image_op() {
         frame_end(1),
     ]);
 
-    assert!(
-        !gfx.surface_commands().iter().any(|c| matches!(
-            &c.kind,
-            yu_gfx::surface::SurfaceCommandKind::Image { target, .. }
-                if target.layer.display() == ":/W0/SPLBUF601"
-        )),
+    assert_eq!(
+        surface_version(&gfx, ":/W0/SPLBUF601"),
+        before_version,
         "E-mote 层的 MEIDO 必须由每帧 FMD 驱动，不能写成普通表面加工"
     );
+    assert_eq!(layer_pixels(&gfx, ":/W0/SPLBUF601"), before_pixels);
     let frame = gfx.frame();
     let layer = frame_layer(&frame, "SPLBUF601");
     assert!(layer.emote);
@@ -160,6 +160,7 @@ fn meido_on_live_emote_layer_is_not_a_baked_image_op() {
 fn meido_on_regular_image_layer_is_still_recorded() {
     let t = table();
     let mut gfx = state();
+    seed_asset(&gfx, b"cg/normal.png", 1, 1, vec![200, 100, 50, 255]);
     gfx.consume_events(&[
         frame_start(1),
         call(
@@ -170,28 +171,32 @@ fn meido_on_regular_image_layer_is_still_recorded() {
                 arg(&t, "CG", "FILE", s("cg/normal.png")),
             ],
         ),
+    ]);
+    let before_version = surface_version(&gfx, ":/W0/IMG").expect("IMG surface");
+    let before = layer_pixels(&gfx, ":/W0/IMG").expect("IMG pixels");
+    assert_eq!(before.rgba, vec![200, 100, 50, 255]);
+    gfx.consume_events(&[
         call(
             1,
             "CGACT",
             vec![
                 arg(&t, "CGACT", "ID", s("IMG")),
                 arg(&t, "CGACT", "MEIDO", i(1)),
-                arg(&t, "CGACT", "SET", i(0x80_80_80)),
+                arg(&t, "CGACT", "SET", i(0x40_40_40)),
             ],
         ),
         frame_end(1),
     ]);
-    assert_eq!(
-        gfx.surface_commands()
-            .iter()
-            .filter(|c| matches!(
-                &c.kind,
-                yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
-                    if action == "meido" && target.layer.display() == ":/W0/IMG"
-            ))
-            .count(),
-        1,
+    let after_version = surface_version(&gfx, ":/W0/IMG").expect("IMG surface after");
+    let after = layer_pixels(&gfx, ":/W0/IMG").expect("IMG pixels after");
+    assert_ne!(
+        after_version, before_version,
         "普通图像层的 MEIDO 仍需命令时刻执行"
+    );
+    assert_eq!(
+        after.rgba,
+        vec![100, 50, 25, 255],
+        "MEIDO SET=0x404040 按半增益着色"
     );
 }
 

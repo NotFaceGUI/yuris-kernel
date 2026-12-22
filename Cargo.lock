@@ -4337,8 +4337,13 @@ dependencies = [
 name = "yu-gfx"
 version = "0.6.2"
 dependencies = [
+ "image",
+ "libpng-sys",
+ "log",
  "rustc-hash 2.1.3",
  "smallvec",
+ "yu-font",
+ "yu-font-freetype",
  "yu-format",
  "yu-log",
  "yu-rt",

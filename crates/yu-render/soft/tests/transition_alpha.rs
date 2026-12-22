@@ -222,11 +222,10 @@ fn render_alpha(ta: i64, t: i64, mask_set: i64) -> f64 {
     }
     events.push(call(1, "CG", tr));
     events.push(VmEvent::FrameEnd { frame: 1 });
-    gfx.consume_events(&events);
-
-    // 命令时刻表面语义 —— 用核心 SurfaceSession 执行命令,再取 CPU
-    // 参考合成(与官方 kind0 CPU 合成同源;替代旧 soft 回放基线)。
-    let mut session = SurfaceSession::new(
+    // 命令时刻表面语义 —— 先与 GfxState 共享 SurfaceStore 安装 SurfaceSession,
+    // 命令到达即写入层表面;随后取 CPU 参考合成(与官方 kind0 CPU 合成同源)。
+    let session = SurfaceSession::with_store(
+        gfx.surface_store_handle(),
         Box::new(MemSource::new(Codec::Cp932)),
         Codec::Cp932,
         vec![ImageFormat::Png],
@@ -235,10 +234,11 @@ fn render_alpha(ta: i64, t: i64, mask_set: i64) -> f64 {
         Clear::explicit([0, 0, 0, 255]),
         Box::new(|| Box::new(yu_font_freetype::FreeTypeRasterizer::new())),
     );
+    let session = std::rc::Rc::new(std::cell::RefCell::new(session));
+    gfx.set_surface_session(std::rc::Rc::clone(&session));
+    gfx.consume_events(&events);
     let frame = gfx.frame();
-    for cmd in gfx.drain_surface_commands() {
-        session.apply(&cmd, &gfx).expect("surface command");
-    }
+    let mut session = session.borrow_mut();
     session.update_root(&frame);
     let out = session.compose_screen_now(&frame).expect("cpu compose");
     // 采样测试层中心(8+4, 8+4)

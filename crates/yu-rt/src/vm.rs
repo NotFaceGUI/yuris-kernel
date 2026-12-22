@@ -608,7 +608,7 @@ impl ExecState {
 }
 
 /// 一条命令的视图(已从脚本里取出,避免执行期借用脚本)。
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cmd {
     pub opcode: u8,
     pub name: String,
@@ -629,7 +629,7 @@ pub struct Cmd {
 
 /// `VARACT` 的参数名计划(按 ysc 参数名解析一次;槽号在版本间会位移,
 /// 因此解析结果按**名字**缓存,不写死槽号)。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VaractPlan {
     pub type_slot: Option<u8>,
     pub init_slot: Option<u8>,
@@ -657,6 +657,7 @@ pub struct VaractPlan {
 }
 
 /// 一个窗口 + 其载荷。
+#[derive(Clone, Debug, PartialEq)]
 pub struct CmdWindow {
     pub rec: WindowRec,
     pub payload: Vec<u8>,
@@ -755,6 +756,10 @@ pub struct Vm {
     translation_rev: u64,
     /// 编译失败脚本(回退参考解释器,避免逐条重试)。
     plan_failed: rustc_hash::FxHashSet<u32>,
+    /// 已确保装载+静态声明应用的脚本:`script_id → group_count + 1`
+    /// (0 = 未缓存)。热路径 `GOSUB/RETURN` 跳转免两次 BTreeMap 查找与
+    /// 静态声明集合检查;脚本内容装载后不变,脚本号不回收。
+    script_meta: Vec<u32>,
     /// v555 GOSUB 参数/返回帧池:热循环 5000+ 次/帧的 Box 分配改为复用。
     v555_frame_pool: Vec<Box<V555Frame>>,
     /// Plan IR 运行分布诊断:FastOp / Slow 回退 / 完全参考路径步数。
@@ -799,6 +804,9 @@ pub struct Vm {
     events: Vec<VmEvent>,
     diags: MemorySink,
     pending_effects: Vec<Effect>,
+    /// 域命令参数复用缓冲(实时路径 `record_events=false` 且图形宿主同步
+    /// 消费时使用;避免每条 CG/CGACT 分配一个 `Vec<ArgValue>`)。
+    domain_args_scratch: Vec<crate::event::ArgValue>,
     script_errors: Vec<String>,
     frame: u64,
     now_ms: u32,
@@ -818,6 +826,9 @@ pub struct Vm {
     fps: u32,
     skip: bool,
     sys_count: u16,
+    /// 系统变量 id → 语义类别(启动期按 ABI 名字解析一次;读取热路径不再做
+    /// 字符串匹配)。
+    sysvar_kinds: Vec<crate::sysvar::SysvarKind>,
     /// `@_TEXT_NUM` 的 boot 期求和结果(`yst_list` 启动后不变)。
     text_total: i64,
     screen: (u32, u32),
@@ -902,10 +913,12 @@ pub struct Vm {
     /// (DIV-RT-007 的宿主 setter 形态)。
     window_exec_caption: i64,
     executed: u64,
-    /// 每条命令(opcode)的执行次数。**不受 `record_events` 影响**:
-    /// 覆盖普查要在关闭事件流的热路径上拿到逐命令频度。
+    /// 每条命令(opcode)的执行次数(仅诊断计数开启时维护;默认零写入)。
     /// 下标 = 工程 `ysc.ybn` 的命令序号;长度在启动期固定。
     command_hits: Vec<u64>,
+    /// 诊断计数总开关(`set_command_hit_counters` / `set_command_profile`;
+    /// 默认关):关闭时热路径不写命令/plan 步数/VARACT 计数。
+    command_counters: bool,
     /// `command_hits` 的增量基线(宿主逐帧取「本帧各命令执行次数」的
     /// 诊断游标;与 `command_hits` 同长,只在
     /// `take_command_hit_deltas` 里推进)。
@@ -922,8 +935,9 @@ pub struct Vm {
     prof_calls: u64,
     /// 命令计时采样率(默认 32;`1` = 逐条计时,仅诊断用)。
     prof_sample: u64,
-    /// 采样窗口内每条 opcode 的命中数(与 `prof_ns` 同窗口)。
-    prof_hits: Vec<u64>,
+    /// 采样窗口起点对应的 `command_hits` 基线;窗口命中数由
+    /// `command_hits - prof_hit_mark` 推导,避免热路径再写一份 `prof_hits`。
+    prof_hit_mark: Vec<u64>,
     /// `VARACT[INIT=1 G_*]` 的全局槽镜像(启动期从 ysv 一次性投影)。
     ///
     /// 启动脚本对同一组掩码调用数万次;原实现每次都 clone 全部 ysv 记录、
@@ -1075,6 +1089,7 @@ impl Vm {
         self.plan_cache.clear();
         self.plan_last = None;
         self.plan_fp_base = None;
+        self.script_meta.clear();
     }
 
     pub fn plan_ir_enabled(&self) -> bool {
@@ -1092,9 +1107,12 @@ impl Vm {
         for plan in self.plan_cache.values() {
             for (index, op) in plan.ops.iter().enumerate() {
                 let name = plan
-                    .debug
+                    .opcodes
                     .get(index)
-                    .map(|d| d.name.clone())
+                    .copied()
+                    .filter(|opcode| *opcode != u8::MAX)
+                    .and_then(|opcode| self.tables.boot.yscm.command(opcode))
+                    .map(|decl| decl.name.clone())
                     .unwrap_or_else(|| format!("#{index}"));
                 let slot = map.entry(name).or_default();
                 match op {
@@ -1196,6 +1214,13 @@ impl Vm {
         }
 
         let sys_count = tables.boot.sysvars.len() as u16;
+        let sysvar_kinds: Vec<crate::sysvar::SysvarKind> = tables
+            .boot
+            .sysvars
+            .decls
+            .iter()
+            .map(|d| crate::sysvar::SysvarKind::from_name(&d.name))
+            .collect();
         let screen = (tables.boot.config.width, tables.boot.config.height);
         let binding = InputBinding::from_sysvars(&tables.boot.sysvars);
         // `@_TEXT_NUM`:工程文本总数在 boot 时求和一次(`yst_list` 启动后不变)。
@@ -1227,6 +1252,7 @@ impl Vm {
             plan_fp_base: None,
             translation_rev: 0,
             plan_failed: rustc_hash::FxHashSet::default(),
+            script_meta: Vec::new(),
             v555_frame_pool: Vec::new(),
             plan_fast_steps: 0,
             plan_slow_steps: 0,
@@ -1253,6 +1279,7 @@ impl Vm {
             events: Vec::new(),
             diags: MemorySink::new(),
             pending_effects: Vec::new(),
+            domain_args_scratch: Vec::new(),
             script_errors: Vec::new(),
             frame: 0,
             now_ms: cfg.start_ms,
@@ -1263,6 +1290,7 @@ impl Vm {
             fps: cfg.fps,
             skip: false,
             sys_count,
+            sysvar_kinds,
             text_total,
             screen,
             debug_mode: cfg.debug_mode,
@@ -1302,12 +1330,13 @@ impl Vm {
             window_exec_caption: 0,
             executed: 0,
             command_hits,
+            command_counters: false,
             hit_mark: vec![0u64; handler_len],
             prof_commands: false,
             prof_ns: vec![0u64; handler_len],
             prof_calls: 0,
             prof_sample: 32,
-            prof_hits: vec![0u64; handler_len],
+            prof_hit_mark: vec![0u64; handler_len],
             globals_restore: Vec::new(),
             last_global_restore: vec![None; GLOBAL_RESTORE_KEYS],
             varact_calls: 0,
@@ -1679,6 +1708,9 @@ impl Vm {
     /// 安装独立运行面（仅精确 555 由引擎调用；旧版不调用）。
     pub fn install_other_runtime(&mut self) {
         crate::other::install(self);
+        // 安装前缓存过的脚本未跑过独立运行面静态声明:清掉缓存,下一次
+        // ensure_script 会补跑(入口脚本由 apply_initial_script_statics 处理)。
+        self.script_meta.clear();
         crate::other::apply_initial_script_statics(self);
     }
 
@@ -1990,6 +2022,15 @@ impl Vm {
     /// 系统变量 ABI 表(名字/类型/维数)。
     pub fn sysvars(&self) -> &crate::sysvar_abi::SysVarTable {
         &self.tables.boot.sysvars
+    }
+
+    /// 系统变量 id → 启动期预解析的语义类别(O(1) 数组索引)。
+    #[inline]
+    pub(crate) fn sysvar_kind(&self, id: u16) -> crate::sysvar::SysvarKind {
+        self.sysvar_kinds
+            .get(usize::from(id))
+            .copied()
+            .unwrap_or(crate::sysvar::SysvarKind::Unknown)
     }
 
     /// 表来源描述(进 golden 头/trace,可审计)。
@@ -2453,6 +2494,9 @@ impl Vm {
     /// 调用方按需把 opcode 映射成名字([`Vm::command_name`])。宿主每帧
     /// 调用一次 ⇒ 返回值严格是**这一帧**的命令构成,而不是累计值。
     pub fn take_command_hit_deltas(&mut self) -> Vec<(u8, u64)> {
+        if !self.command_counters {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for (index, total) in self.command_hits.iter().copied().enumerate() {
             let Some(mark) = self.hit_mark.get_mut(index) else {
@@ -2477,6 +2521,51 @@ impl Vm {
             .command(opcode)
             .map(|decl| decl.name.clone())
             .unwrap_or_else(|| format!("#{opcode}"))
+    }
+
+    #[inline]
+    pub(crate) fn note_varact_call(&mut self) {
+        if self.command_counters {
+            self.varact_calls = self.varact_calls.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_varact_type(&mut self) {
+        if self.command_counters {
+            self.varact_type_calls = self.varact_type_calls.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_varact_init(&mut self) {
+        if self.command_counters {
+            self.varact_init_calls = self.varact_init_calls.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_varact_restore_skip(&mut self) {
+        if self.command_counters {
+            self.restore_skips = self.restore_skips.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_varact_restore_rows(&mut self, rows: u64) {
+        if self.command_counters {
+            self.restore_rows = self.restore_rows.saturating_add(rows);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_varact_text(&mut self, bytes: usize, op: usize) {
+        if self.command_counters {
+            self.varact_bytes = self.varact_bytes.saturating_add(bytes as u64);
+            if let Some(slot) = self.varact_ops.get_mut(op) {
+                *slot = slot.saturating_add(1);
+            }
+        }
     }
 
     /// `VARACT` 取证计数:[调用, INIT, TYPE, 其他, 恢复跳过, 恢复行数]。
@@ -2520,7 +2609,19 @@ impl Vm {
     }
 
     pub fn set_command_profile(&mut self, on: bool) {
+        if on && !self.prof_commands {
+            self.prof_hit_mark.copy_from_slice(&self.command_hits);
+        }
         self.prof_commands = on;
+        self.command_counters = on;
+    }
+
+    /// 只开启/关闭诊断计数(不做逐条计时采样)。
+    pub fn set_command_hit_counters(&mut self, on: bool) {
+        if on && !self.command_counters {
+            self.prof_hit_mark.copy_from_slice(&self.command_hits);
+        }
+        self.command_counters = on;
     }
 
     /// 取走采样窗口内的命令耗时,按累计纳秒降序。
@@ -2531,7 +2632,9 @@ impl Vm {
     /// **单帧**而不是“自上次打印以来”的累计)。
     pub fn reset_command_profile(&mut self) {
         self.prof_ns.fill(0);
-        self.prof_hits.fill(0);
+        if self.prof_hit_mark.len() == self.command_hits.len() {
+            self.prof_hit_mark.copy_from_slice(&self.command_hits);
+        }
         self.prof_calls = 0;
         self.prof_varact_sites.clear();
         self.prof_sites.clear();
@@ -2557,14 +2660,21 @@ impl Vm {
                     .and_then(|index| self.tables.boot.yscm.command(index))
                     .map(|decl| decl.name.clone())
                     .unwrap_or_else(|| format!("#{index}"));
-                let hits = self.prof_hits.get(index).copied().unwrap_or(0);
+                let hits = self
+                    .command_hits
+                    .get(index)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(self.prof_hit_mark.get(index).copied().unwrap_or(0));
                 (name, hits, *ns)
             })
             .collect();
         rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         rows.truncate(limit);
         self.prof_ns.fill(0);
-        self.prof_hits.fill(0);
+        if self.prof_hit_mark.len() == self.command_hits.len() {
+            self.prof_hit_mark.copy_from_slice(&self.command_hits);
+        }
         self.prof_calls = 0;
         (rows, total_ns)
     }
@@ -2892,18 +3002,40 @@ impl Vm {
     // ---------------------------------------------------------- 脚本/求值
 
     fn ensure_script(&mut self, script_id: u32) -> Result<(), Diag> {
-        if self.tables.script(script_id).is_some() {
-            if let Some(result) = self.other_on_script_loaded(script_id) {
-                result?;
-            }
+        if self
+            .script_meta
+            .get(script_id as usize)
+            .copied()
+            .unwrap_or(0)
+            != 0
+        {
             return Ok(());
         }
-        self.tables.load_script(self.src.as_ref(), script_id)?;
-        self.apply_script_locals(script_id);
+        if self.tables.script(script_id).is_none() {
+            self.tables.load_script(self.src.as_ref(), script_id)?;
+            self.apply_script_locals(script_id);
+        }
         if let Some(result) = self.other_on_script_loaded(script_id) {
             result?;
         }
+        let group_count = self
+            .tables
+            .script(script_id)
+            .map(|s| s.group_count() as u32)
+            .unwrap_or(0);
+        if self.script_meta.len() <= script_id as usize {
+            self.script_meta.resize(script_id as usize + 1, 0);
+        }
+        self.script_meta[script_id as usize] = group_count.saturating_add(1);
         Ok(())
+    }
+
+    /// 已缓存脚本的组数(未缓存返回 `None`);由 `ensure_script` 维护。
+    pub(crate) fn cached_script_groups(&self, script_id: u32) -> Option<u32> {
+        match self.script_meta.get(script_id as usize).copied() {
+            Some(meta) if meta != 0 => Some(meta - 1),
+            _ => None,
+        }
     }
 
     /// 取出当前 pc 的命令视图(写入复用缓冲;每命令零次 Vec/String 分配)。
@@ -3458,9 +3590,10 @@ impl Vm {
                         let Some(payload) = script.window_payload(rec) else {
                             continue;
                         };
-                        let value = crate::expr::decode(payload)
-                            .ok()
-                            .and_then(|instrs| crate::expr::const_value_instrs(&instrs));
+                        let value = crate::expr::decode(payload).ok().and_then(|instrs| {
+                            crate::expr::const_value_instrs(&instrs)
+                                .or_else(|| self.prefetch_var_value(&instrs))
+                        });
                         let Some(Value::Str(key)) = value else {
                             continue;
                         };
@@ -3491,6 +3624,34 @@ impl Vm {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// 预取前瞻:把 `FILE = <单变量>` 的窗口按**当前变量值**解析成字符串 key。
+    ///
+    /// 脚本资源路径多为 `$path` 变量(`es.CGCASH`/`es_Sprite` 动态拼装),
+    /// 只认常量会让预取漏掉真实大图;解析失败/非字符串一律返回 `None`,
+    /// 真实命令处仍走原装载与诊断路径,预取不改变语义。
+    fn prefetch_var_value(&self, instrs: &[crate::expr::RawInstr]) -> Option<Value> {
+        let [ins] = instrs else {
+            return None;
+        };
+        if ins.op != 0x48 || ins.payload.len() != 3 {
+            return None;
+        }
+        let var = crate::value::VarRef::new(
+            crate::value::VarSpace::from_prefix(ins.payload[0]),
+            u16::from_le_bytes([ins.payload[1], ins.payload[2]]),
+        );
+        if var.space.is_legacy()
+            || matches!(var.space, crate::value::VarSpace::Other(_))
+            || var.id < self.sys_count
+        {
+            return None;
+        }
+        match self.store.read(var, &[]).ok()? {
+            Value::Str(bytes) if !bytes.is_empty() => Some(Value::Str(bytes)),
+            _ => None,
         }
     }
 
@@ -3574,10 +3735,11 @@ impl Vm {
         cmd: &Cmd,
         args: Vec<crate::event::ArgValue>,
     ) {
-        // 频度计数先行(与 `record_events` 无关):覆盖普查必须能在关闭
-        // 事件流时拿到逐命令触发次数。
-        if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
-            *hit += 1;
+        // 诊断计数按需维护(默认关,热路径零写入)。
+        if self.command_counters {
+            if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+                *hit = hit.saturating_add(1);
+            }
         }
         if !self.record_events {
             return;
@@ -3877,6 +4039,18 @@ impl Vm {
     ) -> Result<StepOutcome, VmError> {
         // pc 越界 = 脚本尾(引擎:任务体走完)。
         let cmd = self.cached_cmd(st)?;
+        self.step_one_reference_cmd(st, task, &cmd)
+    }
+
+    /// 用调用方已取到的命令视图执行一步(Plan Slow 站点把预编译
+    /// `Cmd` 随 `CompiledScript` 携带,省掉逐次 `cmd_cache` 查找与
+    /// `Rc` 克隆)。
+    pub(super) fn step_one_reference_cmd(
+        &mut self,
+        st: &mut ExecState,
+        task: &mut TaskNode,
+        cmd: &Cmd,
+    ) -> Result<StepOutcome, VmError> {
         // 诊断定位:记住「当前正在执行的命令」(R11)。命令名只存 Rc
         // (取指缓存已有),不逐条复制字符串;任务名只在任务切换时重写。
         self.cur_script = st.script_id;
@@ -3888,38 +4062,50 @@ impl Vm {
         }
         // 取指后先自增(引擎 §3.2b:先取后加;处理体写 pc 即跳转)。
         st.pc = st.pc.wrapping_add(1);
-        // 可选耗时采样:只包住 dispatch(取指/缓存命中是固定成本)。
-        // 关闭时只多一次 bool 判断。
-        // 抽样计时(1/32):`Instant::now()` 本身 ~20–25ns × 2,逐条计时会把
-        // 采样器开销算进命令成本;命中数仍逐条累加(数组自增,便宜)。
-        let rate = self.prof_sample;
-        let sample = self.prof_commands && self.prof_calls % rate == 0;
-        self.prof_calls = self.prof_calls.wrapping_add(1);
-        let opcode = cmd.opcode as usize;
-        if self.prof_commands {
-            if let Some(slot) = self.prof_hits.get_mut(opcode) {
-                *slot = slot.saturating_add(1);
-            }
+        // 逐条计时采样只在诊断开启时进入;关闭时零写入/零 Instant。
+        let profile_started = self.prof_commands.then(|| {
+            let rate = self.prof_sample;
+            let sample = self.prof_calls % rate == 0;
+            self.prof_calls = self.prof_calls.wrapping_add(1);
             if sample {
                 *self
                     .prof_sites
                     .entry((cmd.opcode, st.script_id, cmd.pc))
                     .or_insert(0) += 1;
+                Some(Instant::now())
+            } else {
+                None
             }
-        }
-        let profile_started = sample.then(Instant::now);
-        let out = self.dispatch(st, task, &cmd);
+        });
+        let profile_started = profile_started.flatten();
+        let out = self.dispatch(st, task, cmd);
         // v555 独立运行面的 `_STR`/`_INT` 读路径只有 `&Vm`,读侧把
         // 未声明/错型/非字符串系统变量等静默回退先入队;命令结束后
         // 统一带 script/pc 发出(否则这些差异完全没有痕迹)。
         self.drain_other_read_diags();
         if let Some(started) = profile_started {
+            let rate = self.prof_sample;
             let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            if let Some(slot) = self.prof_ns.get_mut(opcode) {
+            if let Some(slot) = self.prof_ns.get_mut(cmd.opcode as usize) {
                 *slot = slot.saturating_add(ns.saturating_mul(rate));
             }
         }
         out
+    }
+
+    /// 把已构建的命令视图登记到取指缓存(Plan 预编译 Slow 站点也共用
+    /// 同一份 `Rc`,保证 `current_cmd()`/诊断定位可查)。
+    fn insert_cmd_cache(&mut self, script: usize, pc: usize, cmd: &Rc<Cmd>) {
+        if script >= CMD_CACHE_SCRIPT_MAX || pc >= CMD_CACHE_PC_MAX {
+            return;
+        }
+        if self.cmd_cache.len() <= script {
+            self.cmd_cache.resize_with(script + 1, Vec::new);
+        }
+        if self.cmd_cache[script].len() <= pc {
+            self.cmd_cache[script].resize_with(pc + 1, || None);
+        }
+        self.cmd_cache[script][pc] = Some(Rc::clone(cmd));
     }
 
     /// 取一条命令的缓存视图。脚本装载后 `(script_id, pc)` 的命令字节不变,
@@ -3933,41 +4119,20 @@ impl Vm {
             self.fill_cmd(st, &mut cmd)?;
             return Ok(Rc::new(cmd));
         }
-        if self.cmd_cache.len() <= script {
-            self.cmd_cache.resize_with(script + 1, Vec::new);
-        }
-        if self.cmd_cache[script].len() <= pc {
-            self.cmd_cache[script].resize_with(pc + 1, || None);
-        }
-        if let Some(hit) = self.cmd_cache[script].get(pc).and_then(Option::as_ref) {
+        if let Some(hit) = self
+            .cmd_cache
+            .get(script)
+            .and_then(|list| list.get(pc))
+            .and_then(Option::as_ref)
+        {
             return Ok(Rc::clone(hit));
         }
         let mut cmd = Cmd::default();
         self.fill_cmd(st, &mut cmd)?;
         let cmd = Rc::new(cmd);
-        self.cmd_cache[script][pc] = Some(Rc::clone(&cmd));
+        self.insert_cmd_cache(script, pc, &cmd);
         Ok(cmd)
     }
-}
-
-/// 参数名尾部编号(字节版;`PINT2` → 2、`PINT` → 1)。
-///
-/// 与 `handlers::param_index_of` 严格同口径:无数字尾 ⇒ 1;`parse` 溢出 ⇒ 1。
-fn param_index_bytes(name: &[u8]) -> usize {    let mut end = name.len();
-    while end > 0 && name[end - 1].is_ascii_digit() {
-        end -= 1;
-    }
-    if end == name.len() {
-        return 1;
-    }
-    let mut n: u128 = 0;
-    for &b in &name[end..] {
-        n = n * 10 + u128::from(b - b'0');
-        if n > usize::MAX as u128 {
-            return 1;
-        }
-    }
-    n as usize // silent-ok:上面已拒绝溢出(与 `param_index_of` 的 `parse` 失败同口径)
 }
 
 /// 按工程 ysc 表构建 `(opcode, 参数槽) → (编号, 类型)` 计划表(启动期一次)。
@@ -3986,7 +4151,7 @@ fn build_param_plans(
                 .iter()
                 .map(|param| {
                     let name = param.name.as_str();
-                    let n = param_index_bytes(name.as_bytes());
+                    let n = handlers::helpers::param_index_of_bytes(name.as_bytes()).unwrap_or(1);
                     let ty = if name.starts_with("PFLT") || name.starts_with("RFLT") {
                         crate::expr::ParamTy::Float
                     } else if name.starts_with("PSTR") || name.starts_with("RSTR") {

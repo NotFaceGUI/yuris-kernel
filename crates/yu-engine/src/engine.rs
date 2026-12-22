@@ -82,6 +82,8 @@ fn frame_has_drawable_output(frame: &CompositorFrame) -> bool {
 }
 #[cfg(feature = "backend-wgpu")]
 use yu_backend_wgpu::{DeviceOptions, GpuBackend, WgpuRenderer};
+#[cfg(feature = "backend-wgpu")]
+pub use yu_backend_wgpu::DirectRenderTarget;
 use yu_gfx::{
     json, probe_order_from_codes, probe_order_from_codes_v500, CompositorFrame, GfxConfig,
     GfxHost, GfxState, ImageFormat, LayerId, Op, PassTarget, SizeU32, TextureRef, TextureSampler,
@@ -888,7 +890,7 @@ fn build_emote_host(
         screen: [viewport.width.max(1), viewport.height.max(1)],
         key: opts.emote_key.or_else(emote_key_from_env),
         probe_order,
-        codec: CODEC.to_format(),
+        codec: CODEC,
         dx_mode: opts.dx_mode,
     };
     let created = match renderer {
@@ -1215,6 +1217,23 @@ pub struct TickPhases {
     pub commands: u64,
 }
 
+/// 一帧内部渲染去向:离屏(读回/headless/Android)或桌面直出(写入宿主目标)。
+enum RenderSink<'a> {
+    Offscreen,
+    #[cfg(feature = "backend-wgpu")]
+    Direct {
+        target: &'a yu_backend_wgpu::DirectRenderTarget<'a>,
+        encoder: &'a mut wgpu::CommandEncoder,
+    },
+}
+
+/// `tick_inner` 的结果(直出路径没有 CPU `Surface`)。
+struct TickOutcome {
+    surface: Option<Arc<Surface>>,
+    report: FrameReport,
+    direct: bool,
+}
+
 /// 引擎实例。重启单元 = `Vm` + `GfxState`;渲染器与纹理缓存保留。
 pub struct Engine {
     project: Project,
@@ -1285,6 +1304,11 @@ pub struct Engine {
     /// `EngineOptions::render == false` 时逐帧复用它(引用计数克隆,不是
     /// 整帧拷贝),从而在不改 VM 语义的前提下把渲染整条链路摘掉。
     last_render_out: Option<(Arc<Surface>, Arc<RenderReport>, Option<(u64, u32, u32)>)>,
+    /// 桌面直出上一帧的 wgpu 外部画面(E-mote;截图按需离屏重绘用)。
+    #[cfg(feature = "backend-wgpu")]
+    last_wgpu_externals: Option<yu_backend_wgpu::ExternalTextures>,
+    /// 是否已有过桌面直出帧(`refresh_screen_surface` 走离屏重绘读回)。
+    direct_present: bool,
     viewport: Viewport,
     frame: u64,
     timeline: InputTimeline,
@@ -1721,6 +1745,9 @@ impl Engine {
             last_clock_drop_ms: 0,
             renderer,
             last_render_out: None,
+            #[cfg(feature = "backend-wgpu")]
+            last_wgpu_externals: None,
+            direct_present: false,
             viewport,
             frame: 0,
             timeline: InputTimeline::new(),
@@ -2272,84 +2299,11 @@ pub(crate) fn emote_external_maps(
         rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         rows.truncate(top);
         summary.top_targets = rows;
+        // 命令时刻直接表面路径已删除 表面命令 DTO;生产实例不再保留命令
+        // 序列(原 旧表面命令队列 在旧生产路径也恒为空)。命令计数/耗时
+        // 统一从 `surface_perf()` 读取,以下命令链诊断字段保持空。
         summary.screen_layers = screen_layers;
         summary.sprite_layers = sprite_layers;
-        let mut image_actions: BTreeMap<String, usize> = BTreeMap::new();
-        let mut image_chain: Vec<String> = Vec::new();
-        let mut copy_chain: Vec<String> = Vec::new();
-        let mut image_commands: Vec<String> = Vec::new();
-        let source_label = |source: &yu_gfx::surface::SurfaceSource| -> String {
-            match source {
-                yu_gfx::surface::SurfaceSource::Layer(k) => k.layer.display(),
-                yu_gfx::surface::SurfaceSource::Group(v) => v.key.layer.display(),
-                yu_gfx::surface::SurfaceSource::Screen(v) => v.key.layer.display(),
-                yu_gfx::surface::SurfaceSource::Snapshot(id) => format!("snap#{id}"),
-                yu_gfx::surface::SurfaceSource::Root => ":/W0".to_string(),
-                yu_gfx::surface::SurfaceSource::Base(_) => "(base)".to_string(),
-            }
-        };
-        if let Some(state) = &self.state {
-            let state = state.borrow();
-            for cmd in state.surface_commands() {
-                match &cmd.kind {
-                    yu_gfx::surface::SurfaceCommandKind::Copy {
-                        source, dest, kind, ..
-                    } => {
-                        summary.copy_ops += 1;
-                        copy_chain.push(format!(
-                            "{}→{} {}",
-                            source_label(source),
-                            dest.layer.display(),
-                            kind.name()
-                        ));
-                    }
-                    yu_gfx::surface::SurfaceCommandKind::Image {
-                        target,
-                        source,
-                        action,
-                        params,
-                        ..
-                    } => {
-                        summary.image_ops += 1;
-                        *image_actions.entry(action.clone()).or_insert(0) += 1;
-                        image_chain.push(format!(
-                            "{}→{} {}",
-                            source_label(source),
-                            target.layer.display(),
-                            action
-                        ));
-                        let status = if params.executable {
-                            "Executable".to_string()
-                        } else {
-                            format!("Unimplemented({})", params.reject_reason.unwrap_or("?"))
-                        };
-                        image_commands.push(format!(
-                            "seq={} {}→{} {} set={:?} set2={:?} sx={:?} sy={:?} region=({:?},{:?},{:?},{:?}) status={}",
-                            cmd.seq,
-                            source_label(source),
-                            target.layer.display(),
-                            action,
-                            params.set,
-                            params.set2,
-                            params.sx,
-                            params.sy,
-                            params.x,
-                            params.y,
-                            params.x2,
-                            params.y2,
-                            status
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        summary.image_chain = image_chain;
-        summary.copy_chain = copy_chain;
-        summary.image_commands = image_commands;
-        let mut actions: Vec<(String, usize)> = image_actions.into_iter().collect();
-        actions.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        summary.image_actions = actions;
         Some(summary)
     }
 
@@ -2420,7 +2374,29 @@ pub(crate) fn emote_external_maps(
         if let Some(vm) = self.vm.as_mut() {
             vm.set_live_clock(None);
         }
-        self.tick_inner(now_ms, 0)
+        let outcome = self.tick_inner(now_ms, 0, RenderSink::Offscreen)?;
+        Ok(RenderedFrame {
+            surface: outcome
+                .surface
+                .ok_or_else(|| Failure::runtime("离屏 tick 缺少呈现面"))?,
+            report: outcome.report,
+        })
+    }
+
+    /// 固定步长 + 桌面直出:把本帧 screen pass 直接编码进宿主提供的目标。
+    #[cfg(feature = "backend-wgpu")]
+    pub fn tick_to_target(
+        &mut self,
+        target: &DirectRenderTarget<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> CliResult<FrameReport> {
+        let now_ms = (self.frame as u32).saturating_mul(self.opts.frame_ms());
+        self.last_clock_drop_ms = 0;
+        if let Some(vm) = self.vm.as_mut() {
+            vm.set_live_clock(None);
+        }
+        let outcome = self.tick_inner(now_ms, 0, RenderSink::Direct { target, encoder })?;
+        Ok(outcome.report)
     }
 
     /// 实时推进（`serve`/桌面用）：逻辑时钟按**真实墙钟**走，声音状态与
@@ -2437,6 +2413,30 @@ pub(crate) fn emote_external_maps(
 
     /// [`Engine::tick_realtime`] 的注入缝：宿主/测试给出单调时刻。
     pub fn tick_realtime_at(&mut self, now: Instant) -> CliResult<RenderedFrame> {
+        let (now_ms, delta_ms) = self.advance_realtime(now);
+        let outcome = self.tick_inner(now_ms, delta_ms, RenderSink::Offscreen)?;
+        Ok(RenderedFrame {
+            surface: outcome
+                .surface
+                .ok_or_else(|| Failure::runtime("离屏 tick 缺少呈现面"))?,
+            report: outcome.report,
+        })
+    }
+
+    /// 实时桌面直出:把本帧 screen pass 直接编码进宿主提供的 swapchain frame。
+    #[cfg(feature = "backend-wgpu")]
+    pub fn tick_realtime_to_target(
+        &mut self,
+        target: &DirectRenderTarget<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> CliResult<FrameReport> {
+        let now = self.clock_now();
+        let (now_ms, delta_ms) = self.advance_realtime(now);
+        let outcome = self.tick_inner(now_ms, delta_ms, RenderSink::Direct { target, encoder })?;
+        Ok(outcome.report)
+    }
+
+    fn advance_realtime(&mut self, now: Instant) -> (u32, u32) {
         let (now_ms, delta_ms, dropped_ms) = self.clock.advance(now);
         self.last_clock_drop_ms = dropped_ms;
         if dropped_ms > 0
@@ -2456,7 +2456,7 @@ pub(crate) fn emote_external_maps(
         if let Some(vm) = self.vm.as_mut() {
             vm.set_live_clock(Some(HostClock::new(now, now_ms)));
         }
-        self.tick_inner(now_ms, delta_ms)
+        (now_ms, delta_ms)
     }
 
     /// 暂停/无客户端时调用：丢弃暂停期间的真实时间，恢复时不快进。
@@ -2494,7 +2494,12 @@ pub(crate) fn emote_external_maps(
         }
     }
 
-    fn tick_inner(&mut self, now_ms: u32, _audio_delta_ms: u32) -> CliResult<RenderedFrame> {
+    fn tick_inner(
+        &mut self,
+        now_ms: u32,
+        _audio_delta_ms: u32,
+        sink: RenderSink<'_>,
+    ) -> CliResult<TickOutcome> {
         // 上一帧的 `CompositorFrame` 仍持有所有 `Arc<Layer>`;若不清掉,本 tick
         // 每条 CG 参数修改都会触发 `Arc::make_mut` 整层克隆。官方层对象原地
         // 改写;这里在 VM 执行前释放上一帧投影,层 Arc 恢复唯一。
@@ -2515,6 +2520,9 @@ pub(crate) fn emote_external_maps(
             let keys = vm.prefetch_declarations(self.opts.tuning.prefetch_window);
             if !keys.is_empty() {
                 let queued = self.renderer.prefetch_assets(&keys);
+                if let Some(session) = &self.surface_session {
+                    let _ = session.borrow_mut().prefetch_assets(&keys);
+                }
                 if queued > 0 && self.opts.tuning.asset_timing {
                     log::warn!(
                         target: "yu-engine",
@@ -2728,15 +2736,7 @@ pub(crate) fn emote_external_maps(
                     gfx.clear_text_pending();
                 }
             }
-            // 文本步进产生的表面命令(TextGlyph/Clear)与普通命令同刻执行。
-            let pending = gfx.drain_surface_commands();
-            if let Some(session) = &self.surface_session {
-                for cmd in &pending {
-                    if let Err(diag) = session.borrow_mut().apply(cmd, &gfx) {
-                        gfx.push_surface_error(diag);
-                    }
-                }
-            }
+            // 文本步进产生的 TextGlyph/Clear 已在 GfxState 内命令时刻直接执行。
         }
         let t_after_text = tick_started.elapsed();
         let probe_tick = self.opts.tuning.perf_probe || self.opts.tuning.tick_split;
@@ -2905,32 +2905,63 @@ pub(crate) fn emote_external_maps(
         // `--no-render`(安卓诊断):完全跳过渲染,复用上一帧的呈现面。
         // 用途:把上屏链路从时序里摘掉,单独验证"卡顿是否由渲染抢 CPU 引起"。
         // 首帧必须真渲染一次,否则后续没有可复用的三元组。
-        let (surface, report, screen, rendered_now) =
-            if self.opts.render || self.last_render_out.is_none() {
-                let out = self.renderer.render(
-                    &frame,
-                    emote_external.as_ref(),
-                    self.opts.streaming_present,
-                )?;
-                self.last_render_out = Some(out.clone());
-                (out.0, out.1, out.2, true)
-            } else {
-                // `Arc` 克隆是引用计数,不是整帧拷贝。
+        let (surface, report, screen, rendered_now, direct) = match sink {
+            RenderSink::Offscreen => {
+                let (surface, report, screen, rendered_now) =
+                    if self.opts.render || self.last_render_out.is_none() {
+                        let out = self.renderer.render(
+                            &frame,
+                            emote_external.as_ref(),
+                            self.opts.streaming_present,
+                        )?;
+                        self.last_render_out = Some(out.clone());
+                        (out.0, out.1, out.2, true)
+                    } else {
+                        // `Arc` 克隆是引用计数,不是整帧拷贝。
+                        (
+                            self.last_render_out
+                                .as_ref()
+                                .map(|out| out.0.clone())
+                                .ok_or_else(|| Failure::runtime("no cached render output"))?,
+                            self.last_render_out
+                                .as_ref()
+                                .map(|out| Arc::clone(&out.1))
+                                .ok_or_else(|| Failure::runtime("no cached render output"))?,
+                            self.last_render_out.as_ref().and_then(|out| out.2.clone()),
+                            false,
+                        )
+                    };
+                (Some(surface), report, screen, rendered_now, false)
+            }
+            #[cfg(feature = "backend-wgpu")]
+            RenderSink::Direct { target, encoder } => {
+                let wgpu_externals = match &emote_external {
+                    Some(RenderExternal::Wgpu(textures)) => Some(*textures),
+                    _ => None,
+                };
+                self.last_wgpu_externals = wgpu_externals.cloned();
+                let out = match &mut self.renderer {
+                    Renderer::Wgpu { renderer } => renderer
+                        .render_frame_to_target(&frame, wgpu_externals, target, encoder)
+                        .map_err(|d| Failure::runtime(format!("wgpu 直出失败: {d}")))?,
+                    #[cfg(not(feature = "backend-wgpu"))]
+                    Renderer::Unsupported => {
+                        return Err(Failure::usage("本构建未启用 backend-wgpu feature"))
+                    }
+                };
+                self.last_render_out = None;
                 (
-                    self.last_render_out
-                        .as_ref()
-                        .map(|out| out.0.clone())
-                        .ok_or_else(|| Failure::runtime("no cached render output"))?,
-                    self.last_render_out
-                        .as_ref()
-                        .map(|out| Arc::clone(&out.1))
-                        .ok_or_else(|| Failure::runtime("no cached render output"))?,
-                    self.last_render_out.as_ref().and_then(|out| out.2.clone()),
-                    false,
+                    None,
+                    Arc::new(out.report),
+                    Some((0, target.width, target.height)),
+                    true,
+                    true,
                 )
-            };
+            }
+        };
         self.screen_identity = screen;
-        self.last_surface_fresh = rendered_now && !self.opts.streaming_present;
+        self.last_surface_fresh = rendered_now && !direct && !self.opts.streaming_present;
+        self.direct_present = direct;
         let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
         // `SAVE[ID]` 命令时刻直接读 `SurfaceSession` 表面像素,渲染后不再
         // 需要抓帧补账。
@@ -2962,14 +2993,15 @@ pub(crate) fn emote_external_maps(
         };
         self.accumulate_frame_diags(&frame);
         self.last_frame = Some(frame);
-        self.last_surface = Some(Arc::clone(&surface));
+        self.last_surface = surface.as_ref().map(Arc::clone);
         self.last_report = out.clone();
         self.last_render = Some(report);
         push_history(&mut self.tick_history, tick_ms);
         push_history(&mut self.render_history, render_ms);
-        Ok(RenderedFrame {
+        Ok(TickOutcome {
             surface,
             report: out,
+            direct,
         })
     }
 
@@ -4008,6 +4040,13 @@ pub(crate) fn emote_external_maps(
         }
     }
 
+    /// 只开启/关闭诊断计数(命令频度/plan 步数/VARACT 统计;不做计时采样)。
+    pub fn set_command_hit_counters(&mut self, on: bool) {
+        if let Some(vm) = self.vm.as_mut() {
+            vm.set_command_hit_counters(on);
+        }
+    }
+
     /// 本帧各命令执行次数(与上次调用成对;宿主长帧取证用)。
     pub fn take_command_hit_deltas(&mut self) -> Vec<(u8, u64)> {
         self.vm
@@ -4167,6 +4206,7 @@ pub(crate) fn emote_external_maps(
         self.last_surface = None;
         self.last_surface_fresh = false;
         self.last_render_out = None;
+        self.direct_present = false;
         self.screen_identity = None;
         self.text_applied = 0;
         self.text_page_seq = 0;
@@ -4383,9 +4423,64 @@ pub(crate) fn emote_external_maps(
         }
     }
 
+    /// 暂停/冻结/窗口重绘:把最近一次直出帧的 screen pass 重新编码进给定目标
+    /// (不推进 VM、不读回 CPU)。
+    #[cfg(feature = "backend-wgpu")]
+    pub fn encode_last_frame_to_target(
+        &mut self,
+        target: &DirectRenderTarget<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> CliResult<()> {
+        let frame = self
+            .last_frame
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| Failure::runtime("没有可直出的帧"))?;
+        let externals = self.last_wgpu_externals.clone();
+        match &mut self.renderer {
+            Renderer::Wgpu { renderer } => renderer
+                .render_frame_to_target(&frame, externals.as_ref(), target, encoder)
+                .map_err(|d| Failure::runtime(format!("wgpu 直出重绘失败: {d}")))?,
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => {
+                return Err(Failure::usage("本构建未启用 backend-wgpu feature"))
+            }
+        };
+        Ok(())
+    }
+
     /// 同步读回当前屏幕纹理到 `last_surface`(流式模式下 `last_surface`
     /// 是上一帧后缓冲;`--shot` 前先刷新,保证末帧精确)。
     pub fn refresh_screen_surface(&mut self) -> CliResult<()> {
+        // 桌面直出帧没有内部 screen target;按需把最近一帧离屏重绘并读回。
+        if self.direct_present {
+            if let Some(frame) = self.last_frame.clone() {
+                let externals = {
+                    #[cfg(feature = "backend-wgpu")]
+                    {
+                        self.last_wgpu_externals.clone()
+                    }
+                    #[cfg(not(feature = "backend-wgpu"))]
+                    {
+                        None
+                    }
+                };
+                match &mut self.renderer {
+                    #[cfg(feature = "backend-wgpu")]
+                    Renderer::Wgpu { renderer } => {
+                        let out = renderer
+                            .render_frame_sync_with_externals(&frame, externals.as_ref())
+                            .map_err(|d| Failure::runtime(format!("直出帧按需读回失败: {d}")))?;
+                        self.last_surface = Some(out.surface);
+                        self.last_surface_fresh = true;
+                        return Ok(());
+                    }
+                    #[cfg(not(feature = "backend-wgpu"))]
+                    Renderer::Unsupported => {}
+                }
+                let _ = externals;
+            }
+        }
         let fresh = match &mut self.renderer {
             #[cfg(feature = "backend-wgpu")]
             Renderer::Wgpu { renderer, .. } => Some(
@@ -4588,67 +4683,25 @@ struct BootBundle {
     boot_rest_ms: f64,
 }
 
-/// 把 `GfxState` 的表面命令同步驱动到表面会话。
-struct SessionDriver {
-    session: Rc<RefCell<yu_render_core::surface_session::SurfaceSession>>,
-}
-
-impl yu_gfx::SurfaceDriver for SessionDriver {
-    fn apply_surface(
-        &mut self,
-        cmd: &yu_gfx::surface::SurfaceCommand,
-        state: &GfxState,
-    ) -> Result<yu_gfx::surface::SurfaceAck, yu_log::Diag> {
-        self.session.borrow_mut().apply(cmd, state)
-    }
-
-    fn applied_surface_size(
-        &mut self,
-        cmd: &yu_gfx::surface::SurfaceCommand,
-    ) -> Option<yu_gfx::SizeU32> {
-        let yu_gfx::surface::SurfaceCommandKind::Image {
-            target,
-            action,
-            params,
-            ..
-        } = &cmd.kind
-        else {
-            return None;
-        };
-        if !params.executable || !action.eq_ignore_ascii_case("trim") {
-            return None;
-        }
-        self.session.borrow_mut().layer_size(&target.layer)
-    }
-}
-
-/// `CGINFO[ONMOUSE*]` 采样:图层表面优先,资产/快照回退短表采样器。
 struct SessionSampler {
     session: Rc<RefCell<yu_render_core::surface_session::SurfaceSession>>,
-    fallback: StoreSampler,
 }
 
 impl TextureSampler for SessionSampler {
     fn size(&mut self, texture: &TextureRef) -> Option<SizeU32> {
-        if let TextureRef::Asset(key) = texture {
-            let tex = self.session.borrow_mut().resolve_asset_shared(key)?;
-            return Some(SizeU32 {
-                width: tex.width,
-                height: tex.height,
-            });
-        }
-        self.fallback.size(texture)
+        let tex = self.session.borrow_mut().resolve_ref_shared(texture)?;
+        Some(SizeU32 {
+            width: tex.width,
+            height: tex.height,
+        })
     }
 
     fn sample(&mut self, texture: &TextureRef, x: i64, y: i64) -> Option<[u8; 4]> {
-        if let TextureRef::Asset(key) = texture {
-            if x < 0 || y < 0 {
-                return None;
-            }
-            let tex = self.session.borrow_mut().resolve_asset_shared(key)?;
-            return tex.pixel(x as u32, y as u32);
+        if x < 0 || y < 0 {
+            return None;
         }
-        self.fallback.sample(texture, x, y)
+        let tex = self.session.borrow_mut().resolve_ref_shared(texture)?;
+        tex.pixel(x as u32, y as u32)
     }
 
     fn layer_size(&mut self, id: &yu_gfx::LayerId) -> Option<SizeU32> {
@@ -4657,41 +4710,6 @@ impl TextureSampler for SessionSampler {
 
     fn sample_layer(&mut self, id: &yu_gfx::LayerId, x: i64, y: i64) -> Option<[u8; 4]> {
         self.session.borrow_mut().sample_layer(id, x, y)
-    }
-}
-
-/// `CGINFO[ONMOUSE*]` 的像素采样面。
-///
-/// 与渲染器各自持有一份 `TextureStore`:渲染器的缓存是私有的,而 INFO 查询
-/// 发生在脚本执行期、渲染之前。两份缓存使用同一 `DataSource` 语义与探测序,
-/// 因此像素一致;代价是资产首次解码可能出现两份(命中后各自缓存)。
-struct StoreSampler {
-    store: TextureStore,
-}
-
-impl StoreSampler {
-    fn resolve_size(&mut self, texture: &TextureRef) -> Option<(u32, u32)> {
-        let texture = self.store.resolve_ref(texture).ok()?;
-        Some((texture.width, texture.height))
-    }
-
-    fn resolve_pixel(&mut self, texture: &TextureRef, x: i64, y: i64) -> Option<[u8; 4]> {
-        if x < 0 || y < 0 {
-            return None;
-        }
-        let texture = self.store.resolve_ref(texture).ok()?;
-        texture.pixel(x as u32, y as u32)
-    }
-}
-
-impl TextureSampler for StoreSampler {
-    fn size(&mut self, texture: &TextureRef) -> Option<SizeU32> {
-        let (width, height) = self.resolve_size(texture)?;
-        Some(SizeU32 { width, height })
-    }
-
-    fn sample(&mut self, texture: &TextureRef, x: i64, y: i64) -> Option<[u8; 4]> {
-        self.resolve_pixel(texture, x, y)
     }
 }
 
@@ -4955,17 +4973,22 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     ));
     let gfx_clear = gfx_state.config().clear;
     let state = Rc::new(RefCell::new(gfx_state));
-    // 命令时刻表面会话:同步资产解码 + CPU 表面存储 + 文本合成。
+    // 命令时刻表面会话:与 GfxState 共享同一 CPU 表面存储(直接写入 +
+    // 同步资产解码 + 文本合成);呈现/查询/合成共用同一份像素。
+    let surface_store = state.borrow().surface_store_handle();
     let surface_session = project.open_source().ok().map(|source| {
-        Rc::new(RefCell::new(yu_render_core::surface_session::SurfaceSession::new(
-            source,
-            CODEC,
-            probe_order.clone(),
-            opts.tuning,
-            viewport,
-            gfx_clear,
-            freetype_rasterizer_factory(),
-        )))
+        Rc::new(RefCell::new(
+            yu_render_core::surface_session::SurfaceSession::with_store(
+                Rc::clone(&surface_store),
+                source,
+                CODEC,
+                probe_order.clone(),
+                opts.tuning,
+                viewport,
+                gfx_clear,
+                freetype_rasterizer_factory(),
+            ),
+        ))
     });
     // `TEXT[ID]` 只解析**已存在**层(官方 `FUN_00414559`);VM 在 TEXT 命令
     // 时刻同步查 gfx,命中则拿到层表面宽高(引擎 `*(L+0x34)+0x78/+0x7c`)。
@@ -4981,24 +5004,14 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     }
     let mut gfx_host = GfxHost::new(state.clone());
     if let Some(session) = &surface_session {
-        gfx_host.set_surface_driver(Box::new(SessionDriver {
+        gfx_host.set_surface_session(Rc::clone(session));
+    }
+    // `CGINFO[ONMOUSE*]` 需要像素;统一走表面会话存储(资产/快照/影片),
+    // 不再另开第三套 `TextureStore`。
+    if let Some(session) = &surface_session {
+        gfx_host.set_texture_sampler(Box::new(SessionSampler {
             session: Rc::clone(session),
         }));
-    }
-    // `CGINFO[ONMOUSE*]` 需要像素;短表纹理采样走独立 `TextureStore`,
-    // 图层当前表面采样走 表面会话(命令时刻 `+0x90`)。
-    if let Ok(source) = project.open_source() {
-        let fallback = StoreSampler {
-            store: TextureStore::new_with_tuning(source, CODEC, probe_order.clone(), opts.tuning),
-        };
-        if let Some(session) = &surface_session {
-            gfx_host.set_texture_sampler(Box::new(SessionSampler {
-                session: Rc::clone(session),
-                fallback,
-            }));
-        } else {
-            gfx_host.set_texture_sampler(Box::new(fallback));
-        }
     }
     // `SAVE[ID]/LOAD[ID]` 的图层像素通道:抓帧渲染器(独立 `TextureStore`,
     // 只在存/读档时用)+ 共享合成资产叠层。

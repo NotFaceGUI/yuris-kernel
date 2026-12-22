@@ -1,10 +1,12 @@
 //! 表面模型 GPU 呈现回归:命令时刻表面 → wgpu 上传/合成 → 读回。
 //!
 //! 官方 0.495 的 CG/COPY/MERGE/TRANSITION 在命令处理体内同步执行;本文件
-//! 用 `SurfaceSession` 驱动 `GfxState` 的 `SurfaceCommand`,把命令时刻结果
+//! 用 `SurfaceSession` 驱动 `GfxState` 的 直接表面命令,把命令时刻结果
 //! 与同帧 CPU 参考合成(`compose_screen`)逐像素比对,验证 GPU 呈现只做
 //! 可见层/组/过渡合成且不重放旧命令日志。
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use image::codecs::png::PngEncoder;
@@ -143,7 +145,7 @@ fn renderer_or_skip(entries: &[(&[u8], Vec<u8>)]) -> Option<WgpuRenderer> {
 
 struct Harness {
     gfx: GfxState,
-    session: SurfaceSession,
+    session: Rc<RefCell<SurfaceSession>>,
 }
 
 impl Harness {
@@ -152,7 +154,11 @@ impl Harness {
         for (path, bytes) in entries {
             source.insert(path, bytes.clone()).expect("insert");
         }
-        let session = SurfaceSession::new(
+        let mut cfg = GfxConfig::new(viewport);
+        cfg.clear = Clear::explicit(clear);
+        let mut gfx = GfxState::new(table(), cfg);
+        let session = Rc::new(RefCell::new(SurfaceSession::with_store(
+            gfx.surface_store_handle(),
             Box::new(source),
             Codec::Cp932,
             vec![ImageFormat::Png],
@@ -160,23 +166,14 @@ impl Harness {
             viewport,
             Clear::explicit(clear),
             freetype_factory(),
-        );
-        let mut cfg = GfxConfig::new(viewport);
-        cfg.clear = Clear::explicit(clear);
-        Self {
-            gfx: GfxState::new(table(), cfg),
-            session,
-        }
+        )));
+        gfx.set_surface_session(Rc::clone(&session));
+        Self { gfx, session }
     }
 
     fn sync(&mut self) {
         let frame = self.gfx.frame();
-        for cmd in self.gfx.drain_surface_commands() {
-            self.session
-                .apply(&cmd, &self.gfx)
-                .expect("surface command");
-        }
-        self.session.update_root(&frame);
+        self.session.borrow_mut().update_root(&frame);
     }
 
     fn consume(&mut self, events: &[VmEvent]) {
@@ -190,6 +187,7 @@ impl Harness {
 
     fn cpu_rgba(&mut self, frame: &CompositorFrame) -> Vec<u8> {
         self.session
+            .borrow_mut()
             .compose_screen_now(frame)
             .expect("cpu reference compose")
             .rgba
@@ -197,7 +195,7 @@ impl Harness {
 }
 
 fn attach(renderer: &mut WgpuRenderer, harness: &Harness) {
-    renderer.set_surface_store(harness.session.store_handle());
+    renderer.set_surface_store(harness.session.borrow().store_handle());
 }
 
 fn pixel(output: &WgpuRenderOutput, x: u32, y: u32) -> [u8; 4] {
@@ -482,7 +480,7 @@ fn root_w0_materializes_at_update_stage_and_copy_reads_previous_result() {
     let mut h = Harness::new(&entries, Viewport::new(4, 4), [0, 0, 0, 255]);
     let root = yu_gfx::LayerId::new(b":/W0".to_vec());
     // 首帧更新阶段之前:根 W0 已存在且为清零透明面(`0x42bfc4`)。
-    let initial = h.session.read_layer_pixels(&root).expect("initial root surface");
+    let initial = h.session.borrow_mut().read_layer_pixels(&root).expect("initial root surface");
     assert_eq!((initial.width, initial.height), (4, 4));
     assert!(initial.rgba.iter().all(|b| *b == 0), "initial root must be cleared");
 
@@ -500,7 +498,7 @@ fn root_w0_materializes_at_update_stage_and_copy_reads_previous_result() {
         ),
         frame_end(1),
     ]);
-    let root1 = h.session.read_layer_pixels(&root).expect("root after frame1");
+    let root1 = h.session.borrow_mut().read_layer_pixels(&root).expect("root after frame1");
     assert_eq!(&root1.rgba[..4], &[220, 10, 10, 255], "update stage committed root");
 
     // frame 2:先新建绿色层 C,再 `COPY2 :/W0/ → SHOT`。复制必须读 frame 1
@@ -544,15 +542,14 @@ fn root_w0_materializes_at_update_stage_and_copy_reads_previous_result() {
         frame_end(2),
     ]);
     let shot = h
-        .session
-        .read_layer_pixels(&yu_gfx::LayerId::new(b":/W0/SHOT".to_vec()))
+        .session.borrow_mut().read_layer_pixels(&yu_gfx::LayerId::new(b":/W0/SHOT".to_vec()))
         .expect("SHOT copy surface");
     assert_eq!(
         &shot.rgba[..4],
         &[220, 10, 10, 255],
         "COPY2 :/W0/ reads previous update-stage root, not layers created this tick"
     );
-    let root2 = h.session.read_layer_pixels(&root).expect("root after frame2");
+    let root2 = h.session.borrow_mut().read_layer_pixels(&root).expect("root after frame2");
     assert_eq!(
         &root2.rgba[..4],
         &[10, 200, 10, 255],
@@ -590,7 +587,7 @@ fn group_surface_materializes_at_update_stage_and_copy_reads_previous_result() {
         ),
         frame_end(1),
     ]);
-    let g1 = h.session.read_layer_pixels(&group).expect("group surface frame1");
+    let g1 = h.session.borrow_mut().read_layer_pixels(&group).expect("group surface frame1");
     assert_eq!(&g1.rgba[..4], &[220, 10, 10, 255], "update stage commits group G");
 
     // frame2:子层换绿,再 COPY2 组源到隐藏目标 SHOT;复制读 frame1 组面(红)。
@@ -626,15 +623,14 @@ fn group_surface_materializes_at_update_stage_and_copy_reads_previous_result() {
         frame_end(2),
     ]);
     let shot = h
-        .session
-        .read_layer_pixels(&yu_gfx::LayerId::new(b":/W0/SHOT".to_vec()))
+        .session.borrow_mut().read_layer_pixels(&yu_gfx::LayerId::new(b":/W0/SHOT".to_vec()))
         .expect("group copy surface");
     assert_eq!(
         &shot.rgba[..4],
         &[220, 10, 10, 255],
         "COPY2 group source reads previous update-stage group surface"
     );
-    let g2 = h.session.read_layer_pixels(&group).expect("group surface frame2");
+    let g2 = h.session.borrow_mut().read_layer_pixels(&group).expect("group surface frame2");
     assert_eq!(
         &g2.rgba[..4],
         &[10, 200, 10, 255],
@@ -666,7 +662,7 @@ fn blank_file_surface_stays_transparent_for_pixel_ops_but_draws_black() {
         frame_end(1),
     ]);
     let blank_key = yu_gfx::LayerId::new(b":/W0/BLANK".to_vec());
-    let blank = h.session.read_layer_pixels(&blank_key).expect("blank surface");
+    let blank = h.session.borrow_mut().read_layer_pixels(&blank_key).expect("blank surface");
     assert_eq!((blank.width, blank.height), (4, 4));
     assert_eq!(
         &blank.rgba[..4],
@@ -694,8 +690,7 @@ fn blank_file_surface_stays_transparent_for_pixel_ops_but_draws_black() {
         frame_end(2),
     ]);
     let sized = h
-        .session
-        .read_layer_pixels(&blank_key)
+        .session.borrow_mut().read_layer_pixels(&blank_key)
         .expect("sized blank surface");
     assert_eq!((sized.width, sized.height), (2, 2));
     assert_eq!(
@@ -777,7 +772,7 @@ fn failed_cg_file_reset_keeps_previous_surface_across_epoch() {
     ]);
     let key = yu_gfx::LayerId::new(b":/W0/L".to_vec());
     assert_eq!(
-        &h.session.read_layer_pixels(&key).expect("red surface").rgba[..4],
+        &h.session.borrow_mut().read_layer_pixels(&key).expect("red surface").rgba[..4],
         &[220, 10, 10, 255]
     );
 
@@ -796,8 +791,7 @@ fn failed_cg_file_reset_keeps_previous_surface_across_epoch() {
         frame_end(2),
     ]);
     let kept = h
-        .session
-        .read_layer_pixels(&key)
+        .session.borrow_mut().read_layer_pixels(&key)
         .expect("old surface kept after failed reset");
     assert_eq!(&kept.rgba[..4], &[220, 10, 10, 255]);
     assert_eq!((kept.width, kept.height), (2, 2));
@@ -818,35 +812,32 @@ fn failed_cg_file_reset_keeps_previous_surface_across_epoch() {
         ),
         frame_end(3),
     ]);
-    let painted = h.session.read_layer_pixels(&key).expect("painted after reset");
+    let painted = h.session.borrow_mut().read_layer_pixels(&key).expect("painted after reset");
     assert_eq!(&painted.rgba[..4], &[0, 255, 0, 255]);
 }
 
 #[test]
 fn unimplemented_image_does_not_create_or_mutate_missing_target() {
-    use yu_gfx::surface::{SurfaceCommand, SurfaceCommandKind as K, SurfaceKey, SurfaceSink};
     use yu_gfx::ImageParams;
 
     let mut store = yu_render_core::surface_store::SurfaceStore::new();
-    let key = SurfaceKey::new(yu_gfx::LayerId::new(b":/W0/X".to_vec()), 1);
+    let key = yu_gfx::LayerId::new(b":/W0/X".to_vec());
+    let source = yu_gfx::surface::SurfaceSource::Layer(key.clone());
     store
-        .apply(&SurfaceCommand {
-            frame: 1,
-            seq: 1,
-            kind: K::Image {
-                target: key.clone(),
-                source: yu_gfx::surface::SurfaceSource::Layer(key.clone()),
-                source2: None,
-                source3: None,
-                action: "rectpaint".into(),
-                params: ImageParams {
-                    set: Some(0x00ff0000),
-                    executable: false,
-                    reject_reason: Some("gfx.imageop.unsupported"),
-                    ..Default::default()
-                },
+        .image(
+            1,
+            &key,
+            &source,
+            None,
+            None,
+            "rectpaint",
+            &ImageParams {
+                set: Some(0x00ff0000),
+                executable: false,
+                reject_reason: Some("gfx.imageop.unsupported"),
+                ..Default::default()
             },
-        })
+        )
         .expect("unimplemented image is a no-op");
     assert!(store.pixels(&key).is_none(), "must not create missing target");
 }
@@ -875,7 +866,7 @@ fn directory_shaped_cg_blank_stays_transparent_after_size_expansion() {
         frame_end(1),
     ]);
     let key = yu_gfx::LayerId::new(b":/W0/D".to_vec());
-    let blank = h.session.read_layer_pixels(&key).expect("directory blank");
+    let blank = h.session.borrow_mut().read_layer_pixels(&key).expect("directory blank");
     assert_eq!((blank.width, blank.height), (2, 2));
     assert_eq!(&blank.rgba[..4], &[0, 0, 0, 0]);
     let frame = h.frame();
@@ -1008,10 +999,10 @@ fn ymv_movie_frame_updates_command_time_surface_and_copy2() {
     ]);
     let m = yu_gfx::LayerId::new(b":/W0/M".to_vec());
     let cp = yu_gfx::LayerId::new(b":/W0/CP".to_vec());
-    let src = h.session.read_layer_pixels(&m).expect("YMV layer surface");
+    let src = h.session.borrow_mut().read_layer_pixels(&m).expect("YMV layer surface");
     assert_eq!((src.width, src.height), (3, 2));
     assert_eq!(src.rgba[3], 64);
-    let copied = h.session.read_layer_pixels(&cp).expect("COPY2 from YMV");
+    let copied = h.session.borrow_mut().read_layer_pixels(&cp).expect("COPY2 from YMV");
     assert_eq!((copied.width, copied.height), (3, 2));
     assert_eq!(copied.rgba[3], 64);
     let frame = h.frame();
@@ -1020,4 +1011,133 @@ fn ymv_movie_frame_updates_command_time_surface_and_copy2() {
         cpu.chunks_exact(4).any(|px| px != [0, 0, 0, 255]),
         "root compose includes movie frame"
     );
+}
+
+#[test]
+fn direct_target_matches_headless_pixels_for_rgba_and_bgra_with_bars() {
+    let entries = [(b"bg.png".as_slice(), png_bytes(8, 8, Rgba([20, 40, 60, 255])))];
+    let Some(mut gpu) = renderer_or_skip(&entries) else { return };
+    let mut h = Harness::new(&entries, Viewport::new(8, 8), [255, 255, 255, 255]);
+    attach(&mut gpu, &h);
+    h.consume(&[
+        frame_start(1),
+        call(
+            1,
+            "CG",
+            vec![
+                cg_arg(&table(), "ID", Value::Str(b"OUT".to_vec())),
+                cg_arg(&table(), "FILE", Value::Str(b"bg".to_vec())),
+                cg_arg(&table(), "E", Value::Int(1)),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                act_arg(&table(), "ID", Value::Str(b"OUT".to_vec())),
+                act_arg(&table(), "RECTPAINT3", Value::Int(1)),
+                act_arg(&table(), "SET", Value::Int(0xFF00_FF00)),
+            ],
+        ),
+        frame_end(1),
+    ]);
+    let frame = h.frame();
+    let expected = gpu.render_frame(&frame).expect("headless render");
+
+    let ctx = gpu.gpu().clone();
+    // 同尺寸 Rgba8Unorm:直出像素必须与 headless 逐字节一致。
+    let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("direct rgba target"),
+        size: wgpu::Extent3d {
+            width: 8,
+            height: 8,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let target = yu_backend_wgpu::DirectRenderTarget {
+        view: &view,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        width: 8,
+        height: 8,
+        content_rect: (0.0, 0.0, 8.0, 8.0),
+    };
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("direct rgba encoder"),
+        });
+    let direct = gpu
+        .render_frame_to_target(&frame, None, &target, &mut encoder)
+        .expect("direct render");
+    assert_eq!(direct.stats.readback_bytes, 0);
+    assert_eq!(direct.report.ops_drawn, expected.report.ops_drawn);
+    assert_eq!(direct.report.ops_total, expected.report.ops_total);
+    let mut readback = yu_backend_wgpu::ReadbackCache::new();
+    let direct_surface = readback
+        .read_now(&ctx, &texture, 8, 8, encoder)
+        .expect("readback direct");
+    assert_eq!(
+        direct_surface.rgba, expected.surface.rgba,
+        "direct Rgba8Unorm pixels equal headless"
+    );
+    let _ = direct;
+
+    // 更宽 Bgra8Unorm 目标 + 左侧 8x8 内容矩形:右侧黑边,内容通道按 BGRA 写入。
+    let bgra = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("direct bgra target"),
+        size: wgpu::Extent3d {
+            width: 16,
+            height: 8,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let bgra_view = bgra.create_view(&wgpu::TextureViewDescriptor::default());
+    let bgra_target = yu_backend_wgpu::DirectRenderTarget {
+        view: &bgra_view,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        width: 16,
+        height: 8,
+        content_rect: (0.0, 0.0, 8.0, 8.0),
+    };
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("direct bgra encoder"),
+        });
+    gpu.render_frame_to_target(&frame, None, &bgra_target, &mut encoder)
+        .expect("direct bgra render");
+    let bgra_surface = readback
+        .read_now(&ctx, &bgra, 16, 8, encoder)
+        .expect("readback bgra");
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let di = ((y * 16 + x) * 4) as usize;
+            let ei = ((y * 8 + x) * 4) as usize;
+            let src = &expected.surface.rgba[ei..ei + 4];
+            assert_eq!(
+                &bgra_surface.rgba[di..di + 4],
+                &[src[2], src[1], src[0], src[3]],
+                "bgra content at ({x},{y})"
+            );
+            let bi = ((y * 16 + 8 + x) * 4) as usize;
+            assert_eq!(
+                &bgra_surface.rgba[bi..bi + 4],
+                &[0, 0, 0, 255],
+                "black bar at ({x},{y})"
+            );
+        }
+    }
 }

@@ -106,6 +106,18 @@ pub fn is_ydg(bytes: &[u8]) -> bool {
     bytes.len() >= FRAME_TABLE && bytes.starts_with(&MAGIC)
 }
 
+/// 只解析头部宽高(资产尺寸探测;与 `parse` 共用魔数/上限口径)。
+#[must_use]
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 0x24 || !bytes.starts_with(&MAGIC) {
+        return None;
+    }
+    let width = u16::from_le_bytes([bytes[0x20], bytes[0x21]]);
+    let height = u16::from_le_bytes([bytes[0x22], bytes[0x23]]);
+    (width > 0 && height > 0 && width <= MAX_DIM && height <= MAX_DIM)
+        .then_some((u32::from(width), u32::from(height)))
+}
+
 fn malformed(detail: impl Into<String>) -> Diag {
     Diag::fatal(code::MAGIC, Boundary::Format).with_detail(detail.into())
 }

@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use yu_format::text::{DisplayConfig, TunnelTable};
+use yu_format::text::{valid_tunnel_pair, DisplayConfig, TunnelTable};
 use yu_format::{scenario::UnitKind, Codec};
 use yu_rt::tables::VarInit;
 use yu_rt::translation::{ScenarioUnit, TranslationTable};
@@ -615,20 +615,6 @@ fn encode_text(
     Ok(out)
 }
 
-fn valid_cp932_pair(pair: [u8; 2]) -> bool {
-    matches!(pair[0], 0x81..=0x9F | 0xE0..=0xFC) && matches!(pair[1], 0x40..=0x7E | 0x80..=0xFC)
-}
-
-/// 隧道码空间:CP932 前导 + 低位尾字节(官方 `idx_to_code_point` 的
-/// 取值域),也接受标准 CP932 双字节对。
-fn valid_tunnel_pair(pair: [u8; 2]) -> bool {
-    let lead = matches!(pair[0], 0x81..=0x9F | 0xE0..=0xFC);
-    let standard = matches!(pair[1], 0x40..=0x7E | 0x80..=0xFC);
-    let low =
-        (0x01..=0x3F).contains(&pair[1]) && !matches!(pair[1], 0x09 | 0x0A | 0x0D | 0x20 | 0x2C);
-    lead && (standard || low)
-}
-
 /// 从源数据收集所有实际出现的 CP932 双字节对。
 ///
 /// 覆盖:全部脚本体窗口载荷、`ysv` 字符串初值、外置剧本文件。扫描按
@@ -698,9 +684,8 @@ fn collect_scenario_pairs(
 
 fn collect_pairs(bytes: &[u8], used: &mut BTreeSet<[u8; 2]>) {
     for pair in bytes.windows(2) {
-        let lead = pair[0];
-        if matches!(lead, 0x81..=0x9F | 0xE0..=0xFC) && valid_cp932_pair([lead, pair[1]]) {
-            used.insert([lead, pair[1]]);
+        if Codec::Cp932.forms_two_byte(pair[0], pair[1]) {
+            used.insert([pair[0], pair[1]]);
         }
     }
 }

@@ -5,7 +5,10 @@
 mod support;
 
 use support::*;
-use yu_gfx::{json, BlendMode, ImageAction, LayerKind, LayerStatus, OpStatus, PassTarget, TextureRef, Transition, Op};
+use yu_gfx::{
+    imagefilters, imageop, json, BlendMode, ImageAction, LayerKind, LayerStatus, OpStatus,
+    PassTarget, Texture, TextureRef, Transition, Op,
+};
 
 fn layer<'a>(f: &'a yu_gfx::CompositorFrame, id: &str) -> &'a yu_gfx::Layer {
     f.layers
@@ -122,6 +125,10 @@ fn copy2_from_fileless_solid_layer_reports_1x1_snapshot() {
 fn in_place_filter_with_id2_writes_target() {
     let table = table();
     let mut gfx = state();
+    let a_px = vec![
+        10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+    ];
+    seed_asset(&gfx, b"a", 2, 2, a_px.clone());
     gfx.consume_events(&[
         frame_start(1),
         call(
@@ -129,7 +136,7 @@ fn in_place_filter_with_id2_writes_target() {
             "CG",
             vec![
                 arg(&table, "CG", "ID", s("A")),
-                arg(&table, "CG", "FILE", s("")),
+                arg(&table, "CG", "FILE", s("a")),
             ],
         ),
         call(
@@ -140,6 +147,10 @@ fn in_place_filter_with_id2_writes_target() {
                 arg(&table, "CG", "FILE", s("")),
             ],
         ),
+    ]);
+    let a_before = surface_version(&gfx, ":/W0/A").expect("A surface");
+    let b_before = surface_version(&gfx, ":/W0/B").expect("B surface");
+    gfx.consume_events(&[
         // 原地滤镜的通用 ID2 形态:读 A 的像素、加工后写 B。
         call(
             1,
@@ -154,16 +165,20 @@ fn in_place_filter_with_id2_writes_target() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-    let op = ops_all.iter()
-        .find_map(|op| match op {
-            ProjOp::Image(image) if image.action == ImageAction::Rotation => Some(image),
-            _ => None,
-        })
-        .expect("ROTATION op");
-    assert_eq!(op.source.display(), ":/W0/A");
-    assert_eq!(op.target.as_ref().map(|t| t.display()), Some(":/W0/B".to_string()));
-    assert_eq!(op.status, OpStatus::Executable);
+    assert!(matches!(layer(&f, ":/W0/B").status, LayerStatus::Executable));
+    assert_eq!(surface_size(&gfx, ":/W0/B"), Some((2, 2)));
+    let b_px = layer_pixels(&gfx, ":/W0/B").expect("B pixels");
+    assert_ne!(b_px.rgba, a_px, "ROTATION 应把 A 的像素加工后写入 B");
+    assert!(
+        surface_version(&gfx, ":/W0/B").expect("B after") > b_before,
+        "ID2 目标 B 表面被改写"
+    );
+    assert_eq!(
+        surface_version(&gfx, ":/W0/A"),
+        Some(a_before),
+        "源 A 表面不被改写"
+    );
+    assert_eq!(layer_pixels(&gfx, ":/W0/A").expect("A pixels").rgba, a_px);
 }
 
 #[test]
@@ -208,7 +223,6 @@ fn resize_updates_layer_rect_for_cginfo() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     assert_eq!(
         layer(&f, ":/W0/BUF").kind,
         LayerKind::Image {
@@ -218,23 +232,13 @@ fn resize_updates_layer_rect_for_cginfo() {
             })
         }
     );
-    let resized: Vec<(Option<f64>, Option<f64>, Option<f64>, Option<f64>)> = gfx
-        .surface_commands()
-        .iter()
-        .filter_map(|c| match &c.kind {
-            yu_gfx::surface::SurfaceCommandKind::Image { action, params, .. }
-                if action == "resize" =>
-            {
-                Some((params.x, params.y, params.x2, params.y2))
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(resized.len(), 2);
-    // 两条命令按序在命令时刻作用于表面存储:第一条扩到 1139×720,
-    // 第二条以执行前表面尺寸再缩 100 宽;层矩形同步更新为 1039×720。
-    assert_eq!(resized[0], (Some(0.0), Some(0.0), Some(1138.0), Some(719.0)));
-    assert_eq!(resized[1], (None, None, Some(-100.0), None));
+    // 两条 RESIZE 按序在命令时刻作用于表面存储:第一条扩到 1139×720,
+    // 第二条以执行前表面尺寸再缩 100 宽;表面实际尺寸同步为 1039×720。
+    assert_eq!(surface_size(&gfx, ":/W0/BUF"), Some((1039, 720)));
+    assert_eq!(
+        layer_pixels(&gfx, ":/W0/BUF").expect("BUF surface").width,
+        1039
+    );
     let q = |flag: &str| {
         gfx.query_info(
             "CGINFO",
@@ -609,18 +613,13 @@ fn cgact_size_keeps_sx_sy_and_resize_trim_are_recognized() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-    let img = ops_all.iter()
-        .find_map(|o| match o {
-            ProjOp::Image(i) => Some(i),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(img.action, ImageAction::SizeNearest);
-    // `SIZE` 的 SX/SY 是浮点(实测 `SY=825.5`);整数输入经 `as_f64` 后
-    // 仍是 315.0/190.0。
-    assert_eq!(img.sx, Some(315.0));
-    assert_eq!(img.sy, Some(190.0));
+    assert_eq!(
+        surface_size(&gfx, ":/W0/BG"),
+        Some((315, 190)),
+        "SIZE 的 SX/SY(含浮点回退)必须作用于表面"
+    );
+    assert!(matches!(layer(&f, ":/W0/BG").status, LayerStatus::Executable));
+    let v1 = surface_version(&gfx, ":/W0/BG").expect("BG after SIZE");
 
     gfx.consume_events(&[
         frame_start(2),
@@ -638,10 +637,10 @@ fn cgact_size_keeps_sx_sy_and_resize_trim_are_recognized() {
         ),
         frame_end(2),
     ]);
-    let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-    assert!(ops_all.iter()
-        .any(|o| { matches!(o, ProjOp::Image(i) if i.action == ImageAction::Resize) }));
+    // RESIZE 四边扩缩:315+10-30=295,190+20-40=170。
+    assert_eq!(surface_size(&gfx, ":/W0/BG"), Some((295, 170)));
+    let v2 = surface_version(&gfx, ":/W0/BG").expect("BG after RESIZE");
+    assert!(v2 > v1);
 
     gfx.consume_events(&[
         frame_start(3),
@@ -656,10 +655,13 @@ fn cgact_size_keeps_sx_sy_and_resize_trim_are_recognized() {
         ),
         frame_end(3),
     ]);
-    let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-    assert!(ops_all.iter()
-        .any(|o| { matches!(o, ProjOp::Image(i) if i.action == ImageAction::Trim) }));
+    let v3 = surface_version(&gfx, ":/W0/BG").expect("BG after TRIM");
+    assert!(v3 > v2, "TRIM 命令时刻写入表面");
+    assert_eq!(surface_size(&gfx, ":/W0/BG"), Some((295, 170)));
+    assert!(!gfx
+        .diagnostics()
+        .iter()
+        .any(|d| d.code == "gfx.imageop.unsupported"));
 }
 
 /// 任务 02 取证:0.495 `FUN_0043c539` 的调用点 0x42e500..0x42e52e。
@@ -694,15 +696,22 @@ fn trim_without_set_is_executable_with_zero_mask() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-    let trim = ops_all.iter()
-        .find_map(|o| match o {
-            ProjOp::Image(i) if i.action == ImageAction::Trim => Some(i),
-            _ => None,
-        })
-        .expect("TRIM 应仍记录为图像加工项");
-    assert_eq!(trim.status, OpStatus::Executable);
-    assert!(trim.set.is_none(), "缺失 SET 应保持 None,后端按 0 处理");
+    // 缺失 SET 视为 0:TRIM 原地 no-op,但命令时刻仍写入表面(版本推进),
+    // 不报 set.missing/unsupported。
+    assert_eq!(surface_size(&gfx, ":/W0/BG"), Some((10, 10)));
+    assert!(matches!(layer(&f, ":/W0/BG").status, LayerStatus::Executable));
+    assert!(
+        !gfx.diagnostics()
+            .iter()
+            .any(|d| d.code == "gfx.imageop.unsupported" || d.detail.contains("set.missing")),
+        "缺失 SET 应按 0 处理而非未实现:{:?}",
+        gfx.diagnostics()
+    );
+    // 透明面 mask=0 不裁边,像素/尺寸保持不变。
+    assert_eq!(
+        layer_pixels(&gfx, ":/W0/BG").expect("BG surface").width,
+        10
+    );
 }
 
 /// 0.495 `FUN_0043c539` 调用点 0x42e50b:`cmp eax,0xf; ja` ——
@@ -735,17 +744,21 @@ fn trim_set_above_15_is_not_executable() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-    let trim = ops_all.iter()
-        .find_map(|o| match o {
-            ProjOp::Image(i) if i.action == ImageAction::Trim => Some(i),
-            _ => None,
-        })
-        .expect("TRIM 仍应记录审计项");
     assert_eq!(
-        trim.status,
-        OpStatus::Unimplemented("gfx.imageop.set.range"),
-        "SET > 0xF 官方报错返回 -1,不得执行"
+        layer(&f, ":/W0/BG").status,
+        LayerStatus::Executable
+    );
+    // SET > 0xF 未执行:表面保持不变,并留 imageop.unsupported 诊断。
+    assert_eq!(surface_size(&gfx, ":/W0/BG"), Some((10, 10)));
+    let reasons: Vec<String> = gfx
+        .diagnostics()
+        .into_iter()
+        .filter(|d| d.code == "gfx.imageop.unsupported")
+        .map(|d| d.detail)
+        .collect();
+    assert!(
+        reasons.iter().any(|d| d.contains("gfx.imageop.set.range")),
+        "SET > 0xF 官方报错返回 -1,不得执行: {reasons:?}"
     );
 }
 
@@ -1244,6 +1257,7 @@ fn transition_defaults_to_t_256() {
 fn cgact_size_accepts_fixed_point_fx_fsx_keys() {
     let table = table();
     let mut gfx = state();
+    seed_asset(&gfx, b"spl", 500, 400, vec![10, 20, 30, 255].repeat(500 * 400));
     gfx.consume_events(&[
         frame_start(1),
         call(
@@ -1280,24 +1294,17 @@ fn cgact_size_accepts_fixed_point_fx_fsx_keys() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-    let img = ops_all.iter()
-        .find_map(|o| match o {
-            ProjOp::Image(i) => Some(i),
-            _ => None,
-        })
-        .expect("SIZE2 op");
-    assert_eq!(img.action, ImageAction::SizeBilinear);
-    // 尺寸:FSX/FSY ÷100(`@SIZE_X*100` ⇒ 原像素)。
-    assert_eq!(img.sx, Some(399.0));
-    assert_eq!(img.sy, Some(299.0));
-    // 区域:FX/FY/FX2/FY2 ÷100,**保留亚像素**(不取整)。
-    // 精灵系统把位置拆成整数部分 + 小数部分(`FX = @X1*100 + @FLX`),
-    // 取整会把慢速移动量化成阶梯抖动;亚像素值直接进 UV 采样。
-    // `FX=1234 ⇒ 12.34`:小数部分必须保留(取整会让慢速移动抖成阶梯)。
-    assert_eq!((img.x, img.y), (Some(12.34), Some(56.78)));
-    assert_eq!((img.x2, img.y2), (Some(411.34), Some(355.78)));
-    assert_eq!(img.status, OpStatus::Executable);
+    // 固定点键回退:FSX/FSY ÷100 = 399×299;FX/FY/FX2/FY2 ÷100 保留亚像素
+    // 作为源区域,输出表面尺寸与像素按 SIZE2 命令时刻生成。
+    assert_eq!(surface_size(&gfx, ":/W0/SPL"), Some((399, 299)));
+    let px = layer_pixels(&gfx, ":/W0/SPL").expect("SPL surface");
+    assert_eq!((px.width, px.height), (399, 299));
+    assert_eq!(&px.rgba[..4], &[10, 20, 30, 255]);
+    assert!(matches!(layer(&f, ":/W0/SPL").status, LayerStatus::Executable));
+    assert!(!gfx
+        .diagnostics()
+        .iter()
+        .any(|d| d.code == "gfx.imageop.unsupported"));
 }
 
 /// `SIZE4` 在语料里与 `SIZE2` 同形(同为 `SX/SY` + 可选源区域):
@@ -1308,6 +1315,7 @@ fn cgact_size_accepts_fixed_point_fx_fsx_keys() {
 fn cgact_size4_executes_as_scale() {
     let table = table();
     let mut gfx = state();
+    seed_asset(&gfx, b"big", 4, 4, vec![200, 100, 50, 255].repeat(16));
     gfx.consume_events(&[
         frame_start(1),
         call(
@@ -1331,18 +1339,16 @@ fn cgact_size4_executes_as_scale() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-    let img = ops_all.iter()
-        .find_map(|o| match o {
-            ProjOp::Image(i) => Some(i),
-            _ => None,
-        })
-        .expect("SIZE4 op");
-    assert_eq!(img.action, ImageAction::Other("size4"));
-    assert!(img.action.is_scale());
-    assert_eq!((img.sx, img.sy), (Some(400.0), Some(300.0)));
-    assert_eq!(img.status, OpStatus::Executable);
+    assert_eq!(surface_size(&gfx, ":/W0/BIG"), Some((400, 300)));
+    let px = layer_pixels(&gfx, ":/W0/BIG").expect("BIG surface");
+    assert_eq!((px.width, px.height), (400, 300));
+    // 双线性缩放内部像素保持原色(边缘按透明采样衰减)。
+    assert_eq!(layer_pixel(&gfx, ":/W0/BIG", 200, 150), Some([200, 100, 50, 255]));
     assert_eq!(layer(&f, ":/W0/BIG").status, LayerStatus::Executable);
+    assert!(!gfx
+        .diagnostics()
+        .iter()
+        .any(|d| d.code == "gfx.imageop.unsupported"));
 }
 
 /// 同一 `(源, 目标)` 的重复缩放必须折叠:引擎的 `CGACT` 加工是立即执行的破坏性
@@ -1355,6 +1361,13 @@ fn cgact_size4_executes_as_scale() {
 fn repeated_scale_ops_collapse_but_in_place_ops_stay() {
     let table = table();
     let mut gfx = state();
+    seed_asset(&gfx, b"src", 8, 8, vec![200, 100, 50, 255].repeat(64));
+    seed_asset(&gfx, b"self", 8, 8, vec![50, 100, 200, 255].repeat(64));
+    gfx.surface_store_handle().borrow_mut().set_perf_enabled(true);
+    let image_calls = |gfx: &yu_gfx::GfxState| {
+        gfx.surface_store_handle().borrow().perf_snapshot().apply_calls
+            [yu_gfx::surface::kind::IMAGE] as usize
+    };
     let scale = |sx: i64| {
         call(
             1,
@@ -1391,19 +1404,13 @@ fn repeated_scale_ops_collapse_but_in_place_ops_stay() {
         scale(300),
         frame_end(1),
     ]);
-    let ops_first = all_ops(&gfx);
-    let imgs: Vec<_> = ops_first
-        .iter()
-        .filter_map(|o| match o {
-            ProjOp::Image(i) => Some(i.clone()),
-            _ => None,
-        })
-        .collect();
-    // 命令时刻表面动作逐条执行,不再折叠旧回放日志;三次缩放全部保留。
-    assert_eq!(imgs.len(), 3, "每次命令时刻缩放都保留(无日志折叠/重放)");
+    // 命令时刻表面动作逐条执行,不再折叠旧回放日志;三次缩放全部执行,
+    // 最终目标表面为最后一次 SIZE 的 300×300。
+    assert_eq!(image_calls(&gfx), 3, "每次命令时刻缩放都执行(无日志折叠/重放)");
+    assert_eq!(surface_size(&gfx, ":/W0/DST"), Some((300, 300)));
     assert_eq!(
-        imgs.iter().map(|i| i.sx).collect::<Vec<_>>(),
-        vec![Some(100.0), Some(200.0), Some(300.0)]
+        layer(&gfx.frame(), ":/W0/DST").status,
+        LayerStatus::Executable
     );
 
     // 原地缩放(源 = 目标):每次都要在上一版像素上再缩放,不能折叠。
@@ -1439,12 +1446,12 @@ fn repeated_scale_ops_collapse_but_in_place_ops_stay() {
         ),
         frame_end(2),
     ]);
-    let ops_self = all_ops(&gfx);
-    let self_imgs = ops_self
-        .iter()
-        .filter(|o| matches!(o, ProjOp::Image(i) if i.source.display() == ":/W0/SELF"))
-        .count();
-    assert_eq!(self_imgs, 2, "原地缩放必须逐次保留");
+    assert_eq!(
+        image_calls(&gfx),
+        5,
+        "原地缩放必须逐次保留(总 3 + 2)"
+    );
+    assert_eq!(surface_size(&gfx, ":/W0/SELF"), Some((25, 25)));
 }
 
 /// `CGACT[TRANSITION=1 SET=f ID=from ID2=to ID3=dst]`:
@@ -1461,6 +1468,10 @@ fn repeated_scale_ops_collapse_but_in_place_ops_stay() {
 fn cgact_transition_blends_two_sources_into_id3() {
     let table = table();
     let mut gfx = state();
+    let from_px = vec![200, 0, 0, 255].repeat(4);
+    let to_px = vec![0, 200, 0, 255].repeat(4);
+    seed_asset(&gfx, b"from", 2, 2, from_px.clone());
+    seed_asset(&gfx, b"to", 2, 2, to_px.clone());
     gfx.consume_events(&[
         frame_start(1),
         call(
@@ -1493,41 +1504,41 @@ fn cgact_transition_blends_two_sources_into_id3() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-    let img = ops_all.iter()
-        .find_map(|o| match o {
-            ProjOp::Image(i) if matches!(&i.action, ImageAction::Other("transition")) => Some(i),
-            _ => None,
-        })
-        .expect("transition op 必须被登记(而不是判未实现后丢弃)");
-    assert_eq!(img.source.display(), ":/W0/FROM");
-    assert_eq!(
-        img.source2.as_ref().map(|l| l.display()),
-        Some(":/W0/TO".to_string()),
-        "ID2 是第二输入"
+    let expected = imageop::blend_transition(
+        &Texture {
+            width: 2,
+            height: 2,
+            rgba: from_px.clone(),
+        },
+        &Texture {
+            width: 2,
+            height: 2,
+            rgba: to_px.clone(),
+        },
+        128,
     );
+    // ID3 是输出层;两输入按 SET=128 的权重在命令时刻写入 DST 表面。
+    assert_eq!(surface_size(&gfx, ":/W0/DST"), Some((2, 2)));
     assert_eq!(
-        img.target.as_ref().map(|l| l.display()),
-        Some(":/W0/DST".to_string()),
-        "ID3 才是输出层"
+        layer_pixels(&gfx, ":/W0/DST").expect("DST surface").rgba,
+        expected.rgba,
+        "ID2 是第二输入、ID3 才是输出层,且 SET 参与混合"
     );
-    assert_eq!(img.set.as_ref().and_then(|v| v.as_int()), Some(128));
-    assert_eq!(img.status, OpStatus::Executable);
-    // 输出层必须存在且未被毒化(否则后续 SIZE 拿不到图)。
+    assert_eq!(layer_pixels(&gfx, ":/W0/FROM").expect("FROM").rgba, from_px);
+    assert_eq!(layer_pixels(&gfx, ":/W0/TO").expect("TO").rgba, to_px);
     assert_eq!(layer(&f, ":/W0/DST").status, LayerStatus::Executable);
-    // 无 X/Y 的旧路径保持不变(x/y=None,渲染端走整层 lerp)。
-    assert_eq!(img.x, None);
-    assert_eq!(img.y, None);
-    assert_eq!(img.source3, None);
-    assert_eq!(img.set2, None);
 }
 
 /// `TRANSITION` 的 `X/Y` 是落点(REA `0x43bad0` → `FUN_0043b518`),必须
-/// 原样进入 `SurfaceCommand::Image`,不能丢。
+/// 原样进入 直接表面 Image 命令,不能丢。
 #[test]
 fn cgact_transition_records_anchor_xy() {
     let table = table();
     let mut gfx = state();
+    let from_px = vec![200, 0, 0, 255].repeat(4);
+    let to_px = vec![0, 200, 0, 255].repeat(4);
+    seed_asset(&gfx, b"from", 2, 2, from_px.clone());
+    seed_asset(&gfx, b"to", 2, 2, to_px.clone());
     gfx.consume_events(&[
         frame_start(1),
         call(
@@ -1548,6 +1559,16 @@ fn cgact_transition_records_anchor_xy() {
         ),
         call(
             1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("DST")),
+                arg(&table, "CG", "FILE", s("")),
+                arg(&table, "CG", "SX", i(8)),
+                arg(&table, "CG", "SY", i(8)),
+            ],
+        ),
+        call(
+            1,
             "CGACT",
             vec![
                 arg(&table, "CGACT", "ID", s("FROM")),
@@ -1555,22 +1576,40 @@ fn cgact_transition_records_anchor_xy() {
                 arg(&table, "CGACT", "ID3", s("DST")),
                 arg(&table, "CGACT", "TRANSITION", i(1)),
                 arg(&table, "CGACT", "SET", i(100)),
-                arg(&table, "CGACT", "X", i(10)),
-                arg(&table, "CGACT", "Y", i(20)),
+                arg(&table, "CGACT", "X", i(3)),
+                arg(&table, "CGACT", "Y", i(4)),
             ],
         ),
         frame_end(1),
     ]);
-    let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-    let img = ops_all.iter()
-        .find_map(|o| match o {
-            ProjOp::Image(i) if matches!(&i.action, ImageAction::Other("transition")) => Some(i),
-            _ => None,
-        })
-        .expect("transition op");
-    assert_eq!(img.x, Some(10.0));
-    assert_eq!(img.y, Some(20.0));
+    let base = Texture {
+        width: 8,
+        height: 8,
+        rgba: vec![128, 128, 128, 0].repeat(64),
+    };
+    let expected = imageop::transition_into(
+        base,
+        &Texture {
+            width: 2,
+            height: 2,
+            rgba: from_px,
+        },
+        &Texture {
+            width: 2,
+            height: 2,
+            rgba: to_px,
+        },
+        3,
+        4,
+        100,
+    );
+    // X/Y 是落点:混合结果从 (3,4) 起写入，其余区域保持目标原像素。
+    assert_eq!(surface_size(&gfx, ":/W0/DST"), Some((8, 8)));
+    assert_eq!(
+        layer_pixels(&gfx, ":/W0/DST").expect("DST surface").rgba,
+        expected.rgba,
+        "TRANSITION X/Y 落点必须作用于目标表面"
+    );
 }
 
 /// `TRANSITION2`:三源 + 遮罩、`SET/SET2`、落点与目标 `ID4` 全量登记。
@@ -1581,6 +1620,12 @@ fn cgact_transition_records_anchor_xy() {
 fn cgact_transition2_records_mask_dst_and_two_sets() {
     let table = table();
     let mut gfx = state();
+    let from_px = vec![200, 0, 0, 255].repeat(4);
+    let to_px = vec![0, 0, 200, 255].repeat(4);
+    let mask_px = vec![255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0];
+    seed_asset(&gfx, b"from", 2, 2, from_px.clone());
+    seed_asset(&gfx, b"to", 2, 2, to_px.clone());
+    seed_asset(&gfx, b"mask", 2, 2, mask_px.clone());
     gfx.consume_events(&[
         frame_start(1),
         call(
@@ -1613,8 +1658,8 @@ fn cgact_transition2_records_mask_dst_and_two_sets() {
             vec![
                 arg(&table, "CG", "ID", s("DST")),
                 arg(&table, "CG", "FILE", s("")),
-                arg(&table, "CG", "SX", i(64)),
-                arg(&table, "CG", "SY", i(32)),
+                arg(&table, "CG", "SX", i(8)),
+                arg(&table, "CG", "SY", i(8)),
             ],
         ),
         call(
@@ -1635,33 +1680,39 @@ fn cgact_transition2_records_mask_dst_and_two_sets() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-    let img = ops_all.iter()
-        .find_map(|o| match o {
-            ProjOp::Image(i) if matches!(&i.action, ImageAction::Other("transition2")) => Some(i),
-            _ => None,
-        })
-        .expect("transition2 op 必须被登记(而不是判未实现)");
-    assert_eq!(img.source.display(), ":/W0/FROM");
-    assert_eq!(
-        img.source2.as_ref().map(|l| l.display()),
-        Some(":/W0/TO".to_string())
+    let expected = imageop::transition2_into(
+        Texture {
+            width: 8,
+            height: 8,
+            rgba: vec![128, 128, 128, 0].repeat(64),
+        },
+        &Texture {
+            width: 2,
+            height: 2,
+            rgba: from_px,
+        },
+        &Texture {
+            width: 2,
+            height: 2,
+            rgba: to_px,
+        },
+        &Texture {
+            width: 2,
+            height: 2,
+            rgba: mask_px,
+        },
+        3,
+        4,
+        128,
+        200,
     );
+    // ID4 才是输出层,ID3 是遮罩,SET/SET2/X/Y 全量进入三源遮罩过渡。
+    assert_eq!(surface_size(&gfx, ":/W0/DST"), Some((8, 8)));
     assert_eq!(
-        img.source3.as_ref().map(|l| l.display()),
-        Some(":/W0/MASK".to_string()),
-        "ID3 是遮罩源"
+        layer_pixels(&gfx, ":/W0/DST").expect("DST surface").rgba,
+        expected.rgba
     );
-    assert_eq!(
-        img.target.as_ref().map(|l| l.display()),
-        Some(":/W0/DST".to_string()),
-        "ID4 才是输出层"
-    );
-    assert_eq!(img.set.as_ref().and_then(|v| v.as_int()), Some(128));
-    assert_eq!(img.set2.as_ref().and_then(|v| v.as_int()), Some(200));
-    assert_eq!(img.x, Some(3.0));
-    assert_eq!(img.y, Some(4.0));
-    assert_eq!(img.status, OpStatus::Executable);
+    assert_eq!(layer(&f, ":/W0/DST").status, LayerStatus::Executable);
 }
 
 /// `TRANSITION2` 缺 `ID3`(遮罩)必须报错,不能静默降级成 `TRANSITION`。
@@ -1669,38 +1720,23 @@ fn cgact_transition2_records_mask_dst_and_two_sets() {
 fn cgact_transition2_missing_mask_is_rejected() {
     let table = table();
     let mut gfx = state();
+    let mut events = vec![frame_start(1)];
+    for id in ["FROM", "TO", "DST"] {
+        events.push(call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s(id)),
+                arg(&table, "CG", "FILE", s("")),
+                arg(&table, "CG", "SX", i(8)),
+                arg(&table, "CG", "SY", i(8)),
+            ],
+        ));
+    }
+    gfx.consume_events(&events);
+    let before_version = surface_version(&gfx, ":/W0/DST").expect("DST surface");
+    let before_px = layer_pixels(&gfx, ":/W0/DST").expect("DST pixels");
     gfx.consume_events(&[
-        frame_start(1),
-        call(
-            1,
-            "CG",
-            vec![
-                arg(&table, "CG", "ID", s("FROM")),
-                arg(&table, "CG", "FILE", s("")),
-                arg(&table, "CG", "SX", i(8)),
-                arg(&table, "CG", "SY", i(8)),
-            ],
-        ),
-        call(
-            1,
-            "CG",
-            vec![
-                arg(&table, "CG", "ID", s("TO")),
-                arg(&table, "CG", "FILE", s("")),
-                arg(&table, "CG", "SX", i(8)),
-                arg(&table, "CG", "SY", i(8)),
-            ],
-        ),
-        call(
-            1,
-            "CG",
-            vec![
-                arg(&table, "CG", "ID", s("DST")),
-                arg(&table, "CG", "FILE", s("")),
-                arg(&table, "CG", "SX", i(8)),
-                arg(&table, "CG", "SY", i(8)),
-            ],
-        ),
         call(
             1,
             "CGACT",
@@ -1715,11 +1751,12 @@ fn cgact_transition2_missing_mask_is_rejected() {
         ),
         frame_end(1),
     ]);
-    assert!(!gfx.surface_commands().iter().any(|c| matches!(
-        &c.kind,
-        yu_gfx::surface::SurfaceCommandKind::Image { action, .. }
-            if action == "transition2"
-    )), "缺遮罩时不应发出任何过渡表面命令");
+    assert_eq!(
+        surface_version(&gfx, ":/W0/DST"),
+        Some(before_version),
+        "缺遮罩时不应写入任何过渡表面"
+    );
+    assert_eq!(layer_pixels(&gfx, ":/W0/DST"), Some(before_px));
     assert!(
         gfx.diagnostics()
             .iter()
@@ -1734,6 +1771,7 @@ fn cgact_transition2_missing_mask_is_rejected() {
 fn transition2_full_cover_supersedes_previous_frames() {
     let table = table();
     let mut gfx = state();
+    gfx.surface_store_handle().borrow_mut().set_perf_enabled(true);
     let mut events = vec![frame_start(1)];
     for id in ["FROM", "TO", "MASK", "DST"] {
         events.push(call(
@@ -1769,17 +1807,13 @@ fn transition2_full_cover_supersedes_previous_frames() {
         ]);
     }
     // 每条 TRANSITION2 都在命令时刻执行(表面覆盖结果等价于逐帧最新),
-    // 不再折叠日志/重放;4 帧 4 条命令全部保留。
-    let count = gfx
-        .surface_commands()
-        .iter()
-        .filter(|c| matches!(
-            &c.kind,
-            yu_gfx::surface::SurfaceCommandKind::Image { action, .. }
-                if action == "transition2"
-        ))
-        .count();
-    assert_eq!(count, 4, "每帧命令时刻各执行一条 transition2");
+    // 不再折叠日志/重放;4 帧 4 条命令全部执行。
+    let perf = gfx.surface_store_handle().borrow().perf_snapshot();
+    assert_eq!(
+        perf.apply_calls[yu_gfx::surface::kind::IMAGE], 4,
+        "每帧命令时刻各执行一条 transition2"
+    );
+    assert_eq!(surface_size(&gfx, ":/W0/DST"), Some((8, 8)));
 }
 
 /// 带落点且只写部分矩形时不能折叠:矩形外仍依赖目标旧像素。
@@ -1787,6 +1821,7 @@ fn transition2_full_cover_supersedes_previous_frames() {
 fn transition2_anchored_partial_keeps_history() {
     let table = table();
     let mut gfx = state();
+    gfx.surface_store_handle().borrow_mut().set_perf_enabled(true);
     let mut events = vec![frame_start(1)];
     for id in ["FROM", "TO", "MASK", "DST"] {
         events.push(call(
@@ -1823,16 +1858,12 @@ fn transition2_anchored_partial_keeps_history() {
             frame_end(frame),
         ]);
     }
-    let count = gfx
-        .surface_commands()
-        .iter()
-        .filter(|c| matches!(
-            &c.kind,
-            yu_gfx::surface::SurfaceCommandKind::Image { action, .. }
-                if action == "transition2"
-        ))
-        .count();
-    assert_eq!(count, 3, "部分落点每帧命令时刻各执行一条 transition2");
+    let perf = gfx.surface_store_handle().borrow().perf_snapshot();
+    assert_eq!(
+        perf.apply_calls[yu_gfx::surface::kind::IMAGE], 3,
+        "部分落点每帧命令时刻各执行一条 transition2"
+    );
+    assert_eq!(surface_size(&gfx, ":/W0/DST"), Some((8, 8)));
 }
 
 /// 中间项把旧目标当作 `source2` 读取时,不能折叠生产该目标的过渡。
@@ -1840,6 +1871,7 @@ fn transition2_anchored_partial_keeps_history() {
 fn transition2_target_read_as_source_blocks_supersede() {
     let table = table();
     let mut gfx = state();
+    gfx.surface_store_handle().borrow_mut().set_perf_enabled(true);
     let make = |frame: u64, id: &str| {
         call(
             frame,
@@ -1877,16 +1909,13 @@ fn transition2_target_read_as_source_blocks_supersede() {
     gfx.consume_events(&[frame_start(2), t2(2, "B1", "D1"), frame_end(2)]);
     gfx.consume_events(&[frame_start(3), t2(3, "D1", "D2"), frame_end(3)]);
     gfx.consume_events(&[frame_start(4), t2(4, "B1", "D1"), frame_end(4)]);
-    let count = gfx
-        .surface_commands()
-        .iter()
-        .filter(|c| matches!(
-            &c.kind,
-            yu_gfx::surface::SurfaceCommandKind::Image { action, .. }
-                if action == "transition2"
-        ))
-        .count();
-    assert_eq!(count, 3, "三条 transition2 命令全部按命令序执行");
+    let perf = gfx.surface_store_handle().borrow().perf_snapshot();
+    assert_eq!(
+        perf.apply_calls[yu_gfx::surface::kind::IMAGE], 3,
+        "三条 transition2 命令全部按命令序执行"
+    );
+    assert_eq!(surface_size(&gfx, ":/W0/D1"), Some((8, 8)));
+    assert_eq!(surface_size(&gfx, ":/W0/D2"), Some((8, 8)));
 }
 
 /// `VERTICAL` 与 `HORIZONTAL` 同类(整层几何翻转),必须判可执行而不是毒化。
@@ -1895,6 +1924,10 @@ fn transition2_target_read_as_source_blocks_supersede() {
 fn cgact_vertical_executes_like_horizontal() {
     let table = table();
     let mut gfx = state();
+    let rows = vec![
+        10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+    ];
+    seed_asset(&gfx, b"v", 2, 2, rows.clone());
     gfx.consume_events(&[
         frame_start(1),
         call(
@@ -1916,16 +1949,19 @@ fn cgact_vertical_executes_like_horizontal() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-    let img = ops_all.iter()
-        .find_map(|o| match o {
-            ProjOp::Image(i) => Some(i),
-            _ => None,
-        })
-        .expect("VERTICAL op");
-    assert_eq!(img.action, ImageAction::Vertical);
-    assert_eq!(img.status, OpStatus::Executable);
     assert_eq!(layer(&f, ":/W0/V").status, LayerStatus::Executable);
+    assert_eq!(surface_size(&gfx, ":/W0/V"), Some((2, 2)));
+    // VERTICAL 上下翻转:原底行成为新顶行。
+    assert_eq!(
+        layer_pixels(&gfx, ":/W0/V").expect("V surface").rgba,
+        vec![
+            70, 80, 90, 255, 100, 110, 120, 255, 10, 20, 30, 255, 40, 50, 60, 255
+        ]
+    );
+    assert!(!gfx
+        .diagnostics()
+        .iter()
+        .any(|d| d.code == "gfx.imageop.unsupported"));
 }
 
 /// `RESIZE` / `TRIM` / `MEIDO` 都是**单层原地**动作(手册例 7/21/22 均无 ID2),
@@ -1947,6 +1983,20 @@ fn cgact_resize_trim_meido_execute_in_place() {
         ("MEIDO", Some(0x808080i64), false),
     ] {
         let mut gfx = state();
+        let color = vec![200, 100, 50, 255].repeat(50 * 50);
+        seed_asset(&gfx, b"l", 50, 50, color);
+        gfx.consume_events(&[
+            frame_start(1),
+            call(
+                1,
+                "CG",
+                vec![
+                    arg(&table, "CG", "ID", s("L")),
+                    arg(&table, "CG", "FILE", s("l")),
+                ],
+            ),
+        ]);
+        let before_version = surface_version(&gfx, ":/W0/L").expect("L surface");
         let mut args = vec![
             arg(&table, "CGACT", "ID", s("L")),
             arg(&table, "CGACT", action, i(1)),
@@ -1960,33 +2010,38 @@ fn cgact_resize_trim_meido_execute_in_place() {
         if let Some(v) = extra {
             args.push(arg(&table, "CGACT", "SET", i(v)));
         }
-        gfx.consume_events(&[
-            frame_start(1),
-            call(
-                1,
-                "CG",
-                vec![
-                    arg(&table, "CG", "ID", s("L")),
-                    arg(&table, "CG", "FILE", s("l")),
-                ],
-            ),
-            call(1, "CGACT", args),
-            frame_end(1),
-        ]);
+        gfx.consume_events(&[call(1, "CGACT", args), frame_end(1)]);
         let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-        let img = ops_all.iter()
-            .find_map(|o| match o {
-                ProjOp::Image(img) => Some(img),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{action} op 必须被登记"));
-        assert_eq!(img.status, OpStatus::Executable, "{action} 应可执行");
         assert_eq!(
             layer(&f, ":/W0/L").status,
             LayerStatus::Executable,
             "{action} 不得毒化源层"
         );
+        assert!(
+            surface_version(&gfx, ":/W0/L").expect("L after") > before_version,
+            "{action} 必须在命令时刻执行"
+        );
+        assert!(
+            !gfx.diagnostics()
+                .iter()
+                .any(|d| d.code == "gfx.imageop.unsupported"),
+            "{action} 不应记未实现: {:?}",
+            gfx.diagnostics()
+        );
+        let size = surface_size(&gfx, ":/W0/L").expect("L size");
+        match action {
+            // 50×50 + X=10 + X2=-30 = 30×30;原图向右下偏移 (10,20)。
+            "RESIZE" => {
+                assert_eq!(size, (30, 30));
+                assert_eq!(
+                    layer_pixel(&gfx, ":/W0/L", 10, 20),
+                    Some([200, 100, 50, 255])
+                );
+            }
+            // 全不透明图 + mask=15 不裁边。
+            "TRIM" => assert_eq!(size, (50, 50)),
+            _ => assert_eq!(size, (50, 50)),
+        }
     }
 }
 
@@ -2026,13 +2081,16 @@ fn all_layer_filter_actions_are_executable() {
     ];
     for (action, params) in cases {
         let mut gfx = state();
-        let mut args = vec![
-            arg(&table, "CGACT", "ID", s("F")),
-            arg(&table, "CGACT", action, i(1)),
-        ];
-        for (name, v) in *params {
-            args.push(arg(&table, "CGACT", name, i(*v)));
+        let mut pattern = Vec::with_capacity(16 * 16 * 4);
+        for i in 0..256u32 {
+            pattern.extend_from_slice(&[
+                (i % 256) as u8,
+                ((i * 3) % 256) as u8,
+                ((i * 7) % 256) as u8,
+                255,
+            ]);
         }
+        seed_asset(&gfx, b"f", 16, 16, pattern);
         gfx.consume_events(&[
             frame_start(1),
             call(
@@ -2043,22 +2101,32 @@ fn all_layer_filter_actions_are_executable() {
                     arg(&table, "CG", "FILE", s("f")),
                 ],
             ),
-            call(1, "CGACT", args),
-            frame_end(1),
         ]);
+        let before_version = surface_version(&gfx, ":/W0/F").expect("F surface");
+        let mut args = vec![
+            arg(&table, "CGACT", "ID", s("F")),
+            arg(&table, "CGACT", action, i(1)),
+        ];
+        for (name, v) in *params {
+            args.push(arg(&table, "CGACT", name, i(*v)));
+        }
+        gfx.consume_events(&[call(1, "CGACT", args), frame_end(1)]);
         let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-        let img = ops_all.iter()
-            .find_map(|o| match o {
-                ProjOp::Image(img) => Some(img),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{action} op 必须被登记"));
-        assert_eq!(img.status, OpStatus::Executable, "{action} 应可执行");
         assert_eq!(
             layer(&f, ":/W0/F").status,
             LayerStatus::Executable,
             "{action} 不得毒化图层"
+        );
+        assert!(
+            !gfx.diagnostics()
+                .iter()
+                .any(|d| d.code == "gfx.imageop.unsupported"),
+            "{action} 不得残留 Unimplemented: {:?}",
+            gfx.diagnostics()
+        );
+        assert!(
+            surface_version(&gfx, ":/W0/F").expect("F after") > before_version,
+            "{action} 必须在命令时刻执行"
         );
     }
 }
@@ -2070,6 +2138,10 @@ fn layer_composite_actions_write_to_id2() {
     let table = table();
     for action in ["MERGE", "MERGE2", "XOR", "AND"] {
         let mut gfx = state();
+        let up = vec![200, 100, 50, 255].repeat(4);
+        let low = vec![20, 30, 40, 255].repeat(4);
+        seed_asset(&gfx, b"up", 2, 2, up.clone());
+        seed_asset(&gfx, b"low", 2, 2, low.clone());
         gfx.consume_events(&[
             frame_start(1),
             call(
@@ -2088,6 +2160,10 @@ fn layer_composite_actions_write_to_id2() {
                     arg(&table, "CG", "FILE", s("low")),
                 ],
             ),
+        ]);
+        let up_version = surface_version(&gfx, ":/W0/UP").expect("UP");
+        let low_version = surface_version(&gfx, ":/W0/LOW").expect("LOW");
+        gfx.consume_events(&[
             call(
                 1,
                 "CGACT",
@@ -2100,20 +2176,22 @@ fn layer_composite_actions_write_to_id2() {
             frame_end(1),
         ]);
         let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-        let img = ops_all.iter()
-            .find_map(|o| match o {
-                ProjOp::Image(img) => Some(img),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{action} op"));
-        assert_eq!(img.status, OpStatus::Executable, "{action} 应可执行");
-        assert_eq!(
-            img.target.as_ref().map(|t| t.display()),
-            Some(":/W0/LOW".to_string()),
-            "{action} 结果必须写 ID2"
-        );
         assert_eq!(layer(&f, ":/W0/LOW").status, LayerStatus::Executable);
+        assert!(
+            surface_version(&gfx, ":/W0/LOW").expect("LOW after") > low_version,
+            "{action} 结果必须写 ID2(LOW)"
+        );
+        assert_eq!(
+            surface_version(&gfx, ":/W0/UP"),
+            Some(up_version),
+            "{action} 不改写 ID 上层源"
+        );
+        assert_eq!(layer_pixels(&gfx, ":/W0/UP").expect("UP px").rgba, up);
+        assert_ne!(
+            layer_pixels(&gfx, ":/W0/LOW").expect("LOW px").rgba,
+            low,
+            "{action} 必须合成到 ID2 目标"
+        );
     }
 }
 
@@ -2639,6 +2717,8 @@ fn snapshot_metadata_shrinks_with_copy_log() {
 fn merge_into_target_deleted_same_tick_is_replayed_for_copy2() {
     let table = table();
     let mut gfx = state();
+    let cg_px = vec![10, 200, 30, 255].repeat(16 * 16);
+    seed_asset(&gfx, b"cg", 16, 16, cg_px.clone());
     gfx.consume_events(&[
         frame_start(1),
         call(
@@ -2706,44 +2786,38 @@ fn merge_into_target_deleted_same_tick_is_replayed_for_copy2() {
     ]);
 
     // 命令时刻按序写表面:BUF 白底 → MERGE 叠 CG → COPY2 BUF→DST →
-    // CGEND BUF/CG;删除目标不撤销已复制像素(像素由 SurfaceStore 覆盖)。
-    let cmds = gfx.surface_commands();
-    let pos = |pred: &dyn Fn(&yu_gfx::surface::SurfaceCommandKind) -> bool| {
-        cmds.iter()
-            .position(|c| pred(&c.kind))
-            .expect("command present")
+    // CGEND BUF/CG;删除目标不撤销已复制像素。验证快照/目标表面像素为
+    // MERGE 结果且保持 16×16(不被 1×1 白底替换)。
+    let mut expected_low = Texture {
+        width: 16,
+        height: 16,
+        rgba: vec![255, 255, 255, 255].repeat(16 * 16),
     };
-    let rect_at = pos(&|k| matches!(
-        k,
-        yu_gfx::surface::SurfaceCommandKind::Image { action, target, params, .. }
-            if action == "rectpaint3"
-                && target.layer.display() == ":/W0/BUF"
-                && params.set == Some(0xFFFF_FFFF)
-    ));
-    let merge_at = pos(&|k| matches!(
-        k,
-        yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
-            if action == "merge" && target.layer.display() == ":/W0/BUF"
-    ));
-    let copy_at = pos(&|k| matches!(
-        k,
-        yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
-            if dest.layer.display() == ":/W0/DST"
-    ));
-    let destroy_buf_at = pos(&|k| matches!(
-        k,
-        yu_gfx::surface::SurfaceCommandKind::Destroy { key }
-            if key.layer.display() == ":/W0/BUF"
-    ));
-    let destroy_cg_at = pos(&|k| matches!(
-        k,
-        yu_gfx::surface::SurfaceCommandKind::Destroy { key }
-            if key.layer.display() == ":/W0/CG"
-    ));
-    assert!(
-        rect_at < merge_at && merge_at < copy_at && copy_at < destroy_buf_at && destroy_buf_at < destroy_cg_at,
-        "命令序:白底 → MERGE → COPY2 → CGEND BUF → CGEND CG"
+    let upper = Texture {
+        width: 16,
+        height: 16,
+        rgba: cg_px,
+    };
+    imagefilters::apply_merge_at_layers(&mut expected_low, &upper, false, 0, 0, 256, 256);
+    assert_ne!(
+        expected_low.rgba,
+        vec![255, 255, 255, 255].repeat(16 * 16),
+        "前置:MERGE 必须改变白底"
     );
+
+    let f = gfx.frame();
+    let dst = layer(&f, ":/W0/DST");
+    let TextureRef::Snapshot(sid) = dst.texture else {
+        panic!("DST expected snapshot, got {:?}", dst.texture);
+    };
+    let snap = snapshot_pixels(&gfx, sid.0).expect("DST snapshot pixels");
+    assert_eq!((snap.width, snap.height), (16, 16));
+    assert_eq!(snap.rgba, expected_low.rgba);
+    let dst_px = layer_pixels(&gfx, ":/W0/DST").expect("DST surface");
+    assert_eq!((dst_px.width, dst_px.height), (16, 16));
+    assert_eq!(dst_px.rgba, expected_low.rgba);
+    assert!(surface_version(&gfx, ":/W0/BUF").is_none());
+    assert!(surface_version(&gfx, ":/W0/CG").is_none());
     let _ = gfx.frame();
 }
 
@@ -2811,6 +2885,7 @@ fn load_layer_asset_restores_alpha_after_precreated_blank_layer() {
 fn cgact_margin_aliases_are_resize_only() {
     let table = table();
     let mut gfx = state();
+    seed_asset(&gfx, b"a", 2, 2, vec![255, 0, 0, 255].repeat(4));
     gfx.consume_events(&[
         frame_start(1),
         call(
@@ -2818,7 +2893,7 @@ fn cgact_margin_aliases_are_resize_only() {
             "CG",
             vec![
                 arg(&table, "CG", "ID", s("A")),
-                arg(&table, "CG", "FILE", s("")),
+                arg(&table, "CG", "FILE", s("a")),
             ],
         ),
         call(
@@ -2831,6 +2906,26 @@ fn cgact_margin_aliases_are_resize_only() {
                 arg(&table, "CGACT", "BOTTOM", i(20)),
             ],
         ),
+        frame_end(1),
+    ]);
+    // LEFT→X=10、BOTTOM→Y2=20:2×2 扩成 12×22,原图向右偏移 10、
+    // 底部增加 20 行透明边(原像素仍在 (10,0) 而不是下沉到 y=20)。
+    assert_eq!(surface_size(&gfx, ":/W0/A"), Some((12, 22)));
+    assert_eq!(
+        layer_pixel(&gfx, ":/W0/A", 10, 0),
+        Some([255, 0, 0, 255]),
+        "LEFT 必须映射到 X(向右偏移)"
+    );
+    assert_eq!(layer_pixel(&gfx, ":/W0/A", 10, 20), Some([0, 0, 0, 0]));
+    assert!(matches!(
+        layer(&gfx.frame(), ":/W0/A").status,
+        LayerStatus::Executable
+    ));
+
+    let before_rotation = surface_version(&gfx, ":/W0/A").expect("A before rotation");
+    let before_rotation_px = layer_pixels(&gfx, ":/W0/A").expect("A px before rotation");
+    gfx.consume_events(&[
+        frame_start(2),
         call(
             1,
             "CGACT",
@@ -2841,26 +2936,23 @@ fn cgact_margin_aliases_are_resize_only() {
                 arg(&table, "CGACT", "LEFT", i(10)),
             ],
         ),
-        frame_end(1),
+        frame_end(2),
     ]);
-    let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
-    let images: Vec<&ProjImage> = ops_all.iter()
-        .filter_map(|op| match op {
-            ProjOp::Image(image) => Some(image),
-            _ => None,
-        })
-        .collect();
-    let resize = images
+    // 非 RESIZE 不读 LEFT:ROTATION 仍可执行,不得因 LEFT 被当区域字段而判未实现。
+    assert!(matches!(
+        layer(&gfx.frame(), ":/W0/A").status,
+        LayerStatus::Executable
+    ));
+    assert!(!gfx
+        .diagnostics()
         .iter()
-        .find(|image| image.action == ImageAction::Resize)
-        .expect("RESIZE op");
-    assert_eq!(resize.x, Some(10.0), "LEFT → X");
-    assert_eq!(resize.y2, Some(20.0), "BOTTOM → Y2");
-    assert_eq!(resize.y, None);
-    let rotation = images
-        .iter()
-        .find(|image| image.action == ImageAction::Rotation)
-        .expect("ROTATION op");
-    assert_eq!(rotation.x, None, "非 RESIZE 不读 LEFT");
+        .any(|d| d.code == "gfx.imageop.unsupported"));
+    assert!(
+        surface_version(&gfx, ":/W0/A").expect("A after rotation") > before_rotation,
+        "ROTATION 必须在命令时刻执行"
+    );
+    assert_ne!(
+        layer_pixels(&gfx, ":/W0/A").expect("A px after rotation").rgba,
+        before_rotation_px.rgba
+    );
 }

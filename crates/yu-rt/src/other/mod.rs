@@ -17,8 +17,26 @@ use crate::value::{Value, VarRef};
 use crate::vm::{Cmd, ExecState, Vm, VmError};
 use yu_log::Diag;
 
+/// 独立运行面接管的命令类别(启动期按工程 yscm opcode 预编译一次)。
+///
+/// 旧实现每条命令先做一次 `match cmd.name.as_str()`;安装独立运行面时
+/// 语义形态与命令表已经固定,这里把名字映射成 opcode 索引表,分派路径只做
+/// 一次数组索引。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OtherHandler {
+    Gosub,
+    Return,
+    Product,
+    /// v555 `TEXT[FILE, LET, CLEAR]`(场景文本 → 字符串数组)。
+    TextFile,
+    /// v555 `TEXTINFO` 空处理体(只装载参数后 `return 0`)。
+    TextInfoInert,
+}
+
 /// 独立运行面状态(只在安装后存在;旧版 `Vm.other == None`)。
 pub(crate) struct State {
+    /// opcode → 独立运行面处理器(`None` = 交回共享 handler)。
+    pub(crate) handler_of: Vec<Option<OtherHandler>>,
     pub(crate) drop_files: Vec<Vec<u8>>,
     /// `_DROPFILE_NUM` 的脚本可写镜像(官方 v555 `DAT_008724ac`)。
     ///
@@ -38,8 +56,33 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn new() -> Self {
+    fn new(vm: &Vm) -> Self {
+        let semantics = vm.semantics();
+        let yscm = &vm.tables().boot.yscm;
+        let mut handler_of = Vec::with_capacity(yscm.len());
+        for index in 0..yscm.len() {
+            let name = yscm
+                .command(index as u8)
+                .map(|decl| decl.name.as_str())
+                .unwrap_or("");
+            let handler = match name {
+                "GOSUB" => Some(OtherHandler::Gosub),
+                "RETURN" => Some(OtherHandler::Return),
+                "PRODUCT" => Some(OtherHandler::Product),
+                "TEXT" if semantics.text == crate::semantics::TextMode::FileArray => {
+                    Some(OtherHandler::TextFile)
+                }
+                "TEXTINFO"
+                    if semantics.textinfo == crate::semantics::TextInfoMode::Inert =>
+                {
+                    Some(OtherHandler::TextInfoInert)
+                }
+                _ => None,
+            };
+            handler_of.push(handler);
+        }
         Self {
+            handler_of,
             drop_files: Vec::new(),
             drop_file_num: 0,
             last_text_lines: 0,
@@ -51,7 +94,8 @@ impl State {
 }
 
 pub(crate) fn install(vm: &mut Vm) {
-    vm.other = Some(State::new());
+    let state = State::new(vm);
+    vm.other = Some(state);
 }
 
 /// 安装后补跑入口脚本的装载期声明(入口脚本在安装前已装载)。
@@ -73,10 +117,14 @@ impl Vm {
         st: &mut ExecState,
         cmd: &Cmd,
     ) -> Option<Result<StepOutcome, VmError>> {
-        if self.other.is_none() {
-            return None;
-        }
-        handlers::dispatch(self, st, cmd)
+        let handler = self
+            .other
+            .as_ref()?
+            .handler_of
+            .get(usize::from(cmd.opcode))
+            .copied()
+            .flatten()?;
+        handlers::dispatch(self, st, cmd, handler)
     }
 
     /// 系统变量读取拦截。`None` = 交回共享 `sysvar::read`。
@@ -85,9 +133,10 @@ impl Vm {
         st: &ExecState,
         var: VarRef,
         indices: &[i64],
+        kind: crate::sysvar::SysvarKind,
     ) -> Option<Result<Value, Diag>> {
         let state = self.other.as_ref()?;
-        sysvar::read(self, state, st, var, indices)
+        sysvar::read(self, state, st, var, indices, kind)
     }
 
     /// 脚本装载后的独立运行面钩子(装载期静态声明)。

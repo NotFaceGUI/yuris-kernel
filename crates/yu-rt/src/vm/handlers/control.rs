@@ -508,6 +508,17 @@ impl Vm {
         lv: usize,
         cont: bool,
     ) -> Result<StepOutcome, VmError> {
+        self.loop_jump_at(st, cmd.pc, lv, cont)
+    }
+
+    /// `LOOPBREAK/LOOPCONTINUE` 的共享实现(参考 handler 与 Plan FastOp 共用)。
+    pub(crate) fn loop_jump_at(
+        &mut self,
+        st: &mut ExecState,
+        pc: u32,
+        lv: usize,
+        cont: bool,
+    ) -> Result<StepOutcome, VmError> {
         if lv == 0 {
             return Ok(StepOutcome::Continue);
         }
@@ -541,7 +552,7 @@ impl Vm {
         self.emit_flow(VmEvent::Jump {
             frame: self.frame(),
             script: st.script_id,
-            pc: cmd.pc,
+            pc,
             to_pc: target.end_pc,
             to_script: st.script_id,
             kind: if cont {
@@ -568,26 +579,48 @@ impl Vm {
                 continue;
             }
             let v = self.eval_window(st, w)?;
-            let n = v.as_int().ok_or_else(|| {
-                diag::fatal(
-                    code::rt::VAR_TYPE,
+            self.parse_wait_arg(w.rec.kind, v, &mut frames, &mut time)?;
+        }
+        self.finish_wait(task, frames, time)
+    }
+
+    /// 解析一个 WAIT 参数(参考 `op_wait` / Plan FastOp 共用)。
+    pub(crate) fn parse_wait_arg(
+        &mut self,
+        kind: u8,
+        v: Value,
+        frames: &mut Option<u32>,
+        time: &mut Option<u32>,
+    ) -> Result<(), VmError> {
+        let n = v.as_int().ok_or_else(|| {
+            diag::fatal(
+                code::rt::VAR_TYPE,
+                Boundary::Script,
+                format!("WAIT 参数必须是整数,得到 {}", v.type_name()),
+            )
+        })?;
+        match kind {
+            0 => *frames = Some(n.max(0) as u32),
+            1 => *time = Some(n.max(0) as u32),
+            other => {
+                return Err(diag::fatal(
+                    code::rt::CMD_SLOT,
                     Boundary::Script,
-                    format!("WAIT 参数必须是整数,得到 {}", v.type_name()),
+                    format!("WAIT 未声明参数序号 {other}(工程 ysc 只有 FRAME/TIME)"),
                 )
-            })?;
-            match w.rec.kind {
-                0 => frames = Some(n.max(0) as u32),
-                1 => time = Some(n.max(0) as u32),
-                other => {
-                    return Err(diag::fatal(
-                        code::rt::CMD_SLOT,
-                        Boundary::Script,
-                        format!("WAIT 未声明参数序号 {other}(工程 ysc 只有 FRAME/TIME)"),
-                    )
-                    .into())
-                }
+                .into())
             }
         }
+        Ok(())
+    }
+
+    /// 设置任务等待并让出(参考 `op_wait` / Plan FastOp 共用)。
+    pub(crate) fn finish_wait(
+        &mut self,
+        task: &mut crate::task::TaskNode,
+        frames: Option<u32>,
+        time: Option<u32>,
+    ) -> Result<StepOutcome, VmError> {
         if frames.is_none() && time.is_none() {
             // 裸 `WAIT[]`:手册 `basic/task.html`「ウェイト命令…タスクは
             // それを実行したあと、一旦休憩します(約0.016秒)」⇒ 让出一帧
@@ -789,33 +822,43 @@ impl Vm {
         kind: JumpKind,
         from_pc: u32,
     ) -> Result<(), VmError> {
-        self.ensure_script(to_script)?;
-        let script = self.tables.script(to_script).ok_or_else(|| {
-            diag::fatal(
-                code::rt::INTERNAL,
-                Boundary::Script,
-                format!("脚本 {to_script} 刚装载却取不到"),
-            )
-        })?;
-        if to_pc as usize >= script.group_count() {
+        if self.cached_script_groups(to_script).is_none() {
+            self.ensure_script(to_script)?;
+        }
+        let group_count = match self.cached_script_groups(to_script) {
+            Some(count) => count,
+            None => self
+                .tables
+                .script(to_script)
+                .ok_or_else(|| {
+                    diag::fatal(
+                        code::rt::INTERNAL,
+                        Boundary::Script,
+                        format!("脚本 {to_script} 刚装载却取不到"),
+                    )
+                })?
+                .group_count() as u32,
+        };
+        if to_pc >= group_count {
             return Err(diag::fatal(
                 code::rt::LABEL,
                 Boundary::Script,
                 format!(
-                    "跳转目标 s{to_script} pc={to_pc} 超出脚本 {} 组",
-                    script.group_count()
+                    "跳转目标 s{to_script} pc={to_pc} 超出脚本 {group_count} 组"
                 ),
             )
             .into());
         }
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: from_pc,
-            to_pc,
-            to_script,
-            kind,
-        });
+        if self.record_events {
+            self.emit(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: from_pc,
+                to_pc,
+                to_script,
+                kind,
+            });
+        }
         st.script_id = to_script;
         st.pc = to_pc;
         st.base_a = base_a;

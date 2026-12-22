@@ -187,6 +187,56 @@ pub struct RetPlan {
     pub args: Vec<PlanArg>,
 }
 
+/// `END[RESTART]` 的一个参数窗口计划(按原顺序求值;kind 0 决定 restart)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndArgPlan {
+    pub restart_kind: bool,
+    pub expr: ExprProgram,
+}
+
+/// `WAIT[FRAME|TIME]` 的一个参数窗口计划。
+#[derive(Clone, Debug, PartialEq)]
+pub struct WaitArgPlan {
+    pub kind: u8,
+    pub expr: ExprProgram,
+}
+
+/// `*INFO` 查询命令的一个参数窗口计划。
+#[derive(Clone, Debug, PartialEq)]
+pub enum InfoArgPlan {
+    /// `LET` 目标左值(按原顺序求值;结果只写回,不参与提问参数)。
+    Let(LValueRef),
+    /// 提问参数:窗口求值失败时省略该参数(与 `op_info` 一致)。
+    Value { slot: u8, expr: ExprProgram },
+}
+
+/// `VARACT` 的一个窗口计划(按原顺序求值:0=SET,1=LET,其它=旗标)。
+#[derive(Clone, Debug, PartialEq)]
+pub enum VaractArgPlan {
+    Set(LValueRef),
+    Let(LValueRef),
+    Flag { slot: u8, expr: ExprProgram },
+}
+
+/// `VARINFO` 的一个窗口计划(按原顺序求值:0=SET,1=LET,其它=旗标)。
+#[derive(Clone, Debug, PartialEq)]
+pub enum VarinfoArgPlan {
+    Set(LValueRef),
+    Let(LValueRef),
+    Flag { slot: u8, expr: ExprProgram },
+}
+
+/// 通用 Graphics/Window 域命令的一个参数窗口计划。
+///
+/// 对应参考 `dispatch` 的 `eval_arg_windows` 非引用槽形态:按槽号求值 +
+/// 复合赋值增量(`comp`)提出;窗口求值失败时省略该参数(与旧路径一致)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DomainArgPlan {
+    pub slot: u8,
+    pub comp: u16,
+    pub expr: ExprProgram,
+}
+
 /// FastOp:每条原始命令一个 IR op(除纯控制流跳转外不融合)。
 #[derive(Clone, Debug, PartialEq)]
 pub enum FastOp {
@@ -217,6 +267,70 @@ pub enum FastOp {
     },
     IfEnd {
         pc: u32,
+    },
+    /// `IFBLEND`:跳到当前 IF 块出口(`if_stack.last().end_pc`,运行时动态取顶)。
+    IfBlend {
+        pc: u32,
+    },
+    /// `WORD`:文本段(载荷已由 `fill_cmd` 完成站点级重写;运行时翻译按
+    /// `(script_id, pc)` 查表,语义与参考 `op_word` 共用同一 helper)。
+    Word {
+        pc: u32,
+        payload: Vec<u8>,
+    },
+    /// `RETURNCODE`:行尾改行标记(窗口首记录的 line/voice 已编译期解码)。
+    ReturnCode {
+        pc: u32,
+        line_id: u32,
+        packed_line: u32,
+        next_voice: u32,
+    },
+    /// `LOOPBREAK` / `LOOPCONTINUE`(LV 缺省 = 1;有表达式时按 int 语义)。
+    LoopJump {
+        pc: u32,
+        level: Option<ExprProgram>,
+        cont: bool,
+    },
+    /// `END[RESTART]`:所有非空窗口先按序求值,kind 0 写 restart,退出程序。
+    End {
+        pc: u32,
+        args: Vec<EndArgPlan>,
+    },
+    /// `WAIT[FRAME|TIME]`:参数先按序求值,再设置任务等待并让出。
+    Wait {
+        pc: u32,
+        args: Vec<WaitArgPlan>,
+    },
+    /// `CGINFO/FONTINFO/WINDOWINFO/YMVINFO`:参数窗口已预编译,运行时直接
+    /// 查询图形宿主并写回 `LET`。
+    Info {
+        pc: u32,
+        name: String,
+        params: std::rc::Rc<[String]>,
+        args: Vec<InfoArgPlan>,
+    },
+    /// `VARACT`:窗口预编译为左值/表达式计划,运行时求值后走共享
+    /// `varact_apply` 语义体。
+    Varact {
+        pc: u32,
+        plan: crate::vm::VaractPlan,
+        args: Vec<VaractArgPlan>,
+    },
+    /// `VARINFO`:窗口预编译为左值/表达式计划,运行时求值后走共享
+    /// `varinfo_apply` 语义体。
+    Varinfo {
+        pc: u32,
+        names: std::rc::Rc<[String]>,
+        args: Vec<VarinfoArgPlan>,
+    },
+    /// 通用 Graphics/Window 域命令(`CG`/`CGACT`/`CGEND`/…):参数窗口已
+    /// 预编译为表达式计划,运行时直接求值并同步喂给图形宿主,不再回参考
+    /// 解释器的 `dispatch`/`eval_arg_windows` 路径。
+    DomainCall {
+        pc: u32,
+        domain: crate::event::Domain,
+        name: String,
+        args: Vec<DomainArgPlan>,
     },
     Loop {
         pc: u32,
@@ -275,6 +389,16 @@ impl FastOp {
             | If { pc, .. }
             | Else { pc, .. }
             | IfEnd { pc }
+            | IfBlend { pc }
+            | Word { pc, .. }
+            | ReturnCode { pc, .. }
+            | DomainCall { pc, .. }
+            | LoopJump { pc, .. }
+            | End { pc, .. }
+            | Wait { pc, .. }
+            | Info { pc, .. }
+            | Varact { pc, .. }
+            | Varinfo { pc, .. }
             | Loop { pc, .. }
             | LoopEnd { pc, .. }
             | DeclareScalar { pc, .. }
@@ -304,6 +428,15 @@ pub struct CompiledScript {
     pub schema: u32,
     pub source_fp: ScriptFingerprint,
     pub ops: Vec<FastOp>,
+    /// 与 `ops` 平行的 Slow 站点预编译命令视图(`FastOp::Slow` 才有值)。
+    ///
+    /// `compile_script_plan` 已经为编译每个站点填过 `Cmd`;旧实现丢掉它,
+    /// 到 Slow 执行时再从 `cmd_cache` 查一次并克隆 `Rc`。现在直接保留,
+    /// Slow 执行借 `&Cmd` 现用(同一 `Rc` 也登记进 `cmd_cache` 供诊断)。
+    pub commands: Vec<Option<std::rc::Rc<crate::vm::Cmd>>>,
+    /// 与 `ops` 平行的紧凑 opcode 表(热路径计数/采样用;避免逐 op 取大
+    /// `DebugSite` 或重查命令表)。
+    pub opcodes: Vec<u8>,
     pub ir_to_pc: Vec<u32>,
     pub pc_to_ir: Vec<Option<u32>>,
     pub targets: Vec<IrTarget>,
@@ -318,12 +451,14 @@ impl CompiledScript {
         let mut ops = Vec::with_capacity(pcs.len());
         let mut ir_to_pc = Vec::with_capacity(pcs.len());
         let mut pc_to_ir = vec![None; max_pc + 1];
+        let mut opcodes = Vec::with_capacity(pcs.len());
         for (ir, &pc) in pcs.iter().enumerate() {
             ops.push(FastOp::Slow {
                 pc,
                 reason: "not_compiled".to_string(),
             });
             ir_to_pc.push(pc);
+            opcodes.push(u8::MAX);
             if let Some(slot) = pc_to_ir.get_mut(pc as usize) {
                 *slot = Some(ir as u32);
             }
@@ -335,6 +470,8 @@ impl CompiledScript {
                 ..ctx.fingerprint.clone()
             },
             ops,
+            commands: vec![None; pcs.len()],
+            opcodes,
             ir_to_pc,
             pc_to_ir,
             targets: Vec::new(),

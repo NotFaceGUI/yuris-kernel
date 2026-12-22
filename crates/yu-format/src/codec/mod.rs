@@ -287,6 +287,46 @@ impl Codec {
         }
     }
 
+    /// 该编码下字符总数(按 `char_len_at` 前进)。
+    #[must_use]
+    pub fn char_count(self, bytes: &[u8]) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            i += self.char_len_at(bytes, i);
+            n += 1;
+        }
+        n
+    }
+
+    /// 每个字符的 `(start, end)` 字节区间。
+    #[must_use]
+    pub fn char_spans(self, bytes: &[u8]) -> Vec<(usize, usize)> {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let step = self.char_len_at(bytes, i);
+            out.push((i, i + step));
+            i += step;
+        }
+        out
+    }
+
+    /// 按**字符**位置取子串(`start` 含,`end` 不含;越界自动裁剪)。
+    #[must_use]
+    pub fn slice_chars(self, bytes: &[u8], start: usize, end: usize) -> Vec<u8> {
+        if start >= end {
+            return Vec::new();
+        }
+        let spans = self.char_spans(bytes);
+        let start = start.min(spans.len());
+        let end = end.min(spans.len());
+        if start >= end {
+            return Vec::new();
+        }
+        bytes[spans[start].0..spans[end - 1].1].to_vec()
+    }
+
     /// 从 `bytes[i..]` 起**一个字符实际占用**的字节数(单一契约)。
     ///
     /// 与 [`Self::char_len_at`] 的区别:后者对 UTF-8 返回**首字节声明的**
@@ -495,8 +535,8 @@ impl Codec {
     /// 含中文/韩文等的工程根会在 `sv.path.escape` 永远对不上
     /// (2026-11-25 `<v555-2>` 实测:根目录的中文被写成 `?`)。
     ///
-    /// 与 `yu-engine::host_paths::script_text_bytes` 同口径;两处改动必须
-    /// 同步(后续可收敛到本函数)。
+    /// 宿主路径等「宿主文本 → 脚本字节」路径统一委托本函数
+    /// (`yu-engine::host_paths::script_text_bytes` 已改为薄调用)。
     #[must_use]
     pub fn encode_lossy(self, text: &str, origin: &[u8]) -> Vec<u8> {
         if self == Codec::Utf8 {

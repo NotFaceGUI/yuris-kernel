@@ -247,81 +247,11 @@ fn main() -> Result<(), Failure> {
                     println!("  IM {row}");
                 }
             }
-            // 烘焙/旧加工项不会出现在 `image_chain`(只列已发射项);这里把
-            // 图像日志里所有命中 SPL21/22 的项原样列出(含 SET/区域/状态),
-            // 用于定位光照层表面是怎么被写成「白色 RGB + alpha 形状」的。
-            if let Some(state) = engine.gfx_state() {
-                for cmd in state.surface_commands() {
-                    let yu_gfx::surface::SurfaceCommandKind::Image {
-                        source, target, action, params, ..
-                    } = &cmd.kind
-                    else { continue; };
-                    let src = match source {
-                        yu_gfx::surface::SurfaceSource::Layer(k) => k.layer.display(),
-                        _ => "(non-layer)".into(),
-                    };
-                    let tgt = target.layer.display();
-                    if !(src.contains("SPL21") || tgt.contains("SPL21")) {
-                        continue;
-                    }
-                    println!(
-                        "  IALL seq={} {}->{} action={} set={:?} set2={:?} sx={:?} sy={:?} region=({:?},{:?},{:?},{:?}) executable={}",
-                        cmd.seq,
-                        src,
-                        tgt,
-                        action,
-                        params.set,
-                        params.set2,
-                        params.sx,
-                        params.sy,
-                        params.x,
-                        params.y,
-                        params.x2,
-                        params.y2,
-                        params.executable
-                    );
-                }
-            }
+            // `CGACT` 图像命令已在命令时刻直接写入层表面;旧的命令日志已删除。
             let _ = std::io::stdout().flush();
         }
         if flare_trace {
             use std::io::Write as _;
-            if let Some(state) = engine.gfx_state() {
-                for cmd in state.surface_commands() {
-                    let yu_gfx::surface::SurfaceCommandKind::Image {
-                        source, target, action, params, ..
-                    } = &cmd.kind
-                    else { continue; };
-                    if flare_seen.contains(&cmd.seq) {
-                        continue;
-                    }
-                    let src = match source {
-                        yu_gfx::surface::SurfaceSource::Layer(k) => k.layer.display(),
-                        _ => "(non-layer)".into(),
-                    };
-                    let tgt = target.layer.display();
-                    if !(src.contains("SPL21") || src.contains("SPL22") || tgt.contains("SPL21") || tgt.contains("SPL22")) {
-                        continue;
-                    }
-                    flare_seen.insert(cmd.seq);
-                    println!(
-                        "FLARE f{frame} seq={} {}->{} {} set={:?} set2={:?} sx={:?} sy={:?} region=({:?},{:?},{:?},{:?}) executable={}",
-                        cmd.seq,
-                        src,
-                        tgt,
-                        action,
-                        params.set,
-                        params.set2,
-                        params.sx,
-                        params.sy,
-                        params.x,
-                        params.y,
-                        params.x2,
-                        params.y2,
-                        params.executable
-                    );
-                }
-            }
             let _ = std::io::stdout().flush();
         }
         if spl_log {
@@ -404,23 +334,6 @@ fn main() -> Result<(), Failure> {
                             }
                             println!("  V {name}[0..8] {vals:?}");
                         }
-                        for cmd in state.surface_commands().iter().rev().take(12) {
-                            let yu_gfx::surface::SurfaceCommandKind::Image {
-                                source, target, action, params, ..
-                            } = &cmd.kind
-                            else { continue; };
-                            println!(
-                                "  I seq={} action={} src={:?} target={} x={:?} y={:?} sx={:?} sy={:?}",
-                                cmd.seq,
-                                action,
-                                source,
-                                target.layer.display(),
-                                params.x,
-                                params.y,
-                                params.sx,
-                                params.sy
-                            );
-                        }
                     }
                 }
                 if std::env::var_os("YU_TEXT_TRACE").is_some() {
@@ -440,27 +353,6 @@ fn main() -> Result<(), Failure> {
                     if let Some(frame) = engine.last_frame() {
                         if let Some(layout) = &frame.text_layout {
                             println!("  T layout chars={}", layout.chars);
-                        }
-                    }
-                    if let Some(state) = engine.gfx_state() {
-                        let mut shown = 0;
-                        for draw in state.surface_commands().iter().rev().filter_map(|c| match &c.kind {
-                            yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => Some(&**draw),
-                            _ => None,
-                        }) {
-                            if shown >= 8 {
-                                break;
-                            }
-                            shown += 1;
-                            println!(
-                                "  T draw x={} y={} set={} bytes={:?} size=({},{})",
-                                draw.x,
-                                draw.y,
-                                draw.set,
-                                String::from_utf8_lossy(&draw.bytes),
-                                draw.style.size_x,
-                                draw.style.size_y
-                            );
                         }
                     }
                 }

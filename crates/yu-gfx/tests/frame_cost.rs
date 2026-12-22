@@ -143,32 +143,27 @@ fn every_screen_snapshot_has_its_producer_in_copy_log() {
         ),
         frame_end(2),
     ]);
-    // 屏幕复制在命令时刻发 `Copy`(`SurfaceSource::Root`),每个快照 ID
-    // 仍由一条且仅一条 producer 产生;不再冻结旧 `ScreenSnapshot` 日志。
+    // 屏幕复制在命令时刻由 `SurfaceSource::Root` 直接写入目标表面并建快照;
+    // 两次 COPY2 :/W0/ 各产生一个独立快照,目标层指向各自快照且像素 = 根表面。
     let frame = gfx.frame();
-    let ids: Vec<u64> = gfx
-        .surface_commands()
-        .iter()
-        .filter_map(|c| match &c.kind {
-            yu_gfx::surface::SurfaceCommandKind::Copy {
-                id,
-                source: yu_gfx::surface::SurfaceSource::Root,
-                ..
-            } => Some(*id),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(ids.len(), 2, "两次 COPY2 :/W0/ 各一条 Root Copy");
-    for id in &ids {
-        let producers = gfx
-            .surface_commands()
+    let mut ids: Vec<u64> = Vec::new();
+    for name in [":/W0/CGS1", ":/W0/CGS2"] {
+        let layer = frame
+            .layers
             .iter()
-            .filter(|c| matches!(
-                &c.kind,
-                yu_gfx::surface::SurfaceCommandKind::Copy { id: cid, .. } if cid == id
-            ))
-            .count();
-        assert_eq!(producers, 1, "快照 {id} 应恰好一条生产者,实际 {producers}");
+            .find(|l| l.id.display() == name)
+            .unwrap_or_else(|| panic!("layer {name}"));
+        match &layer.texture {
+            TextureRef::Snapshot(id) => ids.push(id.0),
+            other => panic!("{name} expected snapshot texture, got {other:?}"),
+        }
+    }
+    assert_eq!(ids.len(), 2, "两次 COPY2 :/W0/ 各一条 Root Copy");
+    assert_ne!(ids[0], ids[1], "每次 COPY2 必须产生独立快照 ID");
+    for id in &ids {
+        let px = snapshot_pixels(&gfx, *id).expect("snapshot pixels present");
+        assert_eq!((px.width, px.height), (800, 600));
+        assert!(px.rgba.chunks_exact(4).all(|p| p == [0, 0, 0, 0]));
     }
     let _ = TextureRef::None;
 }
@@ -271,6 +266,7 @@ fn captured_frame_survives_later_layer_writes() {
 fn measure(groups: usize, log_ops: usize, log_layers: usize, rounds: usize) -> (u128, usize, usize) {
     let table = table();
     let mut gfx = state();
+    gfx.surface_store_handle().borrow_mut().set_perf_enabled(true);
     let mut events = vec![frame_start(1)];
     for g in 0..groups {
         events.push(call(
@@ -327,11 +323,8 @@ fn measure(groups: usize, log_ops: usize, log_layers: usize, rounds: usize) -> (
     }
     events.push(frame_end(1));
     gfx.consume_events(&events);
-    let image_commands = gfx
-        .surface_commands()
-        .iter()
-        .filter(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Image { .. }))
-        .count();
+    let image_commands = gfx.surface_store_handle().borrow().perf_snapshot().apply_calls
+        [yu_gfx::surface::kind::IMAGE] as usize;
     assert!(
         log_ops == 0 || image_commands > 0,
         "测量前提不成立:log_ops={log_ops} 但命令时刻 Image 命令为空"

@@ -240,25 +240,23 @@ fn run() -> Result<(), String> {
         };
         let mut lines = Vec::new();
         if let Some(state) = engine.gfx_state() {
-            for cmd in state.surface_commands() {
-                let yu_gfx::surface::SurfaceCommandKind::Copy { id, dest, source, region, .. } = &cmd.kind else {
-                    continue;
-                };
-                let dest_label = dest.layer.display();
-                let src = match source {
-                    yu_gfx::surface::SurfaceSource::Layer(k) => k.layer.display(),
-                    yu_gfx::surface::SurfaceSource::Group(v) => format!("group:{}", v.key.layer.display()),
-                    yu_gfx::surface::SurfaceSource::Screen(v) => format!("screen:{}", v.key.layer.display()),
-                    yu_gfx::surface::SurfaceSource::Root => "root".to_string(),
-                    _ => "(other)".to_string(),
-                };
-                if !dest_label.contains(&args.prefix) && !src.contains(&args.prefix) {
+            let store = state.surface_store_handle();
+            let store = store.borrow();
+            for layer in &frame.layers {
+                let id = layer.id.as_str_lossy();
+                if !id.contains(&args.prefix) {
                     continue;
                 }
-                lines.push(format!(
-                    "  COPY {:>4} {} <- {} region={region:?}",
-                    id, dest_label, src
-                ));
+                if let Some(view) = store.layer_by_id(&layer.id) {
+                    let (w, h) = (view.meta.width, view.meta.height);
+                    lines.push(format!(
+                        "  SURF {id:<12} v={} {}x{} dirty={}",
+                        view.version.0,
+                        w,
+                        h,
+                        store.dirty_layers().contains(&layer.id)
+                    ));
+                }
             }
         }
         for layer in &frame.layers {

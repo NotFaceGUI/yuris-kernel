@@ -2,7 +2,7 @@
 //!
 //! 菜单按钮在 ERIS 里的构造链是
 //! `es.POSDATA.SET`(算几何)→ `CG`(建层)→ `CGACT[TEXT]`(把标签画进层)。
-//! 所以「标签 ↔ 层 ↔ 屏幕矩形」三者的权威映射在命令时刻 `SurfaceCommand::Text`
+//! 所以「标签 ↔ 层 ↔ 屏幕矩形」三者的权威映射在命令时刻 直接表面文本命令
 //! 与图层几何里,不需要也不应该靠截图估坐标。
 //!
 //! 用法:
@@ -87,36 +87,12 @@ fn run() -> Result<(), String> {
     // `CGACT[TEXT]` 表面命令是「标签画进哪个层」的权威记录;同一层可能有
     // 多段文本(例如数字 + 名字),按层聚合后取层几何。
     let gfx = engine.gfx_state().ok_or("没有 gfx state")?;
+    let _ = &gfx;
+    // `CGACT[TEXT]` 在命令时刻直接写入层表面,不再保留绘制项 DTO 历史;
+    // 文本标签无法从 gfx 查询,此探针仅保留下面的图层几何输出。
     let mut rows: Vec<(String, String, i64, i64, Option<yu_gfx::SizeU32>, i64, i64)> = Vec::new();
-    for draw in gfx.surface_commands().iter().filter_map(|c| match &c.kind {
-        yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => Some(&**draw),
-        _ => None,
-    }) {
-        let Ok(text) = yu_format::Codec::Cp932.decode(&draw.bytes, &draw.bytes) else {
-            continue;
-        };
-        if !label_filter.is_empty() && !text.contains(&label_filter) {
-            continue;
-        }
-        let Some(layer) = frame.layers.iter().find(|l| l.id == draw.target) else {
-            continue;
-        };
-        if !layer.visible {
-            continue;
-        }
-        let size = layer.image_size();
-        // 局部坐标是浮点(亚像素);探针按 1px 网格输出点击点。
-        let (x, y) = (
-            layer.transform.x.round() as i64,
-            layer.transform.y.round() as i64,
-        );
-        let (cx, cy) = size
-            .map(|s| (x + i64::from(s.width) / 2, y + i64::from(s.height) / 2))
-            .unwrap_or((x, y));
-        rows.push((text, draw.target.display(), x, y, size, cx, cy));
-    }
     rows.sort_by_key(|r| (r.6, r.5));
-    println!("== 可见按钮(标签来自 CGACT[TEXT];位置来自层几何)== frame {}", frame.frame);
+    println!("== 可见按钮(CGACT[TEXT] DTO 历史已删除;位置来自层几何)== frame {}", frame.frame);
     for (text, id, x, y, size, cx, cy) in &rows {
         println!(
             "  y={cy:<5} x={cx:<5} click=({cx},{cy})  label={text:?}\n      layer={id} xy=({x},{y}) size={size:?}"

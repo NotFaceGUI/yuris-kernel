@@ -267,21 +267,28 @@ pub(crate) fn param_slot_index(name: &str, slot: u8, command: &str) -> Result<us
     Ok(n - 1)
 }
 
-/// 参数名尾部编号:`PINT2` → 2,`PINT` → 1。
-pub(crate) fn param_index_of(name: &str) -> Option<usize> {
-    let digits: String = name
-        .chars()
-        .rev()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    if digits.is_empty() {
-        Some(1)
-    } else {
-        digits.parse().ok()
+/// 参数名尾部编号(字节版;`PINT2` → 2,`PINT` → 1;无数字尾 ⇒ 1,
+/// 数值溢出 ⇒ `None`)。启动期参数计划与运行期诊断共用这一份实现。
+pub(crate) fn param_index_of_bytes(name: &[u8]) -> Option<usize> {
+    let mut end = name.len();
+    while end > 0 && name[end - 1].is_ascii_digit() {
+        end -= 1;
     }
+    if end == name.len() {
+        return Some(1);
+    }
+    let mut n: usize = 0;
+    for &b in &name[end..] {
+        n = n
+            .checked_mul(10)?
+            .checked_add(usize::from(b - b'0'))?;
+    }
+    Some(n)
+}
+
+/// 参数名尾部编号(`PINT2` → 2,`PINT` → 1;字符串入口)。
+pub(crate) fn param_index_of(name: &str) -> Option<usize> {
+    param_index_of_bytes(name.as_bytes())
 }
 
 /// 命令窗口复合赋值算子 → (交给宿主的增量值, 是否增量)。
@@ -290,7 +297,7 @@ pub(crate) fn param_index_of(name: &str) -> Option<usize> {
 /// 证据:`es_Sprite.yst:8173` 的 `X+=` 编译为 `X~1`;`es_SaveLoad.yst:623`
 /// 的 `A-=` 编译为 `A~2`(0.495 官方产物,`dump_pc_cmds 19` 实测)。
 /// `-=` 在这里取负,宿主统一按「加到当前值」处理。
-pub(super) fn compose_window_arg(comp: u16, value: Value) -> (Value, bool) {
+pub(crate) fn compose_window_arg(comp: u16, value: Value) -> (Value, bool) {
     let value = if comp == 2 {
         match value {
             Value::Int(n) => Value::Int(n.wrapping_neg()),
@@ -408,54 +415,29 @@ pub(super) fn target_var(w: &CmdWindow) -> Result<VarRef, yu_log::Diag> {
     ))
 }
 
-/// CP932 字符串的字符数(前导字节吞掉后继)。
+/// 字符串的字符数(按活动 codec 步进;薄封装 [`yu_format::Codec::char_count`])。
 pub fn str_char_count_with(codec: yu_format::Codec, bytes: &[u8]) -> usize {
-    let mut i = 0;
-    let mut n = 0;
-    while i < bytes.len() {
-        i += codec.char_len_at(bytes, i);
-        n += 1;
-    }
-    n
+    codec.char_count(bytes)
 }
 
 /// 按字符位置取子串(1 起算;手册 `VARACT` 例 5)。
 ///
-/// 字符边界统一走 [`crate::cp932_text`](CP932 lead byte 跳步),不在本文件
-/// 另写一套 —— 见该模块文档里的片头 LOGO 事故。
+/// 字符边界/切片统一委托 [`yu_format::Codec::slice_chars`],本文件不再另写
+/// 一套 —— 见 [`crate::cp932_text`] 模块文档里的片头 LOGO 事故。
 pub(super) fn copy_chars(bytes: &[u8], pos: usize, len: usize, codec: yu_format::Codec) -> Vec<u8> {
-    let n = str_char_count_with(codec, bytes);
+    let n = codec.char_count(bytes);
     let start = pos.saturating_sub(1).min(n);
-    slice_chars_with(codec, bytes, start, start + len)
+    codec.slice_chars(bytes, start, start + len)
 }
 
 /// 挖掉 `[pos, pos+len)` 字符,保留头尾(手册 `VARACT` 例 6)。
 pub(super) fn cut_chars(bytes: &[u8], pos: usize, len: usize, codec: yu_format::Codec) -> Vec<u8> {
-    let n = str_char_count_with(codec, bytes);
+    let n = codec.char_count(bytes);
     let start = pos.saturating_sub(1).min(n);
     let end = (start + len).min(n);
-    let mut out = slice_chars_with(codec, bytes, 0, start);
-    out.extend_from_slice(&slice_chars_with(codec, bytes, end, n));
+    let mut out = codec.slice_chars(bytes, 0, start);
+    out.extend_from_slice(&codec.slice_chars(bytes, end, n));
     out
-}
-
-pub(super) fn slice_chars_with(codec: yu_format::Codec, bytes: &[u8], start: usize, end: usize) -> Vec<u8> {
-    if start >= end {
-        return Vec::new();
-    }
-    let mut spans = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let step = codec.char_len_at(bytes, i);
-        spans.push((i, i + step));
-        i += step;
-    }
-    let start = start.min(spans.len());
-    let end = end.min(spans.len());
-    if start >= end {
-        return Vec::new();
-    }
-    bytes[spans[start].0..spans[end - 1].1].to_vec()
 }
 
 /// 半角 ASCII 大小写(`VARACT[UPPER/LOWER]`;手册 `variable/varact.html`

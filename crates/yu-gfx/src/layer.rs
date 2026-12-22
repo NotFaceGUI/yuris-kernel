@@ -1160,7 +1160,7 @@ pub struct Layer {
     pub display_rect: Option<CopyId>,
     /// `CG[FILE=""]` 的 1×1 符号表面被**整层** `RECTPAINT*` 改写后的实色
     /// (RGBA)。`Some` = 该层表面是均匀色,渲染器不再按 `texture` 的 1×1
-    /// 黑绘制;文本基面也用这个颜色。区域填充仍走 `SurfaceCommand::Image`,不改本字段。
+    /// 黑绘制;文本基面也用这个颜色。区域填充仍走 直接表面 Image 命令,不改本字段。
     ///
     /// 证据:EVID-J-04,官方 `RECTPAINT3` 把 32 位 `SET` 直接写进层表面,
     /// 之后读取的都是这块表面(手册 `cg/cgact.html`);ERIS 環境設定用

@@ -1,18 +1,33 @@
-//! 表面命令序回归:命令时刻发出的 SurfaceCommand 必须可观测且顺序正确。
+//! 表面命令时刻状态回归:命令时刻直接写入层表面/快照(真实像素与版本为真值)。
 
 mod support;
 use support::*;
-use yu_gfx::surface::{SurfaceCommandKind, SurfaceSource};
-use yu_gfx::CopyKind;
+use yu_gfx::TextureRef;
 
 #[test]
 fn command_time_surface_sequence_covers_cg_copy_text_image_swap_destroy() {
     let table = table();
     let mut gfx = state();
+    seed_asset(&gfx, b"a", 1, 1, vec![10, 20, 30, 255]);
+    seed_asset(&gfx, b"b", 1, 1, vec![40, 50, 60, 255]);
     gfx.consume_events(&[
         frame_start(1),
-        call(1, "CG", vec![arg(&table, "CG", "ID", s("A")), arg(&table, "CG", "FILE", s("a"))]),
-        call(1, "CG", vec![arg(&table, "CG", "ID", s("B")), arg(&table, "CG", "FILE", s("b"))]),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("A")),
+                arg(&table, "CG", "FILE", s("a")),
+            ],
+        ),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("B")),
+                arg(&table, "CG", "FILE", s("b")),
+            ],
+        ),
         // COPY2:独立目标 + 命令时刻源
         call(
             1,
@@ -23,73 +38,107 @@ fn command_time_surface_sequence_covers_cg_copy_text_image_swap_destroy() {
                 arg(&table, "CGACT", "ID2", s("B")),
             ],
         ),
-        // 文本与图像命令交错
-        call(
-            1,
-            "CGACT",
-            vec![
-                arg(&table, "CGACT", "TEXT", i(1)),
-                arg(&table, "CGACT", "ID", s("B")),
-                arg(&table, "CGACT", "SETSTR", s("x")),
-            ],
-        ),
-        call(
-            1,
-            "CGACT",
-            vec![
-                arg(&table, "CGACT", "MEIDO", i(1)),
-                arg(&table, "CGACT", "ID", s("B")),
-                arg(&table, "CGACT", "SET", i(128)),
-            ],
-        ),
-        call(
-            1,
-            "CGACT",
-            vec![
-                arg(&table, "CGACT", "SWAP2", i(1)),
-                arg(&table, "CGACT", "ID", s("A")),
-                arg(&table, "CGACT", "ID2", s("B")),
-            ],
-        ),
+    ]);
+    let snap_id = {
+        let f = gfx.frame();
+        let b = f
+            .layers
+            .iter()
+            .find(|l| l.id.display() == ":/W0/B")
+            .expect("B layer");
+        match b.texture {
+            TextureRef::Snapshot(id) => id.0,
+            ref other => panic!("B expected snapshot texture, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        layer_pixels(&gfx, ":/W0/B").expect("B surface").rgba,
+        vec![10, 20, 30, 255],
+        "COPY2 写目标为命令时刻源像素"
+    );
+    assert_eq!(
+        snapshot_pixels(&gfx, snap_id).expect("copy snapshot").rgba,
+        vec![10, 20, 30, 255]
+    );
+    assert_eq!(
+        layer_pixels(&gfx, ":/W0/A").expect("A surface").rgba,
+        vec![10, 20, 30, 255],
+        "COPY2 不修改源表面"
+    );
+    let b_copy_version = surface_version(&gfx, ":/W0/B").expect("B version");
+
+    // 文本与图像命令交错:Text 必须在命令时刻先写目标表面,随后 MEIDO 再写。
+    gfx.consume_events(&[call(
+        1,
+        "CGACT",
+        vec![
+            arg(&table, "CGACT", "TEXT", i(1)),
+            arg(&table, "CGACT", "ID", s("B")),
+            arg(&table, "CGACT", "SETSTR", s("x")),
+        ],
+    )]);
+    let b_text_version = surface_version(&gfx, ":/W0/B").expect("B version after text");
+    assert!(
+        b_text_version > b_copy_version,
+        "text 必须先于其后的 MEIDO 写入目标表面"
+    );
+    assert_eq!(
+        snapshot_pixels(&gfx, snap_id).expect("snapshot frozen").rgba,
+        vec![10, 20, 30, 255],
+        "后续文本写入不得回改已冻结的 COPY2 快照"
+    );
+
+    gfx.consume_events(&[call(
+        1,
+        "CGACT",
+        vec![
+            arg(&table, "CGACT", "MEIDO", i(1)),
+            arg(&table, "CGACT", "ID", s("B")),
+            arg(&table, "CGACT", "SET", i(128)),
+        ],
+    )]);
+    let b_meido_version = surface_version(&gfx, ":/W0/B").expect("B version after meido");
+    assert!(
+        b_meido_version > b_text_version,
+        "MEIDO 必须在 text 之后执行"
+    );
+    let b_after_meido = layer_pixels(&gfx, ":/W0/B").expect("B after meido").rgba;
+
+    // SWAP2:脚本名 A/B 指向的当前表面互换。
+    gfx.consume_events(&[call(
+        1,
+        "CGACT",
+        vec![
+            arg(&table, "CGACT", "SWAP2", i(1)),
+            arg(&table, "CGACT", "ID", s("A")),
+            arg(&table, "CGACT", "ID2", s("B")),
+        ],
+    )]);
+    assert_eq!(
+        layer_pixels(&gfx, ":/W0/A").expect("A after swap").rgba,
+        b_after_meido,
+        "SWAP2 后 A 持有 B 原表面"
+    );
+    assert_eq!(
+        layer_pixels(&gfx, ":/W0/B").expect("B after swap").rgba,
+        vec![10, 20, 30, 255],
+        "SWAP2 后 B 持有 A 原表面"
+    );
+
+    // CGEND A:销毁 A 的当前表面;已 COPY 到别层/快照的像素不受影响。
+    gfx.consume_events(&[
         call(1, "CGEND", vec![arg(&table, "CGEND", "ID", s("A"))]),
         frame_end(1),
     ]);
-    let cmds = gfx.surface_commands();
-    let kinds: Vec<&'static str> = cmds
-        .iter()
-        .map(|c| match &c.kind {
-            SurfaceCommandKind::Create { .. } => "create",
-            SurfaceCommandKind::ResetBase { .. } => "reset",
-            SurfaceCommandKind::Clear { .. } => "clear",
-            SurfaceCommandKind::Destroy { .. } => "destroy",
-            SurfaceCommandKind::Copy { .. } => "copy",
-            SurfaceCommandKind::Image { .. } => "image",
-            SurfaceCommandKind::Text { .. } => "text",
-            SurfaceCommandKind::TextGlyph { .. } => "text_glyph",
-            SurfaceCommandKind::Swap { .. } => "swap",
-            SurfaceCommandKind::Load { .. } => "load",
-            SurfaceCommandKind::Present { .. } => "present",
-        })
-        .collect();
-    // 文本与 MEIDO 必须按真实命令序相邻:Text 在 Image 之前。
-    let text_at = kinds.iter().position(|k| *k == "text").expect("text command");
-    let image_at = kinds.iter().position(|k| *k == "image").expect("image command");
-    assert!(text_at < image_at, "text 必须先于其后的 MEIDO: {kinds:?}");
-    assert!(kinds.contains(&"copy"), "COPY2 必须发 Copy: {kinds:?}");
-    assert!(kinds.contains(&"swap"), "SWAP2 必须发 Swap: {kinds:?}");
-    assert!(kinds.contains(&"destroy"), "CGEND 必须发 Destroy: {kinds:?}");
-
-    // Copy 语义:目标独立、源为命令时刻层键、类型为 Copy2。
-    let copy = cmds
-        .iter()
-        .find_map(|c| match &c.kind {
-            SurfaceCommandKind::Copy { dest, source, kind, .. } => Some((dest, source, *kind)),
-            _ => None,
-        })
-        .expect("copy");
-    assert_eq!(copy.0.layer, yu_gfx::LayerId::new(b":/W0/B".to_vec()));
-    assert!(matches!(copy.1, SurfaceSource::Layer(_)));
-    assert_eq!(copy.2, CopyKind::Copy2);
+    assert!(surface_version(&gfx, ":/W0/A").is_none(), "CGEND 销毁 A 表面");
+    assert_eq!(
+        layer_pixels(&gfx, ":/W0/B").expect("B survives").rgba,
+        vec![10, 20, 30, 255]
+    );
+    assert_eq!(
+        snapshot_pixels(&gfx, snap_id).expect("snapshot survives").rgba,
+        vec![10, 20, 30, 255]
+    );
 }
 
 #[test]
@@ -110,75 +159,72 @@ fn repeated_text_commands_are_not_deduplicated_in_surface_sequence() {
     };
     gfx.consume_events(&[
         frame_start(1),
-        call(1, "CG", vec![arg(&table, "CG", "ID", s("T")), arg(&table, "CG", "FILE", s(""))]),
-        text_cmd(),
-        text_cmd(),
-        frame_end(1),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("T")),
+                arg(&table, "CG", "FILE", s("")),
+            ],
+        ),
     ]);
-    let n = gfx
-        .surface_commands()
-        .iter()
-        .filter(|c| matches!(c.kind, SurfaceCommandKind::Text { .. }))
-        .count();
-    assert_eq!(n, 2, "官方 CGACT[TEXT] 非幂等,两次相同命令必须逐条记录");
+    let v0 = surface_version(&gfx, ":/W0/T").expect("T surface");
+    gfx.consume_events(&[text_cmd()]);
+    let v1 = surface_version(&gfx, ":/W0/T").expect("T after first text");
+    assert!(v1 > v0, "首次 CGACT[TEXT] 必须写入表面");
+    gfx.consume_events(&[text_cmd(), frame_end(1)]);
+    let v2 = surface_version(&gfx, ":/W0/T").expect("T after second text");
+    assert!(v2 > v1, "官方 CGACT[TEXT] 非幂等,两次相同命令必须逐条写入");
 }
 
 #[test]
 fn trim_surface_size_is_fed_back_to_layer_rectangle() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-    use yu_gfx::host::SurfaceDriver;
-    use yu_gfx::surface::{SurfaceAck, SurfaceCommand, SurfaceVersionId};
-    use yu_gfx::{GfxHost, SizeU32};
-    use yu_rt::event::{Domain, GraphicsHost};
-
-    struct TrimDriver;
-    impl SurfaceDriver for TrimDriver {
-        fn apply_surface(
-            &mut self,
-            _cmd: &SurfaceCommand,
-            _state: &yu_gfx::GfxState,
-        ) -> Result<SurfaceAck, yu_log::Diag> {
-            Ok(SurfaceAck {
-                version: SurfaceVersionId(1),
-            })
-        }
-        fn applied_surface_size(&mut self, cmd: &SurfaceCommand) -> Option<SizeU32> {
-            matches!(
-                &cmd.kind,
-                SurfaceCommandKind::Image { action, .. } if action == "trim"
-            )
-            .then_some(SizeU32 {
-                width: 1,
-                height: 1,
-            })
-        }
-    }
-
     let table = table();
-    let state = Rc::new(RefCell::new(state()));
-    let mut host = GfxHost::new(Rc::clone(&state));
-    host.set_surface_driver(Box::new(TrimDriver));
-    let event = call(
-        1,
-        "CG",
-        vec![
-            arg(&table, "CG", "ID", s("T")),
-            arg(&table, "CG", "FILE", s("")),
-            arg(&table, "CG", "SX", i(4)),
-            arg(&table, "CG", "SY", i(4)),
-        ],
+    let mut gfx = state();
+    let mut rgba = vec![0u8; 4 * 4 * 4];
+    let at = ((2 * 4 + 2) * 4) as usize;
+    rgba[at..at + 4].copy_from_slice(&[9, 8, 7, 255]);
+    seed_asset(&gfx, b"trim4", 4, 4, rgba);
+    gfx.set_asset_size(
+        b"trim4",
+        yu_gfx::SizeU32 {
+            width: 4,
+            height: 4,
+        },
     );
-    host.apply_event(&event);
-    // 通过域接口走 CGACT;GfxHost 在同步回调末尾驱动表面命令并回写尺寸。
-    let trim_args = [
-        arg(&table, "CGACT", "ID", s("T")),
-        arg(&table, "CGACT", "TRIM", i(1)),
-        arg(&table, "CGACT", "SET", i(15)),
-    ];
-    host.apply_domain(Domain::Graphics, "CGACT", &trim_args, 1, None, None);
-    let info = state
-        .borrow()
+    gfx.consume_events(&[
+        frame_start(1),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("T")),
+                arg(&table, "CG", "FILE", s("trim4")),
+                arg(&table, "CG", "SX", i(4)),
+                arg(&table, "CG", "SY", i(4)),
+            ],
+        ),
+    ]);
+    assert_eq!(surface_size(&gfx, ":/W0/T"), Some((4, 4)));
+    gfx.consume_events(&[
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("T")),
+                arg(&table, "CGACT", "TRIM", i(1)),
+                arg(&table, "CGACT", "SET", i(15)),
+            ],
+        ),
+        frame_end(1),
+    ]);
+    assert_eq!(surface_size(&gfx, ":/W0/T"), Some((1, 1)));
+    assert_eq!(
+        layer_pixel(&gfx, ":/W0/T", 0, 0),
+        Some([9, 8, 7, 255]),
+        "TRIM 裁到唯一不透明像素"
+    );
+    let info = gfx
         .query_info(
             "CGINFO",
             &[
@@ -188,4 +234,14 @@ fn trim_surface_size_is_fed_back_to_layer_rectangle() {
         )
         .expect("CGINFO query");
     assert_eq!(info.as_int(), Some(1), "TRIM must update layer +0x78 width");
+    let info = gfx
+        .query_info(
+            "CGINFO",
+            &[
+                arg(&table, "CGINFO", "ID", s("T")),
+                arg(&table, "CGINFO", "SY", i(1)),
+            ],
+        )
+        .expect("CGINFO query");
+    assert_eq!(info.as_int(), Some(1), "TRIM must update layer +0x7c height");
 }

@@ -5,6 +5,12 @@
 use super::helpers::*;
 use super::*;
 
+/// `VARINFO SEARCH` 的针值求值来源(参考 `Cmd` 或 Plan 预编译窗口)。
+pub(crate) enum VarinfoNeedle<'a> {
+    Cmd(&'a Cmd),
+    Plan(&'a [crate::plan::VarinfoArgPlan]),
+}
+
 impl Vm {
 
     // ---------------------------------------------------------- 变量
@@ -492,10 +498,6 @@ impl Vm {
         // `es_scenario_lexer.yst` 全靠它做字符分类。因此它是**真查询项**,
         // 不再按惰性参数吞掉。跨版本门控由 `SemanticProfile` 决定
         // (`Inert` = 0.495 及更早;`FirstChar` = v555 起)。
-        let sjis_inert = self.semantics().varinfo_sjis == crate::semantics::SjisCodeMode::Inert;
-        // UTF8CODE 只在 UTF-8 执行路线启用;CP932/GBK/Big5 保持官方 0.495
-        // 的惰性 no-op,不改变既有游戏行为。
-        let utf8_active = self.script_text_codec(st.script_id) == yu_format::Codec::Utf8;
         let mut inert_stub: Option<&'static str> = None;
         // 全部数值槽(SEARCH 的针值与 `NO=` 起始下标要用)。
         let mut flags: smallvec::SmallVec<[(u8, i64); 8]> = smallvec::SmallVec::new();
@@ -509,37 +511,82 @@ impl Vm {
                 slot => {
                     let v = self.eval_window_ref(st, w)?;
                     if let Some(n) = v.as_int() {
-                        flags.push((slot, n));
-                        // 「查询项」= 置位的旗标参数,**排除辅助参数**
-                        // (`INT`/`FLT`/`STR` 是 SEARCH 的针值,`NO` 是起始
-                        // 下标,`NO2` 是 STRFIRST 的结束下标)。按名字排除,
-                        // 不按槽号区间 —— 后者的区间在版本间会位移
-                        // (`17..=20` 在 v494 上是错的)。
-                        let name = varinfo_names.get(usize::from(slot)).map(String::as_str);
-                        let is_helper = matches!(name, Some("INT" | "FLT" | "STR" | "NO" | "NO2"))
-                            || (name == Some("UTF8CODE") && !utf8_active)
-                            || (sjis_inert && name == Some("SJISCODE"));
-                        if n != 0 {
-                            match name {
-                                Some("SJISCODE") if sjis_inert => {
-                                    inert_stub = Some("VARINFO.SJISCODE")
-                                }
-                                Some("UTF8CODE") if !utf8_active => {
-                                    inert_stub = Some("VARINFO.UTF8CODE")
-                                }
-                                // 555:`NO2` 是 `STRFIRST` 的结束下标从属参数;
-                                // 单独出现时无可查询项,按对齐 no-op(不 fatal)。
-                                Some("NO2") => inert_stub = Some("VARINFO.NO2"),
-                                _ => {}
-                            }
-                        }
-                        if op.is_none() && n != 0 && !is_helper {
-                            op = Some((slot, n));
-                        }
+                        self.varinfo_record_flag(
+                            varinfo_names,
+                            slot,
+                            n,
+                            &mut flags,
+                            &mut op,
+                            &mut inert_stub,
+                        );
                     }
                 }
             }
         }
+        self.varinfo_apply(
+            st,
+            varinfo_names,
+            set,
+            target,
+            &flags,
+            op,
+            inert_stub,
+            VarinfoNeedle::Cmd(cmd),
+        )
+    }
+
+    /// 记录一个 VARINFO 旗标值并更新查询项/惰性对齐判断(参考/Plan 共用)。
+    pub(crate) fn varinfo_record_flag(
+        &self,
+        varinfo_names: &[String],
+        slot: u8,
+        n: i64,
+        flags: &mut smallvec::SmallVec<[(u8, i64); 8]>,
+        op: &mut Option<(u8, i64)>,
+        inert_stub: &mut Option<&'static str>,
+    ) {
+        flags.push((slot, n));
+        let sjis_inert =
+            self.semantics().varinfo_sjis == crate::semantics::SjisCodeMode::Inert;
+        // UTF8CODE 只在 UTF-8 执行路线启用;CP932/GBK/Big5 保持官方 0.495
+        // 的惰性 no-op,不改变既有游戏行为。
+        let utf8_active = self.script_codec == yu_format::Codec::Utf8;
+        // 「查询项」= 置位的旗标参数,**排除辅助参数**
+        // (`INT`/`FLT`/`STR` 是 SEARCH 的针值,`NO` 是起始下标,`NO2` 是
+        // STRFIRST 的结束下标)。按名字排除,不按槽号区间 —— 后者的区间在
+        // 版本间会位移(`17..=20` 在 v494 上是错的)。
+        let name = varinfo_names.get(usize::from(slot)).map(String::as_str);
+        let is_helper = matches!(name, Some("INT" | "FLT" | "STR" | "NO" | "NO2"))
+            || (name == Some("UTF8CODE") && !utf8_active)
+            || (sjis_inert && name == Some("SJISCODE"));
+        if n != 0 {
+            match name {
+                Some("SJISCODE") if sjis_inert => *inert_stub = Some("VARINFO.SJISCODE"),
+                Some("UTF8CODE") if !utf8_active => *inert_stub = Some("VARINFO.UTF8CODE"),
+                // 555:`NO2` 是 `STRFIRST` 的结束下标从属参数;单独出现时
+                // 无可查询项,按对齐 no-op(不 fatal)。
+                Some("NO2") => *inert_stub = Some("VARINFO.NO2"),
+                _ => {}
+            }
+        }
+        if op.is_none() && n != 0 && !is_helper {
+            *op = Some((slot, n));
+        }
+    }
+
+    /// `VARINFO` 语义体(参考 `op_varinfo` 与 Plan `FastOp::Varinfo` 共用)。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn varinfo_apply(
+        &mut self,
+        st: &mut ExecState,
+        varinfo_names: &[String],
+        set: Option<crate::expr::LValue>,
+        target: Option<crate::expr::LValue>,
+        flags: &[(u8, i64)],
+        op: Option<(u8, i64)>,
+        inert_stub: Option<&'static str>,
+        needle: VarinfoNeedle<'_>,
+    ) -> Result<StepOutcome, VmError> {
         let (slot, _) = match op {
             Some(op) => op,
             None => {
@@ -782,7 +829,7 @@ impl Vm {
             // 从 NO 号元素开始在一维数组里找第一个相等的元素,返回下标,
             // 找不到返回 -1。要搜索的值由 `INT=`/`FLT=`/`STR=` 参数给出。
             Some("SEARCH") => {
-                let need = array_needle(&varinfo_names, self, cmd, st, set_var)?;
+                let need = self.varinfo_needle_value(st, varinfo_names, set_var, needle)?;
                 let (ty, dims) = shape;
                 let (ty, dims) = (ty, dims.to_vec()); // SmallVec -> owned for search helper
                 if dims.len() != 1 {
@@ -796,7 +843,7 @@ impl Vm {
                 // `NO=` 槽号同样按参数名解析(写死 20 在 v494 上会取不到)。
                 let no_slot = varinfo_no_slot(&varinfo_names);
                 let start = no_slot
-                    .and_then(|s| flags_get(&flags, s))
+                    .and_then(|s| flags_get(flags, s))
                     .unwrap_or(0)
                     .max(0);
                 let found = match &need {
@@ -840,11 +887,11 @@ impl Vm {
                     Value::Int(0)
                 } else {
                     let start = varinfo_slot(&varinfo_names, "NO")
-                        .and_then(|s| flags_get(&flags, s))
+                        .and_then(|s| flags_get(flags, s))
                         .unwrap_or(0)
                         .max(0) as usize;
                     let end = varinfo_slot(&varinfo_names, "NO2")
-                        .and_then(|s| flags_get(&flags, s))
+                        .and_then(|s| flags_get(flags, s))
                         .unwrap_or(len as i64 - 1)
                         .max(0) as usize;
                     let end = end.min(len - 1);
@@ -893,6 +940,40 @@ impl Vm {
             self.write_target(st, &t, &result_val)?;
         }
         Ok(StepOutcome::Continue)
+    }
+
+    /// `VARINFO SEARCH` 取针值:参考路径从 Cmd 窗口求值,Plan 路径从
+    /// 预编译窗口计划求值(两者同口径:只取第一个匹配 needle 槽的窗口)。
+    fn varinfo_needle_value(
+        &mut self,
+        st: &ExecState,
+        varinfo_names: &[String],
+        set_var: VarRef,
+        needle: VarinfoNeedle<'_>,
+    ) -> Result<Option<Value>, VmError> {
+        match needle {
+            VarinfoNeedle::Cmd(cmd) => array_needle(varinfo_names, self, cmd, st, set_var),
+            VarinfoNeedle::Plan(args) => {
+                let ty = self.store.shape(set_var).map(|s| s.0);
+                let want = match ty {
+                    Some(ElemType::Str) => "STR",
+                    Some(ElemType::Float) => "FLT",
+                    Some(ElemType::Int) => "INT",
+                    None => return Ok(None),
+                };
+                let Some(slot) = varinfo_slot(varinfo_names, want) else {
+                    return Ok(None);
+                };
+                for arg in args {
+                    if let crate::plan::VarinfoArgPlan::Flag { slot: kind, expr } = arg {
+                        if *kind == slot {
+                            return Ok(Some(self.eval_plan_expr(st, expr)?));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+        }
     }
 
     /// 写回一个左值(保留下标);系统变量目标 ⇒ 挂号(DIV-RT-007)。
@@ -944,7 +1025,7 @@ impl Vm {
 
     /// `VARACT`:手册 `variable/varact.html`;引擎 §3.26。
     pub(super) fn op_varact(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
-        self.varact_calls = self.varact_calls.saturating_add(1);
+        self.note_varact_call();
         if self.prof_commands {
             *self
                 .prof_varact_sites
@@ -979,6 +1060,18 @@ impl Vm {
                 &fallback_plan
             }
         };
+        self.varact_apply(st, plan, set, letv, &flags)
+    }
+
+    /// `VARACT` 语义体(参考 `op_varact` 与 Plan `FastOp::Varact` 共用)。
+    pub(crate) fn varact_apply(
+        &mut self,
+        st: &mut ExecState,
+        plan: &crate::vm::VaractPlan,
+        set: Option<crate::expr::LValue>,
+        letv: Option<crate::expr::LValue>,
+        flags: &[(u8, i64)],
+    ) -> Result<StepOutcome, VmError> {
         let present = |slot: u8| flags.iter().any(|(s, _)| *s == slot);
         let flag_slot = |slot: Option<u8>| slot.is_some_and(present);
         let num = |slot: Option<u8>| {
@@ -1013,7 +1106,7 @@ impl Vm {
             }
         }
         if flag_slot(plan.type_slot) {
-            self.varact_type_calls = self.varact_type_calls.saturating_add(1);
+            self.note_varact_type();
             // TYPE:按目标类型转换(手册例 1/2;§3.22)。
             //
             // **LET 可缺省**:侧线 §第七轮第 6 条已取证 —— 引擎 `0x4542ab`
@@ -1062,7 +1155,7 @@ impl Vm {
         // —— 后者恒真,会把每条 VARACT 都误判进 INIT/G_* 分支并提前返回。
         let any_g = plan.g_slots.iter().any(|(slot, _)| present(*slot));
         if flag_slot(plan.init_slot) || any_g {
-            self.varact_init_calls = self.varact_init_calls.saturating_add(1);
+            self.note_varact_init();
             if !flag_slot(plan.init_slot) {
                 // INIT **不在场**:引擎判定链 `je 0x454e05`(函数尾)——
                 // 什么都不做(旁线 §3.26 ③)。判据是在场,与值无关。
@@ -1168,35 +1261,48 @@ impl Vm {
         };
         let out;
         let codec = self.script_text_codec(st.script_id);
-        self.varact_bytes = self.varact_bytes.saturating_add(bytes.len() as u64);
+        let op_index = if flag_slot(plan.copy_slot) {
+            0
+        } else if flag_slot(plan.cut_slot) {
+            1
+        } else if flag_slot(plan.upper_slot) {
+            2
+        } else if flag_slot(plan.upper2_slot) {
+            3
+        } else if flag_slot(plan.lower_slot) {
+            4
+        } else if flag_slot(plan.lower2_slot) {
+            5
+        } else if flag_slot(plan.hantozen_slot) {
+            6
+        } else if flag_slot(plan.zentohan_slot) {
+            7
+        } else {
+            usize::MAX
+        };
+        if op_index != usize::MAX {
+            self.note_varact_text(bytes.len(), op_index);
+        }
         if flag_slot(plan.copy_slot) || flag_slot(plan.cut_slot) {
             let pos = num(plan.pos_slot).max(1) as usize;
             let len = num(plan.length_slot).max(0) as usize;
             out = if flag_slot(plan.copy_slot) {
-                self.varact_ops[0] = self.varact_ops[0].saturating_add(1);
                 copy_chars(&bytes, pos, len, codec)
             } else {
-                self.varact_ops[1] = self.varact_ops[1].saturating_add(1);
                 cut_chars(&bytes, pos, len, codec)
             };
         } else if flag_slot(plan.upper_slot) {
-            self.varact_ops[2] = self.varact_ops[2].saturating_add(1);
             out = ascii_case(&bytes, true, codec);
         } else if flag_slot(plan.upper2_slot) {
-            self.varact_ops[3] = self.varact_ops[3].saturating_add(1);
             out = fullwidth_case(&bytes, true, codec);
         } else if flag_slot(plan.lower_slot) {
-            self.varact_ops[4] = self.varact_ops[4].saturating_add(1);
             out = ascii_case(&bytes, false, codec);
         } else if flag_slot(plan.lower2_slot) {
-            self.varact_ops[5] = self.varact_ops[5].saturating_add(1);
             out = fullwidth_case(&bytes, false, codec);
         } else if flag_slot(plan.hantozen_slot) {
-            self.varact_ops[6] = self.varact_ops[6].saturating_add(1);
             // 半角→全角:表/算法逐条见 `crate::case_tables`(0x4546aa..)。
             out = crate::case_tables::hantozen_with(&bytes, codec);
         } else if flag_slot(plan.zentohan_slot) {
-            self.varact_ops[7] = self.varact_ops[7].saturating_add(1);
             // 全角→半角:0x4548cf.. / 0x46b395。
             out = crate::case_tables::zentohan_with(&bytes, codec);
         } else {
@@ -1257,7 +1363,7 @@ impl Vm {
             .flatten()
             .is_some_and(|last| last == generation)
         {
-            self.restore_skips = self.restore_skips.saturating_add(1);
+            self.note_varact_restore_skip();
             return Ok(());
         }
         let mut rows = 0u64;
@@ -1276,7 +1382,7 @@ impl Vm {
             // 可观察状态与重建一致。
             self.store.reset_declared(g.var, g.ty, &g.dims, &g.init);
         }
-        self.restore_rows = self.restore_rows.saturating_add(rows);
+        self.note_varact_restore_rows(rows);
         if let Some(slot) = self.last_global_restore.get_mut(key) {
             *slot = Some(self.store.generation());
         }

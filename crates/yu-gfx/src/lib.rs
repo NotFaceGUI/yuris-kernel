@@ -38,22 +38,38 @@
 //! ```
 
 #![allow(clippy::result_large_err)]
-#![forbid(unsafe_code)]
+// 除 Android 官方 libpng FFI 模块（`png_libpng`，仅该模块局部 allow）外禁止 unsafe。
+#![deny(unsafe_code)]
+
+extern crate self as yu_gfx;
 
 pub mod error;
 pub mod frame;
 pub mod group;
 pub mod host;
+pub mod imagefilters;
+pub mod imageop;
 pub mod json;
 pub mod layer;
 pub mod op;
 pub mod pass;
 pub mod path;
+pub mod scale;
 pub mod state;
 pub mod surface;
+pub mod surface_store;
 pub mod table;
 pub mod text;
+pub mod text_compose;
+pub mod texture;
+pub mod texture_store;
+pub mod tuning;
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
+pub mod png_libpng;
 pub mod transition;
+pub mod compose;
+pub mod surface_session;
 
 pub use error::{DiagAt, FrameDiag, MAX_FRAME_AT};
 pub use frame::{
@@ -61,7 +77,7 @@ pub use frame::{
     FilterMode, FilterSource, MipFilter, TextureFilter, Viewport, WindowState,
 };
 pub use group::GroupDraw;
-pub use host::{GfxHost, LayerCapture, PsbProbe, SurfaceDriver};
+pub use host::{GfxHost, LayerCapture, PsbProbe};
 pub use layer::{
     fixed_pipeline_alpha, shader_alpha, Affine, BlendConfidence, BlendFactor, BlendMode, BlendOp,
     CopyId, EngineValue, FixedPipelineState, ImageFormat, Layer, LayerId, LayerKind, LayerStatus,
@@ -72,13 +88,18 @@ pub use op::{CopyKind, CopyRegion, ImageAction, Op, OpStatus};
 pub use pass::{Pass, PassTarget};
 pub use state::{GfxConfig, GfxState, TextView, TextureSampler};
 pub use surface::{
-    ImageParams, MockSurfaceSink, PixelSurface, SurfaceAck, SurfaceBase, SurfaceCommand,
-    SurfaceCommandKind, SurfaceKey, SurfaceMeta, SurfaceReadback, SurfaceSink, SurfaceSource,
+    ImageParams, PixelSurface, SurfaceAck, SurfaceBase, SurfaceMeta, SurfaceSource,
     SurfaceVersionId, SurfaceView,
 };
+pub use surface_store::{SurfaceStore, SurfaceStorePerf, SurfaceStoreStats};
+pub use surface_session::{SurfacePerfSnapshot, SURFACE_KIND_NAMES};
 pub use table::{ParamTable, ResolvedArg};
 pub use text::{
     GlyphAtlasRef, TextDraw, TextFlagsSource, TextFontRequest, TextGlyph,
     TextGlyphStyle, TextLayoutFrame, TextRun, TextStroke, TextStyle,
 };
+pub use text_compose::{TextCacheStats, TextComposer, TextPaintStats};
+pub use texture::{Texture, SOLID_BLACK_PX, SOLID_EMPTY};
+pub use texture_store::{AssetIssue, TextureStore};
 pub use transition::{MaskTransform, TransitionDraw};
+pub use tuning::{PngBackend, RenderTuning};

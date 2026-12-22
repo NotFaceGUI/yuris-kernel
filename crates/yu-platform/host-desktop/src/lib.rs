@@ -12,13 +12,12 @@
 //!
 //! # 上屏路径
 //!
-//! 当前版本复用 `Engine::tick_realtime()` 的 RGBA 读回帧,上传到一张
-//! `Rgba8Unorm` 纹理后全屏 blit 到窗口 surface。GPU 设备与 engine 的
-//! `WgpuRenderer` **共用同一个 instance/device/queue**(见 `Engine::wgpu_renderer`),
-//! 因此不存在第二个 GPU 设备。
-//!
-//! 下一阶段会把最后的显示缩放 pass 直接写 surface(去掉 CPU readback),
-//! 本 crate 的 `Presenter` 就是那个接入点。
+//! 当前版本在 tick 前 acquire 当前 swapchain frame,把 frame view 与
+//! `CommandEncoder` 交给引擎直出:screen pass 直接写入 swapchain(不再经中间
+//! screen texture / CPU readback / 全屏 blit),egui 叠层在同一 view+encoder
+//! 上追加后一次 submit/present。GPU 设备与 engine 的 `WgpuRenderer`
+//! **共用同一个 instance/device/queue**(见 `Engine::wgpu_renderer`),
+//! 因此不存在第二个 GPU 设备;`Presenter` 只保留 acquire/present 职责。
 //!
 //! # 输入
 //!
@@ -568,30 +567,21 @@ pub fn run(engine: Engine, opts: HostOptions) -> Result<(), String> {
 
 // ---------------------------------------------------------------- presenter
 
+/// 桌面窗口与 swapchain 持有者:只负责 acquire/resize/submit/present。
+///
+/// 游戏帧由引擎直出写入当前 swapchain frame view(不再经中间 screen
+/// texture 全屏 blit);egui overlay 也在同一 view/encoder 上追加。
 struct Presenter {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     format: wgpu::TextureFormat,
-    pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    bind_group: wgpu::BindGroup,
-    size: (u32, u32),
     adapter: String,
-    /// GPU 直呈现键 `(引擎屏幕代际, 宽, 高)`;`None` = 走 `upload` 的拷贝路径。
-    direct: Option<(u64, u32, u32)>,
 }
 
 impl Presenter {
-    fn new(
-        window: Arc<Window>,
-        pixel: bool,
-        gpu: &yu_backend_wgpu::GpuContext,
-    ) -> Result<Self, String> {
+    fn new(window: Arc<Window>, gpu: &yu_backend_wgpu::GpuContext) -> Result<Self, String> {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -641,128 +631,14 @@ impl Presenter {
         };
         surface.configure(&device, &config);
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("yu-host-desktop present"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("present.wgsl").into()),
-        });
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("yu-host-desktop present bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("yu-host-desktop present layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("yu-host-desktop present pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("yu-host-desktop present sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: if pixel {
-                wgpu::FilterMode::Nearest
-            } else {
-                wgpu::FilterMode::Linear
-            },
-            min_filter: if pixel {
-                wgpu::FilterMode::Nearest
-            } else {
-                wgpu::FilterMode::Linear
-            },
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-
-        let (texture, view, bind_group) =
-            create_target(&device, &bind_group_layout, &sampler, 1, 1, [0, 0, 0, 255]);
-
         Ok(Self {
             surface,
             device,
             queue,
             config,
             format,
-            pipeline,
-            bind_group_layout,
-            sampler,
-            texture,
-            view,
-            bind_group,
-            size: (1, 1),
             adapter: adapter_name,
-            direct: None,
         })
-    }
-
-    /// GPU 直呈现:直接采样引擎屏幕纹理(同一 device,免读回+重上传)。
-    ///
-    /// `(id, 宽, 高)` 未变时不重建视图/bind group。队列提交顺序保证
-    /// 「上一提交的采样 < 下一提交的写入」,跨提交采样安全。
-    fn bind_screen(&mut self, texture: &wgpu::Texture, id: u64, width: u32, height: u32) {
-        if self.direct == Some((id, width, height)) && self.size == (width, height) {
-            return;
-        }
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("yu-host-desktop present bind group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
-        self.view = view;
-        self.bind_group = bind_group;
-        self.size = (width, height);
-        self.direct = Some((id, width, height));
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -775,46 +651,6 @@ impl Presenter {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-    }
-
-    fn upload(&mut self, surface: &Surface) {
-        if surface.width == 0 || surface.height == 0 {
-            return;
-        }
-        let was_direct = self.direct.take().is_some();
-        if was_direct || self.size != (surface.width, surface.height) {
-            let (texture, view, bind_group) = create_target(
-                &self.device,
-                &self.bind_group_layout,
-                &self.sampler,
-                surface.width,
-                surface.height,
-                [0, 0, 0, 255],
-            );
-            self.texture = texture;
-            self.view = view;
-            self.bind_group = bind_group;
-            self.size = (surface.width, surface.height);
-        }
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &surface.rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(surface.width * 4),
-                rows_per_image: Some(surface.height),
-            },
-            wgpu::Extent3d {
-                width: surface.width,
-                height: surface.height,
-                depth_or_array_layers: 1,
-            },
-        );
     }
 
     fn acquire(&mut self) -> Result<wgpu::SurfaceTexture, String> {
@@ -834,45 +670,15 @@ impl Presenter {
     }
 }
 
-fn create_target(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
+/// 已 acquire 的 swapchain 帧 + 游戏直出 encoder(egui 追加后一次 submit)。
+struct PendingPresent {
+    frame: wgpu::SurfaceTexture,
+    view: wgpu::TextureView,
+    encoder: wgpu::CommandEncoder,
+    format: wgpu::TextureFormat,
     width: u32,
     height: u32,
-    clear: [u8; 4],
-) -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("yu-host-desktop game frame"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("yu-host-desktop present bind group"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-        ],
-    });
-    let _ = clear;
-    (texture, view, bind_group)
+    content_rect: (f32, f32, f32, f32),
 }
 
 // ---------------------------------------------------------------- app
@@ -966,6 +772,8 @@ struct App {
     egui_state: Option<egui_winit::State>,
     egui_renderer: Option<egui_wgpu::Renderer>,
     last_surface: Option<Arc<Surface>>,
+    /// 本轮 tick 已 acquire 的 swapchain 帧与游戏直出 encoder。
+    pending_present: Option<PendingPresent>,
     next_frame: Instant,
     started: Instant,
     frames: u64,
@@ -1080,6 +888,9 @@ impl App {
         let opts_profile_commands = opts.profile_commands;
         if !profile_frames.is_empty() || opts_profile_commands {
             engine.set_command_profile(true);
+            engine.set_command_profile_sample(1);
+        } else if opts.spike_log.is_some() || std::env::var_os("YU_TEXT_TRACE").is_some() {
+            engine.set_command_hit_counters(true);
         }
         // 长帧取证:显式路径打不开 = 硬失败(用户点名的现场,不许静默)。
         let spike_writer = match opts.spike_log.clone() {
@@ -1140,6 +951,7 @@ impl App {
             egui_state: None,
             egui_renderer: None,
             last_surface: None,
+            pending_present: None,
             next_frame: Instant::now(),
             started: Instant::now(),
             frames: 0,
@@ -1498,6 +1310,39 @@ impl App {
         }
     }
 
+    /// 提前 acquire 当前 swapchain 帧并建好编码器,供 tick 直出 + draw 追加 overlay。
+    fn acquire_pending(&mut self) -> Result<Option<PendingPresent>, String> {
+        let (width, height) = self.window_size();
+        if width == 0 || height == 0 {
+            return Ok(None);
+        }
+        let (game_w, game_h) = self.viewport;
+        let Some(presenter) = self.presenter.as_mut() else {
+            return Ok(None);
+        };
+        presenter.resize(width, height);
+        let frame = presenter.acquire()?;
+        let (target_w, target_h) = (presenter.config.width, presenter.config.height);
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let encoder =
+            presenter
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("yu-host-desktop direct frame"),
+                });
+        Ok(Some(PendingPresent {
+            frame,
+            view,
+            encoder,
+            format: presenter.format,
+            width: target_w,
+            height: target_h,
+            content_rect: content_rect(target_w, target_h, game_w, game_h),
+        }))
+    }
+
     fn draw(&mut self, event_loop: &ActiveEventLoop) {
         let Some(window) = self.window.clone() else {
             return;
@@ -1650,46 +1495,59 @@ impl App {
             let _ = state.take_egui_input(&window);
         }
 
-        // 游戏帧进 swapchain:流式模式直采引擎屏幕纹理(同一 device,
-        // 免「读回 CPU → 再整帧上传」的两次整帧拷贝);否则退回上传。
-        // borrow 收敛在块内,之后的 render pass / egui 只借用互不重叠的字段。
-        let screen_direct = self
-            .engine
-            .screen_handle()
-            .and_then(|_| self.engine.screen_texture());
-        let game = self.last_surface.take();
-        let acquired = {
-            let Some(presenter) = self.presenter.as_mut() else {
-                self.last_surface = game;
-                return;
-            };
-            match &screen_direct {
-                Some((id, width, height, texture)) => {
-                    presenter.bind_screen(texture, *id, *width, *height);
-                }
-                None => {
-                    if let Some(game) = &game {
-                        presenter.upload(game);
-                    }
+        // 桌面直出:优先使用 tick 阶段已 acquire 的 swapchain 帧与 encoder;
+        // 暂停/冻结/重绘帧在此按需 acquire 并把最近一帧直出到该 view。
+        let mut pending = self.pending_present.take();
+        let rendered_by_tick = pending.is_some();
+        if pending.is_none() {
+            match self.acquire_pending() {
+                Ok(Some(item)) => pending = Some(item),
+                Ok(None) => return,
+                Err(error) => {
+                    self.fail(event_loop, error);
+                    return;
                 }
             }
-            presenter.acquire()
-        };
-        let frame = match acquired {
-            Ok(frame) => frame,
-            Err(error) => {
-                self.last_surface = game;
-                self.fail(event_loop, error);
-                return;
-            }
-        };
-
-        let Some(presenter) = self.presenter.as_mut() else {
-            self.last_surface = game;
+        }
+        let Some(mut pending) = pending else {
             return;
         };
+        if !rendered_by_tick {
+            let target = yu_engine::engine::DirectRenderTarget {
+                view: &pending.view,
+                format: pending.format,
+                width: pending.width,
+                height: pending.height,
+                content_rect: pending.content_rect,
+            };
+            if self
+                .engine
+                .encode_last_frame_to_target(&target, &mut pending.encoder)
+                .is_err()
+            {
+                let pass = pending
+                    .encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("yu-host-desktop clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &pending.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                drop(pass);
+            }
+        }
+
         let Some(egui_renderer) = self.egui_renderer.as_mut() else {
-            self.last_surface = game;
             return;
         };
         for (id, deltas) in &sets {
@@ -1697,51 +1555,14 @@ impl App {
                 egui_renderer.update_texture(&device, &queue, *id, delta);
             }
         }
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("yu-host-desktop frame"),
-        });
+        let mut encoder = pending.encoder;
+        let frame = pending.frame;
+        let view = pending.view;
         let command_buffers = if wants_egui {
             egui_renderer.update_buffers(&device, &queue, &mut encoder, &paint_jobs, &screen)
         } else {
             Vec::new()
         };
-
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let (game_w, game_h) = screen_direct
-            .as_ref()
-            .map(|(_, width, height, _)| (*width, *height))
-            .or_else(|| {
-                game.as_ref()
-                    .map(|game| (game.width, game.height))
-            })
-            .unwrap_or((self.viewport.0, self.viewport.1));
-        let (vx, vy, vw, vh) = content_rect(width, height, game_w, game_h);
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("yu-host-desktop game present"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            // 保持源画面比例:整窗 clear 成黑,只在内容矩形里画游戏帧。
-            pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
-            pass.set_pipeline(&presenter.pipeline);
-            pass.set_bind_group(0, &presenter.bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
         if wants_egui && !paint_jobs.is_empty() {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1763,12 +1584,13 @@ impl App {
                 .forget_lifetime();
             egui_renderer.render(&mut pass, &paint_jobs, &screen);
         }
+        let Some(presenter) = self.presenter.as_ref() else {
+            return;
+        };
         let mut submit = command_buffers;
         submit.push(encoder.finish());
         presenter.queue.submit(submit);
         presenter.queue.present(frame);
-        self.last_surface = game;
-
         for id in &free_ids {
             egui_renderer.free_texture(id);
         }
@@ -2654,7 +2476,7 @@ impl ApplicationHandler for App {
             }
         };
         let presenter = match self.engine.wgpu_renderer() {
-            Some(renderer) => Presenter::new(window.clone(), self.opts.pixel, renderer.gpu()),
+            Some(renderer) => Presenter::new(window.clone(), renderer.gpu()),
             None => {
                 Err("桌面宿主仅支持 --backend wgpu(soft 产品后端已移除)".to_string())
             }
@@ -2693,11 +2515,8 @@ impl ApplicationHandler for App {
         self.egui_state = Some(egui_state);
         self.egui_renderer = Some(egui_renderer);
         // 先给一张黑帧,避免首 tick(~2s)期间窗口空白。
-        self.last_surface = Some(Arc::new(Surface {
-            width: vw.max(1),
-            height: vh.max(1),
-            rgba: [0, 0, 0, 255].repeat(vw.max(1) as usize * vh.max(1) as usize),
-        }));
+        // Presenter 不再经中间 screen texture;首帧在引擎直出前由 draw 清屏。
+        self.last_surface = None;
         self.next_frame = Instant::now();
         // 窗口/交换链/首张呈现的初始化时间**不计入首帧 delta**:否则脚本
         // 在 f1 读到的 `_OS_TIME` 会凭空多出数百 ms,开场的第一个淡出
@@ -3043,28 +2862,79 @@ impl ApplicationHandler for App {
         let selftest = self.opts.panic_selftest == Some(self.frames);
         let engine_frame = self.engine.frame();
         let stepped = tick_kind == stepper::TickKind::Step;
-        let outcome = panic_guard::catch(Phase::Tick, self.frames, engine_frame, || {
+        // 桌面直出:先 acquire swapchain,引擎 screen pass 直接写入该 frame view;
+        // encoder 留给 draw 追加 egui overlay 后一次 submit/present。
+        let minimized = self
+            .window
+            .as_ref()
+            .is_some_and(|w| w.is_minimized().unwrap_or(false));
+        let mut pending = if minimized || self.presenter.is_none() {
+            None
+        } else {
+            match self.acquire_pending() {
+                Ok(item) => item,
+                Err(error) => {
+                    self.fail(event_loop, error);
+                    return;
+                }
+            }
+        };
+        enum TickOutput {
+            Offscreen(yu_engine::engine::RenderedFrame),
+            Direct(yu_engine::engine::FrameReport),
+        }
+        let outcome = panic_guard::catch(
+            Phase::Tick,
+            self.frames,
+            engine_frame,
+            || -> Result<TickOutput, yu_engine::Failure> {
             if selftest {
                 panic!(
                     "yu-desktop panic selftest (injected at host frame {})",
                     self.frames
                 );
             }
-            // 推进帧用**固定步长**(每帧 `1000/fps` 逻辑毫秒):同一脚本在
-            // 任何机器上的第 N 帧都是同一个画面 —— 这是复现中间帧(眨眼)
-            // 需要的口径。实时帧仍走墙钟(`@_OS_TIME` 语义)。
-            if stepped || self.opts.fixed_step {
-                self.engine.tick()
-            } else {
-                self.engine.tick_realtime()
+            let fixed = stepped || self.opts.fixed_step;
+            match pending.as_mut() {
+                Some(item) => {
+                    let target = yu_engine::engine::DirectRenderTarget {
+                        view: &item.view,
+                        format: item.format,
+                        width: item.width,
+                        height: item.height,
+                        content_rect: item.content_rect,
+                    };
+                    let report = if fixed {
+                        self.engine.tick_to_target(&target, &mut item.encoder)
+                    } else {
+                        self.engine.tick_realtime_to_target(&target, &mut item.encoder)
+                    }?;
+                    Ok(TickOutput::Direct(report))
+                }
+                None => {
+                    let rendered = if fixed {
+                        self.engine.tick()
+                    } else {
+                        self.engine.tick_realtime()
+                    }?;
+                    Ok(TickOutput::Offscreen(rendered))
+                }
             }
-        });
+        },
+        );
         match outcome {
-            Ok(Ok(rendered)) => {
-                self.last_surface = Some(rendered.surface);
+            Ok(Ok(output)) => {
+                match output {
+                    TickOutput::Offscreen(rendered) => {
+                        self.last_surface = Some(rendered.surface);
+                    }
+                    TickOutput::Direct(_) => {
+                        self.pending_present = pending.take();
+                        self.last_surface = None;
+                    }
+                }
                 self.frames += 1;
-                // `WINDOW[NO=0 CAPTION=]` 的宿主动作:官方同时设置原生
-                // 标题栏;gfx 只存窗口状态,WINDOWINFO 读回也在那里。
+                // `WINDOW[NO=0 CAPTION=]` 的宿主动作:官方同时设置原生窗口标题。
                 if let Some(title) = self.engine.take_window_caption_text() {
                     log::info!(target: "yu-desktop", "window caption -> {title}");
                     if let Some(window) = self.window.as_ref() {
@@ -3136,12 +3006,6 @@ impl ApplicationHandler for App {
                     origin,
                 )
             };
-            let draws = self.engine.gfx_state().map_or(0, |gfx| {
-                gfx.surface_commands()
-                    .iter()
-                    .filter(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Text { .. }))
-                    .count()
-            });
             let (layout_chars, runs, layer_count, layout_target) =
                 match self.engine.last_frame() {
                     Some(f) => (
@@ -3162,78 +3026,6 @@ impl ApplicationHandler for App {
                     ),
                     None => (0, String::new(), 0),
                 };
-            // 每条 `CGACT[TEXT]` 绘制项的目标层状态:层是否存在/可见/z。
-            // 只在有 draw 时逐条展开(演出期 draws 可达数千,避免日志爆量),
-            // 超过 8 条时只列前 8 条 + 汇总。
-            let mut draw_detail = String::new();
-            if draws > 0 {
-                let gfx = self.engine.gfx_state().expect("gfx state");
-                {
-                    for (i, d) in gfx
-                        .surface_commands()
-                        .iter()
-                        .filter_map(|c| match &c.kind {
-                            yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => {
-                                Some(&**draw)
-                            }
-                            _ => None,
-                        })
-                        .enumerate()
-                    {
-                        if i >= 8 {
-                            draw_detail.push_str(&format!(" +{}more", draws - 8));
-                            break;
-                        }
-                        let head: String = String::from_utf8_lossy(
-                            &d.bytes[..d.bytes.len().min(24)],
-                        )
-                        .chars()
-                        .flat_map(|c| c.escape_default())
-                        .collect();
-                        match gfx.layer(&d.target) {
-                            Some(l) => {
-                                // 基图种类决定文本合成能否拿到基面:`Asset` 解析
-                                // 失败 = `text.layer_base: asset.missing`(整层
-                                // draw 被丢弃)。`TextureRef` 走 `Debug` 打印(本
-                                // crate 只在 dev 依赖里引 yu-gfx,产品路径不新增
-                                // 依赖),资产键原始字节一并暴露。
-                                let tex = format!("seq={} {:?}", l.seq, l.texture);
-                                let tex = if tex.len() > 160 {
-                                    format!("{}…", &tex[..160])
-                                } else {
-                                    tex
-                                };
-                                let size = l
-                                    .image_size()
-                                    .map(|s| format!("{}x{}", s.width, s.height))
-                                    .unwrap_or_else(|| "-".to_string());
-                                draw_detail.push_str(&format!(
-                                    " [{} tgt={} n={} vis={} z={} xy=({},{}) size={size} fill={:?} tex={tex}]",
-                                    i,
-                                    d.target.display(),
-                                    d.bytes.len(),
-                                    l.visible,
-                                    l.z,
-                                    d.x,
-                                    d.y,
-                                    l.fill
-                                ));
-                            }
-                            None => draw_detail.push_str(&format!(
-                                " [{} tgt={} n={} MISSING xy=({},{})]",
-                                i,
-                                d.target.display(),
-                                d.bytes.len(),
-                                d.x,
-                                d.y
-                            )),
-                        }
-                        if i == 0 {
-                            draw_detail.push_str(&format!(" b0=\"{head}\""));
-                        }
-                    }
-                }
-            }
             let pos = self.engine.current_position();
             let slen = |id: u16| {
                 self.engine.debug_var_value(id).and_then(|v| match v {
@@ -3244,48 +3036,19 @@ impl ApplicationHandler for App {
             let (s6120, s6123, s6208, s6209) = (slen(6120), slen(6123), slen(6208), slen(6209));
             if bytes_len > 0
                 || layout_chars > 0
-                || draws > 0
+                || runs > 0
                 || s6123.unwrap_or(0) > 0
                 || s6208.unwrap_or(0) > 0
                 || self.frames % 120 == 0
             {
-                // 目标层基图来源链:文本合成只认 `layer.texture`,但一个
-                // `Asset` 键可能由 `CG[FILE]`/`CGACT[COPY2]`/`LOAD` 三条
-                // 路径之一写入。判「该层本该是空白表面还是图片」必须知道
-                // 谁写的、哪个 pc 写的,不能只看最终 texture。
-                let mut origin_detail = String::new();
-                if draws > 0 {
-                    let gfx = self.engine.gfx_state().expect("gfx state");
-                    {
-                        let mut seen: Vec<String> = Vec::new();
-                        for d in gfx.surface_commands().iter().filter_map(|c| match &c.kind {
-                            yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => {
-                                Some(&**draw)
-                            }
-                            _ => None,
-                        }) {
-                            let id = d.target.display();
-                            if seen.iter().any(|s| *s == id) || seen.len() >= 3 {
-                                continue;
-                            }
-                            seen.push(id.clone());
-                            let copies = gfx.copy_count_to(&d.target);
-                            origin_detail.push_str(&format!(
-                                " [origin {} copy_log_dest={copies}]",
-                                id
-                            ));
-                        }
-                    }
-                }
                 host_line!(
-                    "[text-trace] host={} engine={} bytes={} flags={} layout={} layout_tgt={:?} draws={} runs={} layers={} rep(skipped_text={} failed_tgt={}) diags={:?} font={:?} size={}x{} origin={:?} v1023={:?} v6205={:?} v6240={:?} v6237={:?} v6124={:?} v6125={:?} v1150={:?} v1153={:?} s6120={:?} s6123={:?} s6208={:?} s6209={:?} pos={:?}{}",
+                    "[text-trace] host={} engine={} bytes={} flags={} layout={} layout_tgt={:?} runs={} layers={} rep(skipped_text={} failed_tgt={}) diags={:?} font={:?} size={}x{} origin={:?} v1023={:?} v6205={:?} v6240={:?} v6237={:?} v6124={:?} v6125={:?} v1150={:?} v1153={:?} s6120={:?} s6123={:?} s6208={:?} s6209={:?} pos={:?}",
                     self.frames,
                     self.engine.frame(),
                     bytes_len,
                     flags_len,
                     layout_chars,
                     layout_target,
-                    draws,
                     runs,
                     layer_count,
                     rep_skipped,
@@ -3307,8 +3070,7 @@ impl ApplicationHandler for App {
                     s6123,
                     s6208,
                     s6209,
-                    pos,
-                    draw_detail
+                    pos
                 );
             }
         }
@@ -3401,11 +3163,19 @@ impl ApplicationHandler for App {
             }
         }
         // 诊断账本:取走引擎/声音诊断、聚合 skipped、更新卡住判定。
-        if let Some(surface) = self.last_surface.as_ref() {
+        {
             let host_frame = self.frames;
             let fresh = self.engine.last_surface_is_fresh();
-            let rgba = fresh.then_some(surface.rgba.as_slice());
-            self.diagnostics.observe(&mut self.engine, rgba, host_frame);
+            let rgba = fresh.then(|| {
+                self.last_surface
+                    .as_ref()
+                    .map(|surface| surface.rgba.as_slice())
+            });
+            self.diagnostics.observe(
+                &mut self.engine,
+                rgba.flatten(),
+                host_frame,
+            );
         }
         let tick_host_ms = tick_started.elapsed().as_secs_f64() * 1000.0;
         let draw_started = Instant::now();

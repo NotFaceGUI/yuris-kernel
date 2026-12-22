@@ -5,7 +5,11 @@
 
 #![allow(dead_code)]
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use yu_format::yscm::{Arg as FmtArg, Command as FmtCommand, CommandTable};
+use yu_gfx::surface::{PixelSurface, SurfaceVersionId};
 use yu_gfx::{GfxConfig, GfxState, LayerId, ParamTable, Viewport};
 use yu_rt::event::{ArgValue, Domain, VmEvent};
 use yu_rt::tables::YscmTable;
@@ -290,7 +294,84 @@ pub fn state() -> GfxState {
         yu_gfx::ImageFormat::Jpg,
         yu_gfx::ImageFormat::Gif,
     ];
-    GfxState::new(table(), config)
+    let clear = config.clear;
+    let mut gfx = GfxState::new(table(), config);
+    // 生产路径同构:安装共享同一 SurfaceStore 的具体 SurfaceSession,命令时刻
+    // 直接执行资产解码/文本绘制/根组物化(不再有命令队列)。
+    let source = yu_vfs::MemSource::new(yu_vfs::Codec::Cp932);
+    let session = yu_gfx::surface_session::SurfaceSession::with_store(
+        gfx.surface_store_handle(),
+        Box::new(source),
+        yu_vfs::Codec::Cp932,
+        vec![
+            yu_gfx::ImageFormat::Png,
+            yu_gfx::ImageFormat::Bmp,
+            yu_gfx::ImageFormat::Jpg,
+            yu_gfx::ImageFormat::Gif,
+        ],
+        yu_gfx::RenderTuning::default(),
+        Viewport::new(800, 600),
+        clear,
+        Box::new(|| Box::new(yu_font_freetype::FreeTypeRasterizer::new())),
+    );
+    gfx.set_surface_session(Rc::new(RefCell::new(session)));
+    gfx
+}
+
+/// 向共享表面存储预注入资产像素(`CG[FILE]` 命令时刻可直接取到)。
+pub fn seed_asset(gfx: &GfxState, key: &[u8], width: u32, height: u32, rgba: Vec<u8>) {
+    gfx.surface_store_handle()
+        .borrow_mut()
+        .provide_asset(key.to_vec(), width, height, rgba);
+}
+
+/// 宿主字体是否可用(文本像素断言前提;缺字体时调用方显式 SKIP 并打印原因)。
+pub fn text_rendering_available(gfx: &GfxState) -> bool {
+    gfx.surface_session().is_some_and(|session| {
+        session.borrow_mut().text_mut().available()
+    })
+}
+
+/// 当前层表面像素(命令时刻真值)。
+pub fn layer_pixels(gfx: &GfxState, id: &str) -> Option<PixelSurface> {
+    gfx.surface_store_handle()
+        .borrow_mut()
+        .read_layer_by_id(&self::id(id))
+}
+
+/// 当前层表面版本(不存在 = `None`)。
+pub fn surface_version(gfx: &GfxState, id: &str) -> Option<SurfaceVersionId> {
+    let store = gfx.surface_store_handle();
+    let store = store.borrow();
+    let layer = self::id(id);
+    store.layer_by_id(&layer).map(|view| view.version)
+}
+
+/// 当前层表面尺寸。
+pub fn surface_size(gfx: &GfxState, id: &str) -> Option<(u32, u32)> {
+    let store = gfx.surface_store_handle();
+    let store = store.borrow();
+    store.meta_by_id(&self::id(id)).map(|meta| (meta.width, meta.height))
+}
+
+/// 当前层表面某像素。
+pub fn layer_pixel(gfx: &GfxState, id: &str, x: i64, y: i64) -> Option<[u8; 4]> {
+    gfx.surface_store_handle()
+        .borrow_mut()
+        .sample_layer_by_id(&self::id(id), x, y)
+}
+
+/// 快照像素(命令时刻 COPY 结果)。
+pub fn snapshot_pixels(gfx: &GfxState, id: u64) -> Option<PixelSurface> {
+    let store = gfx.surface_store_handle();
+    let store = store.borrow();
+    let snap = store.snapshot(id)?;
+    let px = snap.pixels.as_deref()?;
+    Some(PixelSurface {
+        width: px.width,
+        height: px.height,
+        rgba: px.rgba.clone(),
+    })
 }
 
 pub fn slot(table: &ParamTable, cmd: &str, name: &str) -> u8 {
@@ -361,8 +442,8 @@ pub fn frame_end(frame: u64) -> VmEvent {
     VmEvent::FrameEnd { frame }
 }
 
-/// 测试投影助手:把 `GfxState` 命令时刻 `SurfaceCommand` 投影成测试断言
-/// 方便读取的 `ProjOp` 视图(像素动作由 `SurfaceCommand`/`SurfaceStore` 执行)。
+/// 测试投影助手:把 `GfxState` 命令时刻 直接表面命令 投影成测试断言
+/// 方便读取的 `ProjOp` 视图(像素动作由 直接表面命令/`SurfaceStore` 执行)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjCopySource {
     Layer(LayerId),
@@ -475,80 +556,9 @@ fn parse_action(name: &str) -> yu_gfx::ImageAction {
 }
 
 pub fn all_ops(gfx: &yu_gfx::GfxState) -> Vec<ProjOp> {
-    use yu_gfx::surface::{SurfaceCommandKind as K, SurfaceSource};
     let mut ops: Vec<ProjOp> = Vec::new();
-    for cmd in gfx.surface_commands() {
-        match &cmd.kind {
-            K::Copy {
-                id: _,
-                dest,
-                source,
-                region,
-                kind,
-                ..
-            } => {
-                let source = match source {
-                    SurfaceSource::Layer(k) => ProjCopySource::Layer(k.layer.clone()),
-                    SurfaceSource::Group(v) | SurfaceSource::Screen(v) => {
-                        ProjCopySource::Group(v.key.layer.clone())
-                    }
-                    SurfaceSource::Root => {
-                        ProjCopySource::Screen(yu_gfx::LayerId::new(b":/W0".to_vec()))
-                    }
-                    _ => ProjCopySource::Layer(yu_gfx::LayerId::new(Vec::new())),
-                };
-                ops.push(ProjOp::Copy(ProjCopy {
-                    source,
-                    dest: dest.layer.clone(),
-                    region: region.clone(),
-                    kind: *kind,
-                    status: yu_gfx::OpStatus::Executable,
-                }));
-            }
-            K::Image {
-                target,
-                source,
-                source2,
-                source3,
-                action,
-                params,
-            } => {
-                let src_id = match source {
-                    SurfaceSource::Layer(k) => k.layer.clone(),
-                    _ => yu_gfx::LayerId::new(Vec::new()),
-                };
-                let layer_of = |s: &SurfaceSource| match s {
-                    SurfaceSource::Layer(k) => Some(k.layer.clone()),
-                    _ => None,
-                };
-                let status = if params.executable {
-                    yu_gfx::OpStatus::Executable
-                } else {
-                    yu_gfx::OpStatus::Unimplemented(
-                        params.reject_reason.unwrap_or("gfx.imageop.unsupported"),
-                    )
-                };
-                ops.push(ProjOp::Image(ProjImage {
-                    source: src_id,
-                    source2: source2.as_ref().and_then(layer_of),
-                    source3: source3.as_ref().and_then(layer_of),
-                    target: Some(target.layer.clone()),
-                    action: parse_action(action),
-                    set: params.set.map(yu_gfx::EngineValue::Int),
-                    set2: params.set2.map(yu_gfx::EngineValue::Int),
-                    sx: params.sx,
-                    sy: params.sy,
-                    x: params.x,
-                    y: params.y,
-                    x2: params.x2,
-                    y2: params.y2,
-                    status,
-                }));
-            }
-            _ => {}
-        }
-    }
-    // 呈现投影只含 Layer/Group/Transition。
+    // 呈现投影只含 Layer/Group/Transition;命令时刻表面动作(Copy/Image)
+    // 已直接执行,不再经 DTO 历史观察。
     for pass in &gfx.frame().passes {
         ops.extend(pass.ops.iter().cloned().map(|op| match op {
             yu_gfx::Op::Layer(layer) => ProjOp::Layer(layer),
@@ -557,17 +567,6 @@ pub fn all_ops(gfx: &yu_gfx::GfxState) -> Vec<ProjOp> {
         }));
     }
     ops
-}
-
-/// 测试视图:把当前 `SurfaceCommand` 历史中的 `Text` 命令投影回绘制项。
-pub fn text_draws(gfx: &yu_gfx::GfxState) -> Vec<yu_gfx::TextDraw> {
-    gfx.surface_commands()
-        .iter()
-        .filter_map(|cmd| match &cmd.kind {
-            yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => Some((**draw).clone()),
-            _ => None,
-        })
-        .collect()
 }
 
 pub fn id(v: &str) -> LayerId {

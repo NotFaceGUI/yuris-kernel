@@ -4,7 +4,7 @@
 //!
 //! | 层 | 职责 | 所在 crate |
 //! |---|---|---|
-//! | 字节边界 | 资源名归一的跳步表 | `yu-vfs`(本模块的 [`Codec`]) |
+//! | 字节边界 | 资源名归一的跳步表 | `yu-vfs`(再导出 [`yu_format::Codec`]) |
 //! | 字节边界 | 码表解码/编码(CP932/GBK ↔ Unicode) | `yu-format` |
 //! | 决策 | 启动早期一次性判定"这份数据是什么编码" | 本模块 [`detect`] |
 //!
@@ -69,16 +69,6 @@ impl TextEncoding {
             TextEncoding::Gbk => Some(Codec::Gbk),
             TextEncoding::Big5 => Some(Codec::Big5),
             TextEncoding::Utf8 => None,
-        }
-    }
-}
-
-impl From<Codec> for TextEncoding {
-    fn from(codec: Codec) -> Self {
-        match codec {
-            Codec::Cp932 => TextEncoding::Cp932,
-            Codec::Gbk => TextEncoding::Gbk,
-            Codec::Big5 => TextEncoding::Big5,
         }
     }
 }

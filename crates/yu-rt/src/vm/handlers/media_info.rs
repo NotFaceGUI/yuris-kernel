@@ -629,6 +629,18 @@ impl Vm {
         if let Some(event_args) = event_args {
             self.emit_domain(domain, name.to_string(), event_args);
         }
+        self.info_apply(st, name, params, &targets, &query_args)
+    }
+
+    /// `*INFO` 查询的共享执行体(参考 `op_info` 与 Plan `FastOp::Info` 共用)。
+    pub(crate) fn info_apply(
+        &mut self,
+        st: &mut ExecState,
+        name: &str,
+        params: &[String],
+        targets: &[crate::expr::LValue],
+        query_args: &[ArgValue],
+    ) -> Result<StepOutcome, VmError> {
         if targets.is_empty() {
             self.report(diag::recoverable(
                 code::rt::CMD_SLOT,
@@ -657,7 +669,7 @@ impl Vm {
                     )
                 })
         });
-        let result = host.query(name, &query_args);
+        let result = host.query(name, query_args);
         let mut value = match result {
             Ok(v) => Some(v),
             Err(d) => {
@@ -697,7 +709,7 @@ impl Vm {
                                     Some("SY") => Some(Value::Int(i64::from(h))),
                                     // 像素查询:尺寸回填后**重试原查询**
                                     // (命中矩形与纹理坐标都由尺寸推出)。
-                                    _ => host.query(name, &query_args).ok(),
+                                    _ => host.query(name, query_args).ok(),
                                 };
                             }
                         }
@@ -715,7 +727,7 @@ impl Vm {
         };
         self.graphics_host = Some(host);
         if let Some(v) = value.take() {
-            for t in &targets {
+            for t in targets {
                 self.write_target(st, t, &v)?;
             }
         }

@@ -512,9 +512,9 @@ impl<'a> TextCodec<'a> {
 /// `0x01..=0x3F`(跳过 09/0A/0D/20/2C):脚本只按前导字节步进,渲染器
 /// 先用隧道表查这一对,所以它不是“合法 CP932 字符”,但确实是官方可用的
 /// 双字节载体。标准 CP932 双字节对也接受(自定义隧道表)。
-fn valid_tunnel_pair(pair: [u8; 2]) -> bool {
-    let lead = matches!(pair[0], 0x81..=0x9F | 0xE0..=0xFC);
-    let standard_trail = matches!(pair[1], 0x40..=0x7E | 0x80..=0xFC);
+pub fn valid_tunnel_pair(pair: [u8; 2]) -> bool {
+    let lead = Codec::Cp932.is_lead(pair[0]);
+    let standard_trail = Codec::Cp932.is_trail(pair[1]);
     let tunnel_trail = (0x01..=0x3F).contains(&pair[1])
         && !matches!(pair[1], 0x09 | 0x0A | 0x0D | 0x20 | 0x2C);
     lead && (standard_trail || tunnel_trail)

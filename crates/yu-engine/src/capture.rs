@@ -5,7 +5,7 @@
 //!   提供同一份版本化 CPU 表面像素。
 //! - **写入**(`LOAD[ID]`):把图像编码成 PNG 写入工程合成资产叠层
 //!   ([`yu_vfs::SharedMem`],内容哈希命名),`GfxState::set_layer_asset` 更新层
-//!   并同步发 `SurfaceCommand::Load`;表面会话按新资产重建层表面。
+//!   并同步发 直接表面 Load 命令;表面会话按新资产重建层表面。
 
 use std::cell::RefCell;
 use std::rc::Rc;

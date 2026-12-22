@@ -5,7 +5,10 @@
 mod support;
 use yu_gfx::Op;
 
-use support::{arg, call, frame_start, i, s, state, table, text_draws, ProjCopy, ProjCopySource, ProjImage, ProjOp};
+use support::{
+    arg, call, frame_start, i, layer_pixel, layer_pixels, s, seed_asset, snapshot_pixels, state,
+    surface_size, surface_version, table, text_rendering_available,
+};
 use yu_rt::text::{TextFrame, TextGlyphDraw, TextStep};
 
 fn glyph(bytes: &[u8], x: i64, y: i64, full: bool) -> TextStep {
@@ -343,6 +346,10 @@ fn font_defaults_match_engine_values() {
 fn cgact_text_becomes_a_layer_draw() {
     let mut gfx = state();
     let t = table();
+    if !text_rendering_available(&gfx) {
+        eprintln!("SKIP cgact_text_becomes_a_layer_draw: no host fonts");
+        return;
+    }
     gfx.on_event(&frame_start(0));
     gfx.on_event(&call(
         0,
@@ -350,6 +357,8 @@ fn cgact_text_becomes_a_layer_draw() {
         vec![
             arg(&t, "CG", "ID", s("TX")),
             arg(&t, "CG", "FILE", s("")),
+            arg(&t, "CG", "SX", i(64)),
+            arg(&t, "CG", "SY", i(64)),
             arg(&t, "CG", "Z", i(10)),
         ],
     ));
@@ -362,59 +371,58 @@ fn cgact_text_becomes_a_layer_draw() {
             arg(&t, "FONT", "COLOR", i(0x00_FF00)),
         ],
     ));
-    gfx.on_event(&call(
-        0,
-        "CGACT",
-        vec![
-            arg(&t, "CGACT", "ID", s("TX")),
-            arg(&t, "CGACT", "TEXT", i(1)),
-            arg(&t, "CGACT", "SET", i(1)),
-            arg(&t, "CGACT", "SETSTR", s("A")),
-            arg(&t, "CGACT", "X", i(2)),
-            arg(&t, "CGACT", "Y", i(3)),
-        ],
-    ));
-    let draws = text_draws(&gfx);
-    assert_eq!(draws.len(), 1);
-    let draw = &draws[0];
-    assert_eq!(draw.target.display(), ":/W0/TX");
-    assert_eq!(draw.bytes, b"A");
-    assert_eq!((draw.x, draw.y), (2, 3));
-    assert_eq!(draw.style.size_x, 12);
-    assert_eq!(draw.style.color, 0x00_FF00);
-    // REA FUN_004056b8:SET=1 → 3×3 邻域 9 次合成(偏移,非同位置叠加)
-    assert_eq!(draw.composite_passes(), 9);
-    let (offsets, n) = draw.composite_offsets();
-    assert_eq!(n, 9);
-    assert!(offsets[..9].contains(&(-1, -1)));
-    assert!(offsets[..9].contains(&(1, 1)));
+    let blank = layer_pixels(&gfx, ":/W0/TX").expect("blank TX");
+    let blank_version = surface_version(&gfx, ":/W0/TX").expect("TX version");
+    let text_cmd = || {
+        call(
+            0,
+            "CGACT",
+            vec![
+                arg(&t, "CGACT", "ID", s("TX")),
+                arg(&t, "CGACT", "TEXT", i(1)),
+                arg(&t, "CGACT", "SET", i(1)),
+                arg(&t, "CGACT", "SETSTR", s("A")),
+                arg(&t, "CGACT", "X", i(2)),
+                arg(&t, "CGACT", "Y", i(3)),
+            ],
+        )
+    };
+    gfx.on_event(&text_cmd());
+    let painted = layer_pixels(&gfx, ":/W0/TX").expect("painted TX");
+    let painted_version = surface_version(&gfx, ":/W0/TX").expect("painted version");
+    assert_ne!(painted.rgba, blank.rgba, "CGACT[TEXT] 必须写入目标层表面");
+    assert!(painted_version > blank_version);
+    // 命令时刻落在 (2,3) 附近:字形像素在文本区域出现。
+    let at = |px: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 64 + x) * 4;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    assert!(
+        (3..40).any(|y| (2..45).any(|x| at(&painted.rgba, x, y) != at(&blank.rgba, x, y))),
+        "文本像素应出现在 X=2/Y=3 附近"
+    );
 
     // 跨帧持久(DIV-GFX-058:官方写层表面,画一次即常驻)。
     gfx.on_event(&frame_start(1));
-    assert_eq!(text_draws(&gfx).len(), 1);
+    assert_eq!(
+        surface_version(&gfx, ":/W0/TX"),
+        Some(painted_version),
+        "跨帧不得重画/清空已写入文本"
+    );
+    assert_eq!(layer_pixels(&gfx, ":/W0/TX").expect("after frame"), painted);
 
     // 官方语义(报告 §2.0):`CGACT[TEXT]` 命令时刻直接写层表面且非幂等,
-    // 同层同参重发必须逐条保留(旧「精确去重」已删除)。
-    gfx.on_event(&call(
-        0,
-        "CGACT",
-        vec![
-            arg(&t, "CGACT", "ID", s("TX")),
-            arg(&t, "CGACT", "TEXT", i(1)),
-            arg(&t, "CGACT", "SET", i(1)),
-            arg(&t, "CGACT", "SETSTR", s("A")),
-            arg(&t, "CGACT", "X", i(2)),
-            arg(&t, "CGACT", "Y", i(3)),
-        ],
-    ));
-    assert_eq!(text_draws(&gfx).len(), 2, "重复命令不去重");
+    // 同层同参重发必须再次写入表面(旧「精确去重」已删除)。
+    gfx.on_event(&text_cmd());
+    let painted2_version = surface_version(&gfx, ":/W0/TX").expect("second paint version");
+    assert!(
+        painted2_version > painted_version,
+        "重复命令不去重,必须再次写表面"
+    );
 
     // 层删除(CGEND)释放层表面。
     gfx.on_event(&call(0, "CGEND", vec![arg(&t, "CGEND", "ID", s("TX"))]));
-    assert!(gfx.surface_commands().iter().any(|c| matches!(
-        &c.kind,
-        yu_gfx::surface::SurfaceCommandKind::Destroy { .. }
-    )));
+    assert!(surface_version(&gfx, ":/W0/TX").is_none(), "CGEND 释放层表面");
 }
 
 #[test]
@@ -460,7 +468,7 @@ fn cgact_text_missing_layer_is_reported() {
             arg(&t, "CGACT", "SETSTR", s("A")),
         ],
     ));
-    assert!(text_draws(&gfx).is_empty());
+    assert!(surface_version(&gfx, ":/W0/NOPE").is_none());
     assert!(gfx
         .diagnostics()
         .iter()
@@ -486,6 +494,8 @@ fn cgact_text_empty_setstr_is_a_verbose_noop() {
             arg(&t, "CG", "FILE", s("")),
         ],
     ));
+    let before_version = surface_version(&gfx, ":/W0/TX").expect("TX surface");
+    let before_pixels = layer_pixels(&gfx, ":/W0/TX").expect("TX pixels");
     for (pc, setstr) in [(1u64, Some("")), (2, None)] {
         let mut args = vec![
             arg(&t, "CGACT", "ID", s("TX")),
@@ -496,10 +506,12 @@ fn cgact_text_empty_setstr_is_a_verbose_noop() {
         }
         gfx.on_event(&call(pc, "CGACT", args));
     }
-    assert!(
-        text_draws(&gfx).is_empty(),
-        "空串/缺省不得产出绘制项"
+    assert_eq!(
+        surface_version(&gfx, ":/W0/TX"),
+        Some(before_version),
+        "空串/缺省不得写入表面"
     );
+    assert_eq!(layer_pixels(&gfx, ":/W0/TX"), Some(before_pixels));
     let diags = gfx.diagnostics();
     assert!(
         diags.iter().all(|d| d.severity != "Recoverable"),
@@ -525,15 +537,24 @@ fn cgact_text_empty_setstr_is_a_verbose_noop() {
 fn two_style_slots_produce_shadow_and_body_draws() {
     let mut gfx = state();
     let t = table();
+    if !text_rendering_available(&gfx) {
+        eprintln!("SKIP two_style_slots_produce_shadow_and_body_draws: no host fonts");
+        return;
+    }
     gfx.on_event(&frame_start(0));
-    gfx.on_event(&call(
-        0,
-        "CG",
-        vec![
-            arg(&t, "CG", "ID", s("TX")),
-            arg(&t, "CG", "FILE", s("")),
-        ],
-    ));
+    for id in ["TXS", "TXB"] {
+        gfx.on_event(&call(
+            0,
+            "CG",
+            vec![
+                arg(&t, "CG", "ID", s(id)),
+                arg(&t, "CG", "FILE", s("")),
+                arg(&t, "CG", "SX", i(64)),
+                arg(&t, "CG", "SY", i(64)),
+                arg(&t, "CG", "A", i(256)),
+            ],
+        ));
+    }
     // 槽 0 = 影子(黑),槽 1 = 正文(青)。
     gfx.on_event(&call(
         0,
@@ -556,12 +577,12 @@ fn two_style_slots_produce_shadow_and_body_draws() {
         ],
     ));
     // 影子:9 遍 3×3(SET=3);正文:1 遍。
-    for (bno, set) in [(0, 3), (1, 0)] {
+    for (id, bno, set) in [("TXS", 0, 3), ("TXB", 1, 0)] {
         gfx.on_event(&call(
             0,
             "CGACT",
             vec![
-                arg(&t, "CGACT", "ID", s("TX")),
+                arg(&t, "CGACT", "ID", s(id)),
                 arg(&t, "CGACT", "TEXT", i(1)),
                 arg(&t, "CGACT", "BNO", i(bno)),
                 arg(&t, "CGACT", "SET", i(set)),
@@ -569,14 +590,44 @@ fn two_style_slots_produce_shadow_and_body_draws() {
             ],
         ));
     }
-    let draws = text_draws(&gfx);
-    assert_eq!(draws.len(), 2, "影 + 正文两条绘制项");
-    let shadow = &draws[0];
-    let body = &draws[1];
-    assert_eq!(shadow.style.color, 0x00_0000, "影子用槽 0 的颜色");
-    assert_eq!(body.style.color, 0x00_FFFF, "正文用槽 1 的颜色");
-    assert_eq!(shadow.composite_passes(), 9, "SET=3 → 9 遍");
-    assert_eq!(body.composite_passes(), 1, "SET=0 → 1 遍");
+    let shadow = layer_pixels(&gfx, ":/W0/TXS").expect("shadow layer");
+    let body = layer_pixels(&gfx, ":/W0/TXB").expect("body layer");
+    assert!(
+        shadow
+            .rgba
+            .chunks_exact(4)
+            .any(|p| p[3] > 0 && p[0] < 32 && p[1] < 32 && p[2] < 32),
+        "影子用槽 0 的黑色写入像素"
+    );
+    assert!(
+        body.rgba
+            .chunks_exact(4)
+            .any(|p| p[3] > 0 && p[1] > 128 && p[2] > 128 && p[0] < 128),
+        "正文用槽 1 的青色写入像素"
+    );
+    let bbox = |px: &[u8], w: u32, h: u32| -> (u32, u32, u32, u32) {
+        let mut min = (w, h);
+        let mut max = (0u32, 0u32);
+        let mut found = false;
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                if px[i + 3] > 0 {
+                    found = true;
+                    min = (min.0.min(x), min.1.min(y));
+                    max = (max.0.max(x), max.1.max(y));
+                }
+            }
+        }
+        assert!(found, "expected painted pixels");
+        (min.0, min.1, max.0, max.1)
+    };
+    let sb = bbox(&shadow.rgba, shadow.width, shadow.height);
+    let bb = bbox(&body.rgba, body.width, body.height);
+    assert!(
+        sb.2 - sb.0 > bb.2 - bb.0 && sb.3 - sb.1 > bb.3 - bb.1,
+        "SET=3 的 3×3 邻域合成应扩大影子包围盒: shadow={sb:?} body={bb:?}"
+    );
 }
 
 #[test]
@@ -585,14 +636,25 @@ fn gaiji_chain_lowers_to_text_image_glyph() {
     // 文本图像字形,而不是层表面 MERGE2(后者会清掉前缀字)。
     let mut gfx = state();
     let t = table();
+    seed_asset(&gfx, b"glyph", 8, 8, vec![255, 255, 255, 255].repeat(64));
+    gfx.surface_store_handle().borrow_mut().set_perf_enabled(true);
     gfx.on_event(&frame_start(0));
-    for (id, file) in [("TX", "dark"), ("IMG.SRC", "glyph")] {
-        gfx.on_event(&call(
-            0,
-            "CG",
-            vec![arg(&t, "CG", "ID", s(id)), arg(&t, "CG", "FILE", s(file))],
-        ));
-    }
+    gfx.on_event(&call(
+        0,
+        "CG",
+        vec![
+            arg(&t, "CG", "ID", s("TX")),
+            arg(&t, "CG", "FILE", s("")),
+            arg(&t, "CG", "SX", i(100)),
+            arg(&t, "CG", "SY", i(60)),
+            arg(&t, "CG", "A", i(256)),
+        ],
+    ));
+    gfx.on_event(&call(
+        0,
+        "CG",
+        vec![arg(&t, "CG", "ID", s("IMG.SRC")), arg(&t, "CG", "FILE", s("glyph"))],
+    ));
     gfx.on_event(&call(
         0,
         "CG",
@@ -632,34 +694,18 @@ fn gaiji_chain_lowers_to_text_image_glyph() {
 
     // 外字链不再降级成层末 `TextDraw.image`;文本写入层表面后,
     // SIZE2/MEIDO/MERGE2 作为普通 Image 命令按命令序写入目标表面。
-    let frame = gfx.frame();
-    let cmds = gfx.surface_commands();
-    let merge_at = cmds
-        .iter()
-        .rposition(|c| matches!(
-            &c.kind,
-            yu_gfx::surface::SurfaceCommandKind::Image { action, target, params, .. }
-                if action == "merge2"
-                    && target.layer.display() == ":/W0/TX"
-                    && params.x == Some(40.0)
-                    && params.y == Some(10.0)
-        ))
-        .expect("MERGE2 命令时刻写入 TX");
-    assert!(cmds.iter().any(|c| matches!(
-        &c.kind,
-        yu_gfx::surface::SurfaceCommandKind::Image { action, target, params, .. }
-            if action == "size2"
-                && target.layer.display() == ":/W0/IMG.DST"
-                && params.sx == Some(22.0)
-                && params.sy == Some(22.0)
-    )));
-    assert!(cmds.iter().any(|c| matches!(
-        &c.kind,
-        yu_gfx::surface::SurfaceCommandKind::Image { action, target, params, .. }
-            if action == "meido"
-                && target.layer.display() == ":/W0/IMG.DST"
-                && params.set == Some(0x00_FF0000)
-    )));
+    let _ = gfx.frame();
+    let perf = gfx.surface_store_handle().borrow().perf_snapshot();
+    assert_eq!(perf.apply_calls[yu_gfx::surface::kind::IMAGE], 3);
+    assert_eq!(surface_size(&gfx, ":/W0/IMG.DST"), Some((22, 22)));
+    let reddish = |p: [u8; 4]| p[3] > 0 && p[0] > p[1] && p[0] > p[2];
+    let meido_px = layer_pixel(&gfx, ":/W0/IMG.DST", 11, 11).expect("IMG.DST pixel");
+    assert!(reddish(meido_px), "MEIDO SET=0x00FF0000 应保留红色通道: {meido_px:?}");
+    let merged_px = layer_pixel(&gfx, ":/W0/TX", 45, 15).expect("TX merged pixel");
+    assert!(
+        reddish(merged_px),
+        "MERGE2 必须把着色字形写到 TX 的 (40,10) 位置: {merged_px:?}"
+    );
 }
 
 #[test]
@@ -712,7 +758,9 @@ fn dir_shaped_file_creates_blank_layer_and_keeps_text() {
         "目录形 FILE 的空白画布必须全透明,不能是不透明黑"
     );
 
-    // 文本绘制项必须能登记到该层(后端据此合成)。
+    // 文本写入必须能落到该层表面(不是被目录形 FILE 丢掉)。
+    let before_version = surface_version(&gfx, ":/W0/MESW.TX").expect("blank surface");
+    let before_px = layer_pixels(&gfx, ":/W0/MESW.TX").expect("blank pixels");
     gfx.on_event(&call(
         0,
         "CGACT",
@@ -725,14 +773,21 @@ fn dir_shaped_file_creates_blank_layer_and_keeps_text() {
             arg(&t, "CGACT", "Y", i(4)),
         ],
     ));
-    let draws = text_draws(&gfx);
-    let draw = draws
-        .iter()
-        .find(|d| d.target == id)
-        .expect("CGACT[TEXT] 必须落到目录形 FILE 的层上");
-    // `SETSTR` 按原样字节保留(不断言具体编码字面量,避免把测试绑死在
-    // 某一种源码编码上)。
-    assert!(!draw.bytes.is_empty(), "SETSTR 字节必须保留");
+    let after_version = surface_version(&gfx, ":/W0/MESW.TX").expect("after text surface");
+    assert!(
+        after_version > before_version,
+        "CGACT[TEXT] 必须落到目录形 FILE 的层表面"
+    );
+    if text_rendering_available(&gfx) {
+        let after_px = layer_pixels(&gfx, ":/W0/MESW.TX").expect("after text pixels");
+        assert!(
+            after_px.rgba.chunks_exact(4).any(|p| p[3] > 0),
+            "文本像素必须写入目录形 FILE 的空白画布"
+        );
+        assert_ne!(after_px.rgba, before_px.rgba);
+    } else {
+        eprintln!("SKIP dir_shaped_file_creates_blank_layer_and_keeps_text: no host fonts (pixel check)");
+    }
 }
 
 #[test]
@@ -775,7 +830,7 @@ fn page_clear_also_drops_cgact_text_on_same_layer() {
             arg(&t, "CGACT", "SETSTR", s("A")),
         ],
     ));
-    assert_eq!(text_draws(&gfx).len(), 1);
+    let before_clear_version = surface_version(&gfx, ":/W0/MSG").expect("MSG surface");
     gfx.apply_text_frame(&text_frame(
         b"MSG",
         0,
@@ -785,18 +840,16 @@ fn page_clear_also_drops_cgact_text_on_same_layer() {
     gfx.apply_text_frame(&text_frame(b"MSG", 1, 0, vec![TextStep::PageClear]));
     let frame = gfx.frame();
     assert!(frame.text_layout.is_none());
-    let cmds = gfx.surface_commands();
-    let clear = cmds.iter().rposition(|c| matches!(
-        &c.kind,
-        yu_gfx::surface::SurfaceCommandKind::Clear { key }
-            if key.layer.display() == ":/W0/MSG"
-    ));
-    let last_text = cmds.iter().rposition(|c| matches!(
-        &c.kind,
-        yu_gfx::surface::SurfaceCommandKind::Text { draw, .. }
-            if draw.target.display() == ":/W0/MSG"
-    ));
-    assert!(clear.is_some() && clear > last_text, "'P' 必须发出覆盖整层的 Clear");
+    let after = layer_pixels(&gfx, ":/W0/MSG").expect("MSG after page clear");
+    assert!(
+        after.rgba.iter().all(|&b| b == 0),
+        "'P' 必须 zero_fill 整个层表面(含 CGACT[TEXT] 像素)"
+    );
+    assert!(
+        surface_version(&gfx, ":/W0/MSG").expect("after clear version")
+            > before_clear_version,
+        "'P' 清面必须写入表面新版本"
+    );
 }
 
 /// v555 多语言字形页链(<v555-4> 正文取证,2026-11-22):
@@ -813,6 +866,35 @@ fn page_clear_also_drops_cgact_text_on_same_layer() {
 fn v555_cell_chain_relowers_each_copy_with_fresh_cell() {
     let t = table();
     let mut gfx = state();
+    let mut sheet41 = vec![0u8; 500 * 140 * 4];
+    for y in 39..=69 {
+        for x in 395..=425 {
+            let i = (y * 500 + x) * 4;
+            sheet41[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+    }
+    let mut sheet46 = vec![0u8; 500 * 140 * 4];
+    for y in 99..=129 {
+        for x in 245..=275 {
+            let i = (y * 500 + x) * 4;
+            sheet46[i..i + 4].copy_from_slice(&[0, 255, 0, 255]);
+        }
+    }
+    seed_asset(
+        &gfx,
+        b"cgsys_cn/font/font_c20/fnt_s20_n41",
+        500,
+        140,
+        sheet41,
+    );
+    seed_asset(
+        &gfx,
+        b"cgsys_cn/font/font_c20/fnt_s20_n46",
+        500,
+        140,
+        sheet46,
+    );
+    gfx.surface_store_handle().borrow_mut().set_perf_enabled(true);
     gfx.on_event(&frame_start(1557));
     // 正文层:MESW.TX.BT.OFF 的近义空面(尺寸不限,只为承载文本项)。
     gfx.on_event(&call(
@@ -906,43 +988,24 @@ fn v555_cell_chain_relowers_each_copy_with_fresh_cell() {
         25,
     );
 
-    // 每轮命令时刻以区域 COPY2 抠格进 TX.TMP → MEIDO → MERGE2 到正文层。
-    let frame = gfx.frame();
-    let cmds = gfx.surface_commands();
-    let regions: Vec<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)> = cmds
-        .iter()
-        .filter_map(|c| match &c.kind {
-            yu_gfx::surface::SurfaceCommandKind::Copy { dest, region, .. }
-                if dest.layer.display() == ":/W0/TX.TMP" =>
-            {
-                match region {
-                    yu_gfx::CopyRegion::Partial { x, y, x2, y2 } => Some((*x, *y, *x2, *y2)),
-                    yu_gfx::CopyRegion::Full => Some((None, None, None, None)),
-                }
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        regions,
-        vec![
-            (Some(395), Some(39), Some(425), Some(69)),
-            (Some(245), Some(99), Some(275), Some(129)),
-        ],
-        "两轮抠格区域分别来自 n41/n46"
+    // 每轮命令时刻以区域 COPY2 抠格进 TX.TMP → MEIDO → MERGE2 到正文层:
+    // 性能计数验证两轮四类命令都执行;目标像素证明两个不同格(红 n41 /
+    // 绿 n46)按命令落点合并到正文层。
+    let _ = gfx.frame();
+    let perf = gfx.surface_store_handle().borrow().perf_snapshot();
+    assert_eq!(perf.apply_calls[yu_gfx::surface::kind::COPY], 2);
+    assert_eq!(perf.apply_calls[yu_gfx::surface::kind::IMAGE], 4);
+    assert_eq!(surface_size(&gfx, ":/W0/TX.TMP"), Some((31, 31)));
+    let first = layer_pixel(&gfx, ":/W0/MESW.TX.BT.OFF", 10, 10).expect("first merge cell");
+    let second = layer_pixel(&gfx, ":/W0/MESW.TX.BT.OFF", 40, 10).expect("second merge cell");
+    assert!(
+        first[3] > 0 && first[0] > first[1] && first[0] > first[2],
+        "第一轮 n41 红色格应落在 x=3 附近: {first:?}"
     );
-    let merge_xs: Vec<Option<f64>> = cmds
-        .iter()
-        .filter_map(|c| match &c.kind {
-            yu_gfx::surface::SurfaceCommandKind::Image { action, target, params, .. }
-                if action == "merge2" && target.layer.display().contains("MESW") =>
-            {
-                Some(params.x)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(merge_xs, vec![Some(3.0), Some(25.0)]);
+    assert!(
+        second[3] > 0 && second[1] > second[0] && second[1] > second[2],
+        "第二轮 n46 绿色格应落在 x=25 附近: {second:?}"
+    );
 }
 
 /// 抠格链降级后,旧 `COPY2`/`MEIDO` 必须随下一次重绑精确回收。
@@ -958,6 +1021,7 @@ fn v555_glyph_chain_reclaims_dead_copies_but_keeps_readers() {
     // 不再有旧 `reclaim_glyph_chain` 日志回收(日志重放模型已删除)。
     let t = table();
     let mut gfx = state();
+    gfx.surface_store_handle().borrow_mut().set_perf_enabled(true);
     gfx.on_event(&frame_start(1600));
     gfx.on_event(&call(
         1600,
@@ -1024,15 +1088,9 @@ fn v555_glyph_chain_reclaims_dead_copies_but_keeps_readers() {
         ));
     }
 
-    let count_merge = |gfx: &yu_gfx::GfxState| {
-        gfx.surface_commands()
-            .iter()
-            .filter(|c| matches!(
-                &c.kind,
-                yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
-                    if action == "merge2" && target.layer.display() == ":/W0/MESW.TX"
-            ))
-            .count()
+    let count_image = |gfx: &yu_gfx::GfxState| {
+        gfx.surface_store_handle().borrow().perf_snapshot().apply_calls
+            [yu_gfx::surface::kind::IMAGE] as usize
     };
     for (n, key) in [
         "cgsys_cn/font/font_c20/fnt_s20_n41",
@@ -1043,7 +1101,7 @@ fn v555_glyph_chain_reclaims_dead_copies_but_keeps_readers() {
     .enumerate()
     {
         round(&mut gfx, &t, &format!("TX.0.1.{n}"), key, 3 + n as i64 * 22);
-        assert_eq!(count_merge(&gfx), n + 1, "每轮命令时刻合并一条");
+        assert_eq!(count_image(&gfx), (n + 1) * 2, "每轮命令时刻合并一条");
     }
     for n in 0..200 {
         round(
@@ -1054,13 +1112,14 @@ fn v555_glyph_chain_reclaims_dead_copies_but_keeps_readers() {
             3,
         );
     }
-    assert_eq!(count_merge(&gfx), 203, "200 轮全部命令时刻执行,不丢命令");
+    assert_eq!(count_image(&gfx), 406, "200 轮全部命令时刻执行,不丢命令");
 }
 
 #[test]
 fn glyph_chain_derives_at_merge_when_copy_candidate_misses() {
     let t = table();
     let mut gfx = state();
+    gfx.surface_store_handle().borrow_mut().set_perf_enabled(true);
     gfx.on_event(&frame_start(1800));
     for (id, file) in [("TX", ""), ("SRC", "glyph_char"), ("BLANK", "blank_page"), ("TMP", "blank")] {
         gfx.on_event(&call(
@@ -1073,6 +1132,7 @@ fn glyph_chain_derives_at_merge_when_copy_candidate_misses() {
             ],
         ));
     }
+    let tx_before = surface_version(&gfx, ":/W0/TX").expect("TX surface");
     // 真机 `_fnttmp*` 的源资产没有在 gfx 侧登记尺寸:整图形态按资产自然
     // 尺寸(`width/height=0`)降级,候选同样在复制时刻拒绝。
     gfx.on_event(&call(
@@ -1105,21 +1165,21 @@ fn glyph_chain_derives_at_merge_when_copy_candidate_misses() {
         ],
     ));
     // 不再反推图像字形;COPY2/MEIDO/MERGE 作为普通命令时刻表面动作。
+    let _ = gfx.frame();
+    let perf = gfx.surface_store_handle().borrow().perf_snapshot();
+    assert_eq!(perf.apply_calls[yu_gfx::surface::kind::COPY], 1);
+    assert_eq!(perf.apply_calls[yu_gfx::surface::kind::IMAGE], 2);
     let frame = gfx.frame();
-    let cmds = gfx.surface_commands();
-    assert!(cmds.iter().any(|c| matches!(
-        &c.kind,
-        yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
-            if dest.layer.display() == ":/W0/TMP"
-    )));
-    assert!(cmds.iter().any(|c| matches!(
-        &c.kind,
-        yu_gfx::surface::SurfaceCommandKind::Image { action, target, params, .. }
-            if action == "merge"
-                && target.layer.display() == ":/W0/TX"
-                && params.x == Some(5.0)
-                && params.y == Some(7.0)
-    )));
+    let tmp = frame
+        .layers
+        .iter()
+        .find(|l| l.id.display() == ":/W0/TMP")
+        .expect("TMP layer");
+    assert!(matches!(tmp.texture, yu_gfx::TextureRef::Snapshot(_)));
+    assert!(
+        surface_version(&gfx, ":/W0/TX").expect("TX after") > tx_before,
+        "MERGE 必须在命令时刻写入 TX 表面"
+    );
 }
 
 /// `_fnttmp*` 形态(0.481 本地化):整图 `COPY2`(不带区域、目标未声明尺寸)
@@ -1133,6 +1193,8 @@ fn glyph_chain_derives_at_merge_when_copy_candidate_misses() {
 fn fnttmp_whole_asset_chain_lowers_and_reclaims() {
     let t = table();
     let mut gfx = state();
+    seed_asset(&gfx, b"glyph_char", 1, 1, vec![255, 0, 0, 255]);
+    gfx.surface_store_handle().borrow_mut().set_perf_enabled(true);
     gfx.on_event(&frame_start(1700));
     gfx.on_event(&call(
         1700,
@@ -1195,29 +1257,20 @@ fn fnttmp_whole_asset_chain_lowers_and_reclaims() {
             ],
         ));
     }
-    // 每轮命令时刻发 COPY2/MEIDO/MERGE(表面动作),不降级成延迟字形;
-    // 50 轮共 50 条 MERGE 命令,落点 x 保留 0..49。
-    let frame = gfx.frame();
-    let cmds = gfx.surface_commands();
-    let merge_xs: Vec<Option<f64>> = cmds
-        .iter()
-        .filter_map(|c| match &c.kind {
-            yu_gfx::surface::SurfaceCommandKind::Image { action, target, params, .. }
-                if action == "merge" && target.layer.display() == ":/W0/TX" =>
-            {
-                Some(params.x)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(merge_xs.len(), 50, "50 轮各一条 MERGE 命令");
-    assert_eq!(merge_xs.first().copied().flatten(), Some(0.0));
-    assert_eq!(merge_xs.last().copied().flatten(), Some(49.0));
-    let copies = cmds
-        .iter()
-        .filter(|c| matches!(&c.kind, yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. } if dest.layer.display() == ":/W0/_fnttmp1"))
-        .count();
-    assert_eq!(copies, 50, "每轮命令时刻 COPY2 一次");
+    // 每轮命令时刻执行 COPY2/MEIDO/MERGE(表面动作),不降级成延迟字形;
+    // 50 轮共 50 条 MERGE,落点 x=0..49 逐一写入 TX 表面。
+    let _ = gfx.frame();
+    let perf = gfx.surface_store_handle().borrow().perf_snapshot();
+    assert_eq!(perf.apply_calls[yu_gfx::surface::kind::COPY], 50, "每轮命令时刻 COPY2 一次");
+    assert_eq!(perf.apply_calls[yu_gfx::surface::kind::IMAGE], 100, "50 轮各 MEIDO + MERGE");
+    for x in [0i64, 25, 49] {
+        let px = layer_pixel(&gfx, ":/W0/TX", x, 3)
+            .unwrap_or_else(|| panic!("TX pixel at x={x}"));
+        assert!(
+            px[3] > 0 && px[0] > px[1] && px[0] > px[2],
+            "MERGE 字形应落到 TX x={x}: {px:?}"
+        );
+    }
 }
 
 /// 0.555 `FONTCG.L2.*` 形态:每个字一个**资产纹理层**,`MEIDO` 原地着色后
@@ -1227,6 +1280,8 @@ fn fnttmp_whole_asset_chain_lowers_and_reclaims() {
 fn asset_layer_glyph_chain_lowers_per_char_tint() {
     let t = table();
     let mut gfx = state();
+    seed_asset(&gfx, b"glyph_a", 4, 4, vec![255, 255, 255, 255].repeat(16));
+    gfx.surface_store_handle().borrow_mut().set_perf_enabled(true);
     gfx.on_event(&frame_start(1900));
     gfx.on_event(&call(
         1900,
@@ -1234,6 +1289,8 @@ fn asset_layer_glyph_chain_lowers_per_char_tint() {
         vec![
             arg(&t, "CG", "ID", s("TX")),
             arg(&t, "CG", "FILE", s("")),
+            arg(&t, "CG", "SX", i(64)),
+            arg(&t, "CG", "SY", i(64)),
             arg(&t, "CG", "E", i(1)),
         ],
     ));
@@ -1266,24 +1323,21 @@ fn asset_layer_glyph_chain_lowers_per_char_tint() {
             arg(&t, "CGACT", "Y", i(4)),
         ],
     ));
-    // MEIDO/MERGE 在命令时刻作用于表面;逐字着色落点由命令参数保留。
-    let frame = gfx.frame();
-    let cmds = gfx.surface_commands();
-    assert!(cmds.iter().any(|c| matches!(
-        &c.kind,
-        yu_gfx::surface::SurfaceCommandKind::Image { action, target, params, .. }
-            if action == "meido"
-                && target.layer.display() == ":/W0/FONTCG.L2.a"
-                && params.set == Some(0x0080_4020)
-    )));
-    assert!(cmds.iter().any(|c| matches!(
-        &c.kind,
-        yu_gfx::surface::SurfaceCommandKind::Image { action, target, params, .. }
-            if action == "merge"
-                && target.layer.display() == ":/W0/TX"
-                && params.x == Some(9.0)
-                && params.y == Some(4.0)
-    )));
+    // MEIDO/MERGE 在命令时刻作用于表面;逐字着色后合并到 TX 落点 (9,4)。
+    let _ = gfx.frame();
+    let perf = gfx.surface_store_handle().borrow().perf_snapshot();
+    assert_eq!(perf.apply_calls[yu_gfx::surface::kind::IMAGE], 2);
+    let tinted = layer_pixel(&gfx, ":/W0/FONTCG.L2.a", 1, 1).expect("tinted glyph pixel");
+    assert_eq!(
+        tinted,
+        [255, 127, 63, 255],
+        "MEIDO SET=0x804020 将白色字形着色为 (255,127,63)"
+    );
+    let merged = layer_pixel(&gfx, ":/W0/TX", 9, 4).expect("merged glyph pixel");
+    assert!(
+        merged[3] > 0 && merged[0] > merged[1] && merged[1] > merged[2],
+        "MERGE 必须把着色字形写到 TX (9,4): {merged:?}"
+    );
 }
 
 // ---------------------------------------------------------------- DIV-GFX-076 §8
@@ -1335,6 +1389,11 @@ fn cross_layer_image_op_freezes_command_time_source_texts() {
     // 同一时刻含字表面(命令序),之后画的字不会进入已完成的 SIZE 结果。
     let mut gfx = state();
     let t = table();
+    if !text_rendering_available(&gfx) {
+        eprintln!("SKIP cross_layer_image_op_freezes_command_time_source_texts: no host fonts");
+        return;
+    }
+    gfx.surface_store_handle().borrow_mut().set_perf_enabled(true);
     gfx.on_event(&frame_start(0));
     gfx.on_event(&call(
         0,
@@ -1356,7 +1415,10 @@ fn cross_layer_image_op_freezes_command_time_source_texts() {
             arg(&t, "FONT", "COLOR", i(0x00_FF00)),
         ],
     ));
+    let buf_blank = layer_pixels(&gfx, ":/W0/SPLBUF").expect("SPLBUF blank");
     gfx.on_event(&sprite_text(0, &t, "SPLBUF", "A", 4));
+    let buf_a = layer_pixels(&gfx, ":/W0/SPLBUF").expect("SPLBUF after A");
+    assert_ne!(buf_a.rgba, buf_blank.rgba, "A 文本必须写入 SPLBUF 表面");
     gfx.on_event(&call(
         0,
         "CG",
@@ -1377,9 +1439,25 @@ fn cross_layer_image_op_freezes_command_time_source_texts() {
         ],
     ));
     gfx.on_event(&sprite_size(0, &t, "SPLBUF", "SPL"));
-    gfx.on_event(&sprite_text(0, &t, "SPLBUF", "B", 40));
+    let spl_after_size = layer_pixels(&gfx, ":/W0/SPL").expect("SPL after SIZE");
+    assert_eq!(
+        (spl_after_size.width, spl_after_size.height),
+        (64, 24)
+    );
+    assert_eq!(
+        spl_after_size.rgba, buf_a.rgba,
+        "SIZE 必须读取命令时刻含 A 的 SPLBUF 表面"
+    );
 
-    assert_eq!(text_draws(&gfx).len(), 2);
+    gfx.on_event(&sprite_text(0, &t, "SPLBUF", "B", 40));
+    let buf_b = layer_pixels(&gfx, ":/W0/SPLBUF").expect("SPLBUF after B");
+    assert_ne!(buf_b.rgba, buf_a.rgba, "B 文本必须继续写入 SPLBUF 表面");
+    assert_eq!(
+        layer_pixels(&gfx, ":/W0/SPL").expect("SPL frozen").rgba,
+        buf_a.rgba,
+        "之后画的 B 不得进入已完成的 SIZE 结果"
+    );
+
     let frame = gfx.frame();
     assert!(
         frame
@@ -1392,60 +1470,22 @@ fn cross_layer_image_op_freezes_command_time_source_texts() {
             }),
         "隐藏缓冲层不直接绘制"
     );
-    let cmds = gfx.surface_commands().to_vec();
-    let text_pos = |bytes: &[u8]| {
-        cmds.iter().position(|c| matches!(
-            &c.kind,
-            yu_gfx::surface::SurfaceCommandKind::Text { draw, .. }
-                if draw.target.display() == ":/W0/SPLBUF" && draw.bytes == bytes
-        ))
-    };
-    let size_pos = |index_from: usize| {
-        cmds.iter()
-            .enumerate()
-            .skip(index_from)
-            .find_map(|(i, c)| match &c.kind {
-                yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
-                    if action == "size" && target.layer.display() == ":/W0/SPL" =>
-                {
-                    Some(i)
-                }
-                _ => None,
-            })
-    };
-    let a_at = text_pos(b"A").expect("Text A 命令");
-    let b_at = text_pos(b"B").expect("Text B 命令");
-    let first_size = size_pos(0).expect("第一次 SIZE 命令");
-    assert!(a_at < first_size && first_size < b_at, "Text A → SIZE → Text B 命令序");
 
-    // 之后重发同一条 SIZE:发出第二条命令,以此处表面像素为准。
+    // 重发 SIZE:第二次命令时刻读取含 A+B 的当前 SPLBUF 表面。
+    let spl_version = surface_version(&gfx, ":/W0/SPL").expect("SPL version");
     gfx.on_event(&sprite_size(0, &t, "SPLBUF", "SPL"));
-    let cmds_after = gfx.surface_commands().to_vec();
-    let size_count = cmds_after
-        .iter()
-        .filter(|c| matches!(
-            &c.kind,
-            yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
-                if action == "size" && target.layer.display() == ":/W0/SPL"
-        ))
-        .count();
-    assert_eq!(size_count, 2, "重发 SIZE 必须再发一条命令(不折叠/不重放)");
-    let second_size = cmds_after
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(i, c)| match &c.kind {
-            yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
-                if action == "size" && target.layer.display() == ":/W0/SPL" =>
-            {
-                Some(i)
-            }
-            _ => None,
-        })
-        .expect("第二次 SIZE 命令");
-    assert!(b_at < second_size, "第二次 SIZE 在 Text B 之后");
+    assert!(
+        surface_version(&gfx, ":/W0/SPL").expect("SPL version after 2nd SIZE") > spl_version,
+        "重发 SIZE 必须再执行一次(不折叠/不重放)"
+    );
+    assert_eq!(
+        layer_pixels(&gfx, ":/W0/SPL").expect("SPL after 2nd SIZE").rgba,
+        buf_b.rgba,
+        "第二次 SIZE 以当前含 A+B 的表面为准"
+    );
 
-    // 原地加工(源 = 目标)SIZE/RECTPAINT 仍发命令。
+    // 原地加工(源 = 目标)RECTPAINT3 清面直接改写当前表面。
+    let buf_version = surface_version(&gfx, ":/W0/SPLBUF").expect("SPLBUF version");
     gfx.on_event(&call(
         0,
         "CGACT",
@@ -1455,9 +1495,18 @@ fn cross_layer_image_op_freezes_command_time_source_texts() {
             arg(&t, "CGACT", "SET", i(0)),
         ],
     ));
-    assert!(gfx.surface_commands().iter().any(|c| matches!(
-        &c.kind,
-        yu_gfx::surface::SurfaceCommandKind::Image { action, target, .. }
-            if action == "rectpaint3" && target.layer.display() == ":/W0/SPLBUF"
-    )));
+    assert!(
+        surface_version(&gfx, ":/W0/SPLBUF").expect("SPLBUF version after clear") > buf_version
+    );
+    assert!(layer_pixels(&gfx, ":/W0/SPLBUF")
+        .expect("SPLBUF cleared")
+        .rgba
+        .iter()
+        .all(|&b| b == 0));
+    let perf = gfx.surface_store_handle().borrow().perf_snapshot();
+    assert_eq!(
+        perf.apply_calls[yu_gfx::surface::kind::IMAGE],
+        4,
+        "RECTPAINT3 + SIZE×2 + 原地 RECTPAINT3"
+    );
 }

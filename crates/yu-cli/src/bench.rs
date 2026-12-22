@@ -648,6 +648,7 @@ fn measure_boot(
             ..EngineOptions::default()
         },
     )?;
+    engine.set_command_hit_counters(true);
     let process_after_new_ms = yu_log::console::process_elapsed_ms();
     let startup = engine.startup_timings();
     let boot_ms = engine.boot_ms();
@@ -809,13 +810,13 @@ fn print_surface_perf(
             &format!("surface_apply_calls[{name}]"),
             calls as f64,
             "count",
-            "稳态 SurfaceCommand 次数",
+            "稳态 直接表面命令 次数",
         ));
         rows.push(Row::new(
             &format!("surface_apply_ms[{name}]"),
             us as f64 / 1000.0,
             "ms",
-            "稳态 SurfaceCommand 耗时",
+            "稳态 直接表面命令 耗时",
         ));
     }
     let cache = snap.text_cache.unwrap_or_default();

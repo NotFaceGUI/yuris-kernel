@@ -8,8 +8,9 @@ use super::*;
 use crate::event::JumpKind;
 use crate::vm::handlers::{GOSUB_MAX_CALLS, NEST_LIMIT};
 use crate::plan::{
-    ArgsPlan, AssignOp, CompiledScript, CompileContext, DebugSite, ExprOp, ExprProgram, FastOp,
-    IrTarget, LValueRef, PlanArg, RetPlan, ScriptFingerprint, VarSlotRef, SCHEMA_VERSION,
+    ArgsPlan, AssignOp, CompiledScript, CompileContext, DebugSite, DomainArgPlan, EndArgPlan,
+    ExprOp, ExprProgram, FastOp, InfoArgPlan, IrTarget, LValueRef, PlanArg, RetPlan,
+    ScriptFingerprint, VaractArgPlan, VarinfoArgPlan, VarSlotRef, WaitArgPlan, SCHEMA_VERSION,
 };
 
 /// Plan 表达式求值栈元素(引用用于 `0x29` 数组取值)。
@@ -43,40 +44,45 @@ impl Vm {
                             self.cur_task.push_str(&task.id);
                         }
                         if let FastOp::Slow { pc, .. } = op {
-                            self.plan_slow_steps = self.plan_slow_steps.wrapping_add(1);
+                            if self.command_counters {
+                                self.plan_slow_steps = self.plan_slow_steps.wrapping_add(1);
+                            }
                             st.pc = *pc;
-                            let out = self.step_one_reference(st, task);
+                            let out = match plan
+                                .commands
+                                .get(ir as usize)
+                                .and_then(|slot| slot.as_deref())
+                            {
+                                Some(cmd) => self.step_one_reference_cmd(st, task, cmd),
+                                None => self.step_one_reference(st, task),
+                            };
                             self.plan_last = Some((script_id, plan));
                             return out;
                         }
-                        self.plan_fast_steps = self.plan_fast_steps.wrapping_add(1);
-                        if let Some(site) = plan.debug.get(ir as usize) {
-                            if let Some(hit) = self.command_hits.get_mut(usize::from(site.opcode)) {
-                                *hit = hit.saturating_add(1);
+                        if self.command_counters {
+                            self.plan_fast_steps = self.plan_fast_steps.wrapping_add(1);
+                            if let Some(opcode) = plan.opcodes.get(ir as usize).copied() {
+                                if let Some(hit) = self.command_hits.get_mut(usize::from(opcode)) {
+                                    *hit = hit.saturating_add(1);
+                                }
                             }
                         }
                         st.pc = pc.wrapping_add(1);
-                        // 采样窗口覆盖 Plan 快路径本身(Slow 交给参考解释器计数
+                        // 采样窗口覆盖 Plan 快路径(Slow 交给参考解释器计数
                         // 并计时,避免重复归属)。采样率默认 1/32。
-                        let mut profile_opcode = None;
                         let mut profile_started = None;
-                        let rate = self.prof_sample;
+                        let mut rate = self.prof_sample;
                         if self.prof_commands {
-                            if let Some(site) = plan.debug.get(ir as usize) {
-                                profile_opcode = Some(site.opcode);
-                                if let Some(slot) =
-                                    self.prof_hits.get_mut(usize::from(site.opcode))
-                                {
-                                    *slot = slot.saturating_add(1);
-                                }
-                            }
                             if self.prof_calls % rate == 0 {
                                 profile_started = Some(std::time::Instant::now());
                             }
                             self.prof_calls = self.prof_calls.wrapping_add(1);
+                            rate = self.prof_sample;
                         }
-                        let out = self.exec_plan_op(st, op);
-                        if let (Some(opcode), Some(started)) = (profile_opcode, profile_started) {
+                        let out = self.exec_plan_op(st, task, op);
+                        if let (Some(started), Some(opcode)) =
+                            (profile_started, plan.opcodes.get(ir as usize).copied())
+                        {
                             let ns = u64::try_from(started.elapsed().as_nanos())
                                 .unwrap_or(u64::MAX);
                             if let Some(slot) = self.prof_ns.get_mut(usize::from(opcode)) {
@@ -92,7 +98,9 @@ impl Vm {
                 self.plan_failed.insert(script_id);
             }
         }
-        self.plan_ref_steps = self.plan_ref_steps.wrapping_add(1);
+        if self.command_counters {
+            self.plan_ref_steps = self.plan_ref_steps.wrapping_add(1);
+        }
         self.step_one_reference(st, task)
     }
 
@@ -128,78 +136,94 @@ impl Vm {
                 plan_opt = self.take_plan_for_step(script_id);
                 if plan_opt.is_none() {
                     self.plan_failed.insert(script_id);
-                    self.plan_ref_steps = self.plan_ref_steps.wrapping_add(1);
+                    if self.command_counters {
+                        self.plan_ref_steps = self.plan_ref_steps.wrapping_add(1);
+                    }
                     result = self.step_one_reference(st, task);
                     executed += 1;
                     break;
                 }
+                self.cur_script = script_id;
             }
             let plan = match plan_opt.as_ref() {
                 Some(plan) => plan,
                 None => unreachable!("plan_opt just populated"),
             };
-            let Some(ir) = plan.ir_for_pc(st.pc) else {
-                self.plan_ref_steps = self.plan_ref_steps.wrapping_add(1);
+            // `compile_script_plan` 按 `0..group_count` 顺序压入 `ops`,生产
+            // Plan 的 IR 下标恒等于 pc;直接以 `st.pc` 作游标,省掉逐条
+            // pc→ir 查表与 `FastOp::pc()` 的大枚举匹配。
+            let ir = st.pc as usize;
+            let Some(op) = plan.ops.get(ir) else {
+                if self.command_counters {
+                    self.plan_ref_steps = self.plan_ref_steps.wrapping_add(1);
+                }
                 result = self.step_one_reference(st, task);
                 executed += 1;
                 break;
             };
-            let Some(op) = plan.ops.get(ir as usize) else {
-                self.plan_ref_steps = self.plan_ref_steps.wrapping_add(1);
-                result = self.step_one_reference(st, task);
-                executed += 1;
-                break;
-            };
-            let pc = op.pc();
-            if self.cur_script != script_id {
-                self.cur_script = script_id;
-            }
+            let pc = st.pc;
             self.cur_pc = pc;
             if matches!(op, FastOp::Slow { .. }) {
-                slow_steps += 1;
+                if self.command_counters {
+                    slow_steps += 1;
+                }
                 st.pc = pc;
-                let slow_op = op;
-                result = self.step_one_reference(st, task);
+                let out = match plan
+                    .commands
+                    .get(ir)
+                    .and_then(|slot| slot.as_deref())
+                {
+                    Some(cmd) => self.step_one_reference_cmd(st, task, cmd),
+                    None => self.step_one_reference(st, task),
+                };
+                result = out;
                 executed += 1;
-                // v555 的 GOSUB/RETURN 暂由参考解释器执行（V555Frame
-                // 语义）；Continue 且无让出效果时留在批内继续跑后续
-                // FastOp，避免每个子程序调用都回调度器一轮。
-                let resume_v555_gosub = matches!(
-                    slow_op,
-                    FastOp::Slow { reason, .. }
-                        if reason == "gosub.v555" || reason == "return.v555"
-                ) && matches!(result, Ok(StepOutcome::Continue))
-                    && self.pending_effects.is_empty();
-                if resume_v555_gosub {
+                // Slow 若只是 Continue 且没有任务副作用,留在批内继续跑后续
+                // op;让出/任务效果/结束仍立即返回。
+                if matches!(result, Ok(StepOutcome::Continue))
+                    && self.pending_effects.is_empty()
+                {
                     continue;
                 }
-                // Slow 可能产生任务副作用/让出:立即回调度器处理。
                 break;
             }
-            fast_steps += 1;
-            if let Some(site) = plan.debug.get(ir as usize) {
-                if let Some(hit) = self.command_hits.get_mut(usize::from(site.opcode)) {
-                    *hit = hit.saturating_add(1);
+            if !self.command_counters && !self.prof_commands {
+                // 常规热路径:无计数/无采样,循环体只剩取指、执行与顺序判定。
+                st.pc = pc.wrapping_add(1);
+                let out = self.exec_plan_op(st, task, op);
+                executed += 1;
+                match out {
+                    Ok(StepOutcome::Continue) => {
+                        result = out;
+                    }
+                    other => {
+                        result = other;
+                        break;
+                    }
+                }
+                continue;
+            }
+            let opcode = plan.opcodes.get(ir).copied();
+            if self.command_counters {
+                fast_steps += 1;
+                if let Some(opcode) = opcode {
+                    if let Some(hit) = self.command_hits.get_mut(usize::from(opcode)) {
+                        *hit = hit.saturating_add(1);
+                    }
                 }
             }
             st.pc = pc.wrapping_add(1);
-            let mut profile_opcode = None;
             let mut profile_started = None;
-            let rate = self.prof_sample;
+            let mut rate = self.prof_sample;
             if self.prof_commands {
-                if let Some(site) = plan.debug.get(ir as usize) {
-                    profile_opcode = Some(site.opcode);
-                    if let Some(slot) = self.prof_hits.get_mut(usize::from(site.opcode)) {
-                        *slot = slot.saturating_add(1);
-                    }
-                }
                 if self.prof_calls % rate == 0 {
                     profile_started = Some(std::time::Instant::now());
                 }
                 self.prof_calls = self.prof_calls.wrapping_add(1);
+                rate = self.prof_sample;
             }
-            let out = self.exec_plan_op(st, op);
-            if let (Some(opcode), Some(started)) = (profile_opcode, profile_started) {
+            let out = self.exec_plan_op(st, task, op);
+            if let (Some(started), Some(opcode)) = (profile_started, opcode) {
                 let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 if let Some(slot) = self.prof_ns.get_mut(usize::from(opcode)) {
                     *slot = slot.saturating_add(ns.saturating_mul(rate));
@@ -209,9 +233,6 @@ impl Vm {
             match out {
                 Ok(StepOutcome::Continue) => {
                     result = out;
-                    if !self.pending_effects.is_empty() {
-                        break;
-                    }
                 }
                 other => {
                     result = other;
@@ -222,11 +243,13 @@ impl Vm {
         if let Some(plan) = plan_opt.take() {
             self.plan_last = Some((plan_script, plan));
         }
-        if fast_steps != 0 {
-            self.plan_fast_steps = self.plan_fast_steps.wrapping_add(fast_steps);
-        }
-        if slow_steps != 0 {
-            self.plan_slow_steps = self.plan_slow_steps.wrapping_add(slow_steps);
+        if self.command_counters {
+            if fast_steps != 0 {
+                self.plan_fast_steps = self.plan_fast_steps.wrapping_add(fast_steps);
+            }
+            if slow_steps != 0 {
+                self.plan_slow_steps = self.plan_slow_steps.wrapping_add(slow_steps);
+            }
         }
         self.batch_stepped = executed.max(1) as u64;
         result
@@ -236,6 +259,7 @@ impl Vm {
     fn exec_plan_op(
         &mut self,
         st: &mut ExecState,
+        task: &mut crate::task::TaskNode,
         op: &FastOp,
     ) -> Result<StepOutcome, VmError> {
         match op {
@@ -244,7 +268,7 @@ impl Vm {
             FastOp::LetScalar {
                 dst, op, rhs, ..
             } => {
-                self.plan_exec_let(st, dst, &[], *op, rhs)?;
+                self.plan_exec_let_scalar(st, dst, *op, rhs)?;
                 Ok(StepOutcome::Continue)
             }
             FastOp::LetArray {
@@ -266,6 +290,59 @@ impl Vm {
                 end_pc,
             } => self.plan_exec_else(st, *pc, cond.as_ref(), *next_pc, *end_pc),
             FastOp::IfEnd { pc } => self.plan_exec_ifend(st, *pc),
+            FastOp::IfBlend { .. } => self.plan_exec_ifblend(st),
+            FastOp::LoopJump { pc, level, cont } => {
+                let lv = match level {
+                    Some(expr) => {
+                        let v = self.eval_plan_expr(st, expr)?;
+                        v.as_int().unwrap_or(1).max(0) as usize
+                    }
+                    None => 1,
+                };
+                self.loop_jump_at(st, *pc, lv, *cont)
+            }
+            FastOp::End { args, .. } => {
+                let mut restart = false;
+                for arg in args {
+                    let v = self.eval_plan_expr(st, &arg.expr)?;
+                    if arg.restart_kind {
+                        // 官方 `mov [0x80152c], al` ⇒ 只保留低 8 位。
+                        restart = (v.as_int().unwrap_or(0) as u8) != 0;
+                    }
+                }
+                self.emit(VmEvent::End {
+                    frame: self.frame(),
+                    restart,
+                });
+                Ok(StepOutcome::ExitProgram { restart })
+            }
+            FastOp::Wait { args, .. } => {
+                let mut frames = None;
+                let mut time = None;
+                for arg in args {
+                    let v = self.eval_plan_expr(st, &arg.expr)?;
+                    self.parse_wait_arg(arg.kind, v, &mut frames, &mut time)?;
+                }
+                self.finish_wait(task, frames, time)
+            }
+            FastOp::Info {
+                name, params, args, ..
+            } => self.plan_exec_info(st, name, params, args),
+            FastOp::Varact { plan, args, .. } => self.plan_exec_varact(st, plan, args),
+            FastOp::Varinfo { names, args, .. } => self.plan_exec_varinfo(st, names, args),
+            FastOp::Word { pc, payload } => self.run_word(st, *pc, payload),
+            FastOp::ReturnCode {
+                line_id,
+                packed_line,
+                next_voice,
+                ..
+            } => self.run_returncode(st, *line_id, *packed_line, *next_voice),
+            FastOp::DomainCall {
+                domain,
+                name,
+                args,
+                ..
+            } => self.plan_exec_domain_call(st, *domain, name, args),
             FastOp::Loop {
                 pc,
                 limit,
@@ -294,6 +371,63 @@ impl Vm {
                 empty_ok,
             } => self.plan_exec_go(st, *pc, *target, *base_a, *base_b, *empty_ok),
         }
+    }
+
+    /// 通用 Graphics/Window 域命令执行:预编译窗口求值 → 复用参数缓冲 →
+    /// 同步图形宿主(无宿主时按 `emit_domain_borrowed` 同口径入队事件)。
+    fn plan_exec_domain_call(
+        &mut self,
+        st: &ExecState,
+        domain: crate::event::Domain,
+        name: &str,
+        plans: &[DomainArgPlan],
+    ) -> Result<StepOutcome, VmError> {
+        let dbg_start = self.prof_commands.then(Instant::now);
+        let mut args = std::mem::take(&mut self.domain_args_scratch);
+        args.clear();
+        for plan in plans {
+            // 与参考 `eval_arg_windows` 一致:窗口求值失败只省略该参数。
+            let Ok(value) = self.eval_plan_expr(st, &plan.expr) else {
+                continue;
+            };
+            let (value, offset) =
+                crate::vm::handlers::helpers::compose_window_arg(plan.comp, value);
+            let mut arg = crate::event::ArgValue::new(plan.slot, value);
+            arg.offset = offset;
+            args.push(arg);
+        }
+        let dbg_args = dbg_start.map(|_| Instant::now());
+        let frame = self.frame();
+        let script = Some(self.cur_script);
+        let pc = Some(self.cur_pc);
+        if let Some(host) = self.graphics_host.as_mut() {
+            host.apply_domain(domain, name, &args, frame, script, pc);
+            if let (Some(start), Some(t_args)) = (dbg_start, dbg_args) {
+                let done = Instant::now();
+                let total_us = done.duration_since(start).as_micros();
+                if total_us > 100 {
+                    static PRINTS: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let n = PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 40 {
+                        eprintln!(
+                            "[vmdomdbg] name={} args={} total={}us args_us={}us apply_us={}us",
+                            name,
+                            args.len(),
+                            total_us,
+                            t_args.duration_since(start).as_micros(),
+                            done.duration_since(t_args).as_micros()
+                        );
+                    }
+                }
+            }
+            args.clear();
+            self.domain_args_scratch = args;
+            return Ok(StepOutcome::Continue);
+        }
+        self.emit_domain(domain, name.to_string(), args);
+        self.domain_args_scratch = Vec::new();
+        Ok(StepOutcome::Continue)
     }
 
     /// 取出脚本的共享 Plan(把 `plan_last` 移出,避免每条命令 Rc clone)。
@@ -449,8 +583,10 @@ impl Vm {
             .map(|s| s.group_count())
             .unwrap_or(0);
         let mut ops = Vec::with_capacity(group_count);
+        let mut commands: Vec<Option<std::rc::Rc<Cmd>>> = Vec::with_capacity(group_count);
         let mut ir_to_pc = Vec::with_capacity(group_count);
         let mut pc_to_ir = vec![None; group_count];
+        let mut opcodes = Vec::with_capacity(group_count);
         let mut targets = Vec::new();
         let mut exprs = Vec::new();
         let mut debug = Vec::new();
@@ -464,21 +600,36 @@ impl Vm {
                 .copied()
                 .unwrap_or(crate::vm::handlers::HandlerKind::Unknown);
             let ir_index = ops.len() as u32;
+            let opcode = cmd.opcode;
+            let debug_name = ctx.record_debug.then(|| cmd.name.clone());
             let op = self.compile_cmd_plan(script_id, pc as u32, &cmd, kind, &mut exprs, &mut targets);
+            let cmd_slot = if op.is_slow() {
+                let rc = std::rc::Rc::new(cmd);
+                self.insert_cmd_cache(script_id as usize, pc, &rc);
+                Some(rc)
+            } else {
+                None
+            };
             ir_to_pc.push(pc as u32);
             pc_to_ir[pc] = Some(ir_index);
-            debug.push(DebugSite {
-                opcode: cmd.opcode,
-                name: cmd.name.clone(),
-                pc: pc as u32,
-                ir: ir_index,
-            });
+            opcodes.push(opcode);
+            if ctx.record_debug {
+                debug.push(DebugSite {
+                    opcode,
+                    name: debug_name.unwrap_or_default(),
+                    pc: pc as u32,
+                    ir: ir_index,
+                });
+            }
             ops.push(op);
+            commands.push(cmd_slot);
         }
         Ok(CompiledScript {
             schema: SCHEMA_VERSION,
             source_fp: ctx.fingerprint.clone(),
             ops,
+            commands,
+            opcodes,
             ir_to_pc,
             pc_to_ir,
             targets,
@@ -752,6 +903,155 @@ impl Vm {
         })
     }
 
+    /// 编译 `CmdWindow` 的预编译左值计划(`lvalue_plan` → `LValueRef`)。
+    fn plan_exec_varinfo(
+        &mut self,
+        st: &mut ExecState,
+        names: &[String],
+        args: &[VarinfoArgPlan],
+    ) -> Result<StepOutcome, VmError> {
+        let mut set: Option<crate::expr::LValue> = None;
+        let mut target: Option<crate::expr::LValue> = None;
+        let mut op: Option<(u8, i64)> = None;
+        let mut inert_stub: Option<&'static str> = None;
+        let mut flags: smallvec::SmallVec<[(u8, i64); 8]> = smallvec::SmallVec::new();
+        for arg in args {
+            match arg {
+                VarinfoArgPlan::Set(lv) => {
+                    set = Some(self.plan_eval_lvalue(st, lv)?);
+                }
+                VarinfoArgPlan::Let(lv) => {
+                    target = Some(self.plan_eval_lvalue(st, lv)?);
+                }
+                VarinfoArgPlan::Flag { slot, expr } => {
+                    let v = self.eval_plan_expr(st, expr)?;
+                    if let Some(n) = v.as_int() {
+                        self.varinfo_record_flag(
+                            names,
+                            *slot,
+                            n,
+                            &mut flags,
+                            &mut op,
+                            &mut inert_stub,
+                        );
+                    }
+                }
+            }
+        }
+        self.varinfo_apply(
+            st,
+            names,
+            set,
+            target,
+            &flags,
+            op,
+            inert_stub,
+            crate::vm::handlers::VarinfoNeedle::Plan(args),
+        )
+    }
+
+    fn plan_exec_varact(
+        &mut self,
+        st: &mut ExecState,
+        plan: &crate::vm::VaractPlan,
+        args: &[VaractArgPlan],
+    ) -> Result<StepOutcome, VmError> {
+        self.note_varact_call();
+        if self.prof_commands {
+            *self
+                .prof_varact_sites
+                .entry((self.cur_script, self.cur_pc))
+                .or_insert(0) += 1;
+        }
+        let mut set: Option<crate::expr::LValue> = None;
+        let mut letv: Option<crate::expr::LValue> = None;
+        let mut flags: smallvec::SmallVec<[(u8, i64); 8]> = smallvec::SmallVec::new();
+        for arg in args {
+            match arg {
+                VaractArgPlan::Set(target) => {
+                    set = Some(self.plan_eval_lvalue(st, target)?);
+                }
+                VaractArgPlan::Let(target) => {
+                    letv = Some(self.plan_eval_lvalue(st, target)?);
+                }
+                VaractArgPlan::Flag { slot, expr } => {
+                    let v = self.eval_plan_expr(st, expr)?;
+                    if let Some(n) = v.as_int() {
+                        flags.push((*slot, n));
+                    }
+                }
+            }
+        }
+        self.varact_apply(st, plan, set, letv, &flags)
+    }
+
+    fn compile_lvalue_ref(&self, w: &CmdWindow) -> Option<LValueRef> {
+        let plan = w.lvalue_plan.as_ref()?;
+        let var = self.plan_lvalue_var_ref(plan.var)?;
+        let mut indices = Vec::with_capacity(plan.indices.len());
+        for index in &plan.indices {
+            indices.push(self.compile_index_expr(index)?);
+        }
+        Some(LValueRef { var, indices })
+    }
+
+    /// 求值 Plan 预编译左值(与参考 `Evaluator::eval_lvalue_plan` 同口径)。
+    fn plan_eval_lvalue(
+        &mut self,
+        st: &ExecState,
+        lvalue: &LValueRef,
+    ) -> Result<crate::expr::LValue, Diag> {
+        let mut indices: smallvec::SmallVec<[i64; 4]> = smallvec::SmallVec::new();
+        for expr in &lvalue.indices {
+            let value = self.eval_plan_expr(st, expr)?;
+            match value {
+                Value::Int(v) => indices.push(v),
+                other => {
+                    return Err(diag::fatal(
+                        code::rt::VAR_TYPE,
+                        Boundary::Script,
+                        format!("下标必须是整数,得到 {}", other.type_name()),
+                    ))
+                }
+            }
+        }
+        Ok(crate::expr::LValue {
+            var: lvalue.var.var_ref(),
+            indices,
+        })
+    }
+
+    fn plan_exec_info(
+        &mut self,
+        st: &mut ExecState,
+        name: &str,
+        params: &[String],
+        args: &[InfoArgPlan],
+    ) -> Result<StepOutcome, VmError> {
+        let mut targets: smallvec::SmallVec<[crate::expr::LValue; 1]> =
+            smallvec::SmallVec::new();
+        let mut query_args: smallvec::SmallVec<[crate::event::ArgValue; 8]> =
+            smallvec::SmallVec::new();
+        for arg in args {
+            match arg {
+                InfoArgPlan::Let(target) => {
+                    let lv = self.plan_eval_lvalue(st, target)?;
+                    // 保持参考路径的无条件读取(诊断/惰性初始化副作用)。
+                    let var = self.canonical_var(lv.var);
+                    let _ = self.read_var(st, var, &lv.indices);
+                    targets.push(lv);
+                }
+                InfoArgPlan::Value { slot, expr } => {
+                    // 与参考 `op_info` 一致:窗口求值失败只省略该参数。
+                    if let Ok(v) = self.eval_plan_expr(st, expr) {
+                        query_args.push(crate::event::ArgValue::new(*slot, v));
+                    }
+                }
+            }
+        }
+        self.info_apply(st, name, params, &targets, &query_args)
+    }
+
     fn compile_cmd_plan(
         &mut self,
         _script_id: u32,
@@ -810,6 +1110,207 @@ impl Vm {
                 }
             }
             K::Ifend => FastOp::IfEnd { pc },
+            K::Ifblend => FastOp::IfBlend { pc },
+            K::Loopbreak | K::Loopcontinue => {
+                let level = match cmd.windows.first() {
+                    Some(w) if !w.payload.is_empty() => {
+                        match self.compile_expr_window(w, false) {
+                            Some(expr) => Some(expr),
+                            None => return slow("loopjump.level"),
+                        }
+                    }
+                    _ => None,
+                };
+                FastOp::LoopJump {
+                    pc,
+                    level,
+                    cont: matches!(kind, K::Loopcontinue),
+                }
+            }
+            K::End => {
+                let mut args = Vec::with_capacity(cmd.windows.len());
+                for w in &cmd.windows {
+                    if w.rec.length == 0 {
+                        continue;
+                    }
+                    let Some(expr) = self.compile_expr_window(w, false) else {
+                        return slow("end.arg");
+                    };
+                    args.push(EndArgPlan {
+                        restart_kind: w.rec.kind == 0,
+                        expr,
+                    });
+                }
+                FastOp::End { pc, args }
+            }
+            K::Wait => {
+                let mut args = Vec::with_capacity(cmd.windows.len());
+                for w in &cmd.windows {
+                    if w.rec.length == 0 {
+                        continue;
+                    }
+                    let Some(expr) = self.compile_expr_window(w, false) else {
+                        return slow("wait.arg");
+                    };
+                    args.push(WaitArgPlan {
+                        kind: w.rec.kind,
+                        expr,
+                    });
+                }
+                FastOp::Wait { pc, args }
+            }
+            K::Varact => {
+                let plan = match &cmd.varact_plan {
+                    Some(plan) => plan.clone(),
+                    None => {
+                        crate::vm::handlers::build_varact_plan(&cmd.param_names, &cmd.windows)
+                    }
+                };
+                let mut args = Vec::with_capacity(cmd.windows.len());
+                for w in &cmd.windows {
+                    if w.rec.length == 0 {
+                        continue;
+                    }
+                    match w.rec.kind {
+                        0 => {
+                            let Some(target) = self.compile_lvalue_ref(w) else {
+                                return slow("varact.set");
+                            };
+                            args.push(VaractArgPlan::Set(target));
+                        }
+                        1 => {
+                            let Some(target) = self.compile_lvalue_ref(w) else {
+                                return slow("varact.let");
+                            };
+                            args.push(VaractArgPlan::Let(target));
+                        }
+                        slot => {
+                            let Some(expr) = self.compile_expr_window(w, false) else {
+                                return slow("varact.flag");
+                            };
+                            args.push(VaractArgPlan::Flag { slot, expr });
+                        }
+                    }
+                }
+                FastOp::Varact { pc, plan, args }
+            }
+            K::Varinfo => {
+                let names = std::rc::Rc::clone(&cmd.param_names);
+                let mut args = Vec::with_capacity(cmd.windows.len());
+                for w in &cmd.windows {
+                    if w.rec.length == 0 {
+                        continue;
+                    }
+                    match w.rec.kind {
+                        0 => {
+                            let Some(target) = self.compile_lvalue_ref(w) else {
+                                return slow("varinfo.set");
+                            };
+                            args.push(VarinfoArgPlan::Set(target));
+                        }
+                        1 => {
+                            let Some(target) = self.compile_lvalue_ref(w) else {
+                                return slow("varinfo.let");
+                            };
+                            args.push(VarinfoArgPlan::Let(target));
+                        }
+                        slot => {
+                            let Some(expr) = self.compile_expr_window(w, false) else {
+                                return slow("varinfo.flag");
+                            };
+                            args.push(VarinfoArgPlan::Flag { slot, expr });
+                        }
+                    }
+                }
+                FastOp::Varinfo { pc, names, args }
+            }
+            K::Cginfo | K::Fontinfo | K::Windowinfo | K::Ymvinfo => {
+                let params = std::rc::Rc::clone(&cmd.param_names);
+                let mut args = Vec::with_capacity(cmd.windows.len());
+                for w in &cmd.windows {
+                    if w.rec.length == 0 {
+                        continue;
+                    }
+                    let pname = params
+                        .get(usize::from(w.rec.kind))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if pname == "LET" {
+                        let Some(target) = self.compile_lvalue_ref(w) else {
+                            return slow("info.let");
+                        };
+                        args.push(InfoArgPlan::Let(target));
+                    } else {
+                        let Some(expr) = self.compile_expr_window(w, false) else {
+                            return slow("info.expr");
+                        };
+                        args.push(InfoArgPlan::Value {
+                            slot: w.rec.kind,
+                            expr,
+                        });
+                    }
+                }
+                FastOp::Info {
+                    pc,
+                    name: cmd.name.clone(),
+                    params,
+                    args,
+                }
+            }
+            K::Word => {
+                let Some(w) = cmd.windows.first() else {
+                    return slow("word.window");
+                };
+                FastOp::Word {
+                    pc,
+                    payload: w.payload.clone(),
+                }
+            }
+            K::ReturnCode => {
+                let (line_id, packed_line, next_voice) = match cmd.windows.first() {
+                    Some(w) => {
+                        let id = u32::from(w.rec.kind) | (u32::from(w.rec.flag) << 8);
+                        (id, id | (u32::from(w.rec.slot) << 16), w.rec.length)
+                    }
+                    None => (0, 0, 0),
+                };
+                FastOp::ReturnCode {
+                    pc,
+                    line_id,
+                    packed_line,
+                    next_voice,
+                }
+            }
+            K::Domain(domain)
+                if matches!(
+                    domain,
+                    crate::event::Domain::Graphics | crate::event::Domain::Window
+                ) && cmd.name != "FONT"
+                    && self.graphics_host.is_some() =>
+            {
+                // 仅编译图形/窗口域的通用参数路径;FONT 还做文本状态同步,
+                // 无宿主/测试路径也不走快路径(保持事件/诊断完全一致)。
+                let mut args = Vec::with_capacity(cmd.windows.len());
+                for w in &cmd.windows {
+                    if w.rec.length == 0 || w.eval_fails {
+                        continue;
+                    }
+                    let Some(expr) = self.compile_expr_window(w, false) else {
+                        return slow("domain.expr");
+                    };
+                    args.push(DomainArgPlan {
+                        slot: w.rec.kind,
+                        comp: w.rec.slot >> 8,
+                        expr,
+                    });
+                }
+                FastOp::DomainCall {
+                    pc,
+                    domain,
+                    name: cmd.name.clone(),
+                    args,
+                }
+            }
             K::Loop => {
                 if cmd.windows.len() < 2 {
                     return slow("loop.windows");
@@ -1128,7 +1629,7 @@ impl Vm {
         }
     }
 
-    fn eval_plan_expr(
+    pub(crate) fn eval_plan_expr(
         &mut self,
         st: &ExecState,
         expr: &ExprProgram,
@@ -1142,6 +1643,16 @@ impl Vm {
         }
         // 常见形态:简单表达式直接分派,避免 SmallVec 栈与逐 op 循环。
         // `int_flavor` 的通用表达式走下面的整数路径栈机。
+        if let [ExprOp::PushRef(slot), ExprOp::PushInt(i), ExprOp::ArrayLoad] =
+            expr.ops.as_slice()
+        {
+            let var = slot.var_ref();
+            let v = self.read_var(st, var, &[*i])?;
+            if var.id < self.sys_count {
+                self.drain_other_read_diags();
+            }
+            return Ok(v);
+        }
         if !expr.int_flavor {
             match expr.ops.as_slice() {
                 [ExprOp::PushInt(v)] => return Ok(Value::Int(*v)),
@@ -1165,6 +1676,21 @@ impl Vm {
                     let av = self.plan_read_operand(st, a)?;
                     let bv = self.plan_read_operand(st, b)?;
                     return self.plan_binary_values(op, av, bv);
+                }
+                [ExprOp::PushRef(slot), ExprOp::PushInt(i), ExprOp::ArrayLoad, ExprOp::PushInt(k), cop] => {
+                    if let Some(op) = expr_op_to_byte(cop) {
+                        let var = slot.var_ref();
+                        let v = self.read_var(st, var, &[*i])?;
+                        if var.id < self.sys_count {
+                            self.drain_other_read_diags();
+                        }
+                        let out = if let Value::Int(a) = &v {
+                            crate::expr::binary_int_i64(op, *a, *k)
+                        } else {
+                            crate::expr::binary(op, &v, &Value::Int(*k))?
+                        };
+                        return Ok(out);
+                    }
                 }
                 _ => {}
             }
@@ -1335,6 +1861,107 @@ impl Vm {
         }
     }
 
+    /// 标量 `LET`:不构造下标容器,直接求值/写槽(热路径大头)。
+    #[inline]
+    fn plan_exec_let_scalar(
+        &mut self,
+        st: &ExecState,
+        dst: &VarSlotRef,
+        op: AssignOp,
+        rhs: &ExprProgram,
+    ) -> Result<(), VmError> {
+        let rhs_value = self.eval_plan_expr(st, rhs)?;
+        let var = self.canonical_var(dst.var_ref());
+        self.plan_assign_scalar(var, op, rhs_value)
+    }
+
+    fn plan_assign_scalar(
+        &mut self,
+        var: crate::value::VarRef,
+        op: AssignOp,
+        rhs_value: Value,
+    ) -> Result<(), VmError> {
+        match op {
+            AssignOp::Set => {
+                if let Value::Int(v) = rhs_value {
+                    if self.store.write_scalar_int(var, v) {
+                        return Ok(());
+                    }
+                    self.store.write_owned(var, &[], Value::Int(v))?;
+                } else {
+                    self.store.write_owned(var, &[], rhs_value)?;
+                }
+            }
+            _ => {
+                // 常见形态:`@int += 常量`。直接在 i64 上算并写回，免掉
+                // `Value::Int` 包装 + `compound` 的 Result/Diagnostic 对象；
+                // 语法/溢出/除零口径与 `Value::{add,sub,...}` 完全一致
+                // (wrapping_* + 除零写 0),类型不符再走通用回退。
+                if let Value::Int(rv) = rhs_value {
+                    if let Some(cur) = self.store.scalar_int(var) {
+                        let result = match op {
+                            AssignOp::Add => cur.wrapping_add(rv),
+                            AssignOp::Sub => cur.wrapping_sub(rv),
+                            AssignOp::Mul => cur.wrapping_mul(rv),
+                            AssignOp::Div => {
+                                if rv == 0 {
+                                    0
+                                } else {
+                                    cur.wrapping_div(rv)
+                                }
+                            }
+                            AssignOp::Mod => {
+                                if rv == 0 {
+                                    0
+                                } else {
+                                    cur.wrapping_rem(rv)
+                                }
+                            }
+                            AssignOp::And => cur & rv,
+                            AssignOp::Or => cur | rv,
+                            AssignOp::Xor => cur ^ rv,
+                            AssignOp::Set => unreachable!("Set 在上面单独分支"),
+                        };
+                        if self.store.write_scalar_int(var, result) {
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    let code = assign_op_code(op);
+                    if let (Some(cur), Value::Int(rv)) =
+                        (self.store.scalar_int(var), &rhs_value)
+                    {
+                        if let Ok(value) = crate::vm::handlers::helpers::compound(
+                            code,
+                            &Value::Int(cur),
+                            &Value::Int(*rv),
+                        ) {
+                            if let Value::Int(v) = value {
+                                if self.store.write_scalar_int(var, v) {
+                                    return Ok(());
+                                }
+                                self.store.write(var, &[], &Value::Int(v))?;
+                            } else {
+                                self.store.write(var, &[], &value)?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                    let cur = self.store.read(var, &[])?;
+                    let value =
+                        crate::vm::handlers::helpers::compound(code, &cur, &rhs_value)?;
+                    self.store.write(var, &[], &value)?;
+                    return Ok(());
+                }
+                let code = assign_op_code(op);
+                let cur = self.store.read(var, &[])?;
+                let value = crate::vm::handlers::helpers::compound(code, &cur, &rhs_value)?;
+                self.store.write(var, &[], &value)?;
+            }
+        }
+        Ok(())
+    }
+
     fn plan_exec_let(
         &mut self,
         st: &mut ExecState,
@@ -1361,45 +1988,7 @@ impl Vm {
         let rhs_value = self.eval_plan_expr(st, rhs)?;
         let var = self.canonical_var(var.var_ref());
         if indices.is_empty() {
-            match op {
-                AssignOp::Set => {
-                    if let Value::Int(v) = rhs_value {
-                        if self.store.write_scalar_int(var, v) {
-                            return Ok(());
-                        }
-                        self.store.write_owned(var, &[], Value::Int(v))?;
-                    } else {
-                        self.store.write_owned(var, &[], rhs_value)?;
-                    }
-                }
-                _ => {
-                    let code = assign_op_code(op);
-                    if let (Some(cur), Value::Int(rv)) =
-                        (self.store.scalar_int(var), &rhs_value)
-                    {
-                        if let Ok(value) = crate::vm::handlers::helpers::compound(
-                            code,
-                            &Value::Int(cur),
-                            &Value::Int(*rv),
-                        ) {
-                            if let Value::Int(v) = value {
-                                if self.store.write_scalar_int(var, v) {
-                                    return Ok(());
-                                }
-                                self.store.write(var, &[], &Value::Int(v))?;
-                            } else {
-                                self.store.write(var, &[], &value)?;
-                            }
-                            return Ok(());
-                        }
-                    }
-                    let cur = self.store.read(var, &[])?;
-                    let value =
-                        crate::vm::handlers::helpers::compound(code, &cur, &rhs_value)?;
-                    self.store.write(var, &[], &value)?;
-                }
-            }
-            return Ok(());
+            return self.plan_assign_scalar(var, op, rhs_value);
         }
         match op {
             AssignOp::Set => self.store.write_owned(var, &indices, rhs_value)?,
@@ -1481,6 +2070,68 @@ impl Vm {
 
     #[inline]
     fn plan_condition(&mut self, st: &ExecState, cond: &ExprProgram) -> Result<bool, VmError> {
+        if !cond.int_flavor {
+            match cond.ops.as_slice() {
+                [ExprOp::PushInt(k)] => return Ok(*k != 0),
+                [ExprOp::PushFloat(f)] => return Ok(*f != 0.0),
+                [ExprOp::LoadVar(slot)] => {
+                    let var = slot.var_ref();
+                    if var.id >= self.sys_count {
+                        if let Some(v) = self.store.scalar_int(var) {
+                            return Ok(v != 0);
+                        }
+                    }
+                }
+                [ExprOp::LoadVar(slot), ExprOp::PushInt(k), cop] => {
+                    let var = slot.var_ref();
+                    if var.id >= self.sys_count {
+                        if let Some(v) = self.store.scalar_int(var) {
+                            if let Some(op) = expr_op_to_byte(cop) {
+                                if let Value::Int(r) = crate::expr::binary_int_i64(op, v, *k) {
+                                    return Ok(r != 0);
+                                }
+                            }
+                        }
+                    }
+                }
+                [ExprOp::LoadVar(a), ExprOp::LoadVar(b), cop] => {
+                    let va = a.var_ref();
+                    let vb = b.var_ref();
+                    if va.id >= self.sys_count && vb.id >= self.sys_count {
+                        if let (Some(x), Some(y)) =
+                            (self.store.scalar_int(va), self.store.scalar_int(vb))
+                        {
+                            if let Some(op) = expr_op_to_byte(cop) {
+                                if let Value::Int(r) = crate::expr::binary_int_i64(op, x, y) {
+                                    return Ok(r != 0);
+                                }
+                            }
+                        }
+                    }
+                }
+                [ExprOp::PushRef(slot), ExprOp::PushInt(i), ExprOp::ArrayLoad] => {
+                    let var = slot.var_ref();
+                    if var.id >= self.sys_count {
+                        if let Ok(Value::Int(v)) = self.store.read(var, &[*i]) {
+                            return Ok(v != 0);
+                        }
+                    }
+                }
+                [ExprOp::PushRef(slot), ExprOp::PushInt(i), ExprOp::ArrayLoad, ExprOp::PushInt(k), cop] => {
+                    let var = slot.var_ref();
+                    if var.id >= self.sys_count {
+                        if let Ok(Value::Int(v)) = self.store.read(var, &[*i]) {
+                            if let Some(op) = expr_op_to_byte(cop) {
+                                if let Value::Int(r) = crate::expr::binary_int_i64(op, v, *k) {
+                                    return Ok(r != 0);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         match self.eval_plan_expr(st, cond) {
             Ok(Value::Int(v)) => Ok(v != 0),
             Ok(Value::Float(v)) => Ok(v != 0.0),
@@ -1531,14 +2182,16 @@ impl Vm {
             )
             .into());
         }
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc,
-            to_pc: to,
-            to_script: st.script_id,
-            kind: JumpKind::IfFalse,
-        });
+        if self.record_events {
+            self.emit(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc,
+                to_pc: to,
+                to_script: st.script_id,
+                kind: JumpKind::IfFalse,
+            });
+        }
         st.pc = to;
         Ok(StepOutcome::Continue)
     }
@@ -1566,19 +2219,37 @@ impl Vm {
             return Ok(StepOutcome::Continue);
         }
         let to = if next_pc != 0 { next_pc } else { top.end_pc };
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc,
-            to_pc: to,
-            to_script: st.script_id,
-            kind: JumpKind::Else,
-        });
+        if self.record_events {
+            self.emit(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc,
+                to_pc: to,
+                to_script: st.script_id,
+                kind: JumpKind::Else,
+            });
+        }
         st.pc = to;
         Ok(StepOutcome::Continue)
     }
 
     #[inline]
+    /// `IFBLEND`:与参考 `op_ifblend` 同语义,只把 pc 跳到当前 IF 块出口。
+    /// Plan 快路径仅在 `record_events=false` 使用,控制流 `Jump` 事件不入队,
+    /// 因而无需走事件路径。
+    fn plan_exec_ifblend(&mut self, st: &mut ExecState) -> Result<StepOutcome, VmError> {
+        let Some(top) = st.if_stack.last() else {
+            return Err(diag::fatal(
+                code::rt::CMD_WINDOWS,
+                Boundary::Script,
+                "IFBLEND 无配对 IF",
+            )
+            .into());
+        };
+        st.pc = top.end_pc;
+        Ok(StepOutcome::Continue)
+    }
+
     fn plan_exec_ifend(&mut self, st: &mut ExecState, pc: u32) -> Result<StepOutcome, VmError> {
         if st.if_stack.pop().is_none() {
             return Err(diag::fatal(
@@ -1625,7 +2296,7 @@ impl Vm {
 
     #[inline]
     fn plan_exec_loopend(&mut self, st: &mut ExecState, pc: u32) -> Result<StepOutcome, VmError> {
-        let Some(top) = st.loops.last().copied() else {
+        let Some(top) = st.loops.last_mut() else {
             return Err(diag::fatal(
                 code::rt::CMD_WINDOWS,
                 Boundary::Script,
@@ -1640,19 +2311,21 @@ impl Vm {
             counter <= top.limit
         };
         if continue_loop {
-            if let Some(f) = st.loops.last_mut() {
-                f.counter = counter;
+            top.counter = counter;
+            let body_pc = top.body_pc;
+            let base_a = top.base_a;
+            st.base_a = base_a;
+            if self.record_events {
+                self.emit(VmEvent::Jump {
+                    frame: self.frame(),
+                    script: st.script_id,
+                    pc,
+                    to_pc: body_pc,
+                    to_script: st.script_id,
+                    kind: JumpKind::LoopBack,
+                });
             }
-            st.base_a = top.base_a;
-            self.emit_flow(VmEvent::Jump {
-                frame: self.frame(),
-                script: st.script_id,
-                pc,
-                to_pc: top.body_pc,
-                to_script: st.script_id,
-                kind: JumpKind::LoopBack,
-            });
-            st.pc = top.body_pc;
+            st.pc = body_pc;
         } else {
             st.loops.pop();
         }

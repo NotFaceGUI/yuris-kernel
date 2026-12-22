@@ -248,6 +248,7 @@ fn plan_ir_matches_reference_on_gosub_arg_and_return() {
             ..yu_rt::BootConfig::default()
         };
         let mut vm = yu_rt::Vm::boot(Box::new(b.build()), cfg).expect("boot");
+        vm.set_command_hit_counters(true);
         let report = vm.tick_at(0, &yu_rt::input::InputTimeline::new());
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         let a = vm.store().read(yu_rt::value::VarRef::new(yu_rt::value::VarSpace::At, sys), &[]).unwrap();
@@ -367,6 +368,7 @@ fn plan_ir_general_expressions_arrays_strings_systems_and_batch() {
             ..yu_rt::BootConfig::default()
         };
         let mut vm = yu_rt::Vm::boot(Box::new(b.build()), cfg).expect("boot");
+        vm.set_command_hit_counters(true);
         let report = vm.tick_at(0, &yu_rt::input::InputTimeline::new());
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         let (fast, slow, reference) = vm.plan_ir_runtime_counts();
@@ -394,4 +396,56 @@ fn plan_ir_general_expressions_arrays_strings_systems_and_batch() {
     assert_eq!(reference.3, Value::Int(8));
     assert_eq!(reference.4, Value::Float(2.75));
     assert_eq!(reference.5, Value::Str(b"AB".to_vec()));
+}
+
+/// `WORD` / `RETURNCODE` 预编译成 FastOp 后与参考解释器逐值一致:
+/// 文本缓冲、控制标志、任务位置与 yield 形态必须同口径。
+#[test]
+fn plan_ir_matches_reference_on_word_and_returncode() {
+    let make = |plan_ir: bool| {
+        let mut b = ProjectBuilder::new();
+        let word_op = b
+            .commands
+            .iter()
+            .position(|(name, _)| *name == "WORD")
+            .expect("WORD opcode") as u8;
+        let returncode_op = b
+            .commands
+            .iter()
+            .position(|(name, _)| *name == "RETURNCODE")
+            .expect("RETURNCODE opcode") as u8;
+        b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+        b.entry(0, 0);
+        b.scripts = vec![vec![
+            GroupSpec::new(word_op).window(0, b"AB".to_vec()),
+            GroupSpec::new(word_op).window(0, b"C".to_vec()),
+            GroupSpec::new(returncode_op).window_value(3, 7),
+        ]];
+        let cfg = yu_rt::BootConfig {
+            plan_ir,
+            record_events: false,
+            ..yu_rt::BootConfig::default()
+        };
+        let mut vm = yu_rt::Vm::boot(Box::new(b.build()), cfg).expect("boot");
+        vm.set_command_hit_counters(true);
+        let report = vm.tick_at(0, &yu_rt::input::InputTimeline::new());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!report.main_finished, "RETURNCODE 行尾必须让出");
+        if plan_ir {
+            let (all, fast) = vm.plan_ir_summary(0).expect("plan");
+            assert_eq!((all, fast), (3, 3), "WORD/RETURNCODE 应全部 FastOp");
+            let (fast_steps, slow_steps, ref_steps) = vm.plan_ir_runtime_counts();
+            assert_eq!((fast_steps, slow_steps, ref_steps), (3, 0, 0));
+        }
+        (
+            vm.current_text(),
+            vm.text_flags(),
+            vm.task_positions(),
+            report.main_finished,
+        )
+    };
+    let reference = make(false);
+    let planned = make(true);
+    assert_eq!(planned, reference);
+    assert_eq!(reference.0, b"ABC".to_vec());
 }

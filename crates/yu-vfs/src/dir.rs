@@ -153,7 +153,7 @@ impl DirSource {
             let encoded = if text.is_ascii() {
                 text.as_bytes().to_vec()
             } else {
-                match self.codec.to_format().encode(text, &[]) {
+                match self.codec.encode(text, &[]) {
                     Ok(encoded) => encoded,
                     Err(_) => {
                         self.skipped.push(DirSkip {

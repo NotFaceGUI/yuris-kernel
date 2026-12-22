@@ -126,6 +126,7 @@ fn main() {
         ..BootConfig::default()
     };
     let mut vm = Vm::boot_with_aux(src, Some(Box::new(aux)), cfg).expect("boot");
+    vm.set_command_hit_counters(true);
     println!("entry={entry}");
     for name in ["SCENARIO_START", "SCENARIO_TITLE", "SCENARIO_MAIN"] {
         match vm.tables().boot.labels.get(name) {

@@ -69,6 +69,12 @@ fn run() -> Result<(), String> {
         ..EngineOptions::default()
     };
     let mut engine = Engine::new(project, options).map_err(|e| e.message)?;
+    if let Some(state) = engine.gfx_state() {
+        state
+            .surface_store_handle()
+            .borrow_mut()
+            .set_perf_enabled(true);
+    }
     let inputs = read_inputs(Path::new(scenario_path))?;
     engine.set_timeline(build_timeline(&inputs));
 
@@ -82,48 +88,17 @@ fn run() -> Result<(), String> {
         if shots.contains(&host_frame) && !dumped {
             dumped = true;
             if let Some(state) = engine.gfx_state() {
-                println!("--- surface commands on frame {host_frame}:");
-                let mut spl_copies = 0;
-                for cmd in state.surface_commands() {
-                    match &cmd.kind {
-                        yu_gfx::surface::SurfaceCommandKind::Copy { source, dest, .. } => {
-                            let source_label = match source {
-                                yu_gfx::surface::SurfaceSource::Layer(k) => k.layer.display(),
-                                yu_gfx::surface::SurfaceSource::Group(v) => {
-                                    format!("{}(group)", v.key.layer.display())
-                                }
-                                yu_gfx::surface::SurfaceSource::Screen(v) => {
-                                    format!("{}(screen)", v.key.layer.display())
-                                }
-                                yu_gfx::surface::SurfaceSource::Root => "root".to_string(),
-                                _ => "(other)".to_string(),
-                            };
-                            if source_label.contains("SPL") {
-                                println!("    COPY(SPL) {source_label} -> {}", dest.layer.display());
-                                spl_copies += 1;
-                            }
-                        }
-                        yu_gfx::surface::SurfaceCommandKind::Image {
-                            source, target, action, params, ..
-                        } => {
-                            println!(
-                                "    IMAGE {action} src={source:?} ->{} region=({:?},{:?},{:?},{:?}) size=({:?},{:?})",
-                                target.layer.display(),
-                                params.x,
-                                params.y,
-                                params.x2,
-                                params.y2,
-                                params.sx,
-                                params.sy
-                            );
-                        }
-                        _ => {}
-                    }
-                }
+                let store = state.surface_store_handle();
+                let stats = store.borrow().stats();
+                let perf = store.borrow().perf_snapshot();
+                println!("--- surface store on frame {host_frame}:");
                 println!(
-                    "    SPL copies: {spl_copies} / {} (images={})",
-                    state.copy_command_count(),
-                    state.image_command_count()
+                "    created={} copied={} snapshots={} copies={} images={}",
+                stats.created,
+                stats.copied,
+                stats.snapshots,
+                perf.apply_calls[yu_gfx::surface::kind::COPY],
+                perf.apply_calls[yu_gfx::surface::kind::IMAGE]
                 );
                 println!("--- SPL layer states on frame {host_frame}:");
                 for id in [
@@ -159,7 +134,13 @@ fn run() -> Result<(), String> {
         }
         let report = engine.last_report().clone();
         let (copies, images) = match engine.gfx_state() {
-            Some(state) => (state.copy_command_count(), state.image_command_count()),
+            Some(state) => {
+                let perf = state.surface_store_handle().borrow().perf_snapshot();
+                (
+                    perf.apply_calls[yu_gfx::surface::kind::COPY],
+                    perf.apply_calls[yu_gfx::surface::kind::IMAGE],
+                )
+            }
             None => (0, 0),
         };
         println!(

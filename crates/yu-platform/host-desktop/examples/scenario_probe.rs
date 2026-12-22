@@ -153,7 +153,12 @@ fn run() -> Result<(), String> {
         let rendered = engine.tick().map_err(|e| e.message)?;
         if std::env::var("YU_PROBE_STATE").is_ok() && host_frame % 100 == 0 {
             let p = engine.render_phases();
-            let g = engine.gfx_state().map(|g| (g.copy_command_count(), g.image_command_count()));
+            let g = engine.gfx_state().map(|g| {
+                let store = g.surface_store_handle();
+                let store = store.borrow();
+                let stats = store.stats();
+                (stats.copied, stats.created)
+            });
             eprintln!(
                 "state host={host_frame} layers={} passes={} ops={} render={:.2} gfx={:?} phases={:?}",
                 rendered.report.layers,

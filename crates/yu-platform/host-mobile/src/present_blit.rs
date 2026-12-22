@@ -1,7 +1,8 @@
 //! 跨平台上屏 blit 管线(采样引擎屏幕纹理 → 交换链/窗口目标)。
 //!
 //! Android `NativePresenter` 与未来 iOS/Metal presenter 共用本模块;
-//! 着色器 `present_blit.wgsl` 与桌面 `present.wgsl` 同源(等比缩放/采样)。
+//! 着色器 `present_blit.wgsl` 仅服务移动端屏幕纹理 blit(桌面路径已改为
+//! 引擎直出 swapchain,不再走本模块)。
 
 /// 共享全屏 blit 管线(单采样器 + 4×f32 缩放参数)。
 pub struct PresentBlitter {

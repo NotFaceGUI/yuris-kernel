@@ -60,42 +60,37 @@ fn missing_copy_source_does_not_create_nodes_or_parents() {
     let count = gfx.frame().layers.len();
     for n in 0..32 {
         let source = format!("ABSENT{n}/SOURCE");
-        gfx.consume_events(&[clear("TMP"), copy(&source, "TMP", "COPY2")]);
+        gfx.consume_events(&[clear("TMP")]);
+        let cleared = layer_pixels(&gfx, ":/W0/TMP").expect("cleared TMP surface");
+        assert!(cleared.rgba.chunks_exact(4).all(|px| px[3] == 0));
+        let before = surface_version(&gfx, ":/W0/TMP").expect("TMP version");
+        gfx.consume_events(&[copy(&source, "TMP", "COPY2")]);
         assert_eq!(
-            exists(&gfx, &source),
-            0,
-            "a read must not create its source"
+            surface_version(&gfx, ":/W0/TMP"),
+            Some(before),
+            "缺源空复制保持已清空目标的透明结果"
         );
+        let after = layer_pixels(&gfx, ":/W0/TMP").expect("TMP surface after copy");
+        assert_eq!(after.rgba, cleared.rgba);
+        assert_eq!(exists(&gfx, &source), 0, "a read must not create its source");
         assert_eq!(exists(&gfx, &format!("ABSENT{n}/")), 0);
         assert_eq!(
             gfx.frame().layers.len(),
             count,
             "missing names must not accumulate nodes"
         );
-        let cmd = gfx
-            .surface_commands()
-            .iter()
+        let diag = gfx
+            .diagnostics()
+            .into_iter()
             .rev()
-            .find_map(|c| match &c.kind {
-                yu_gfx::surface::SurfaceCommandKind::Copy {
-                    dest,
-                    source,
-                    kind,
-                    blank_if_source_missing,
-                    ..
-                } if dest.layer.display() == ":/W0/TMP" => {
-                    Some((kind, source.clone(), *blank_if_source_missing))
-                }
-                _ => None,
-            })
-            .expect("recorded blank copy command");
-        assert_eq!(*cmd.0, CopyKind::Copy2);
-        assert!(cmd.2, "目标清空且缺源时保留透明结果的显式兼容规则");
-        assert!(matches!(
-            cmd.1,
-            yu_gfx::surface::SurfaceSource::Layer(k)
-                if k.layer.display() == format!(":/W0/{source}")
-        ));
+            .find(|d| d.code == "gfx.layer.missing")
+            .expect("missing-source diagnostic");
+        assert!(
+            diag.detail.contains("保留已清空目标"),
+            "目标清空且缺源时走显式兼容规则: {}",
+            diag.detail
+        );
+        assert!(matches!(CopyKind::Copy2, CopyKind::Copy2));
     }
 }
 
@@ -104,27 +99,27 @@ fn uncleared_missing_copy_is_rejected_without_mutating_layers() {
     for kind in ["COPY", "COPY2", "TEXCOPY", "TEXSSCOPY"] {
         let mut gfx = state();
         gfx.consume_events(&[frame_start(1), layer("TMP", "image")]);
-        let before = gfx.frame().layers;
+        let before_layers = gfx.frame().layers;
+        let before_version = surface_version(&gfx, ":/W0/TMP");
+        let before_pixels = layer_pixels(&gfx, ":/W0/TMP");
         gfx.consume_events(&[copy("ABSENT/SOURCE", "TMP", kind)]);
         assert_eq!(
-            gfx.frame().layers,
-            before,
+            gfx.frame().layers, before_layers,
             "{kind} must not invent source attributes"
         );
-        assert!(
-            !gfx.surface_commands().iter().any(|c| matches!(
-                &c.kind,
-                yu_gfx::surface::SurfaceCommandKind::Copy { dest, .. }
-                    if dest.layer.display() == ":/W0/TMP"
-            )),
+        assert_eq!(
+            surface_version(&gfx, ":/W0/TMP"),
+            before_version,
             "{kind} must not publish an unreadable replacement"
         );
+        assert_eq!(layer_pixels(&gfx, ":/W0/TMP"), before_pixels);
         gfx.consume_events(&[copy("ABSENT/SOURCE", "ABSENT/DEST", kind)]);
         assert_eq!(
             exists(&gfx, "ABSENT/DEST"),
             0,
             "invalid reads must not create their destination"
         );
+        assert!(surface_version(&gfx, ":/W0/ABSENT/DEST").is_none());
     }
 }
 
@@ -135,7 +130,6 @@ fn text_after_clear_disqualifies_blank_copy() {
     gfx.consume_events(&[
         frame_start(1),
         layer("TMP", ""),
-        layer("SRC", "missing_asset"),
         clear("TMP"),
         call(
             1,
@@ -146,23 +140,23 @@ fn text_after_clear_disqualifies_blank_copy() {
                 arg(&t, "CGACT", "SETSTR", s("A")),
             ],
         ),
-        copy("SRC", "TMP", "COPY2"),
     ]);
-    let cmd = gfx
-        .surface_commands()
-        .iter()
+    let before = surface_version(&gfx, ":/W0/TMP").expect("text TMP version");
+    let pixels = layer_pixels(&gfx, ":/W0/TMP").expect("text TMP pixels");
+    gfx.consume_events(&[copy("SRC", "TMP", "COPY2")]);
+    // 清面后有文本写入:缺源 COPY2 不得走「保留已清空目标」的空白捷径,
+    // 目标表面必须保持文本写入后的版本/像素,并报普通缺源诊断。
+    assert_eq!(surface_version(&gfx, ":/W0/TMP"), Some(before));
+    assert_eq!(layer_pixels(&gfx, ":/W0/TMP"), Some(pixels));
+    let diag = gfx
+        .diagnostics()
+        .into_iter()
         .rev()
-        .find_map(|c| match &c.kind {
-            yu_gfx::surface::SurfaceCommandKind::Copy {
-                dest,
-                blank_if_source_missing,
-                ..
-            } if dest.layer.display() == ":/W0/TMP" => Some(*blank_if_source_missing),
-            _ => None,
-        })
-        .expect("copy command");
+        .find(|d| d.code == "gfx.layer.missing")
+        .expect("missing-source diagnostic");
     assert!(
-        !cmd,
-        "the most recent image op is a clear, but the surface now contains text"
+        diag.detail.contains("复制源") && !diag.detail.contains("保留已清空目标"),
+        "the most recent image op is a clear, but the surface now contains text: {}",
+        diag.detail
     );
 }

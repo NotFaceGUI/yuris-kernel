@@ -14,27 +14,11 @@
 
 /// 从图像字节头返回 `(width, height)`;无法识别/截断返回 `None`。
 pub(crate) fn pixel_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() >= 12 && bytes.starts_with(b"YCG\0") {
-        let w = le32(&bytes[4..8]);
-        let h = le32(&bytes[8..12]);
-        // 与官方装载体同口径:超过 0x2000 的文件在 `CG[FILE]` 阶段就被拒,
-        // 这里也不能回填一个“看似可用”的尺寸。
-        if w > 0
-            && h > 0
-            && w <= yu_format::ycg::MAX_DIMENSION
-            && h <= yu_format::ycg::MAX_DIMENSION
-        {
-            return Some((w, h));
-        }
+    if let Some(size) = yu_format::ycg::dimensions(bytes) {
+        return Some(size);
     }
-    if bytes.len() >= 0x24 && bytes.starts_with(b"YDG\0YU-RIS\0\0") {
-        // 0.500 商业分支 UI 容器(见 `yu_format::ydg`):画布宽/高在
-        // `+0x20/+0x22`(u16 LE),官方 `FUN_00449a08` 同址读取。
-        let w = u16::from_le_bytes([bytes[0x20], bytes[0x21]]) as u32;
-        let h = u16::from_le_bytes([bytes[0x22], bytes[0x23]]) as u32;
-        if w > 0 && h > 0 && w <= 0x2000 && h <= 0x2000 {
-            return Some((w, h));
-        }
+    if let Some(size) = yu_format::ydg::dimensions(bytes) {
+        return Some(size);
     }
     if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
         return Some((be32(&bytes[16..20]), be32(&bytes[20..24])));

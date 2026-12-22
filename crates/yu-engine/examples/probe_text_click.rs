@@ -86,6 +86,7 @@ fn main() {
             break;
         }
         let Some(cf) = engine.last_frame() else { continue };
+        let runs = cf.text.len();
         if [600u32, 650, 680, 700, 704, 710, 760, 960, 1200, 1500].contains(&frame) {
             println!(
                 "DBG f{frame} engine_frame={} viewport={}x{} layers={} passes={} live={} main_finished={} pos={:?} dialogs={}",
@@ -100,18 +101,6 @@ fn main() {
                 engine.pending_dialogs().len(),
             );
         }
-        let draw_refs: Vec<yu_gfx::TextDraw> = match engine.gfx_state() {
-            Some(g) => g
-                .surface_commands()
-                .iter()
-                .filter_map(|c| match &c.kind {
-                    yu_gfx::surface::SurfaceCommandKind::Text { draw, .. } => Some((**draw).clone()),
-                    _ => None,
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        let draws = draw_refs.len();
         let state = ival(&engine, 6205);
         let cursor = ival(&engine, 6125);
         let len = ival(&engine, 6124);
@@ -120,11 +109,10 @@ fn main() {
         // 每个状态迁移都打;稳定期每 60 帧一行。
         if changing || frame % 60 == 0 {
             println!(
-                "f{frame} state={state} cur={cursor}/{len} draws={draws} texts={} \
+                "f{frame} state={state} cur={cursor}/{len} text_runs={runs} \
                  skip={} in1150={} 1151={} 1152={} 1153={} 1154={} \
                  line_time={}/{} voice={} done={} gap={} \
                  t81_1={} t81_2={} t81_4={} | name={:?} body={:?}",
-                cf.text.len(),
                 ival(&engine, 1030),
                 ival(&engine, 1150),
                 ival(&engine, 1151),
@@ -143,20 +131,6 @@ fn main() {
                 sval(&engine, 6123),
             );
             last = key;
-        }
-        if draws > 0 && (changing || frame % 300 == 0) {
-            for (i, d) in draw_refs.iter().take(3).enumerate() {
-                let decoded = yu_format::Codec::Gbk
-                    .decode(&d.bytes, b"draw")
-                    .unwrap_or_else(|_| String::from_utf8_lossy(&d.bytes).into_owned());
-                println!(
-                    "   draw[{i}] target={} set={} x={} y={} text={decoded:?}",
-                    d.target.display(),
-                    d.set,
-                    d.x,
-                    d.y
-                );
-            }
         }
     }
     println!("done frames={frames}");
