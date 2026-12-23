@@ -13,6 +13,7 @@
 //! - auto 评分器见 [`auto`] 与 `docs/architecture.md` §7。
 
 pub mod auto;
+pub mod text_encoding;
 
 mod table_big5;
 mod table_cp932;

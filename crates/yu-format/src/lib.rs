@@ -63,6 +63,7 @@ pub mod snappy;
 pub mod yssd;
 pub mod literal;
 pub mod image_ext;
+pub mod image_header;
 pub mod scenario;
 pub mod ycg;
 pub mod ydg;

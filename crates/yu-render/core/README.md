@@ -19,8 +19,6 @@
 
 - `RenderReport` 参与 soft / wgpu 逐计数对账,必须 `Eq`;运行时耗时拆在
   `RenderPhases`,不得混入报告。
-- `SnapshotSource` 是 `SAVE[ID]` 命令时刻读回快照的按需来源,由后端实现;
-  引擎注入 `GfxCapture`。
 - `RenderTuning` 是引擎参数(`EngineOptions.tuning`),渲染层只读字段,
   不再读 `YURIS_*` 环境变量。
 

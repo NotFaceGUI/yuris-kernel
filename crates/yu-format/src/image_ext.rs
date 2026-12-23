@@ -12,6 +12,57 @@
 //! 「渲染器画得出、`CGINFO[SX/SY]` 却为 0」——按钮命中矩形退化成点,
 //! 点击永远不生效。
 
+use crate::Codec;
+
+/// 最后一个路径组件，分隔符只在**单字节字符**位置上生效。
+///
+/// 不能对原始字节直接 `rsplit(b'\\')`：CP932 的尾字节区间(`0x40..=0x7E`)
+/// 含 `\`(`0x5C`)，`ソ`=`83 5C`、`表`=`95 5C` 会被劈成两段，`cg/ソ.png`
+/// 的“最后组件”会只剩 `.png`，随即被判成“无扩展名”。
+pub fn last_component(key: &[u8], codec: Codec) -> &[u8] {
+    let mut start = 0;
+    let mut i = 0;
+    while i < key.len() {
+        let step = codec.char_len_at(key, i);
+        if step == 1 && (key[i] == b'/' || key[i] == b'\\') {
+            start = i + 1;
+        }
+        i += step;
+    }
+    &key[start..]
+}
+
+/// 最后一个路径组件是否带扩展名(`.` 不在首位)。
+pub fn has_extension(key: &[u8], codec: Codec) -> bool {
+    let name = last_component(key, codec);
+    match name.iter().rposition(|&b| b == b'.') {
+        Some(0) | None => false,
+        Some(_) => true,
+    }
+}
+
+/// 尾部 ASCII 后缀比较（大小写不敏感）。
+pub fn ends_with_ascii_ci(name: &[u8], suffix: &[u8]) -> bool {
+    name.len() >= suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+/// 去掉已知图像扩展名(ASCII,大小写不敏感)。
+pub fn strip_image_extension(text: &str) -> &str {
+    const EXTS: [&str; 10] = [
+        ".png", ".bmp", ".jpg", ".jpeg", ".gif", ".psb", ".ydg", ".jxl", ".qoi", ".avif",
+    ];
+    let bytes = text.as_bytes();
+    for ext in EXTS {
+        if bytes.len() > ext.len()
+            && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+        {
+            // 后缀首字节 `.` 是 ASCII ⇒ 切点在字符边界。
+            return &text[..bytes.len() - ext.len()];
+        }
+    }
+    text
+}
+
 /// 版本带:0.500 换代表。
 #[must_use]
 pub const fn extension(code: u8, v500: bool) -> Option<&'static str> {

@@ -1,0 +1,227 @@
+//! 资产图像头尺寸解析(只读头,不解码像素;`CGINFO[SX/SY]` 与渲染共用)。
+//!
+//! 覆盖官方 yscfg 图像族及 4.7x/5xx 扩展容器:
+//! `YCG` / `YDG` 委托 [`crate::ycg`]/[`crate::ydg`],PNG/WebP/BMP/GIF/JPEG
+//! 在此单点解析头部字节。
+
+/// 从图像字节头返回 `(width, height)`;无法识别/截断返回 `None`。
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if let Some(size) = crate::ycg::dimensions(bytes) {
+        return Some(size);
+    }
+    if let Some(size) = crate::ydg::dimensions(bytes) {
+        return Some(size);
+    }
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        return Some((be32(&bytes[16..20]), be32(&bytes[20..24])));
+    }
+    if let Some(size) = webp_size(bytes) {
+        return Some(size);
+    }
+    if bytes.len() >= 26 && bytes.starts_with(b"BM") {
+        let w = le32(&bytes[18..22]) as i32;
+        let h = le32(&bytes[22..26]) as i32;
+        if w > 0 && h != 0 {
+            return Some((w as u32, h.unsigned_abs()));
+        }
+    }
+    if bytes.len() >= 10 && bytes.starts_with(b"GIF8") {
+        return Some((le16(&bytes[6..8]), le16(&bytes[8..10])));
+    }
+    if bytes.len() >= 4 && bytes.starts_with(&[0xFF, 0xD8]) {
+        return jpeg_size(bytes);
+    }
+    None
+}
+
+/// WebP 头尺寸(RIFF 容器;通用扩展能力,不绑版本)。
+///
+/// 三种载荷都覆盖:
+/// - `VP8 `(有损):payload 内帧标签 3 字节 + 起始码 `9D 01 2A` + w/h(u14);
+/// - `VP8L`(无损):签名 `0x2F` + 14 位 `w-1` / 14 位 `h-1`;
+/// - `VP8X`(扩展/动画):画布 `w-1`/`h-1` 24 位 LE。
+fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 30 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let chunk = &bytes[12..16];
+    let (w, h) = if chunk == b"VP8 " {
+        if &bytes[23..26] != [0x9d, 0x01, 0x2a] {
+            return None;
+        }
+        let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff);
+        let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff);
+        (w, h)
+    } else if chunk == b"VP8L" {
+        if bytes[20] != 0x2f {
+            return None;
+        }
+        let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+        ((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+    } else if chunk == b"VP8X" {
+        let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+        let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+        (w, h)
+    } else {
+        return None;
+    };
+    const MAX_WEBP_DIMENSION: u32 = 0x3FFF;
+    if w > 0 && h > 0 && w <= MAX_WEBP_DIMENSION && h <= MAX_WEBP_DIMENSION {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2usize;
+    while i + 3 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = bytes[i + 1];
+        if marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        if marker == 0xDA {
+            return None;
+        }
+        if i + 4 > bytes.len() {
+            return None;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        let is_sof = (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+        if is_sof {
+            if i + 9 > bytes.len() {
+                return None;
+            }
+            let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]);
+            let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]);
+            return Some((w as u32, h as u32));
+        }
+        if seg_len < 2 {
+            return None;
+        }
+        i += 2 + seg_len;
+    }
+    None
+}
+
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn le16(b: &[u8]) -> u32 {
+    u32::from(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dimensions;
+
+    #[test]
+    fn png_ihdr() {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        b.extend_from_slice(&800u32.to_be_bytes());
+        b.extend_from_slice(&600u32.to_be_bytes());
+        b.extend_from_slice(&[8, 6, 0, 0, 0]);
+        assert_eq!(dimensions(&b), Some((800, 600)));
+    }
+
+    #[test]
+    fn bmp_header() {
+        let mut b = vec![0u8; 54];
+        b[0] = b'B';
+        b[1] = b'M';
+        b[18..22].copy_from_slice(&800i32.to_le_bytes());
+        b[22..26].copy_from_slice(&(-600i32).to_le_bytes());
+        assert_eq!(dimensions(&b), Some((800, 600)));
+    }
+
+    #[test]
+    fn gif_header() {
+        let mut b = b"GIF89a".to_vec();
+        b.extend_from_slice(&800u16.to_le_bytes());
+        b.extend_from_slice(&600u16.to_le_bytes());
+        assert_eq!(dimensions(&b), Some((800, 600)));
+    }
+
+    #[test]
+    fn webp_headers() {
+        let mut b = vec![0u8; 40];
+        b[..4].copy_from_slice(b"RIFF");
+        b[8..12].copy_from_slice(b"WEBP");
+        b[12..16].copy_from_slice(b"VP8X");
+        b[24..27].copy_from_slice(&(1280u32 - 1).to_le_bytes()[..3]);
+        b[27..30].copy_from_slice(&(720u32 - 1).to_le_bytes()[..3]);
+        assert_eq!(dimensions(&b), Some((1280, 720)));
+
+        let mut b = vec![0u8; 40];
+        b[..4].copy_from_slice(b"RIFF");
+        b[8..12].copy_from_slice(b"WEBP");
+        b[12..16].copy_from_slice(b"VP8 ");
+        b[23..26].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        b[26..28].copy_from_slice(&1280u16.to_le_bytes());
+        b[28..30].copy_from_slice(&720u16.to_le_bytes());
+        assert_eq!(dimensions(&b), Some((1280, 720)));
+
+        let mut b = vec![0u8; 40];
+        b[..4].copy_from_slice(b"RIFF");
+        b[8..12].copy_from_slice(b"WEBP");
+        b[12..16].copy_from_slice(b"VP8L");
+        b[20] = 0x2f;
+        let bits = 1279u32 | (719u32 << 14);
+        b[21..25].copy_from_slice(&bits.to_le_bytes());
+        assert_eq!(dimensions(&b), Some((1280, 720)));
+
+        assert_eq!(dimensions(b"RIFF\x00\x00\x00\x00WEB"), None);
+    }
+
+    #[test]
+    fn ydg_header() {
+        let mut b = vec![0u8; 0x40];
+        b[..12].copy_from_slice(b"YDG\0YU-RIS\0\0");
+        b[0x20..0x22].copy_from_slice(&1920u16.to_le_bytes());
+        b[0x22..0x24].copy_from_slice(&1080u16.to_le_bytes());
+        assert_eq!(dimensions(&b), Some((1920, 1080)));
+        assert_eq!(dimensions(b"YDG\0YU-RIS\0\0"), None);
+        b[0x20..0x22].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(dimensions(&b), None);
+        b[0x20..0x22].copy_from_slice(&0x2001u16.to_le_bytes());
+        assert_eq!(dimensions(&b), None);
+    }
+
+    #[test]
+    fn ycg_header() {
+        let mut b = vec![0u8; 0x38];
+        b[..4].copy_from_slice(b"YCG\0");
+        b[0x04..0x08].copy_from_slice(&1280u32.to_le_bytes());
+        b[0x08..0x0c].copy_from_slice(&960u32.to_le_bytes());
+        assert_eq!(dimensions(&b), Some((1280, 960)));
+        assert_eq!(dimensions(b"YCG\0"), None);
+        b[0x04..0x08].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(dimensions(&b), None);
+        b[0x04..0x08].copy_from_slice(&0x2001u32.to_le_bytes());
+        assert_eq!(dimensions(&b), None);
+    }
+
+    #[test]
+    fn jpeg_sof0() {
+        let mut b = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00];
+        b.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        b.extend_from_slice(&600u16.to_be_bytes());
+        b.extend_from_slice(&800u16.to_be_bytes());
+        b.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        assert_eq!(dimensions(&b), Some((800, 600)));
+    }
+}

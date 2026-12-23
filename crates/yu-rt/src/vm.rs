@@ -1882,12 +1882,6 @@ impl Vm {
         out
     }
 
-    /// 当前正在执行的任务 id(独立运行面按任务分栈用)。
-    #[allow(dead_code)]
-    pub(crate) fn current_task(&self) -> &str {
-        &self.cur_task
-    }
-
     /// v555 `PRODUCT[COM=21/24]`:按 VFS 目录前缀填充 `_DROPFILE` 表。
     ///
     /// 官方处理体在宿主文件系统/引擎路径表上枚举(COM 21 `FindFirstFileA`、

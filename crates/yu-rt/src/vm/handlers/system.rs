@@ -418,19 +418,6 @@ impl Vm {
         Ok(StepOutcome::Continue)
     }
 
-    /// 工程 `ysc.ybn` 的参数名表(槽号 → 名字)。
-    ///
-    /// 诊断/工具入口(解释器热路径已改走 `Cmd::param_names` 缓存)。
-    #[allow(dead_code)]
-    pub(super) fn param_names(&self, opcode: u8) -> Vec<String> {
-        self.tables()
-            .boot
-            .yscm
-            .command(opcode)
-            .map(|c| c.params.iter().map(|p| p.name.clone()).collect())
-            .unwrap_or_default()
-    }
-
     /// `DIALOG`:手册 `other/dialog.html` + REA 处理体 `0x43fc74`。
     ///
     /// 官方行为(摘要):非 INPUT 走 `MessageBoxA`(同步模态),INPUT 走自绘

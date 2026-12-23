@@ -322,40 +322,7 @@ pub(super) fn has_image_extension(key: &[u8]) -> bool {
 }
 
 pub(super) fn has_image_extension_with(key: &[u8], codec: yu_format::Codec) -> bool {
-    let mut start = 0;
-    let mut i = 0;
-    while i < key.len() {
-        let step = codec.char_len_at(key, i);
-        if step == 1 && (key[i] == b'/' || key[i] == b'\\') {
-            start = i + 1;
-        }
-        i += step;
-    }
-    let name = &key[start..];
-    match name.iter().rposition(|&b| b == b'.') {
-        Some(0) | None => false,
-        Some(_) => true,
-    }
-}
-
-/// 按参数名前缀做类型归一化(旧路径;热路径改用 `ParamTy::coerce`)。
-#[allow(dead_code)]
-pub(super) fn coerce_param(name: &str, v: Value) -> Value {
-    if name.starts_with("PFLT") || name.starts_with("RFLT") {
-        Value::Float(v.as_f64().unwrap_or(0.0))
-    } else if name.starts_with("PSTR") || name.starts_with("RSTR") {
-        match v {
-            Value::Str(_) => v,
-            other => Value::Str(other.to_event_repr().into_bytes()),
-        }
-    } else if name.starts_with("PINT") || name.starts_with("RINT") {
-        Value::Int(
-            v.as_int()
-                .unwrap_or_else(|| v.as_f64().unwrap_or(0.0) as i64),
-        )
-    } else {
-        v
-    }
+    yu_format::image_ext::has_extension(key, codec)
 }
 
 /// 复合赋值码(语料实测 0..8;`LET` 窗口 `slot` 高字节)。
@@ -552,7 +519,7 @@ pub(super) fn button_family_rest(name: &str) -> Option<&str> {
 }
 
 /// CP932 → 显示文本(lossy;仅事件/诊断)。
-pub(super) fn cp932_lossy(bytes: &[u8]) -> String {
+pub(crate) fn cp932_lossy(bytes: &[u8]) -> String {
     // 不引入码表:非 ASCII 字节按 `\xNN` 显示,保证确定性与可逆诊断。
     // 预分配 + `write!` 直接写入(旧实现每个非 ASCII 字节一次 `format!`)。
     use std::fmt::Write as _;

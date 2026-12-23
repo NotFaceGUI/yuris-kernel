@@ -41,19 +41,5 @@ pub use surface::{blit, blit_rgba, Surface};
 pub use surface_session::{SurfacePerfSnapshot, SURFACE_KIND_NAMES};
 pub use surface_store::SurfaceStorePerf;
 
-/// 快照像素的按需来源(SAVE[ID] 命令时刻读回上一帧快照)。
-///
-/// 由后端实现;引擎把它注入 `GfxCapture`。不提供 `refresh` 等方法,
-/// 后端可在内部维护快照句柄表。
-pub trait SnapshotSource {
-    fn read(&mut self, id: yu_gfx::CopyId) -> Option<Surface>;
-
-    /// 读回后端保存的上一呈现帧屏幕(命令时刻的真实像素)。
-    ///
-    /// 没有常驻屏幕面的后端返回 `None`,由调用方按可用命令时刻表面处理。
-    fn read_screen(&mut self) -> Option<Surface> {
-        None
-    }
-}
 pub use text::{TextCacheStats, TextComposer, TextPaintStats};
 pub use texture::{AssetIssue, Texture, TextureStore, SOLID_BLACK_PX, SOLID_EMPTY};

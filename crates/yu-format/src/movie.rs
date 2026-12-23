@@ -18,8 +18,6 @@
 //! 本模块**只做协议探测**,不解码、不依赖任何平台 API —— 解码归宿主的
 //! 平台媒体端口(`yu_rt::event::MovieHost`)。
 
-use crate::code;
-
 /// 影片内容探测结果(对应 `MOVIEINFO[CODEC]` 的官方返回值)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MovieCodec {
@@ -84,10 +82,6 @@ pub fn probe_codec(head: &[u8]) -> MovieCodec {
 
 /// 探测所需的最少字节数(官方读 4 + 1)。
 pub const PROBE_BYTES: usize = 5;
-
-/// 探测不可达时的诊断码(与 `fmt.*` 同域;由调用方决定是否上报)。
-#[allow(dead_code)]
-pub(crate) const PROBE_ERROR: &str = code::TRUNCATED;
 
 #[cfg(test)]
 mod tests {
