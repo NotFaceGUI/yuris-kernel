@@ -85,12 +85,7 @@ impl LayerCapture for GfxCapture {
         if image.rgba.len() != image.len_bytes() || image.len_bytes() == 0 {
             return Ok(false);
         }
-        let surface = yu_render_core::Surface {
-            width: image.width,
-            height: image.height,
-            rgba: image.rgba.clone(),
-        };
-        let png = png::png_bytes(&surface).map_err(|e| {
+        let png = png::png_bytes_rgba(&image.rgba, image.width, image.height).map_err(|e| {
             yu_gfx::error::recoverable(
                 yu_gfx::error::code::INFO_UNSUPPORTED,
                 format!("LOAD[ID] 缩略图 PNG 编码失败: {e}"),

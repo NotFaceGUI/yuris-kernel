@@ -142,10 +142,15 @@ const WH_MIRROR_V555: usize = 0xF0;
 /// R/B 互换(自逆):磁盘 B 段是官方 BGRA8,内部表示是 RGBA8,编解码各走一次。
 fn swap_rb(pixels: &[u8]) -> Vec<u8> {
     let mut out = pixels.to_vec();
-    for px in out.chunks_exact_mut(4) {
+    swap_rb_in_place(&mut out);
+    out
+}
+
+/// in-place R/B 互换(尾随不足 4 字节的余量原样保留)。
+fn swap_rb_in_place(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
-    out
 }
 
 /// 组装图像块 raw 载荷(`[lenA][lenB][A][B]`;B 段按官方像素序落 BGRA)。
@@ -172,7 +177,10 @@ pub fn encode(image: &CapturedImage, layout: Layout) -> Vec<u8> {
     out.extend_from_slice(&(descriptor.len() as u32).to_le_bytes());
     out.extend_from_slice(&(image.rgba.len() as u32).to_le_bytes());
     out.extend_from_slice(&descriptor);
-    out.extend_from_slice(&swap_rb(&image.rgba));
+    // 直接写入输出缓冲后就地换序,避免「先分配 BGRA 临时 Vec 再整段拷贝」。
+    let pixels_start = out.len();
+    out.extend_from_slice(&image.rgba);
+    swap_rb_in_place(&mut out[pixels_start..]);
     out
 }
 

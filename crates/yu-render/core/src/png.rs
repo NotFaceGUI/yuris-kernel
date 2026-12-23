@@ -14,15 +14,19 @@ use crate::surface::Surface;
 
 /// 编码为 PNG 字节。
 pub fn png_bytes(surface: &Surface) -> Result<Vec<u8>, image::ImageError> {
+    png_bytes_rgba(&surface.rgba, surface.width, surface.height)
+}
+
+/// 直接编码 RGBA8 像素为 PNG 字节(调用方无需先构造 `Surface` 外壳)。
+pub fn png_bytes_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, image::ImageError> {
     let mut out = Vec::new();
     let encoder =
         PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::NoFilter);
-    encoder.write_image(
-        &surface.rgba,
-        surface.width,
-        surface.height,
-        ExtendedColorType::Rgba8,
-    )?;
+    encoder.write_image(rgba, width, height, ExtendedColorType::Rgba8)?;
     Ok(out)
 }
 
