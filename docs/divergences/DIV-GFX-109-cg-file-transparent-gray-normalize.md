@@ -50,6 +50,19 @@ s0  pc2368:  @over = (@col >= @1257[@no])   ; 槽位阈值经 s99 设为 1
 - `CGINFO[ONMOUSE*/COLOR/TRIM]`、`COPY/COPY2`、像素运算看到归一化后的像素;
 - alpha!=0 像素完全不变;不引入穿透采样、纯黑回退或屏幕合成近似。
 
+**2026-12-23 H-01 收口(未提交工作区)**:旧实现在每次 `base_texture` /
+`resolve_source_arc` 装载 `SurfaceBase::Asset` 时扫描整图并克隆/重写;
+现改为唯一缓存入口 `TextureStore::decode_asset_cached` 解码后**原地**执行
+`normalize_transparent_alpha_zero`(helper 在 `yu-gfx/src/texture.rs`),同时
+`TextureStore::insert_rgba`、`SurfaceStore::provide_asset` 注入路径沿用同一
+口径。`SurfaceStore` 的资产弱引用/层表面共享同一份已归一化 `Arc<Texture>`,
+不再每次 `CG[FILE]` 扫描+clone(koto 单张 1332×3351 RGBA 约 17.85MB)。
+`TextureStore::decode_asset` 本身仍保持原始解码像素供格式单测/对拍;
+新增回归 `texture_store::tests::decoded_asset_normalizes_transparent_gray_once_and_caches`
+与 `asset_weak` 适配(共享 Arc 生命周期:层存活期间缓存项不回收,`CGEND`
+释放层后由预算回收)。像素口径不变:alpha==0 仍为 `[0x80,0x80,0x80,0]`,
+alpha!=0 像素不变。
+
 ## 验证
 
 ```text

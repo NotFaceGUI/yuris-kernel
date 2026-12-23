@@ -1221,6 +1221,8 @@ pub struct TickPhases {
 /// 一帧内部渲染去向:离屏(读回/headless/Android)或桌面直出(写入宿主目标)。
 enum RenderSink<'a> {
     Offscreen,
+    /// F1 官方 `FPS[SKIP]`:只推进 VM/状态/逻辑帧,跳过本 tick 的 GPU render。
+    Skip,
     #[cfg(feature = "backend-wgpu")]
     Direct {
         target: &'a yu_backend_wgpu::DirectRenderTarget<'a>,
@@ -2398,6 +2400,36 @@ pub(crate) fn emote_external_maps(
         Ok(outcome.report)
     }
 
+    /// F1 官方 `FPS[SKIP]` 的下一 tick:完整执行 VM tick/命令/事件/状态传播/
+    /// 逻辑帧推进,仅跳过本 tick 的 render 与呈现(宿主也不 acquire/present)。
+    ///
+    /// 官方 0x4040f8 始终执行 tick/任务泵/状态传播,`0x5d1760` 只跳过下一
+    /// tick 的窗口更新/呈现块。这里复用 `tick_inner` 的 VM/构建/预载/诊断
+    /// 路径,只跳过 renderer 调用;上一帧的呈现面/渲染报告保持到下一次
+    /// 真正渲染(最后一帧最终仍会完整渲染)。
+    pub fn tick_realtime_skip_render(&mut self) -> CliResult<()> {
+        let now = self.clock_now();
+        self.tick_realtime_skip_render_at(now)?;
+        Ok(())
+    }
+
+    /// [`Engine::tick_realtime_skip_render`] 的注入缝(测试给单调时刻)。
+    pub fn tick_realtime_skip_render_at(&mut self, now: Instant) -> CliResult<()> {
+        let (now_ms, delta_ms) = self.advance_realtime(now);
+        let _ = self.tick_inner(now_ms, delta_ms, RenderSink::Skip)?;
+        Ok(())
+    }
+
+    /// 当前脚本 `FPS[SET]/[SKIP]` 值(初值来自 `EngineOptions.fps` 与 VM 默认)。
+    ///
+    /// F1-01:只读暴露给宿主做官方节拍/呈现跳过;不产生事件或诊断。
+    pub fn script_fps_skip(&self) -> (u32, bool) {
+        match self.vm.as_ref() {
+            Some(vm) => (vm.fps().max(1), vm.skip()),
+            None => (self.opts.fps.max(1), false),
+        }
+    }
+
     fn advance_realtime(&mut self, now: Instant) -> (u32, u32) {
         let (now_ms, delta_ms, dropped_ms) = self.clock.advance(now);
         self.last_clock_drop_ms = dropped_ms;
@@ -2797,10 +2829,50 @@ pub(crate) fn emote_external_maps(
         }
 
         let render_started = Instant::now();
+        if matches!(&sink, RenderSink::Skip) {
+            // F1 官方 skip tick:保留上一帧呈现面/渲染报告,不调用 renderer;
+            // 但本 tick 的 VM/状态/frame 诊断/逻辑帧已经全部推进。
+            let prev = self.last_report.clone();
+            let out = FrameReport {
+                frame: frame.frame,
+                ops: prev.ops,
+                skipped: prev.skipped,
+                executed: prev.executed,
+                passes: prev.passes,
+                layers: prev.layers,
+                active_layers: prev.active_layers,
+                visible: prev.visible,
+                tick_ms,
+                render_ms: 0.0,
+                ms: tick_ms,
+                drawable,
+                clock_ms: now_ms,
+                lag_ms: self.last_clock_drop_ms,
+                commands: u32::try_from(commands_pumped).unwrap_or(u32::MAX),
+                sound_decode_ms: sound_stats.tick_decode_us as f64 / 1000.0,
+                sound_stream_ms: sound_stats.decode_us as f64 / 1000.0,
+                sound_decodes: u32::try_from(sound_stats.full_decodes).unwrap_or(u32::MAX),
+                sound_stream_frames: u32::try_from(sound_stats.decoded_frames).unwrap_or(u32::MAX),
+                sound_underruns: u32::try_from(sound_stats.underruns).unwrap_or(u32::MAX),
+                sound_seeks: u32::try_from(sound_stats.seeks).unwrap_or(u32::MAX),
+                sound_slow_seeks: u32::try_from(sound_stats.slow_seeks).unwrap_or(u32::MAX),
+            };
+            self.last_surface_fresh = false;
+            self.accumulate_frame_diags(&frame);
+            self.last_frame = Some(frame);
+            self.last_report = out.clone();
+            push_history(&mut self.tick_history, tick_ms);
+            push_history(&mut self.render_history, 0.0);
+            return Ok(TickOutcome {
+                surface: None,
+                report: out,
+            });
+        }
         // `--no-render`(安卓诊断):完全跳过渲染,复用上一帧的呈现面。
         // 用途:把上屏链路从时序里摘掉,单独验证"卡顿是否由渲染抢 CPU 引起"。
         // 首帧必须真渲染一次,否则后续没有可复用的三元组。
         let (surface, report, screen, rendered_now, direct) = match sink {
+            RenderSink::Skip => unreachable!("skip 路径已在上方提前返回"),
             RenderSink::Offscreen => {
                 let (surface, report, screen, rendered_now) =
                     if self.opts.render || self.last_render_out.is_none() {

@@ -22820,3 +22820,305 @@ release <project-eris> bench --frames 300 --skip-wasm --skip-server --plan-ir=on
 - 结论/归因：四场景 exit 0、readback=0、内存四场景均低于基线、字体枚举 2→1；但**本轮同机背景存在高负载进程**（Kettu/AzurPromilia 等），启动 `gpu init` 与字体枚举耗时明显高于基线，tick/work 绝对值整体变慢（不能把该轮绝对值当作 B/C 回归或净加速的干净结论）。保留原值不作粉饰；后续 H-09/H-11/H-15/H-21 需在空闲机复测。前一轮 B/C 后测（`post-desktop/summary.txt`）为中间参考：tick avg 1.58/2.09/1.55/1.39ms、WS max 496.4/656.2/488.0/334.3MiB。
 - 风险/回退：B1 弱引用投影只改所有权不改像素（回退点 `surface_store.rs`/`surface_session.rs`/`engine.rs`/`wgpu/lib.rs`）；B2 共享 composer 失败回退查 `set_text_composer_handle`/重启回挂；B3 `ReadbackPool` 槽池流式槽独立、同步槽最多 2；B4 各小项可单文件回退；C 的 `LetComplex`/动态 Goto 与表达式栈机保留 `--plan-ir=off` oracle/参考路径回退；本轮冒号修复为单行诊断文案。
 - 未完成/下一步：门禁 9/9 case + 跨游戏 4/4 expected 仍 FAIL（cf119ae 旧 golden 未更新，主人豁免，退出条件 2 未满足）；`v2_surfaces` 3 项旧阶段期望未改；`yu-sound` 设 SDK 样本时 2 个 gated OGG 用例 FAIL 待音频项归因；`H-09`/`H-11`/`H-15`/`H-21` 剩余项与 `<game-a>`/`<game-b>` 跨游戏基线按复选框/后续 gate 继续；Android/iOS/movie/emote 桌面基线仍 SKIP。
+
+## 成果 V2-PRE-PERF-H01-H03-H14-H17 (2026-12-23) · 图片解码/归一化/字体缺字回退/亚像素 Normal 合成首批实测优化（未提交工作区）
+
+> 指令口径：性能攻坚首批；正确性优先（像素/事件顺序/`SCRIPTPOS`/存档/翻译/诊断不变），未新增 unsafe、运行时开关/环境变量双路径、游戏特化，未改 golden/游戏样本；未执行任何 git 写操作。
+
+### 改动与证据锚点
+
+- **H-01 透明灰归一化一次并共享缓存**：
+  - `crates/yu-gfx/src/texture.rs:16` 新增 `normalize_transparent_alpha_zero`（原地把 alpha==0 的 RGB 写 `0x808080`，alpha 不变；官方 0.495 `FUN_0040c748` / 0.479 `0x428468`）。
+  - `crates/yu-gfx/src/texture_store.rs:1766` 新增 `decode_asset_cached`，在 `TextureStore` 全部生产解码入口（同步/预取/并行 PNG）解码后原地归一化；`insert_rgba`（959/1466 行）与 `SurfaceStore::provide_asset`（`surface_store.rs:397`）同口径。
+  - `crates/yu-gfx/src/surface_store.rs` 删除 `normalize_loaded_asset_alpha_zero`，`base_texture`/`resolve_source_arc` 不再每次 `CG[FILE]` 扫描整图+clone+重写；层表面与资产缓存共享同一 `Arc<Texture>`，预算回收只回收无引用资产（`asset_weak` 更新为先 `CGEND`/reclaim）。
+  - 回归：`texture_store::tests::decoded_asset_normalizes_transparent_gray_once_and_caches`（同 key `Arc::ptr_eq` + 只解码一次 + 注入同口径）、`asset_weak`、`info_query` 34/1 ignored、`parity_fixes` 53 passed。DIV-GFX-109 尾部更新实现说明。
+- **H-02 YCG method 1 直写最终缓冲**：`crates/yu-format/src/ycg.rs:136` 两段 `flate2::read::ZlibDecoder` 直接 `read` 到最终 `pixels` 的 `0..raw1` / `raw1..expected`（官方 0.479 `FUN_004254e4`），消除每段临时 `decoded: Vec`+`extend_from_slice`；保留 `raw==0` 段偏移前进、长度/截断/多余输出/尾部校验与原有错误文案。BGRA→RGBA 评估后保留解压后单趟原地 `swap(0,2)`（zlib 输出无变换回调，强融需中间缓冲），未换 zlib 后端；`yu-format` 112 lib 全绿（含 method 0/1、双流拼接、raw1=0 越位、长度/方法拒绝）。
+- **H-03 YDG+QOI 瓦片直写**：`crates/yu-format/src/ydg.rs:262` 新增 `decode_qoi_into`（直接写调用方切片，校验/诊断与 `decode_qoi` 一致），`decode_qoi` 复用；`crates/yu-gfx/src/texture_store.rs:1799` YDG QOI 瓦片直接写最终画布 `y` 偏移，无逐片 `QoiImage`/`Texture`+`copy_from_slice`；WebP 瓦片留 H-04。回归 `qoi_into_matches_owned_decode`、`ydg_vertical_tiles_are_assembled_into_one_image`、真实 `<v500-relirium>` `cgsys/title/normal/back_trial.ydg`（1920×1080，4×QOI）gated 用例 `real_title_background_decodes_full_canvas` 通过。
+- **H-17（部分）字体缺字回退 cmap 缓存**：`FontSource::face_has_char` 旧实现每个新缺字对每个候选 face `std::fs::read` 整份字体并 `Face::parse`（系统字体 248 faces；实测一个新汉字 21 probes 5–11ms，PUA 29–33 probes 16–19ms，全表 126 probes 176ms）。`crates/yu-font/src/source.rs:172,891,995,1014` 新增按 `FaceId` 缓存 cmap 表字节（首次按偏移只读 head/hhea/maxp/cmap 并经 `RawFaceTables/from_raw_tables` 校验，不常驻整份字体）；后续新缺字只内存查询；`ch=='\0'`/坏文件/失败语义保持原口径。回归 `face_has_char_cache_matches_full_face_parse`（普通 face + TTC 非 0 号 face 对拍 `Face::parse`）。微基准 `fallback_probe`（临时 example 已删除，日志留存）：首个新汉字 U+8FDB 6080µs→2944µs（建缓存），同轮后续 U+95E8 9256µs→4µs、U+E000 18316µs→1186µs 首查/4µs 复用、U+10FFFF 176347µs→11163µs 首查/19µs 复用。快进 `--profile-commands`：基线 `ff-cmdprof.out` 帧 1084/1090 `CGACT` 84.6/34.9ms、tick 87.2/37.8ms → 新 `ff-new2.out/csv` 帧 1084/1090 tick 1.9/2.8ms（work 2.2/3.1ms）。
+- **H-14/H-17（部分）亚像素 Normal 合成快路径**：定位 `CGACT[COPY2 ID=":/W0/"]` 92.7ms 尖峰的另一半来自根重算里 `Y=0.5` 原尺寸 Normal 立绘走通用 f64 逐像素路径（单次全屏约 45ms）；`crates/yu-gfx/src/compose.rs:458` 新增 `draw_image_subpixel_normal`：按 `sample_subpixel` 同公式算列/行坐标，fx/fy 可精确为 k/256 时整数定点（垂直/水平/双线性），否则回退原 f64 插值，Normal 混合用与 f64 逐位等价的整数公式；统计口径仍记 `general_ops`。回归 `subpixel_normal_fast_path_matches_general_reference` 对 Point/Linear/Anisotropic、整数/二进/非二进坐标、alpha=1/64/128/255 与旧参考逐字节一致。官方必需的前置重算未删、未玩家特化；DIV-GFX-110 补性能说明。新剖析 `ff-new2.csv` 该根复制帧（host=200）tick 3.1ms（基线对应行为 95.1ms/`CGACT` 92.7ms）。
+
+### 回归与跨版本/真实样本验证
+
+```text
+cargo test -p yu-font -p yu-format --tests --locked --offline --no-fail-fast
+  → PASS：yu-font lib 18 + eris_config 1 + glyphs 7 + source_config 10 + style_golden 1 + styles 12；
+    yu-format lib 112 + corpus_eris 1 + corpus_v2 2 + legacy_yssd 1 + legacy_ystl 1 + legacy_ysv 1 +
+    synthetic 23 + yssd_legacy 2 + yssd_roundtrip 2（target/tmp/p5/profile/test-font-format.log）
+cargo test -p yu-gfx --tests --locked --offline --no-fail-fast
+  → lib 119 PASS（含真实 YDG gated 用例；YURIS_SAMPLE_YDG_BACK=.../back_trial.ydg）；
+    alpha/asset_weak/blend_table/copy_missing/diag_positions/display_list_golden/emote_live/filter/
+    frame_cost(4+1 ignored)/group 26/info_query 34+1 ignored/layer_order/parity_fixes 53/preload/
+    psb_probe/screen/surface_commands/text_pipeline 24/transform/transition/ymv_movie 全 PASS；
+    唯一 FAIL：eris_first_screen 2 passed/2 failed（total ops left=4 right=5），
+    在 cf119ae 基线副本复跑同样 2 FAIL（target/tmp/p5/profile/baseline-eris-first-screen.log）
+    ⇒ 既有 expected 漂移（alpha=0 Normal 的 SKIPICON op 被 transparent_normal 过滤），非本轮引入；
+    target/tmp/p5/profile/test-gfx-final.log
+cargo test -p yu-engine --tests --locked --offline --no-fail-fast
+  → PASS：lib 107 + capture_snapshot 7 + emote_eris 1 + export 3 + movie_audio_log 1 +
+    patch_font_boot 2 + project_layout 1 + text_sync 2 + translation 2（target/tmp/p5/profile/test-engine.log）
+cargo test -p yu-backend-wgpu --tests --locked --offline --no-fail-fast
+  → 仅既有 v2_surfaces 10 passed/3 failed（root/group/transition 旧阶段期望）；lib 17 / external_texture 7 /
+    pipeline_plan 3 / plan_scaling 0+1 ignored / wgpu 20 / wgsl_check 1 PASS
+    （target/tmp/p5/profile/test-wgpu.log）
+cargo check --workspace --all-targets --locked --offline → exit 0（target/tmp/p5/profile/check-workspace.log）
+cargo build --workspace --all-targets --locked --offline → exit 0（target/tmp/p5/profile/build-workspace-all.log）
+`yu-cli case <game-b> --cases target/tmp/pre-perf/koto-case-check --case koto-start --plan-ir=on`
+  → PASS（display_json_sha256 a4c0c0ea…、png_sha256 840fc90d…、ops_total=18 与旧期望一致；
+    target/tmp/p5/profile/case-koto-new.log）
+真实样本 headless 60 帧对拍（同参数 baseline vs new，`--save-root` 独立，无游戏数据改写）：
+  <v479-x>（0.479，129 textures decoded）：rgba sha256 f5a44f86cf38ebda734f03c9cb1e32ba226b133da3d53485a22d2d8071cb4541；
+    shot.png F3AE2A25A75A2A74539185A347CA3EF9E7262D68A53801D4B982F27C2E039DA4；
+    display.json FC2347872F379A1865E752C80FC066045F11DC41455F43616603112F2410048B（base/new 全等；
+    target/tmp/p5/real-v479-{base,new}/）
+  <v500-relirium>（0.500，209 textures decoded，含 YDG）：rgba sha256 d7489c5f92e95426f405806b89a221d798c8dd31992b20de26caf7a97789fc99；
+    shot.png F33A23D9FBE7F7A95C151D561A8078057F8C7BF28CDB3BFE72F4118B84A6F3B3；
+    display.json 5236BC00D82DBD8F558C549EB5603573846B0DC86631E84BF645266E803E772D（base/new 全等；
+    target/tmp/p5/real-v500-{base,new}/）
+```
+
+### 安静环境 release 四场景交替 A/B（最终二进制 vs cf119ae 基线）
+
+命令：`target/tmp/p5/run_ab_final.ps1` → `run_desktop.ps1`，四场景顺序交替（normal base→new；fastforward new→base；dense base→new；eris new→base），`--plan-ir=on --perf-probe --tick-split --asset-timing --spike-ms 20`；原始产物 `target/tmp/p5/ab-final-{base,new}/summary.txt` 及逐场景 `*.{csv,jsonl,spike.log,rss,cmd.txt}`；四场景均 exit=0 / readback_bytes_sum=0。
+
+| 指标 | koto-normal base→new | koto-fastforward base→new | koto-dense base→new | eris-save-load base→new |
+|---|---:|---:|---:|---:|
+| frames / steady | 1500/1495 | 2000/1995 | 950/945 | 1400/1395 |
+| interval p50/p95/p99/max ms | 16.64/17.09/17.45/116.39 → 16.65/17.08/17.28/100.14 | 16.64/17.07/17.35/100.05 → 16.63/17.08/17.50/83.75 | 16.64/17.06/17.27/100.45 → 16.65/17.08/17.58/99.67 | 16.63/17.07/17.19/100.24 → 16.64/17.07/17.44/66.84 |
+| work avg/p50/p95/p99/max ms | 2.05/1.59/2.85/8.80/108.26 → 1.84/1.57/2.42/7.69/93.60 | 2.54/1.62/8.14/13.41/98.14 → 2.45/1.66/8.16/13.11/76.99 | 2.01/1.48/2.75/8.82/98.52 → 1.86/1.40/2.52/8.01/88.20 | 1.65/1.26/2.20/8.32/85.31 → 1.61/1.28/2.17/8.66/65.22 |
+| tick avg/p50/p95/p99/max ms | 1.63/1.20/2.15/7.97/106.96 → 1.44/1.19/1.90/7.25/92.41 | 2.12/1.23/7.51/12.73/97.32 → 2.03/1.27/7.57/11.96/76.09 | 1.63/1.12/2.16/8.12/97.55 → 1.48/1.05/1.93/7.34/87.26 | 1.28/0.92/1.66/7.80/84.27 → 1.24/0.94/1.61/8.07/63.54 |
+| long >16.7/>20/>33/>50 | 551/9/9/5 → 599/8/7/1 | 757/18/18/6 → 708/17/17/5 | 379/8/8/5 → 370/8/8/2 | 493/11/10/5 → 531/11/11/4 |
+| WS max / avg MiB | 493.0/366.6 → 452.3/352.0 | 649.8/436.9 → 579.8/405.2 | 488.0/338.6 → 435.8/317.0 | 325.1/295.1 → 313.5/279.2 |
+| Private max / avg MiB | 726.1/590.2 → 681.8/570.3 | 882.9/663.3 → 812.8/630.6 | 719.8/552.8 → 669.8/538.8 | 552.3/520.3 → 544.2/507.3 |
+| uploads_sum / upload_bytes_sum | 451/195,475,516 → 449/197,580,120 | 1068/674,863,320 → 1071/676,735,496 | 251/121,948,864 → 250/121,406,352 | 529/59,720,660 → 557/62,660,388 |
+| assets_logged / total_decode_us / bytes | 119/90,310/80,830,212 → 119/77,596/80,830,212 | 127/130,295/189,574,332 → 127/143,960/189,574,332 | 116/58,378/69,940,212 → 116/61,501/69,940,212 | 186/18,501/25,275,036 → 186/33,671/25,275,036 |
+| spike_rows (work≥20ms) | 9 → 5 | 16 → 14 | 7 → 7 | 12 → 13 |
+
+- 结论：四场景 WS max 降 42.7/73.4/54.7/12.2 MB、Private max 降 46.5/73.5/52.4/8.5 MB；work/tick 的均值与 p95/p99/max 除个别 p95/p99 噪声外均下降（如 fastforward tick max 97.3→76.1ms、normal work max 108.3→93.6ms、eris tick max 84.3→63.5ms、normal long>50 5→1、dense long>50 5→2）。`--asset-timing` 的 `total_decode_us` 现在包含解码时一次归一化，旧基线不含后续 `CG[FILE]` 重复归一化，故两者不可直接当作解码速度对比；内存/尾延迟为同参数同脚本交替测量。
+- 风险/回退：H-01 共享资产 `Arc` 意味着层存活期间缓存资产不被预算回收（`CGEND` 释放后可回收），回退点 `texture.rs`/`texture_store.rs`/`surface_store.rs`/`asset_weak.rs`；H-02/H-03 回退点 `ycg.rs`/`ydg.rs`/`texture_store.rs`；字体缓存回退点 `source.rs`（只缓存 cmap 字节，内存远小于整字体）；合成快路径回退点 `compose.rs`（可回退到通用 f64 路径，像素逐字节一致）。已有真实样本哈希与 koto case 锁定像素口径。
+- 未完成/下一步：H-02 未换 zlib 后端/并行、未融合 BGRA swap（评估收益小且需额外缓冲）；H-04 WebP/YDG-WebP 未测；H-14 未做目标子树/投影缓存；H-17 未做 `CGACT[TEXT]` paint/COPY 固定开销与字体渲染加载缓存；`eris_first_screen` 2 项与 `v2_surfaces` 3 项既有 expected 漂移按主人豁免不改；H-09/H-11/H-12/H-13/H-15/H-16/H-18/H-19/H-20/H-21 等仍按任务书待实测排序。本轮仅未提交工作区，未执行 git 写操作。
+
+## 成果 V2-PRE-PERF-H10-H13 (2026-12-23) · CPU 图像核常驻线程池、整块覆写与命令分发抽象收口（未提交工作区）
+
+> 指标口径：输出/事件顺序/配送/存档/SCRIPTPOS/诊断顺序与像素逐字节不变；未新增 unsafe、未新增运行时开关/环境变量双路径、未改游戏数据/样本/golden、未做游戏特化；未执行任何 git 写操作（工作区保持未提交）。官方参考：0.495 已有 worker 池（YCG 解码任务 `0x3e9`，见任务书 §1.3）与 SSE 图像内核（`0x402d7c`/`0x402828`/`0x402654`，见 `imageop.rs`/`imagefilters.rs` 注释）；本批只按其并行/内核思想优化实现，不改变脚本语义。
+
+### 改了什么
+
+- **H-10 部分完成：图像大图并行改走常驻 rayon 线程池**
+  - `crates/yu-gfx/Cargo.toml` 新增 `rayon = "1.12"`（`Cargo.lock` 同步定版 rayon 1.12.0 / rayon-core 1.13.0 / crossbeam-deque/epoch）。
+  - `crates/yu-gfx/src/scale.rs` `maybe_parallel_rows`、`crates/yu-gfx/src/imageop.rs` `parallel_rows_range` 由每次 `std::thread::scope` 现建 8 个 OS 线程改为 rayon 按行并行；本机探针 `target/tmp/p5/thread_probe.rs` 实测 8 线程 scope 空任务 1.265ms/次（4 线程 0.674ms/次），旧 `SIZE2` 单次约 2.7ms 中近一半耗在线程创建/回收。
+  - `imageop.rs::transition2_into` 由单线程改为 `parallel_rows_range`（与 `transition_into_mut`/`blend_transition_into` 同口径），`copy_from`/`copy_to` 走整行切片拷贝，保留越界按零与逐位公式。
+  - `imageop.rs::row_span_rgba`/`alpha_span` 以 16 字节块（4 像素）快扫首尾非零像素，减少透明背景全行逐像素判断；新增 `span_scanners_match_naive_scan` 覆盖 0..69 宽度/余数/单侧非零。
+- **H-10：缩放/过渡热路径去双写、去 libm 取整**
+  - `scale.rs::round_clamp_u8`：原 `f64::round()` 在 MSVC x86-64 基线目标会走 libm；改为 `whole = v as u32; frac = v - whole; whole + (frac >= 0.5)`（非负像素和逐位等价 `round().clamp(0,255)`）。回归测试曾捕获 `0.49999999999999994` 在 `(v+0.5)` 下被加进 1.0 的 1 LSB 差异，已改为精确余数比较并通过 `nonnegative_round_clamp_matches_f64_round`。
+  - `scale.rs::scale_region_into` 与 `imageop.rs::blend_transition_into` 约定**整块覆写**：仅当 `out.len() != 所需长度` 时 `resize`；同长度池缓冲保留旧字节并由全部路径写满（`x_all_left` 显式清零、过渡跨度外显式清零、短缓冲行清零），消除“先单线程整图清零 + 再并行写满”的双倍内存流量；新增 `scale_region_into_overwrites_stale_buffer`、`blend_transition_into_overwrites_stale_buffer`，并覆盖输出完全落在源外、部分越界、平移 1:1、双线性/最近邻等分支。
+  - `surface_store.rs` 新增 `take_pooled`/`take_scratch_for_overwrite` 供整块覆写动作（缩放、非锚定过渡、整层 RECTPAINT3/RECTPAINT、REVERSE）复用同长度池缓冲；`fill_rect_paint_full`/`apply_rect_paint` 对 `[0,0,0,0]` 用 `slice.fill(0)`，非零色按 16 字节模式填充。
+  - `imageop.rs::blend_transition_into` 对 `SET=256`/普通 span 保留原逐像素公式与并行行确定性；`cargo test -p yu-gfx --lib` 125 项与真实样本对拍见下。
+- **H-10：MERGE/MERGE2 恒等不克隆整图，但保留官方写版本语义**
+  - `surface_store.rs` 对 `MERGE/MERGE2` 的“无交集”或“上层全透明且恒等 alpha（MERGE 或 MERGE2 `target_alpha==256`）”不再走 `rewrite_image_pixels` 全图 COW 克隆（1332×3351 约 17.8MB，旧日志单次 1.5–3ms），改走新 `touch_image_pixels`：不复制/不改像素 `Arc`，仅推进目标版本、清 `blank`、置脏、更新 `entry.meta/last_frame` 并记 `note_image_output`。
+  - 该语义由 `crates/yu-gfx/tests/text_pipeline.rs::glyph_chain_derives_at_merge_when_copy_candidate_misses` 捕获并修正：MERGE 即使像素不变也必须推进表面版本，文本字形链按版本提交候选；没有直接返回 `unchanged_ack`。回归 `surface_store::tests::transparent_upper_merge_is_identity_without_rewrite`（像素不变 + 版本推进 + MERGE2 `target_alpha=128` 压暗 alpha 不走恒等）。
+- **H-13 部分完成：CG/CGACT 每命令分配与无谓工作**
+  - `crates/yu-gfx/src/path.rs`：`normalize` 高频相对短 ID 直接写 `LayerId` 内联 `SmallVec<[u8;24]>`，`normalize_bytes` 的段表/输出改用 SmallVec，`parent`/`child` 去 `Vec` 分配；消除每条 CG/CGACT/CGEND 至少一次堆分配。测试 `idno_is_dot_decimal_suffix`（含 `-1`）、全部路径用例通过。
+  - `state.rs`：`count_image_actions`/`first_image_action` 删除每次调用的 `BTreeSet<&str>`（旧 `active_params` 每条 CGACT 构造两次），改线性扫描且保持同动作去重；`apply_cgact` 的 `paths: Vec<Option<LayerId>>` 改固定数组 `[Option<LayerId>;4]`。
+  - `state.rs::note_emote_layer` 在 `psb_probe.is_none()`（纯 PNG/YCG 工程）时立即返回，不再为每条 CG 查层、克隆资产 key、算 image_size；这是每帧上万条 `CG[ID=... A=0]` 的固定浪费。
+- **H-11 部分完成（顺带）**：`SurfaceStore` 池化缓冲整块覆写契约 + 同长度零清零复用；其余 `rewrite_pixels` 元数据/retire/reclaim 固定成本仍待实测。
+
+### 回归与对拍（原始输出）
+
+```text
+cargo test -p yu-gfx --tests --offline --no-fail-fast
+  -> 全绿：lib 125 passed；integration 含 asset_weak/parity_fixes 53/info_query 34/text_pipeline 24/
+     transform 9/transition 13/... 全部 0 failed；target/tmp/p5/perf-batch2-yu-gfx-tests.log
+cargo test -p yu-engine --tests --offline --no-fail-fast
+  -> 全绿：lib 107 + capture_snapshot 7 + emote_eris 1 + export 3 + movie_audio_log 1 + patch_font_boot 2 +
+     project_layout 1 + text_sync 2 + translation 2；target/tmp/p5/perf-batch2-yu-engine-tests.log
+cargo check --workspace --all-targets --offline  -> exit 0；target/tmp/p5/profile/check-perf-batch2.log
+cargo build --workspace --all-targets --offline  -> exit 0；target/tmp/p5/profile/build-workspace-perf-batch2.log
+真实样本 headless 60 帧（pre-change release vs new release，独立 --save-root，不改游戏数据）：
+  <v479-x>        rgba sha256 f5a44f86...、shot.png F3AE2A25...、display.json FC234787... 逐字节一致；
+  <v500-relirium> rgba sha256 d7489c5f...、shot.png F33A23D9...、display.json 5236BC00... 逐字节一致；
+  <game-b>        rgba sha256 e1490592...、shot.png F61CF9DB...、display.json BC77D8BF... 逐字节一致；
+  原始文件 target/tmp/p5/parity-batch2-final/。
+```
+
+### 性能实测（release，基线 = 本批前 release 构建，new = 本批 release）
+
+固定步长同场景 A/B（`<game-b>` 快进脚本，`--fixed-step --frames 1300 --plan-ir=on --perf-probe --tick-split`，无 `--spike-log` 计数干扰；两端 engine_frame 均 1320；`target/tmp/p5/perf-batch2-fixed-final/`）：
+
+| 指标 | base | new | 变化 |
+|---|---:|---:|---:|
+| `size2` 慢日志平均（6 次） | 2851µs | 1436µs | -49.6% |
+| `transition` 慢日志平均（1 次） | 3751µs | 2028µs | -45.9% |
+| `merge` 慢日志（2 次） | 1536µs/次 | 0（走 touch） | 消除整图克隆 |
+| `rectpaint3` 平均（2 次） | 2360µs | 2000µs | -15% |
+| 慢图像日志合计 | 34.5ms | 21.1ms | -38.8% |
+| work avg / p99 / max | 1.97 / 13.52 / 92.22ms | 1.81 / 10.72 / 72.83ms | 均值 -8.1%，p99 -20.7%，max -21.0% |
+
+说明：未加 `--fixed-step` 的桌面实时 A/B 会因帧耗时不同导致脚本输入落在不同帧，场景进程分叉（base 出现 72 次过渡 vs new 11 次），只能看趋势不能做逐帧同场景比较；本批结论及以上表以固定步长同 engine_frame 数据为准。上一轮 `<game-b>` normal/dense 场景的慢图像日志也已降至基线约一半（`target/tmp/p5/perf-batch2-final/`，同样受场景轻微时序差异影响仅作旁证）。
+
+### 风险 / 回退 / 下一步
+
+- 新增依赖 `rayon`（`Cargo.lock` 已锁版本；离线可构建）；若平台线程池不可用 rayon 自带顺序回退；无新增 unsafe。图像行并行逐行独立，单测+真实样本哈希逐字节一致。
+- `take_scratch_for_overwrite` 要求调用方写满每个字节；已用 stale-buffer 回归覆盖缩放/过渡/整层清/反色路径；新增整块覆写动作时须保持该契约。
+- 未完成：H-10 的 MEIDO/ROTATION/TRIM 等 f64 滤镜路径未优化；H-13 的 `params` SmallVec/`EngineValue::from_value` 字符串克隆/`Rc` 槽名/`SurfaceBase` key clone/`cur_call_cmd`/`invalidate_frame` 仍在；H-08 同步 `CG[FILE]` 解码（1332×3351 约 18–22ms）、H-12 帧投影、H-21 VM 每命令开销（快进帧 8–15 万命令/帧、启动/菜单帧 80 万命令）仍是剩余主要掉帧来源；下一步优先 H-13 参数借用化 + H-12/H-21，再按剖面评估 H-08。
+- 未执行 git add/commit/push；工作区保持未提交，等待主人审阅。
+
+## 成果 V2-PRE-PERF-H10-H13-IMG (2026-12-23) · 大图 CPU 动作与解码归一化并行 · 池缓冲惰性零页复用（未提交，等待主人审阅）
+
+> 约束口径：像素/事件顺序/存档字节/SCRIPTPOS/翻译/诊断文本与顺序不变；未新增 `unsafe`、未新增运行时开关/环境变量双路径、未做游戏特化、未改样本/golden、未执行任何 git 写操作。本轮只复用既有 rayon 并行与安全 Rust 填充/缓冲池路径；未接预取/未改 `CG[FILE]` 命令时刻语义。
+
+### 改了什么
+
+- **H-10（追加）：`apply_merge_at_layers` 大图按行 rayon**：`crates/yu-gfx/src/imagefilters.rs` 抽出 `merge_row`（逐位逻辑与原单循环一致，含 MERGE/MERGE2 的层级 alpha 与 `idiv` 向零截断），`w*h >= 200_000` 时 `par_chunks_mut(lstride)` 按行并行，小图保持顺序；新增 `merge_parallel_matches_reference_on_large_image`（600×400，4 组 `merge2/src_la/dst_la` 逐字节对拍参考实现）。
+- **H-10（追加）：模式填充/整图填充并行 + 惰性零页分配**：`crates/yu-gfx/src/imageop.rs` 抽出 `fill_rgba_pattern`（`[0,0,0,0]` 走分块并行 `fill(0)`，其余 16 字节模式分块，大缓冲 `>=1MB` 走 `par_chunks_mut(64KB)`，尾部仍按 4 字节像素补齐）并复用到 `fill_rect_paint_full`；`surface_store.rs::filled_texture` 改 `vec![0u8; len]`（大块 `alloc_zeroed` 惰性零页）+ 非零模式写，替换原先逐像素 `extend_from_slice` 的标量循环（1600 级实心/空面 Surface 建面受益）。新增 `large_rectpaint_full_matches_uniform_pattern`（1024×1024 并行阈值以上覆盖零清、非零模式、非 16 字节尾部）。
+- **H-10/H-11（追加）：`take_scratch_for_overwrite` 池缓冲选择修正**：`crates/yu-gfx/src/surface_store.rs` 只在池中存在 `buf.len() >= len` 的缓冲时复用（`truncate(len)`，不 `resize(len,0)` 扩长清零），池未命中直接 `vec![0u8; len]`；修复旧路径在池中取到容量够但长度更短缓冲时先 memset 整个新尾部、随后立即被整块覆写（如 transition/size2 大缓冲）的双写。新增 `large_full_rectpaint3_shared_then_in_place`（512×512 共享资产→replace 路径、目标唯一→`rewrite_image_pixels_with_pool` 原地并行覆写 两次均逐像素一致，且旧资产像素不被污染）。
+- **H-10（追加）：整层 `RECTPAINT/RECTPAINT3` 唯一像素原位覆写**：`try_apply_image_in_place` 对整层覆写先判 `current/pixels` 均唯一（`Arc::strong_count==1`）走 `rewrite_image_pixels_with_pool` 原地并行填充，否则保留池化新缓冲覆写（共享资产/快照仍 COW 正确）。
+- **H-08（部分）：解码后透明灰归一化并行**：`crates/yu-gfx/src/texture.rs::normalize_transparent_alpha_zero` 大图 `>=1MB` 按 64KB 块 `par_chunks_mut` 并行（每像素只依赖自身 alpha，逐字节结果一致）；1638×2987 立绘解码日志实测 8332→7744µs（含解码主耗时）。
+- **评估后回退**：`blend_transition_into_zeroed`（大图 transition 用新零初始化缓冲并跳过跨度外清零）实测同场景无收益（2600 帧固定步长 slow transition avg 1775→1817µs，页面缺页/分配抵消清零节省），整段方案已回退，不留在树里。静态声明前瞻预取对运行期拼 key 的 `<game-b>` 覆盖不足，本轮不启用。
+
+### 实测剖面依据（命令与归属）
+
+```text
+profile（含 --profile-commands / --tick-split）：
+  target/tmp/p5/profile-h10/ff.{err,jsonl}  跨 2000 帧固定步长点击快进
+    <game-b> frame=1501 长帧 36.8ms：CG 15.1ms(含 1638×2987 PNG 解码 8.3ms)、CGACT 8.5ms(含 rectpaint3 1.8ms×2、transition 1.8ms、size2 0.9ms×2)、LET/IF/… 约 6.5ms
+    frame=1201/1231 首次立绘 1332×3351/1638×2987 PNG：CG 23.9ms / 43.1ms（单张解码 5–23ms）
+  target/tmp/p5/debug-ui-h10/debug-ui.jsonl 桌面 debug UI 快进 2900 帧
+    81 个 >=16.7ms 长帧，slow image 合计 1.18s；merge 78 次 142ms、transition 505 次 778ms、size2 617 次 431ms、rectpaint3 107 次 152ms
+  target/tmp/p5/profile-ff-1500/ff.err 单帧补偿：asset decode 8332us；normalize 并行化后 7744us（target/tmp/p5/profile-imgpar2/ff.err）
+  解码分段探针（scratch，不入库）：1638×2987 笔触较密立绘 PNG：image 20.7ms / zlib-rs inflate 10.3ms / filters=[None:1, Sub:794, Up:0, Avg:0, Paeth:2192]；png::Decoder 与 image 同速（~20ms）
+  文本快进 burst 归属（临时插桩 debug，已回退，不入库）：es_font.yst pc283-295 每次 4097 轮 × 12 LET、es_text.yst pc970-971 4096 轮、es_logset.yst pc74-78 1002 轮（脚本固定初始化/回放循环，非本次可安全跳过项）
+```
+
+### 回归门禁（最终 release / 工作区）
+
+```text
+cargo test -p yu-gfx --tests --offline --no-fail-fast
+  -> 全部 PASS：lib 128（含新增 merge/fill_rectpaint/rectpaint 共享唯一）+ 所有集成测试（asset_weak/alpha/blend_table/copy_missing/diag_positions/
+     display_list_golden/emote_live/eris_first_screen/filter/frame_cost/group/info_query/layer_order/parity_fixes/preload/psb_probe/screen/
+     surface_commands/text_pipeline/transform/transition/ymv_movie 等）0 failed；
+     target/tmp/p5/imgpar-final-yu-gfx-tests.log
+cargo test -p yu-engine --tests --offline --no-fail-fast
+  -> lib 107 + capture_snapshot 7 + emote_eris 1 + export 3 + movie_audio_log 1 + patch_font_boot 2 + project_layout 1 + text_sync 2 + translation 2，0 failed；
+     target/tmp/p5/imgpar-final-yu-engine-tests.log
+cargo check --workspace --all-targets --offline   -> exit 0；target/tmp/p5/imgpar-final-check.log
+cargo build --workspace --all-targets --offline   -> exit 0；target/tmp/p5/imgpar-final-build-workspace.log
+cargo build --release -p yu-cli --offline         -> exit 0；target/tmp/p5/build-release-imgpar-final.log
+真实样本 headless 60 帧（新 release vs 上一轮 release，--save-root 独立，不改游戏数据）：
+  <game-b>        rgba sha256 e1490592...、shot.png F61CF9DB...、display.json BC77D8BF... 均逐字节一致
+  <v479-x>        rgba sha256 f5a44f86...、shot.png F3AE2A25...、display.json FC234787... 均逐字节一致
+  <v500-relirium> rgba sha256 d7489c5f...、shot.png F33A23D9...、display.json 5236BC00... 均逐字节一致
+  原始文件 target/tmp/p5/parity-imgpar/ 与基线对照 target/tmp/p5/parity-batch2-final/
+```
+
+### 固定步长同场景 A/B（prev = 本轮图像并行前 release；new = 最终 release）
+
+命令：`<game-b>` 脚本 `koto-fastforward`，`--mode desktop --no-sound --fixed-step --frames 2600 --plan-ir=on --perf-probe --tick-split`（无 `--spike-log`/`--profile-commands`，无计时代理开关）；有效对照两端 `engine_last=2648`；原始文件 `target/tmp/p5/imgpar-ab3/prev.{csv,err,jsonl}` 与 `target/tmp/p5/imgpar-final2/new.{csv,err,jsonl}`。注：桌面窗口若被抢焦点会改变脚本点击分叉，已作废一轮分叉样本，不计入下表。
+
+| 指标 | prev | new | 变化 |
+|---|---:|---:|---:|
+| `work_ms` avg / p50 / p95 / p99 | 2.189 / 1.701 / 5.239 / 11.006ms | 1.801 / 1.395 / 4.716 / 7.544ms | avg -17.7% / p50 -18.0% / p95 -10.0% / p99 -31.5% |
+| `tick_ms` avg / p99 | 1.744 / 10.166ms | 1.465 / 6.836ms | avg -16.0% / p99 -32.8% |
+| `render_ms` avg | 0.121ms | 0.092ms | -24.0% |
+| long 帧计数 >=8 / >=16.7 / >=20 / >=25 / >=33 / >=50ms | 35 / 17 / 11 / 10 / 5 / 2 | 23 / 13 / 9 / 6 / 3 / 2 | 16.7ms 档 17→13；>=25ms 10→6 |
+| `slow image` 合计（>=500µs 日志） | 422.9ms | 296.8ms | -29.8% |
+| `rectpaint3`（次数 / 合计 / 平均） | 17 / 31.2ms / 1838µs | 1 / 0.6ms / 554µs | 其余已降到 500µs 阈值下 |
+| `size2`（次数 / 合计 / 平均） | 132 / 134.8ms / 1021µs | 132 / 86.6ms / 656µs | 合计 -35.7% |
+| `transition`（次数 / 合计 / 平均） | 119 / 247.9ms / 2083µs | 116 / 202.8ms / 1748µs | 合计 -18.2%（次数差为阈值下日志条数） |
+| `rectpaint2` (avg) | 557µs | 534µs | -4.1% |
+| 启动/换场大帧 host=75 / 1231 | 83.9 / 65.0ms | 93.5 / 56.2ms | 启动帧受系统噪声波动；换场帧 -13.5% |
+
+单帧剖面复核：`target/tmp/p5/profile-imgpar2/ff.err`（新 release，`--profile-frames 1201..1511`）旧版本同场景帧 1501 长帧 36.8ms→新版本对应 time-split 长帧 30.0ms（CG 解码 7744µs、rectpaint3 不再入慢日志、transition 1.74–1.93ms、size2 0.56–0.69ms）。
+
+### 剩下什么 / 下一步
+
+- H-08 同步 PNG 解码仍在命令时刻阻塞：1638×2987 大立绘首用 8–23ms（约占 inflate 半、Paeth/Sub 反滤波半；`png` 0.18 无公开并行反滤波接口，需自定义安全解码/pipeline 或证明不改语义的动态预解码）；当前仅归一部分收益（归一化并行 + 同帧 CGACT 图像动作加速）。
+- 快进 burst 的 VM 主体已定位为脚本固定 4096 轮循环（`es_font.yst` 每轮 12 个 LET 等，约 5–7ms/次点击），不是单一热点可跳过项；后续应做无语义变化的表达式/值存储批量化简（H-21 剩余项）并保持 `--plan-ir=off` oracle 对拍。
+- `transition`（大图 1.7–2.0ms）已接近内存带宽（3 源读写）；零页跳过方案实测无收益。MERGE 整图 COW 的并行拷贝路径仍可评估。
+- 未执行 git add/commit/push；工作区保持未提交，等待主人审阅。
+
+
+## 成果 V2-PRE-PERF-F1F2F3-QUICK (2026-12-23) · 桌面官方节拍/呈现跳过、VM 数组 LET 直写与 CG/PNG 归一化热路径（未提交工作区）
+
+> 约束口径：行为/像素/事件顺序/诊断文案与顺序/存档字节/SCRIPTPOS 逐字节不变；未新增 unsafe、未新增运行时开关/环境变量双路径、未做游戏特化；未改样本/golden；F4（_DXMODE/纹理层直绘/DXBUF/E-mote）本轮跳过。改动保持未提交，未执行任何 git 写操作。
+
+### 改了什么
+
+- **F1-01/F1-02（`crates/yu-engine/src/engine.rs`、`crates/yu-platform/host-desktop/src/{lib.rs,pacer.rs,ui.rs}`）**
+  - `Engine::script_fps_skip()` 只读暴露当前脚本 `FPS[SET]/[SKIP]`，不产生事件/诊断。
+  - `RenderSink::Skip` + `tick_realtime_skip_render(_at)`：skip tick 完整执行 VM tick/命令/事件/状态传播/文本/frame 构建/预载/诊断/逻辑帧推进，仅跳过 renderer render；上一帧呈现面/渲染报告保留到下一次真实渲染。
+  - 新 `pacer.rs` 对齐官方 `0x41aa70`：`target_q16 = 0x3e80000 / fps`（16.16 定点）；提前睡到 `frame_started + target`；滞后 `excess = elapsed - target`；`excess >= 250ms` 清零且不置 skip；否则 `skip_next = (excess >= 3*target) && FPS[SKIP]`；skip 标志只消费一次。
+  - 仅桌面实时 `Live && !fixed_step` 消费 skip；固定步长/步进/暂停/冻结不跳过并清标志。skip tick 不 acquire/present/draw/egui/标题/光标/取证读回，窗口标题延到下一真实呈现帧；调试面板增加 `pacing` 行（script fps/fps_skip/present_skipped/lag_ms/next_skip）。
+- **F2-02（部分，`crates/yu-rt/src/value.rs`、`crates/yu-rt/src/vm/plan_exec.rs`、`crates/yu-gfx/src/state.rs`、`tests/psb_probe.rs`）**
+  - `VariableStore::write_indexed_int` 零转换原地写 INT 数组元素；`LetArray` 的 `Set` + 常量下标 `[LoadVar(@_LC/普通标量), PushInt(k), Sub]` + 常量 RHS 直写快路径；不满足/越界/非 INT 回落 `plan_exec_let`，诊断/求值顺序不变（`es_font` 类文本快进循环每帧数千轮 × 12 LET 命中）。
+  - `CG` 解析期直接取首个 `FILE`（单次 clone，省掉 `from_value` + `take_file` 两次堆分配）；无 `MID` 参数时跳过 `record_mask_op` 扫描；非 E-mote 探针按 `(layer, seq, asset)` 负缓存（`emote_miss`），同层同资产重复 `CG` 不再重复 `PsbProbe`；换资产/新层仍重探。
+- **F3-03（`crates/yu-gfx/src/png_fast.rs`、`crates/yu-gfx/src/texture_store.rs`）**
+  - 大图 RGBA8 PNG 快速路径在反滤波后延迟一行原地做透明灰归一化（`alpha==0 → RGB 0x808080`；延迟保证不破坏下一行 Paeth/Sub 预测），`decode_asset_cached` 直接使用 `decode_rgba8_normalized`，省去解码后独立整图 19MB 读+写 pass；任何不支持/校验失败/异常仍回落原 `image` 路径，错误文本不变。
+  - 既有 png_fast CRC/Adler 严格校验与回退保持；真实 PNG 样本对拍逐字节一致。
+- **F3-04（部分）与预取结论**
+  - real PNG 样本（`image` → png fast）：`1332x3351` 15.6→11.7ms、`1638x2987` 19.6→16.5ms、`1638x2987` 6.75→6.51ms；像素逐字节一致。
+  - 曾在 `HostTuning` 尝试默认开启既有 `PrefetchWorker`；固定步长 1150 帧 off/on A/B 无稳定收益（p50 `1.27→1.58ms`、>=20ms `22→24` 帧），且改变默认内存/后台线程行为，故**未改默认**（仍为 off）。
+- **既有工作区图像批（H-01/H-03/H-10/H-13）保持不动**，本轮未覆盖、未重复实现。
+
+### 回归与原始证据（`target/tmp/p5/`）
+
+```text
+cargo check --workspace --all-targets --offline      -> exit 0（f1f2f3-check.log）
+cargo build --workspace --all-targets --offline      -> exit 0（f1f2f3-build-workspace.log）
+cargo build --release -p yu-cli --offline            -> exit 0（build-release-f1f2f3-final2.log）
+cargo test -p yu-rt -p yu-gfx -p yu-engine -p yu-host-desktop --tests --offline --no-fail-fast
+  -> 44 个 target PASS；唯一失败 yu-gfx::eris_first_screen 2 passed/2 failed（total ops left=4 right=5），与既有基线同（f1f2f3-tests.log）
+cargo test -p yu-rt --test plan_ir -> 7 passed
+cargo test -p yu-engine --test fps_skip -> 2 passed
+cargo test -p yu-gfx --test psb_probe -> 2 passed
+cargo test -p yu-gfx --lib png_fast -> 2 passed（缺样本时显式 skip）
+cargo test -p yu-host-desktop --lib -> 46 passed（pacer 6 项 + UI）
+cargo test -p yu-cli --tests --offline --no-fail-fast
+  -> 非 logging_guards 项正常；logging_guards 2 failed 为既有基线（既有直写终端宏/未标注 unwrap_or；本轮 diff 未新增）（f1f2f3-yu-cli-tests.log）
+三真实样本 headless 60 帧（release，save-root 重定向）与 parity-imgpar 基线逐字节一致：
+  <game-b> rgba e1490592… / shot F61CF9DB… / display BC77D8BF…（parity-f1f2f3-final/）
+  <v479-x> rgba f5a44f86… / shot F3AE2A25… / display FC234787…
+  <v500-relirium> rgba d7489c5f… / shot F33A23D9… / display 5236BC00…
+<game-b> 既有 case koto-start：base 与 new release 同为 actual=f6a7aaaa… vs expected=a4c0c0ea…（既有基线失败，未更新 golden；f1f2f3-case-koto.log）
+```
+
+### 性能实测（release，同场景校验）
+
+- **实时桌面 A/B**（`<game-b>` 1150 帧，`--fps 60 --prefetch=off`，`--script target/tmp/p5/ff-hold-ctrl.json`，`--frame-stats`）：base `avg_fps 57.1` / 稳态 interval avg `17.29ms` p95 `17.10ms` p99 `33.63ms`；new `avg_fps 59.4` / `16.65ms` p95 `16.41ms` p99 `31.33ms`；new 观测 `draw==0` skip tick 1 次（base 0）。原始：`f1-live-ab-{base,new}/`。
+- **固定步长 A/B**（`<game-b>` 1150 帧，`--prefetch=off`；host 1115/1117/1132/1145 命令总数逐项一致，同场景）：work avg `2.84→2.80ms`、p95 `12.00→10.46ms`、>=8ms `76→73`；p99 `26.47→28.81ms`、max `76.2→79.2ms` 受首解 PNG（13–17ms）与 `transition/merge/size2`（约 12ms/重帧）及机器负载波动主导，不能宣称大降。原始：`f1f2f3-ab-{base,new}/`。
+- 关键观察：本轮改动减少的是 VM 数组 LET 单价、CG 热路径分配/重复探针与解码后整图归一化 pass；**剩余重帧大头仍是同帧同步大图 PNG 首次解码与多表面 transition/merge/size2**（例如 1115/1117 帧两次大 PNG 解码约 17ms + slow image 约 12ms）。要在 120fps 下进一步顺滑，需要下一轮做多资产并行/延迟解析（保持命令时刻语义）或表面操作观察屏障/复用，而不是只靠单图解码微调。
+
+### 未完成/下一步
+
+- F1-03 仅调试面板统计，未新增诊断日志行；F4 整批未开始（按本轮要求跳过）；F1 skip 只在桌面实时且工作帧超过 `4*target`（60fps 约 66.7ms）触发，固定步长/case 不触发。
+- F2-01 完整三轮归因表、F2-02 更广 Plan 覆盖、F2-03 三轮基准未做；F3-01 512MiB LRU 重复大图解码仍在（分析会话 unique 约 1329MiB > 512MiB，258 次 decode 合计约 952ms）、F3-02 新预取触发点未做；F5-01/F5-03 未做（F5-02 仅沿用既有工作区 H-10/H-13）。
+- 未执行 git add/commit/push，改动保持未提交，等待主人审阅。
+## 成果 FPS-MONITOR (2026-12-23) · 内核/外部进程只读 FPS 监控工具 + 内核共享内存导出（未提交工作区）
+
+> 约束口径：不改官方/内核语义；监控只读、不注入、不 hook、不修改目标进程；未执行任何 git 写操作。
+
+### 改了哪些
+- 新增 `tools/fps_monitor/`（脱敏、通用）：`fps_monitor.py`、`run_fps_monitor.bat`、`README.md`。输出与原临时工具一致的 `report.md` / `curve.svg` / `curve.csv` / `summary.json` / `markers.jsonl`，输出目录默认 `<repo>/target/tmp/fps-monitor/runs/<时间>/`。
+  - `--source shm`（默认）：只读映射 `Local\yuris_kernel_fps_v1`（magic `0x50465259`、version 1、pid、+16 u64 frame），200ms 采样；内核未开导出时等待。
+  - `--source mem --pid <pid>|--exe <name> --addr 0x...`：外部进程固定地址 64 位帧计数（ReadProcessMemory）；不内置任何游戏名/地址。
+  - 热键 F8 标记、F9 隐藏/显示浮窗、F10 结束并生成报告；目标退出自动收尾。
+- `crates/yu-platform/host-desktop/src/fps_monitor.rs` 新增 `FpsMonitor` 共享内存写者；`--fps-monitor` 关闭时零额外开销，开启时仅每帧一次 8 字节 volatile 写。
+- `crates/yu-platform/host-desktop/src/lib.rs` `HostOptions.fps_monitor` / App 字段 / `record_frame` 写入帧计数；`crates/yu-cli/src/desktop.rs` + `main.rs` 增加 `--fps-monitor` 解析/帮助。
+- `Cargo.toml`（host-desktop）windows-sys 增加 `Win32_Security`、`Win32_System_Memory`、`Win32_System_Threading` 特性（`CreateFileMappingW`/`MapViewOfFile`）。
+
+### 验证
+- `python tools/fps_monitor/fps_monitor.py --selftest` → PASS（生成 report.md/curve.svg/summary.json）。
+- 临时 crate（仓库外）编译 `fps_monitor.rs` 并通过：独立写者 150 帧共享内存 → `--source shm` 工具成功 attach、采样、目标退出自动生成完整报告（曲线/CSV/JSON 均生成）。
+- `cargo check -p yu-host-desktop -p yu-cli --offline`（VsDevCmd + `TEMP=<workbench tmp>` + `CL/CFLAGS/CXXFLAGS=-utf-8`）→ exit 0（Finished dev profile；yu-cli 检查通过）。
+
+
+### 补充修正（2026-12-23，按主人明确口径）
+
+- **外部 `--fps` 强制调度**：`HostOptions.fps` 是外部强制目标（缺省 60），桌面实时 pacing 始终按 `0x3e80000 / opts.fps` 计算周期，不被脚本 `FPS[SET]` 覆盖；脚本 `FPS[SET]` 仍完整执行并更新 VM 状态/面板 `script=` 显示，`FPS[SKIP]` 仍作为脚本 skip 开关来源。改动文件：`crates/yu-platform/host-desktop/src/{lib.rs,ui.rs}`；`schedule_next_live` 用 `opts.fps` 作目标、脚本只取 `skip_enabled`；UI pacing 行显示 `fps=强制值 (script=脚本值)`。
+- 验证（release）：`cargo build --release -p yu-cli --offline` exit 0（`target/tmp/p5/build-release-fps-forced.log`）；`cargo test -p yu-host-desktop --lib --offline` 46 passed（`target/tmp/p5/fps-forced-host-tests.log`）；`--fps 120 --debug-ui --frames 320` 全程 120fps，末 160 帧 avg `8.333ms` / `120.01fps`，各 40 帧分段中位 ~120.5–121.0fps，`draw==0` skip tick 3 次（`target/tmp/p5/fps-forced-120/frames.csv`、`stderr.log`）。
+
+- **debug UI FPS 计量改为预热中位数 + EMA（2026-12-23）**：先试过 `(n-1)/span` 窗口跨度归一化，但启动首帧初始化后的 1ms 级短间隔会被直接外推成极高 FPS（瞬态拔高），已废弃；原裸 count 会从 0 逐帧爬升。最终 `FpsMeter`：只在真实呈现（skip tick 不计）记录间隔；启动/停顿恢复后收 5 个间隔取中位数播种（过滤启动瞬态，直接显示 60/120），之后按逐间隔 EMA 权重 0.05 平滑；相邻呈现间隔 >=250ms 视为停顿、清零并重新预热。预热/停顿期间面板显示 `-- FPS`（灰色），不再显示 0 或瞬态尖峰值；曲线样本也跳过不可用值。改动 `crates/yu-platform/host-desktop/src/{lib.rs,ui.rs}`。验证：`cargo test -p yu-host-desktop --lib --offline` 50 passed（`target/tmp/p5/fps-meter-host-tests.log`，5 个 FPS 计量单测覆盖启动短间隔/120 启动/停顿预热/60 稳态/skip 混合平均）；`cargo build --release -p yu-cli --offline` exit 0（`target/tmp/p5/build-release-fps-meter.log`）；release `--fps 60 --frames 400` 确认调度锁定 60fps（末 320 帧中位 `16.666ms`，分段中位 16.64–16.69ms≈60fps；`target/tmp/p5/fps-forced-60-verify/frames.csv`）。当前 debug UI 窗口由新 release 启动，PID `6012`（`target/tmp/p5/debug-ui-fps-meter-60/`）。
+
+
+### 回退记录（2026-12-23，主人指示）
+
+- **移除 `crates/yu-gfx/src/png_fast.rs`**：主人判定手写 PNG fast 为负收益，要求去除。已删除该文件、`lib.rs` 的 `mod png_fast`、`texture_store.rs` 中 `decode_asset`/`decode_asset_cached` 的快速路径调用，以及 `crates/yu-gfx/Cargo.toml` 的 `fdeflate`/`crc32fast` 直接依赖（`Cargo.lock` 仅保留其他改动所需的 `rayon` 常驻池依赖）。保留 `decode_asset_cached` 的通用解码 + 一次透明灰归一化缓存语义和既有 YDG/QOI/BMP/libpng 等路径；PNG 解码恢复 `image` crate 通用路径。验证：`cargo check --workspace --all-targets --offline` exit 0（`target/tmp/p5/remove-pngfast-check.log`）；`cargo test -p yu-gfx --lib --offline` 128 passed（`target/tmp/p5/remove-pngfast-gfx-lib-tests.log`）；`cargo build --release -p yu-cli --offline` exit 0（`target/tmp/p5/build-release-remove-pngfast.log`）。

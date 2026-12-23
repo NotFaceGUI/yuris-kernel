@@ -58,20 +58,46 @@ pub fn normalize(id: &[u8], idno: Option<i64>, trailing_slash: bool) -> ParsedPa
         && !id.contains(&b'/')
         && id[0] != b':'
     {
-        let mut out = Vec::with_capacity(id.len() + 4);
+        // 高频短 ID(如 SPL701/CG01)直接写入 SmallVec 内联区:旧实现先
+        // 分配 `Vec`,再拷进 `LayerId` 的 SmallVec 并释放,每条 CG/CGACT
+        // 多一次堆分配。输出字节不变。
+        let mut out: smallvec::SmallVec<[u8; 24]> =
+            smallvec::SmallVec::with_capacity(id.len() + 5);
         out.extend_from_slice(b":/W0/");
         out.extend_from_slice(id);
         return ParsedPath {
-            path: LayerId(out.into()),
+            path: LayerId(out),
             is_dir: false,
         };
     }
-    let mut bytes = id.to_vec();
     if let Some(n) = idno {
+        let mut bytes: smallvec::SmallVec<[u8; 32]> = smallvec::SmallVec::new();
+        bytes.extend_from_slice(id);
         bytes.push(b'.');
-        bytes.extend_from_slice(n.to_string().as_bytes());
+        push_decimal(&mut bytes, n);
+        return normalize_bytes(&bytes, trailing_slash);
     }
-    normalize_bytes(&bytes, trailing_slash)
+    normalize_bytes(id, trailing_slash)
+}
+
+fn push_decimal(out: &mut smallvec::SmallVec<[u8; 32]>, n: i64) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    let negative = n < 0;
+    let mut value = n.unsigned_abs();
+    let mut digits = [0u8; 20];
+    let mut pos = digits.len();
+    while value > 0 {
+        pos -= 1;
+        digits[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    if negative {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&digits[pos..]);
 }
 
 /// 规范化已拼接 `IDNO` 的字节串。
@@ -91,7 +117,7 @@ pub fn normalize_bytes(bytes: &[u8], trailing_slash: bool) -> ParsedPath {
         }
     }
 
-    let mut segs: Vec<&[u8]> = Vec::new();
+    let mut segs: smallvec::SmallVec<[&[u8]; 8]> = smallvec::SmallVec::new();
     if !absolute {
         segs.push(DEFAULT_BASE);
     }
@@ -106,7 +132,7 @@ pub fn normalize_bytes(bytes: &[u8], trailing_slash: bool) -> ParsedPath {
         segs.push(seg);
     }
 
-    let mut out = Vec::with_capacity(bytes.len() + 2);
+    let mut out: smallvec::SmallVec<[u8; 24]> = smallvec::SmallVec::with_capacity(bytes.len() + 2);
     out.extend_from_slice(b":/");
     for (i, seg) in segs.iter().enumerate() {
         if i > 0 {
@@ -115,7 +141,7 @@ pub fn normalize_bytes(bytes: &[u8], trailing_slash: bool) -> ParsedPath {
         out.extend_from_slice(seg);
     }
     ParsedPath {
-        path: LayerId(out.into()),
+        path: LayerId(out),
         is_dir,
     }
 }
@@ -128,9 +154,9 @@ pub fn parent(path: &LayerId) -> Option<LayerId> {
     }
     let pos = b.iter().rposition(|&x| x == b'/')?;
     if pos <= 1 {
-        Some(LayerId::new(b":/".to_vec()))
+        Some(LayerId(smallvec::SmallVec::from_slice(b":/")))
     } else {
-        Some(LayerId::new(b[..pos].to_vec()))
+        Some(LayerId(smallvec::SmallVec::from_slice(&b[..pos])))
     }
 }
 
@@ -154,12 +180,15 @@ pub fn leaf(path: &LayerId) -> &[u8] {
 
 /// 子路径。
 pub fn child(parent: &LayerId, name: &[u8]) -> LayerId {
-    let mut b = parent.as_bytes().to_vec();
+    let pb = parent.as_bytes();
+    let mut b: smallvec::SmallVec<[u8; 24]> =
+        smallvec::SmallVec::with_capacity(pb.len() + 1 + name.len());
+    b.extend_from_slice(pb);
     if !b.ends_with(b"/") {
         b.push(b'/');
     }
     b.extend_from_slice(name);
-    LayerId(b.into())
+    LayerId(b)
 }
 
 /// 是否为根。

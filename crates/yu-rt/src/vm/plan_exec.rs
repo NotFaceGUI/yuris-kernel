@@ -274,6 +274,11 @@ impl Vm {
             FastOp::LetArray {
                 dst, op, rhs, ..
             } => {
+                if *op == AssignOp::Set
+                    && self.try_let_array_const_int(st, dst, rhs)
+                {
+                    return Ok(StepOutcome::Continue);
+                }
                 self.plan_exec_let(st, &dst.var, &dst.indices, *op, rhs)?;
                 Ok(StepOutcome::Continue)
             }
@@ -1942,6 +1947,52 @@ impl Vm {
         }
     }
 
+    /// `LET array[@src - k] = const` 的直写快路径(文本快进热循环:
+    /// `es_font` 一类每帧数千轮 × 12 LET)。仅在源/目标均为普通用户变量、
+    /// 常量下标/常量 rhs、目标为 INT 数组且下标合法时成功;任何不满足或
+    /// 越界都返回 false 回落 [`Self::plan_exec_let`],诊断/求值顺序不变。
+    #[inline]
+    fn try_let_array_const_int(
+        &mut self,
+        st: &ExecState,
+        dst: &LValueRef,
+        rhs: &ExprProgram,
+    ) -> bool {
+        if !rhs.supported || dst.indices.len() != 1 || !dst.indices[0].supported {
+            return false;
+        }
+        let [ExprOp::PushInt(value)] = rhs.ops.as_slice() else {
+            return false;
+        };
+        let [ExprOp::LoadVar(src), ExprOp::PushInt(k), ExprOp::Sub] =
+            dst.indices[0].ops.as_slice()
+        else {
+            return false;
+        };
+        let src_var = src.var_ref();
+        let base = if src_var.id < self.sys_count {
+            match self.sysvar_kind(src_var.id) {
+                // `_LC` 是纯读取(无诊断/副作用),与 sysvar::read 同表达式。
+                crate::sysvar::SysvarKind::Lc => match st.loops.last() {
+                    Some(frame) => frame.counter,
+                    None => 0,
+                },
+                _ => return false,
+            }
+        } else {
+            let Some(v) = self.store.scalar_int(src_var) else {
+                return false;
+            };
+            v
+        };
+        let var = self.canonical_var(dst.var.var_ref());
+        if var.id < self.sys_count {
+            return false;
+        }
+        let index = base.wrapping_sub(*k);
+        self.store.write_indexed_int(var, &[index], *value)
+    }
+
     /// 标量 `LET`:不构造下标容器,直接求值/写槽(热路径大头)。
     #[inline]
     fn plan_exec_let_scalar(
@@ -2104,7 +2155,16 @@ impl Vm {
             return self.plan_assign_scalar(var, op, rhs_value);
         }
         match op {
-            AssignOp::Set => self.store.write_owned(var, indices, rhs_value)?,
+            AssignOp::Set => {
+                if let Value::Int(v) = rhs_value {
+                    if !indices.is_empty() && self.store.write_indexed_int(var, indices, v) {
+                        return Ok(());
+                    }
+                    self.store.write_owned(var, indices, Value::Int(v))?;
+                } else {
+                    self.store.write_owned(var, indices, rhs_value)?;
+                }
+            }
             _ => {
                 let code = assign_op_code(op);
                 let cur = self.store.read(var, indices)?;

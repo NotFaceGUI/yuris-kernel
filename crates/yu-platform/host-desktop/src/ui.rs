@@ -83,6 +83,13 @@ pub struct UiSnapshot<'a> {
     pub drawable: bool,
     pub textures_cached: usize,
     pub textures_decoded: usize,
+    /// F1 官方节拍:外部强制调度 fps、当前脚本 `FPS[SET]/[SKIP]` 与呈现跳过统计。
+    pub target_fps: u32,
+    pub script_fps: u32,
+    pub script_fps_skip: bool,
+    pub present_skipped: u64,
+    pub pace_skip_next: bool,
+    pub pace_lag_ms: f32,
     pub events_drained: u64,
     pub events_dropped: u64,
     pub sound_layers: usize,
@@ -349,11 +356,11 @@ pub fn render_graph_window(
                             .color(fps_color(fps))
                             .strong(),
                     )
-                    .on_hover_text("最近 1 秒墙钟内实际呈现的宿主帧数");
+                    .on_hover_text("实际呈现帧率（预热 5 个间隔后中位数播种 + EMA，不含 skip tick）");
                 } else {
-                    // 窗口内一帧都没呈现(启动首帧/卡顿恢复首帧):真实读数就是 0。
-                    ui.label(RichText::new("0 FPS").color(fps_color(fps)).strong())
-                        .on_hover_text("最近 1 秒墙钟内没有呈现任何帧");
+                    // 启动预热/停顿恢复中:还没有稳定间隔样本,不显示会跳变的 0 或瞬态值。
+                    ui.label(RichText::new("-- FPS").color(Color32::GRAY).strong())
+                        .on_hover_text("启动预热或停顿恢复中（等待连续呈现间隔样本）");
                 }
                 ui.weak(format!(
                     "avg {avg:.2} · max {max:.2} · {} frames",
@@ -591,6 +598,18 @@ fn stats(ui: &mut egui::Ui, snap: &UiSnapshot<'_>) {
                         ),
                     );
                     row("sound", format!("{} layers", snap.sound_layers));
+                    row(
+                        "pacing",
+                        format!(
+                            "fps={} (script={}) skip={} skipped={} lag={:.1}ms next_skip={}",
+                            snap.target_fps,
+                            snap.script_fps,
+                            snap.script_fps_skip,
+                            snap.present_skipped,
+                            snap.pace_lag_ms,
+                            snap.pace_skip_next
+                        ),
+                    );
                 });
         });
 }
@@ -983,6 +1002,12 @@ mod tests {
             drawable: true,
             textures_cached: 31,
             textures_decoded: 31,
+            target_fps: 60,
+            script_fps: 60,
+            script_fps_skip: true,
+            present_skipped: 0,
+            pace_skip_next: false,
+            pace_lag_ms: 0.0,
             events_drained: 100,
             events_dropped: 0,
             sound_layers: 2,

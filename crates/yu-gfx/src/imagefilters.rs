@@ -842,97 +842,114 @@ pub fn apply_merge_at_layers(
     let skip_transparent_upper = !merge2 || dst_la == 256;
     // 查表一次性取出:热循环里只剩乘法(官方内层循环也没有除法)。
     let tb = merge_tables();
-    for y in 0..h {
-        let uy = uy0 + y;
+    let render_row = |ry: usize, lrow_full: &mut [u8]| {
+        let uy = uy0 + ry;
         let urow = &upper.rgba[uy * ustride + ux0 * 4..uy * ustride + (ux0 + w) * 4];
-        // 整行透明且恒等 ⇒ 连目标行都不用读/写(精灵部件在 2048² 缓冲里
-        // 通常只占中间一块,旧实现逐行扫满整个宽度)。
-        let (x0, x1) = if skip_transparent_upper {
-            let span = crate::imageop::alpha_span(urow, w);
-            if span.0 > span.1 {
-                continue;
+        merge_row(
+            lrow_full,
+            urow,
+            w,
+            x_start as usize,
+            merge2,
+            skip_transparent_upper,
+            src_la,
+            dst_la,
+            tb,
+        );
+    };
+    let lower_slice =
+        &mut lower.rgba[y_start as usize * lstride..y_end as usize * lstride];
+    if w.saturating_mul(h) >= 200_000 {
+        use rayon::prelude::*;
+        lower_slice
+            .par_chunks_mut(lstride)
+            .enumerate()
+            .for_each(|(ry, row)| render_row(ry, row));
+    } else {
+        for (ry, row) in lower_slice.chunks_exact_mut(lstride).enumerate() {
+            render_row(ry, row);
+        }
+    }
+}
+
+/// 单行 `MERGE`/`MERGE2`(逐位逻辑与原单线程循环完全一致;大图按行并行时
+/// 每行独立调用,结果与顺序循环逐字节相同)。
+#[allow(clippy::too_many_arguments)]
+fn merge_row(
+    lower_row: &mut [u8],
+    upper_row: &[u8],
+    w: usize,
+    x_start: usize,
+    merge2: bool,
+    skip_transparent_upper: bool,
+    src_la: u32,
+    dst_la: u32,
+    tb: &MergeTables,
+) {
+    // 整行透明且恒等 ⇒ 连目标行都不用读/写(精灵部件在 2048² 缓冲里
+    // 通常只占中间一块,旧实现逐行扫满整个宽度)。
+    let (x0, x1) = if skip_transparent_upper {
+        let span = crate::imageop::alpha_span(upper_row, w);
+        if span.0 > span.1 {
+            return;
+        }
+        span
+    } else {
+        (0, w - 1)
+    };
+    let dx_col = x_start + x0;
+    let lrow = &mut lower_row[dx_col * 4..(dx_col + (x1 - x0) + 1) * 4];
+    let urow = &upper_row[x0 * 4..(x1 + 1) * 4];
+    for (lp, up) in lrow.chunks_exact_mut(4).zip(urow.chunks_exact(4)) {
+        // 官方两个内核都按「**下层 dst / 上层 src**」的 lerp 写:
+        //   co = L.c + ((U.c − L.c) · 权重) >> k
+        // 权重随族不同(MERGE 走查表,MERGE2 走 idiv),见下两分支。
+        //
+        // 这条 lerp 形式天然满足「下层不可见处不泄色」:素材 PNG 在
+        // 透明区常带残留 RGB(<game-b> 立绘缓冲 `SPLBUF702` 实测
+        // 26773 个 alpha=0 但 RGB 非零的像素,均值 159,117,122)。
+        // 下层 alpha=0 ⇒ 权重=0 ⇒ `co = L.c`,脏色永远进不了可见区。
+        // 2b53786 之前的 `cl·(1−a) + cu·a` 没有这一步预乘,差分抗锯齿边
+        // (a≈128)处把脏色按 50% 拉进可见区 —— 就是眨眼时的眼罩伪影。
+        let la_px = u32::from(lp[3]);
+        let ua_px = u32::from(up[3]);
+        if ua_px == 0 && !merge2 {
+            // MERGE:a=0 ⇒ T=0、w=0、a'=la、U=0 ⇒ 四个通道恒等。
+            continue;
+        }
+        if merge2 {
+            // MERGE2(`0x43b8ec` → 内核 `0x402654`,逐字节手解):
+            //   a1 = L.a · dstA >> 8; t = (U.a+1)·a1 >> 8;
+            //   w = (U.a−t)·srcA >> 8; a' = a1+w;
+            //   co = L.c + (((U.c−L.c)·srcA)>>8)·U.a/(a'+1)
+            let a1 = (la_px * dst_la) >> 8;
+            let t = ((ua_px + 1) * a1) >> 8;
+            let w = (((ua_px as i32) - (t as i32)) * (src_la as i32)) >> 8;
+            let a_out = (a1 as i32 + w).clamp(0, 255);
+            let den = a_out + 1;
+            for c in 0..3 {
+                let delta = (((i32::from(up[c])) - (i32::from(lp[c])))
+                    * (src_la as i32))
+                    >> 8;
+                // `idiv` 向零截断 ⇒ Rust 的 `/` 同义(负数也一致)。
+                let v = i32::from(lp[c]) + delta * (ua_px as i32) / den;
+                lp[c] = v.clamp(0, 255) as u8;
             }
-            span
+            lp[3] = a_out as u8;
         } else {
-            (0, w - 1)
-        };
-        let dy_row = (y_start as usize) + y;
-        let dx_col = (x_start as usize) + x0;
-        let lrow = &mut lower.rgba
-            [dy_row * lstride + dx_col * 4..dy_row * lstride + (dx_col + (x1 - x0) + 1) * 4];
-        let urow = &urow[x0 * 4..(x1 + 1) * 4];
-        for (lp, up) in lrow.chunks_exact_mut(4).zip(urow.chunks_exact(4)) {
-            // 官方两个内核都按「**下层 dst / 上层 src**」的 lerp 写:
-            //   co = L.c + ((U.c − L.c) · 权重) >> k
-            // 权重随族不同(MERGE 走查表,MERGE2 走 idiv),见下两分支。
-            //
-            // 这条 lerp 形式天然满足「下层不可见处不泄色」:
-            // 素材 PNG 在透明区常带残留 RGB(<game-b> 立绘缓冲 `SPLBUF702`
-            // 实测 26773 个 alpha=0 但 RGB 非零的像素,均值 159,117,122)。
-            // 下层 alpha=0 ⇒ 权重=0 ⇒ `co = L.c`,脏色永远进不了可见区。
-            // 2b53786 之前的 `cl·(1−a) + cu·a` 没有这一步预乘,差分抗锯齿边
-            // (a≈128)处把脏色按 50% 拉进可见区 —— 就是眨眼时的眼罩伪影。
-            let la_px = u32::from(lp[3]);
-            let ua_px = u32::from(up[3]);
-            if ua_px == 0 && !merge2 {
-                // MERGE:a=0 ⇒ T=0、w=0、a'=la、U=0 ⇒ 四个通道恒等。
-                continue;
-            }
-            if merge2 {
-                // MERGE2(`0x43b8ec` → 内核 `0x402654`,逐字节手解):
-                //
-                //   a1 = L.a · dstA >> 8                ; dstA = **下层**的 [层+0x80]
-                //   t  = (U.a + 1) · a1 >> 8            ; `+1` 在乘法左操作数上
-                //   w  = (U.a − t) · srcA >> 8          ; srcA = **上层**的 [层+0x80]
-                //   a' = a1 + w
-                //   co = L.c + (((U.c − L.c) · srcA) >> 8) · U.a / (a'+1)
-                //
-                // 注意三处与 MERGE 不同:①下层的层 alpha 乘进**下层自己的**
-                // 像素 alpha(所以 MERGE2 才叫「双方都反映」);②RGB 用
-                // `(a'+1)` 做分母而不是查表;③除法是 `idiv`(**向零截断**,
-                // 不是向下取整)。因此两者在层 alpha≡256 时也**不是**逐位
-                // 相同,差 1 LSB 属正常,`DIV-GFX-063` 的用例按此放宽。
-                let a1 = (la_px * dst_la) >> 8;
-                let t = ((ua_px + 1) * a1) >> 8;
-                let w = (((ua_px as i32) - (t as i32)) * (src_la as i32)) >> 8;
-                let a_out = (a1 as i32 + w).clamp(0, 255);
-                let den = a_out + 1;
-                for c in 0..3 {
-                    let delta = (((i32::from(up[c])) - (i32::from(lp[c])))
-                        * (src_la as i32))
-                        >> 8;
-                    // `idiv` 向零截断 ⇒ Rust 的 `/` 同义(负数也一致)。
-                    let v = i32::from(lp[c]) + delta * (ua_px as i32) / den;
-                    lp[c] = v.clamp(0, 255) as u8;
-                }
-                lp[3] = a_out as u8;
-            } else {
-                // MERGE(`0x43b33c` → 内核 `0x402828`,逐字节手解):
-                //
-                //   T   = L.a · U.a / 255               ; 查表 0x62f4de
-                //   w   = (U.a − T) · srcA >> 8         ; srcA = **上层**的 [层+0x80]
-                //   a'  = L.a + w
-                //   U'  = U.a · 256 / a'                ; 查表 0x78b6e0
-                //   co  = L.c + ((U.c − L.c) · U' · srcA) >> 16
-                //
-                // 两张表都是运行时构造(`FUN_0045c04c`):
-                //   T[la][ua] = la·ua/255               (`0x68a2e0` 同式字节表)
-                //   U'[a][j]  = j·256/a                 (`0x45c58f` 的 idiv 循环)
-                // 这里用同一组值预建缓存(`merge_tables`,循环外取一次)。
-                // `srcA=256` 时 `U' = U.a·256/a'`,`co = L + (U−L)·U.a/a'`。
-                let t = u32::from(tb.t[((la_px << 8) | ua_px) as usize]);
-                let w = (((ua_px as i32) - (t as i32)) * (src_la as i32)) >> 8;
-                let a_out = (la_px as i32 + w).clamp(0, 255) as u32;
-                lp[3] = a_out as u8;
-                let u_w = i32::from(tb.u[((a_out << 8) | ua_px) as usize]);
-                // `prod ≤ 256·256`、`delta ≤ 255` ⇒ 乘积 ≤ 1.7e7,不会溢出
-                // 官方的 32 位 `IMUL`(用普通乘法即可,截断由 `>>16` 负责)。
-                let prod = u_w * src_la as i32;
-                for c in 0..3 {
-                    let delta = i32::from(up[c]) - i32::from(lp[c]);
-                    let v = i32::from(lp[c]) + ((delta * prod) >> 16);
-                    lp[c] = v.clamp(0, 255) as u8;
-                }
+            // MERGE(`0x43b33c` → 内核 `0x402828`,逐字节手解):
+            //   T = L.a·U.a/255; w = (U.a−T)·srcA>>8; a' = L.a+w;
+            //   U' = U.a·256/a'; co = L + ((U−L)·U'·srcA)>>16
+            let t = u32::from(tb.t[((la_px << 8) | ua_px) as usize]);
+            let w = (((ua_px as i32) - (t as i32)) * (src_la as i32)) >> 8;
+            let a_out = (la_px as i32 + w).clamp(0, 255) as u32;
+            lp[3] = a_out as u8;
+            let u_w = i32::from(tb.u[((a_out << 8) | ua_px) as usize]);
+            let prod = u_w * src_la as i32;
+            for c in 0..3 {
+                let delta = i32::from(up[c]) - i32::from(lp[c]);
+                let v = i32::from(lp[c]) + ((delta * prod) >> 16);
+                lp[c] = v.clamp(0, 255) as u8;
             }
         }
     }
@@ -1653,6 +1670,39 @@ mod tests {
         }
     }
     /// 每个像素唯一:`R = x*10`、`G = y*10`、`B = 7`、`A = 200`。
+    #[test]
+    fn merge_parallel_matches_reference_on_large_image() {
+        let mut seed = 0x1357_9bdfu32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        let (w, h) = (600u32, 400u32); // 240k 像素 > 200k 并行阈值
+        let mut lower = Texture {
+            width: w,
+            height: h,
+            rgba: vec![0; (w * h * 4) as usize],
+        };
+        let mut upper = lower.clone();
+        for b in lower.rgba.iter_mut() {
+            *b = (next() % 256) as u8;
+        }
+        for b in upper.rgba.iter_mut() {
+            *b = (next() % 256) as u8;
+        }
+        for (merge2, src_la, dst_la) in [
+            (false, 256u32, 256u32),
+            (true, 256, 256),
+            (true, 180, 120),
+            (false, 64, 256),
+        ] {
+            let expected = merge_reference_layers(&lower, &upper, merge2, src_la, dst_la);
+            let mut actual = lower.clone();
+            apply_merge_at_layers(&mut actual, &upper, merge2, 0, 0, src_la, dst_la);
+            assert_eq!(actual, expected, "merge2={merge2} {src_la}/{dst_la}");
+        }
+    }
+
     fn grid(w: u32, h: u32) -> Texture {
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {

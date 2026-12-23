@@ -113,3 +113,31 @@ fn cg_marks_psb_layers_and_backfills_asset_size() {
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].1, b"cg/model".to_vec());
 }
+
+#[test]
+fn non_emote_probe_is_cached_until_asset_changes() {
+    let table = table();
+    let mut gfx = GfxState::new(table.clone(), GfxConfig::new(Viewport::new(8, 8)));
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    gfx.set_psb_probe(Box::new(FakeProbe {
+        calls: Rc::clone(&calls),
+    }));
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 1 },
+        cg(&table, "B", b"cg/plain.png"),
+        // 同层同资产重复 CG[FILE]/CG 更新:不得再付一次探针。
+        cg(&table, "B", b"cg/plain.png"),
+        cg(&table, "B", b"cg/plain.png"),
+        VmEvent::FrameEnd { frame: 1 },
+    ]);
+    assert_eq!(calls.borrow().len(), 1, "非 E-mote 负缓存命中");
+    gfx.consume_events(&[
+        VmEvent::FrameStart { frame: 2 },
+        // 换资产必须重新探测。
+        cg(&table, "B", b"cg/plain2.png"),
+        cg(&table, "B", b"cg/plain2.png"),
+        VmEvent::FrameEnd { frame: 2 },
+    ]);
+    assert_eq!(calls.borrow().len(), 2, "资产变更后重新探测,之后再次缓存");
+    assert_eq!(calls.borrow()[1].1, b"cg/plain2.png".to_vec());
+}

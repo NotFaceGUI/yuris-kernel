@@ -33,6 +33,8 @@
 #![allow(clippy::result_large_err)]
 
 pub mod diagnostics;
+pub mod fps_monitor;
+mod pacer;
 pub mod panic_guard;
 pub mod registry;
 pub mod script;
@@ -178,10 +180,68 @@ const TIMER_PERIOD_MS: u32 = 1;
 const WAIT_LEAD_US: u64 = 800;
 /// 逐帧统计保留上限(约 55 分钟@60fps)。
 const FRAME_STATS_CAP: usize = 200_000;
-/// FPS 统计窗口(墙钟):最近 1 秒内**实际呈现**的宿主帧数。
-const FPS_WINDOW: Duration = Duration::from_secs(1);
-/// 帧时间戳保留时长(窗口的 2 倍,给窗口过滤留余量)。
-const FPS_STAMP_KEEP: Duration = Duration::from_secs(2);
+/// 停顿判定阈值:相邻呈现间隔达到该值时不当作帧间隔样本。
+const FPS_STALL_MS: f64 = 250.0;
+/// 预热所需间隔数(取中位数播种,过滤启动/恢复瞬态)。
+const FPS_WARMUP_INTERVALS: usize = 5;
+/// 逐间隔 EMA 权重(按帧计数平滑;约 20 帧约 1 个时间常数,对周期 skip 无偏)。
+const FPS_EMA_ALPHA: f64 = 0.05;
+
+/// 实际呈现 FPS 计量器(只用真实 present 的时间戳,不数 skip tick)。
+///
+/// - 启动/停顿恢复后先收 [`FPS_WARMUP_INTERVALS`] 个间隔,以中位数播种,
+///   避免首帧初始化导致的 1ms 级短间隔把 FPS 瞬态拔高;
+/// - 之后按间隔做逐帧指数滑动平均(权重 0.05),持续掉帧/skip 会反映为
+///   实际呈现速率的下降;间隔 >= [`FPS_STALL_MS`] 视为停顿并重新预热。
+#[derive(Debug, Default)]
+struct FpsMeter {
+    last: Option<Instant>,
+    warmup: Vec<f64>,
+    ema_ms: Option<f64>,
+}
+
+impl FpsMeter {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn on_present(&mut self, now: Instant) {
+        let Some(last) = self.last.replace(now) else {
+            return;
+        };
+        let gap_ms = now.saturating_duration_since(last).as_secs_f64() * 1000.0;
+        if gap_ms <= 0.0 {
+            return;
+        }
+        if gap_ms >= FPS_STALL_MS {
+            self.warmup.clear();
+            self.ema_ms = None;
+            return;
+        }
+        if self.ema_ms.is_none() {
+            self.warmup.push(gap_ms);
+            if self.warmup.len() < FPS_WARMUP_INTERVALS {
+                return;
+            }
+            let mut sorted = self.warmup.clone();
+            sorted.sort_by(f64::total_cmp);
+            self.ema_ms = Some(sorted[sorted.len() / 2]);
+            self.warmup.clear();
+            return;
+        }
+        let Some(ema) = self.ema_ms.as_mut() else {
+            return;
+        };
+        *ema += FPS_EMA_ALPHA * (gap_ms - *ema);
+    }
+
+    fn fps(&self) -> f32 {
+        match self.ema_ms {
+            Some(ms) if ms > 0.0 => (1000.0 / ms) as f32,
+            _ => 0.0,
+        }
+    }
+}
 /// 未结算输入事件上限(异常情况下也不无界增长)。
 const PENDING_INPUT_CAP: usize = 4096;
 /// 输入延迟样本上限(超出丢弃前一半)。
@@ -447,6 +507,9 @@ pub struct HostOptions {
     pub panic_selftest: Option<u64>,
     /// 逐帧节奏采样 CSV(宿主帧/间隔/工作/引擎 tick/render/draw)。
     pub frame_stats: Option<PathBuf>,
+    /// 可选 FPS 监控共享内存导出(`--fps-monitor`;外部只读工具读取,
+    /// 未开启时零额外开销)。
+    pub fps_monitor: bool,
     /// 在这些宿主帧打印 VM 逐命令耗时 top-10(`take_command_profile`)。
     pub profile_frames: BTreeSet<u64>,
     /// 长帧取证日志:工作耗时 ≥ [`HostOptions::spike_ms`] 的帧写一行
@@ -512,6 +575,7 @@ impl Default for HostOptions {
             script: None,
             panic_selftest: None,
             frame_stats: None,
+            fps_monitor: false,
             profile_frames: BTreeSet::new(),
             spike_log: None,
             spike_ms: 20.0,
@@ -581,7 +645,11 @@ struct Presenter {
 }
 
 impl Presenter {
-    fn new(window: Arc<Window>, gpu: &yu_backend_wgpu::GpuContext) -> Result<Self, String> {
+    fn new(
+        window: Arc<Window>,
+        gpu: &yu_backend_wgpu::GpuContext,
+        target_fps: u32,
+    ) -> Result<Self, String> {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
@@ -618,13 +686,20 @@ impl Presenter {
                 "yu-desktop: 警告: surface 只有 sRGB 格式({format:?}),颜色会经过一次 sRGB 编码"
             );
         }
+        // 默认 60fps 用 vsync 防撕裂;`--fps` 明确高于 60 时改用无 vsync 呈现,
+        // 否则宿主节拍放开到 120/1000 也会被 swapchain 刷新率卡在 60Hz。
+        let present_mode = if target_fps > 60 {
+            wgpu::PresentMode::AutoNoVsync
+        } else {
+            wgpu::PresentMode::AutoVsync
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
@@ -806,6 +881,8 @@ struct App {
     last_frame_start: Instant,
     /// 逐帧节奏样本(退出时汇总/写 CSV;`--frame-stats`)。
     frame_rows: Vec<FrameRow>,
+    /// 可选 FPS 监控共享内存写者(`--fps-monitor`)。
+    fps_monitor: Option<crate::fps_monitor::FpsMonitor>,
     /// 已发生但尚未被 tick 消费的真实输入事件(时间戳、类别、事件时逻辑帧)。
     pending_inputs: Vec<(Instant, &'static str, u64)>,
     /// “输入时间戳 → 含该输入的帧完成绘制”的延迟样本
@@ -827,10 +904,16 @@ struct App {
     render_samples: std::collections::VecDeque<f32>,
     /// FPS 曲线样本(与 `render_samples` 同容量、同窗口,独立风格绘制)。
     fps_samples: std::collections::VecDeque<f32>,
-    /// 宿主帧**呈现完成**的墙钟时间戳(FPS 独立统计;不依赖引擎读数)。
-    frame_stamps: std::collections::VecDeque<Instant>,
+    /// 宿主帧**实际呈现**的 FPS 计量器(不依赖引擎读数;skip tick 不计)。
+    fps_meter: FpsMeter,
     /// 帧步进推进器(暂停/推进 N 帧/录制/抓取)。
     stepper: stepper::Stepper,
+    /// F1 官方节拍器:16.16ms 周期判定与下一 tick skip 标志。
+    pacer: pacer::FramePacer,
+    /// F1 实际跳过呈现的 tick 数(统计/调试面板)。
+    present_skipped: u64,
+    /// 最近一次实时节拍判定(fps/skip/lag 统计)。
+    last_pace: Option<(u32, bool, pacer::PaceStep)>,
     /// `--step-to`:还要推进到的逻辑帧(`None` = 没有待办)。
     step_to: Option<u64>,
     /// 诊断:`YU_DUMP_LAYERS_AT=<frame>` 到该逻辑帧时导出一次 SPL 层 PNG。
@@ -913,6 +996,23 @@ impl App {
             }
             None => None,
         };
+        let fps_monitor = if opts.fps_monitor {
+            match crate::fps_monitor::FpsMonitor::create() {
+                Ok(monitor) => {
+                    host_line!(
+                        "yu-desktop: fps monitor → {} (read-only shared memory)",
+                        crate::fps_monitor::FPS_MONITOR_MAPPING_NAME
+                    );
+                    Some(monitor)
+                }
+                Err(error) => {
+                    host_error!("yu-desktop: --fps-monitor 初始化失败: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if let Some(runner) = &script {
             host_line!(
                 "yu-desktop: script `{}` loaded ({} actions, frames={:?})",
@@ -973,6 +1073,7 @@ impl App {
             script_frames,
             last_frame_start: Instant::now(),
             frame_rows: Vec::new(),
+            fps_monitor,
             pending_inputs: Vec::new(),
             input_latencies: Vec::new(),
             profile_frames,
@@ -983,8 +1084,11 @@ impl App {
             presented_dialogs: Default::default(),
             render_samples: std::collections::VecDeque::with_capacity(ui::RENDER_GRAPH_SAMPLES),
             fps_samples: std::collections::VecDeque::with_capacity(ui::RENDER_GRAPH_SAMPLES),
-            frame_stamps: std::collections::VecDeque::with_capacity(240),
+            fps_meter: FpsMeter::default(),
             stepper: step,
+            pacer: pacer::FramePacer::default(),
+            present_skipped: 0,
+            last_pace: None,
             step_to,
             dump_layers_at: std::env::var("YU_DUMP_LAYERS_AT")
                 .ok()
@@ -1464,6 +1568,7 @@ impl App {
                         self.diagnostics.set_console(self.console.clone());
                         self.render_samples.clear();
                         self.fps_samples.clear();
+                        self.fps_meter.reset();
                         if let Some(freeze) = self.freeze.take() {
                             host_line!(
                                 "yu-desktop: restart 已恢复冻结运行(原 panic: {})",
@@ -1606,29 +1711,18 @@ impl App {
         }
     }
 
-    /// 记录一次真实呈现并修剪过老的时间戳(FPS 滑动窗口)。
+    /// 记录一次真实呈现(FPS 计量器只用呈现时间戳;skip tick 不调用)。
     fn note_frame_presented(&mut self) {
-        let now = Instant::now();
-        self.frame_stamps.push_back(now);
-        let cutoff = now - FPS_STAMP_KEEP;
-        while self
-            .frame_stamps
-            .front()
-            .is_some_and(|stamp| *stamp < cutoff)
-        {
-            self.frame_stamps.pop_front();
-        }
+        self.fps_meter.on_present(Instant::now());
     }
 
-    /// 真实帧率:最近 1 秒墙钟内**实际呈现**的宿主帧数。
+    /// 当前实际呈现 FPS(0 表示预热中或停顿中,没有稳定样本)。
     ///
-    /// 独立于引擎 tick/render 读数,也不由最近帧间隔反算:卡顿期间窗口里
-    /// 没有样本,恢复后的第一帧就显示 0,随后按实际出帧数逐帧回升。
-    /// (主循环被卡住时面板本身也无法重绘,停住的是最后绘制的读数;
-    /// 一旦恢复重绘,窗口过滤会立即把停滞的时长反映出来。)
+    /// 独立于引擎 tick/render 读数;启动预热后以中位数+EMA 直接显示稳定
+    /// 帧率,不复现窗口裸 count 的 0→目标爬升,也不会被启动首帧后的短
+    /// 间隔瞬态拔高。
     fn fps_now(&self) -> f32 {
-        let cutoff = Instant::now() - FPS_WINDOW;
-        self.frame_stamps.iter().filter(|stamp| **stamp >= cutoff).count() as f32
+        self.fps_meter.fps()
     }
 
     /// 构造 F1 面板快照并交给 `ui::debug_window`。
@@ -1661,6 +1755,14 @@ impl App {
             .unwrap_or((None, None));
         let cursor_visible = self.cursor_visible;
         let diagnostics = self.diagnostics.snapshot();
+        let (script_fps, script_fps_skip) = self.engine.script_fps_skip();
+        let pace_skip_next = self.pacer.pending_skip();
+        let pace_lag_ms = self
+            .last_pace
+            .map(|(_, _, step)| {
+                step.elapsed_q16.saturating_sub(step.target_q16) as f64 / 65_536.0
+            })
+            .unwrap_or(0.0) as f32;
         let mut stepper_ui = self.stepper.ui();
         stepper_ui.engine_frame = report.frame;
         stepper_ui.clock_ms = report.clock_ms;
@@ -1682,6 +1784,12 @@ impl App {
             drawable: report.drawable,
             textures_cached: self.engine.textures_cached(),
             textures_decoded: self.engine.textures_decoded(),
+            target_fps: self.opts.fps.max(1),
+            script_fps,
+            script_fps_skip,
+            present_skipped: self.present_skipped,
+            pace_skip_next,
+            pace_lag_ms,
             events_drained: self.engine.events_drained(),
             events_dropped: self.engine.events_dropped(),
             sound_layers: self.engine.sound_layers(),
@@ -1998,6 +2106,9 @@ impl App {
         draw_ms: f64,
     ) {
         let host_frame = self.frames;
+        if let Some(monitor) = self.fps_monitor.as_ref() {
+            monitor.set_frame(host_frame);
+        }
         let report = self.engine.last_report();
         let engine_frame = report.frame;
         let clock_ms = report.clock_ms;
@@ -2015,11 +2126,13 @@ impl App {
         while self.render_samples.len() > ui::RENDER_GRAPH_SAMPLES {
             self.render_samples.pop_front();
         }
-        // FPS 曲线:同一滚动窗口;数值来自独立的 1 秒实际呈现统计。
+        // FPS 曲线:同一滚动窗口;由真实呈现时间戳计量,预热/停顿无样本时不塞 0。
         let fps = self.fps_now();
-        self.fps_samples.push_back(fps);
-        while self.fps_samples.len() > ui::RENDER_GRAPH_SAMPLES {
-            self.fps_samples.pop_front();
+        if fps > 0.0 {
+            self.fps_samples.push_back(fps);
+            while self.fps_samples.len() > ui::RENDER_GRAPH_SAMPLES {
+                self.fps_samples.pop_front();
+            }
         }
         self.frame_rows.push(FrameRow {
             host_frame,
@@ -2429,6 +2542,8 @@ impl App {
     /// 时间会一次性体现在下一次 tick 的 delta 里(官方 `_OS_TIME` 语义),
     /// 不再有 `max_step` 截断可依赖——这是有意的:截断会让动画永久变慢。
     fn schedule_next_frame(&mut self, event_loop: &ActiveEventLoop) {
+        // 非实时/步进/暂停/冻结分支不沿用实时 skip 标志。
+        self.pacer.clear_pending();
         let frame = Duration::from_secs_f64(1.0 / f64::from(self.opts.fps.max(1)));
         self.next_frame += frame;
         let now = Instant::now();
@@ -2436,6 +2551,39 @@ impl App {
             let behind = now.duration_since(self.next_frame);
             let missed = (behind.as_nanos() / frame.as_nanos().max(1)) as u32 + 1;
             self.next_frame += frame.saturating_mul(missed);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.wait_target()));
+    }
+
+    /// F1 桌面实时节拍(官方 `0x41aa70` 同构):
+    /// - 目标周期取外部强制 `--fps`(缺省 60);脚本 `FPS[SET]` 不覆盖调度周期,
+    ///   只保留 VM 内部语义并提供 `FPS[SKIP]` 开关;16.16 定点;
+    /// - 提前完成:睡到 `frame_started + target`(保留相位,WAIT_LEAD 提前唤醒);
+    /// - 滞后:不睡眠立即下一 tick;`excess >= 3*target && <250ms && FPS[SKIP]`
+    ///   置位下一 tick 的 skip 标志(跳过 render/present/窗口更新,不跳过 VM);
+    /// - `excess >= 250ms`:清零相位且不置 skip。
+    fn schedule_next_live(&mut self, event_loop: &ActiveEventLoop, frame_started: Instant) {
+        let fps = self.opts.fps.max(1);
+        let (_, skip_enabled) = self.engine.script_fps_skip();
+        let step = self.pacer.finish_frame(fps, skip_enabled, frame_started.elapsed());
+        self.last_pace = Some((fps, skip_enabled, step));
+        if step.sleep_q16 > 0 {
+            // 相位累加(与旧 schedule_next_frame 同构):`WAIT_LEAD` 让实际唤醒
+            // 比 nominal deadline 早 ~0.5ms;若每帧用 `frame_started + target`
+            // 重算 deadline,会每帧把这 0.5ms 提前量扣掉(实测 60fps 变 ~62fps)。
+            // 改为在 nominal 相位上累加目标周期,唤醒提前量在各帧间抵消。
+            let target_dur = pacer::q16_to_duration(step.target_q16);
+            let now = Instant::now();
+            let mut next = self.next_frame + target_dur;
+            if next <= now {
+                // 长时间停顿/恢复后相位已过期:以本帧起点重建,避免连发补帧。
+                next = frame_started + target_dur;
+            }
+            self.next_frame = next;
+        } else {
+            // 滞后/清零:立即进入下一 tick;`+WAIT_LEAD` 保持 nominal 相位,
+            // 让随后恢复睡眠的帧间隔仍精确回到 target。
+            self.next_frame = Instant::now() + Duration::from_micros(WAIT_LEAD_US);
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.wait_target()));
     }
@@ -2476,7 +2624,7 @@ impl ApplicationHandler for App {
             }
         };
         let presenter = match self.engine.wgpu_renderer() {
-            Some(renderer) => Presenter::new(window.clone(), renderer.gpu()),
+            Some(renderer) => Presenter::new(window.clone(), renderer.gpu(), self.opts.fps),
             None => {
                 Err("桌面宿主仅支持 --backend wgpu(soft 产品后端已移除)".to_string())
             }
@@ -2862,13 +3010,22 @@ impl ApplicationHandler for App {
         let selftest = self.opts.panic_selftest == Some(self.frames);
         let engine_frame = self.engine.frame();
         let stepped = tick_kind == stepper::TickKind::Step;
+        let live_realtime = tick_kind == stepper::TickKind::Live && !self.opts.fixed_step;
+        // F1:上一 tick 判出的 skip 标志只作用于这一 tick,且仅桌面实时路径
+        // 消费;固定步长/步进/暂停帧始终完整渲染。
+        let skip_present = if live_realtime {
+            self.pacer.take_skip()
+        } else {
+            self.pacer.clear_pending();
+            false
+        };
         // 桌面直出:先 acquire swapchain,引擎 screen pass 直接写入该 frame view;
         // encoder 留给 draw 追加 egui overlay 后一次 submit/present。
         let minimized = self
             .window
             .as_ref()
             .is_some_and(|w| w.is_minimized().unwrap_or(false));
-        let mut pending = if minimized || self.presenter.is_none() {
+        let mut pending = if skip_present || minimized || self.presenter.is_none() {
             None
         } else {
             match self.acquire_pending() {
@@ -2882,6 +3039,7 @@ impl ApplicationHandler for App {
         enum TickOutput {
             Offscreen(yu_engine::engine::RenderedFrame),
             Direct,
+            Skipped,
         }
         let outcome = panic_guard::catch(
             Phase::Tick,
@@ -2893,6 +3051,11 @@ impl ApplicationHandler for App {
                     "yu-desktop panic selftest (injected at host frame {})",
                     self.frames
                 );
+            }
+            if skip_present {
+                // 官方 skip tick:VM/状态/逻辑帧照走,仅跳过 render。
+                self.engine.tick_realtime_skip_render()?;
+                return Ok(TickOutput::Skipped);
             }
             let fixed = stepped || self.opts.fixed_step;
             match pending.as_mut() {
@@ -2932,13 +3095,19 @@ impl ApplicationHandler for App {
                         self.pending_present = pending.take();
                         self.last_surface = None;
                     }
+                    TickOutput::Skipped => {
+                        self.present_skipped = self.present_skipped.saturating_add(1);
+                    }
                 }
                 self.frames += 1;
                 // `WINDOW[NO=0 CAPTION=]` 的宿主动作:官方同时设置原生窗口标题。
-                if let Some(title) = self.engine.take_window_caption_text() {
-                    log::info!(target: "yu-desktop", "window caption -> {title}");
-                    if let Some(window) = self.window.as_ref() {
-                        window.set_title(&title);
+                // skip tick 属官方跳过的窗口更新块,标题延到下一真实呈现帧。
+                if !skip_present {
+                    if let Some(title) = self.engine.take_window_caption_text() {
+                        log::info!(target: "yu-desktop", "window caption -> {title}");
+                        if let Some(window) = self.window.as_ref() {
+                            window.set_title(&title);
+                        }
                     }
                 }
                 if stepped {
@@ -3179,17 +3348,23 @@ impl ApplicationHandler for App {
         }
         let tick_host_ms = tick_started.elapsed().as_secs_f64() * 1000.0;
         let draw_started = Instant::now();
-        if let Err(record) =
-            panic_guard::catch(Phase::Draw, self.frames, self.engine.frame(), || {
-                self.draw(event_loop)
-            })
-        {
-            self.enter_freeze(record);
-            self.frames = self.frames.saturating_add(1);
-            self.schedule_next_frame(event_loop);
-            return;
+        if !skip_present {
+            if let Err(record) =
+                panic_guard::catch(Phase::Draw, self.frames, self.engine.frame(), || {
+                    self.draw(event_loop)
+                })
+            {
+                self.enter_freeze(record);
+                self.frames = self.frames.saturating_add(1);
+                self.schedule_next_frame(event_loop);
+                return;
+            }
         }
-        let draw_ms = draw_started.elapsed().as_secs_f64() * 1000.0;
+        let draw_ms = if skip_present {
+            0.0
+        } else {
+            draw_started.elapsed().as_secs_f64() * 1000.0
+        };
         let work_ms = frame_started.elapsed().as_secs_f64() * 1000.0;
         let (engine_tick_ms, engine_render_ms) = {
             let report = self.engine.last_report();
@@ -3292,7 +3467,7 @@ impl ApplicationHandler for App {
         //
         // 只在真的要取证时付这次整帧读回:未开 `--capture-dir` 且无环形
         // 缓冲时 `observe` 是 no-op,不该为它每帧多拷 3.6MB。
-        if self.stepper.wants_capture(capture_phase) {
+        if !skip_present && self.stepper.wants_capture(capture_phase) {
             if let Err(error) = self.engine.refresh_screen_surface() {
                 host_error!("yu-desktop: 取证读回屏幕失败: {error}");
             }
@@ -3376,7 +3551,9 @@ impl ApplicationHandler for App {
         if self.fatal.is_some() {
             return;
         }
-        self.update_cursor_presentation();
+        if !skip_present {
+            self.update_cursor_presentation();
+        }
         // 脚本 `END`(主任务结束)→ 正常收尾。
         // v555 的主任务走完后 title/scenario 子任务仍在跑,必须用
         // `lifecycle()`(内部已排除 live_tasks>0);单用 `main_finished`
@@ -3393,7 +3570,11 @@ impl ApplicationHandler for App {
                 return;
             }
         }
-        self.schedule_next_frame(event_loop);
+        if live_realtime {
+            self.schedule_next_live(event_loop, frame_started);
+        } else {
+            self.schedule_next_frame(event_loop);
+        }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -3440,5 +3621,86 @@ fn winit_cursor_icon(shape: CursorShape) -> CursorIcon {
         CursorShape::Hand => CursorIcon::Pointer,
         CursorShape::Progress => CursorIcon::Progress,
         CursorShape::Help => CursorIcon::Help,
+    }
+}
+
+#[cfg(test)]
+mod fps_tests {
+    use super::*;
+
+    fn feed_gaps(ms: &[f64], start: Instant) -> (FpsMeter, Instant) {
+        let mut meter = FpsMeter::default();
+        let mut now = start;
+        meter.on_present(now);
+        for gap in ms {
+            now += Duration::from_secs_f64(gap / 1000.0);
+            meter.on_present(now);
+        }
+        (meter, now)
+    }
+
+    #[test]
+    fn warmup_median_ignores_short_startup_gap_and_spike() {
+        // 启动首帧初始化后出现 1ms 级短间隔,随后是 60fps 常规间隔。
+        let (meter, _) = feed_gaps(
+            &[1.0, 16.667, 16.667, 16.667, 16.667],
+            Instant::now(),
+        );
+        let fps = meter.fps();
+        assert!((fps - 60.0).abs() < 0.5, "fps={fps}");
+        assert!(fps < 100.0, "不应被首帧短间隔拔高: {fps}");
+    }
+
+    #[test]
+    fn warmup_handles_120fps_startup_outlier() {
+        let (meter, _) = feed_gaps(
+            &[29.0, 4.8, 8.333, 8.333, 8.333],
+            Instant::now(),
+        );
+        let fps = meter.fps();
+        assert!((fps - 120.0).abs() < 1.0, "fps={fps}");
+    }
+
+    #[test]
+    fn no_sample_or_stall_is_unavailable_until_rewarmed() {
+        let t0 = Instant::now();
+        let mut meter = FpsMeter::default();
+        assert_eq!(meter.fps(), 0.0);
+        meter.on_present(t0);
+        assert_eq!(meter.fps(), 0.0);
+
+        let (mut meter, mut now) = feed_gaps(&[16.667; 5], t0);
+        assert!((meter.fps() - 60.0).abs() < 0.5);
+        // 停顿 300ms:不能把停顿当作一帧慢间隔,重新预热。
+        now += Duration::from_millis(300);
+        meter.on_present(now);
+        assert_eq!(meter.fps(), 0.0);
+        for _ in 0..5 {
+            now += Duration::from_secs_f64(16.667 / 1000.0);
+            meter.on_present(now);
+        }
+        assert!((meter.fps() - 60.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn steady_and_skip_mixed_rate_tracks_average() {
+        let t0 = Instant::now();
+        let (mut meter, mut now) = feed_gaps(&[16.667; 5], t0);
+        for _ in 0..60 {
+            now += Duration::from_secs_f64(16.667 / 1000.0);
+            meter.on_present(now);
+        }
+        assert!((meter.fps() - 60.0).abs() < 0.5, "steady fps={}", meter.fps());
+
+        // 每 4 个呈现间隔 [8.333 ×3 + 16.667] → 平均 10.417ms ≈ 96fps。
+        for _ in 0..600 {
+            for gap in [8.333, 8.333, 8.333, 16.667] {
+                now += Duration::from_secs_f64(gap / 1000.0);
+                meter.on_present(now);
+            }
+        }
+        let fps = meter.fps();
+        // 逐间隔 EMA 对固定相位序列有少许权重偏差,但应落到 ~95 而非 120/60。
+        assert!((92.0..=98.0).contains(&fps), "skip mix fps={fps}");
     }
 }

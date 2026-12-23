@@ -56,6 +56,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     // 打印 VM 命令耗时 top-10;`--spike-log` 自动把 ≥ `--spike-ms` 的
     // 长帧(阶段耗时 + 本帧命令构成 + 渲染计数)逐行落盘。
     let frame_stats = args.flag("frame-stats").map(PathBuf::from);
+    let fps_monitor = args.switch("fps-monitor");
     let spike_log = args.flag("spike-log").map(PathBuf::from);
     let spike_ms = parse_opt::<f64>(&mut args, "spike-ms")?.unwrap_or(20.0).max(0.0);
     let profile_commands = args.switch("profile-commands");
@@ -334,6 +335,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
             script,
             panic_selftest,
             frame_stats,
+            fps_monitor,
             profile_frames,
             spike_log,
             spike_ms,
@@ -410,10 +412,10 @@ where
 
 fn usage() -> String {
     "用法: yu-cli run <project-root> --mode desktop [--entry NAME] [--data PATH]\n\
-     \x20      [--backend wgpu] [--title TEXT] [--width N] [--height N] [--fps N]\n\
+     \x20      [--backend wgpu] [--title TEXT] [--width N] [--height N] [--fps N(>60 关 vsync)]\n\
      \x20      [--frames N] [--shot PNG] [--fullscreen] [--pixel] [--debug-ui]\n\
      \x20      [--no-sound] [--script case.json] [--save-root DIR]\n\
-     \x20      [--log-file PATH] [--frame-stats CSV] [--profile-frames 1,4,340] [--pump-cap N]\n\
+     \x20      [--log-file PATH] [--frame-stats CSV] [--fps-monitor] [--profile-frames 1,4,340] [--pump-cap N]\n\
      \x20      [--spike-log PATH] [--spike-ms 20] [--max-step-ms N] [--fixed-step]\n\
      \x20      [--step-frames N] [--capture-dir DIR] [--paused] [--step-to N] [--record]\n\
      \n\

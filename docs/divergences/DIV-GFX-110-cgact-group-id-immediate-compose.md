@@ -50,6 +50,19 @@ v479 `<v479-x>` 与 koto `<game-b>` 的存档/截屏流程在同 tick:
   - `update_root_shared` 仍只冻结「更新阶段场景」并延迟物化,未触及根/组时保持 G1 上一更新阶段读法。
 - `crates/yu-gfx/src/surface_store.rs`:删除 `copy_with_root` 旁路,`copy` 直接读 `self.root_texture()`;保留此前 ONMOUSE 透明灰归一化(不随本轮回退)。
 
+**2026-12-23 性能补记(不删官方必需重算)**:剖析 `<game-b>` 快进帧确认
+`CGACT[COPY2 ID=":/W0/" ...]` 的 92.7ms 尖峰由两条叠加成本构成:
+(1) 缺字回退对新字符逐 face 重读整份系统字体文件(见 PROGRESS 的 H-17
+cmap 缓存:每新缺字 5–19ms、全表可到 176ms);(2) 根重算 `compose_frame`
+中带 `Y=0.5` 亚像素偏移的原尺寸 Normal 立绘走通用 f64 逐像素闭包路径,
+单次全屏约 45ms。`crates/yu-gfx/src/compose.rs` 新增 `draw_image_subpixel_normal`
+快路径(Normal、无翻转、原尺寸;fx/fy 为 k/256 时整数定点、否则原 f64
+插值;Normal 混合整数公式与 f64 等价位;单测
+`subpixel_normal_fast_path_matches_general_reference` 对 Point/Linear/
+Anisotropic、整数/二进/非二进坐标、alpha=1/64/128/255 逐字节对拍)
+后,剖析跑次该帧 tick 92.7ms → 3.1ms;根/组前置重算仍按官方时序完整执行,
+不跳算、不读旧根。
+
 ## 回归验证
 
 ```text

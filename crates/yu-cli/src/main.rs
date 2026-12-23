@@ -315,6 +315,7 @@ desktop 专有(--mode desktop;需默认 feature 构建):
   --script case.json               定时输入剧本(自动点击等)
   --log-file PATH                  宿主 JSONL 日志(缺省 %TEMP%/yu-cli-desktop.jsonl)
   --frame-stats CSV                逐帧耗时 CSV
+  --fps-monitor                    导出 FPS 监控共享内存(供 tools/fps_monitor 读取)
   --profile-frames 1,4,340         指定帧打印 VM 命令耗时 top-10
   --spike-log PATH                 长帧自动取证日志(阶段耗时 + 本帧命令构成)
   --spike-ms 20                    长帧阈值(ms,work 口径;默认 20)

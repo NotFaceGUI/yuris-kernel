@@ -131,8 +131,14 @@ fn weak_asset_eviction_reload_and_diagnostics_match_single_store() {
         assert_eq!(textures.borrow().decoded_count(), 1);
     }
 
-    // 2) 预算回收:归一化产生新 Arc,缓存项只有唯一强引用 → 可淘汰;
+    // 2) 卸载层后缓存 Arc 只有缓存唯一强引用 → 预算可淘汰;
     //    SurfaceStore 只剩死弱引用,prune 清掉键。
+    gfx.consume_events(&[
+        frame_start(2),
+        call(2, "CGEND", vec![arg(&t, "CGEND", "ID", s("L"))]),
+        frame_end(2),
+    ]);
+    session.borrow().store_handle().borrow_mut().reclaim();
     {
         let textures = session.borrow().textures_handle();
         textures.borrow_mut().set_budget_bytes(1);
@@ -149,9 +155,9 @@ fn weak_asset_eviction_reload_and_diagnostics_match_single_store() {
     // 3) 隐藏层(A=0)仍拥有自身像素;再次 CG 会从唯一 store 重新解码。
     let alpha_slot = slot(&t, "CG", "A");
     gfx.consume_events(&[
-        frame_start(2),
-        cg(2, "H", "pic", vec![(alpha_slot, i(0))]),
-        frame_end(2),
+        frame_start(3),
+        cg(3, "H", "pic", vec![(alpha_slot, i(0))]),
+        frame_end(3),
     ]);
     let px_hidden = layer_pixels(&gfx, ":/W0/H").expect("hidden layer surface");
     assert_eq!(px_hidden.rgba, expected);
@@ -194,16 +200,16 @@ fn weak_asset_eviction_reload_and_diagnostics_match_single_store() {
 
     // 5) 再次 CG + CGACT[ID=":/W0/"] 根前置重算 + COPY2 合成像素。
     gfx.consume_events(&[
-        frame_start(3),
-        cg(3, "L", "pic", vec![]),
-        cg(3, "THUMB", "", vec![
+        frame_start(4),
+        cg(4, "L", "pic", vec![]),
+        cg(4, "THUMB", "", vec![
             (slot(&t, "CG", "SX"), i(4)),
             (slot(&t, "CG", "SY"), i(4)),
             (slot(&t, "CG", "E"), i(0)),
             (slot(&t, "CG", "A"), i(0)),
         ]),
         call(
-            3,
+            4,
             "CGACT",
             vec![
                 arg(&t, "CGACT", "ID", s(":/W0/")),
@@ -211,7 +217,7 @@ fn weak_asset_eviction_reload_and_diagnostics_match_single_store() {
                 arg(&t, "CGACT", "COPY2", i(1)),
             ],
         ),
-        frame_end(3),
+        frame_end(4),
     ]);
     let px_l = layer_pixels(&gfx, ":/W0/L").expect("L re-CG surface");
     assert_eq!(px_l.rgba, expected);
@@ -228,10 +234,10 @@ fn weak_asset_eviction_reload_and_diagnostics_match_single_store() {
     assert_eq!(saved.rgba, expected);
 
     gfx.consume_events(&[
-        frame_start(4),
-        call(4, "CGEND", vec![arg(&t, "CGEND", "ID", s("L"))]),
-        call(4, "CGEND", vec![arg(&t, "CGEND", "ID", s("H"))]),
-        frame_end(4),
+        frame_start(5),
+        call(5, "CGEND", vec![arg(&t, "CGEND", "ID", s("L"))]),
+        call(5, "CGEND", vec![arg(&t, "CGEND", "ID", s("H"))]),
+        frame_end(5),
     ]);
     session.borrow().store_handle().borrow_mut().reclaim();
     {
@@ -247,11 +253,8 @@ fn weak_asset_eviction_reload_and_diagnostics_match_single_store() {
         .ensure_asset_shared(key)
         .expect("回收后 resolve 资产");
     assert_eq!(
-        resolved.rgba,
-        vec![
-            10, 20, 30, 255, 40, 50, 60, 128, 70, 80, 90, 255, 0, 0, 0, 0
-        ],
-        "resolve 返回原始缓存像素,透明灰归一化发生在层表面装载时"
+        resolved.rgba, expected,
+        "透明灰归一化在解码进入资产缓存时原地完成一次;resolve/层装载共享同一份像素"
     );
     let loaded_layer = LayerId::new(b":/W0/LOADED".to_vec());
     session.borrow().store_handle().borrow_mut().load(
@@ -270,9 +273,9 @@ fn weak_asset_eviction_reload_and_diagnostics_match_single_store() {
     // 7) 缺资产诊断:asset_misses 与 TextureStore issues 同源、按键可定位。
     let misses_before = session.borrow().asset_misses;
     gfx.consume_events(&[
-        frame_start(6),
-        cg(6, "M", "missing", vec![]),
-        frame_end(6),
+        frame_start(7),
+        cg(7, "M", "missing", vec![]),
+        frame_end(7),
     ]);
     assert_eq!(session.borrow().asset_misses, misses_before + 1);
     assert_eq!(
@@ -289,9 +292,9 @@ fn weak_asset_eviction_reload_and_diagnostics_match_single_store() {
     session.borrow().textures_handle().borrow_mut().begin_frame();
     let misses_after_missing = session.borrow().asset_misses;
     gfx.consume_events(&[
-        frame_start(7),
-        cg(7, "OK", "pic", vec![]),
-        frame_end(7),
+        frame_start(8),
+        cg(8, "OK", "pic", vec![]),
+        frame_end(8),
     ]);
     assert_eq!(session.borrow().asset_misses, misses_after_missing);
     assert!(

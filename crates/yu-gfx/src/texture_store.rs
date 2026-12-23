@@ -37,7 +37,7 @@ pub mod code {
 }
 
 /// 一张已解码的 RGBA8 纹理(行优先、无预乘)。
-use crate::texture::Texture;
+use crate::texture::{normalize_transparent_alpha_zero, Texture};
 
 fn texture_from_rgba8(img: image::RgbaImage) -> Texture {
     Texture {
@@ -327,7 +327,7 @@ impl TextureStore {
             .name("yu-asset-prefetch".to_string())
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
-                    let result = std::panic::catch_unwind(|| decode_asset(&job.bytes, tuning))
+                    let result = std::panic::catch_unwind(|| decode_asset_cached(&job.bytes, tuning))
                         .unwrap_or_else(|_| Err("预取解码线程 panic".to_string()));
                     if done_tx
                         .send(PrefetchDone {
@@ -952,10 +952,11 @@ impl TextureStore {
         key: &[u8],
         width: u32,
         height: u32,
-        rgba: Vec<u8>,
+        mut rgba: Vec<u8>,
     ) -> Option<Vec<u8>> {
         debug_assert_eq!(rgba.len(), width as usize * height as usize * 4);
         let spare = self.take_rgba_vec(key);
+        normalize_transparent_alpha_zero(&mut rgba);
         let texture = std::sync::Arc::new(Texture {
             width,
             height,
@@ -1309,7 +1310,7 @@ impl TextureStore {
             Ok(value) => value,
             Err(cached) => return cached,
         };
-        let decoded = decode_asset(&bytes, self.tuning);
+        let decoded = decode_asset_cached(&bytes, self.tuning);
         match decoded {
             Ok(texture) => {
                 self.decoded += 1;
@@ -1462,6 +1463,7 @@ impl TextureStore {
             rgba.extend_from_slice(px);
             rgba.push(alpha.as_ref().map_or(255, |a| a[i]));
         }
+        normalize_transparent_alpha_zero(&mut rgba);
         if let Some(note) = alpha_note {
             log::warn!(
                 target: "yu-render",
@@ -1523,7 +1525,7 @@ impl TextureStore {
         // 本身约 0.1ms,比解码小图还贵;单线程路径的像素与并行完全一致。
         if jobs.len() == 1 {
             let (_, _, bytes) = &jobs[0];
-            let result = std::panic::catch_unwind(|| decode_asset(bytes, tuning))
+            let result = std::panic::catch_unwind(|| decode_asset_cached(bytes, tuning))
                 .unwrap_or_else(|_| Err("PNG 解码线程 panic".to_string()));
             let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             self.decode_us = self.decode_us.saturating_add(elapsed_us);
@@ -1555,7 +1557,7 @@ impl TextureStore {
                     part.iter()
                         .enumerate()
                         .map(|(offset, (_, _, bytes))| {
-                            let result = std::panic::catch_unwind(|| decode_asset(bytes, tuning))
+                            let result = std::panic::catch_unwind(|| decode_asset_cached(bytes, tuning))
                                 .unwrap_or_else(|_| Err("PNG 解码线程 panic".to_string()));
                             (base * chunk + offset, result)
                         })
@@ -1759,6 +1761,14 @@ fn known_extension_format(key: &[u8]) -> Option<ImageFormat> {
 ///
 /// 两条路径的输出逐字节相同(`png_libpng_parity` 用例对 1253 张语料做过对拍),
 /// 所以分平台只影响性能,不影响像素。
+/// 解码进资产缓存:在原始解码结果上原地执行一次官方 `CG[FILE]`
+/// 透明灰归一化,缓存与层表面共用同一份像素。
+fn decode_asset_cached(bytes: &[u8], tuning: RenderTuning) -> Result<Texture, String> {
+    let mut texture = decode_asset(bytes, tuning)?;
+    normalize_transparent_alpha_zero(&mut texture.rgba);
+    Ok(texture)
+}
+
 fn decode_asset(bytes: &[u8], _tuning: RenderTuning) -> Result<Texture, String> {
     // YCG：4.7x 商业包把 `.png` 条目存成 YCG 容器（不是 PNG 字节）。
     // 缺这一层会让所有 47x/48x 包里的 CG/UI 解码失败 → 整屏黑。
@@ -1786,36 +1796,35 @@ fn decode_asset(bytes: &[u8], _tuning: RenderTuning) -> Result<Texture, String> 
         let mut rgba = vec![0u8; (width * height * 4) as usize];
         let mut y = 0u32;
         for (index, frame) in ydg.frames.iter().enumerate() {
-            let piece = match frame.codec {
+            // 官方 `FUN_00449a08` 把每片直接解码进同一张
+            // `width × total_height` 缓冲的 y 偏移处;QOI 瓦片直接写最终
+            // 画布,不再产生逐片 `QoiImage`/临时 Texture 与整片拷贝。
+            let copy_h = u32::from(frame.height);
+            let dst_start = (y * width * 4) as usize;
+            let dst_end = dst_start + (copy_h * width * 4) as usize;
+            let dst = &mut rgba[dst_start..dst_end];
+            match frame.codec {
                 yu_format::ydg::YdgCodec::Qoi => {
-                    let image = yu_format::ydg::decode_qoi(frame.bytes, (ydg.width, frame.height))
+                    yu_format::ydg::decode_qoi_into(frame.bytes, (ydg.width, frame.height), dst)
                         .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?;
-                    Texture {
-                        width: image.width,
-                        height: image.height,
-                        rgba: image.rgba,
-                    }
                 }
                 // WebP 帧交给宿主解码器(与 `.webp` 资产同一路径)。
-                yu_format::ydg::YdgCodec::WebP => decode_with_image(frame.bytes)
-                    .map_err(|e| format!("YDG 帧 {index} WebP: {e}"))?,
+                yu_format::ydg::YdgCodec::WebP => {
+                    let piece = decode_with_image(frame.bytes)
+                        .map_err(|e| format!("YDG 帧 {index} WebP: {e}"))?;
+                    if piece.width != width || piece.height != copy_h {
+                        return Err(format!(
+                            "YDG 帧 {index} 尺寸 {}x{} 与帧表 {}x{} 不一致",
+                            piece.width, piece.height, width, frame.height
+                        ));
+                    }
+                    dst.copy_from_slice(&piece.rgba[..(copy_h * width * 4) as usize]);
+                }
                 yu_format::ydg::YdgCodec::Other(code) => {
                     return Err(format!("YDG 帧编码 {code} 未接入解码器"));
                 }
-            };
-            if piece.width != width || piece.height != u32::from(frame.height) {
-                return Err(format!(
-                    "YDG 帧 {index} 尺寸 {}x{} 与帧表 {}x{} 不一致",
-                    piece.width, piece.height, width, frame.height
-                ));
             }
-            let copy_h = piece.height.min(height.saturating_sub(y));
-            if copy_h > 0 {
-                let dst = &mut rgba[(y * width * 4) as usize..((y + copy_h) * width * 4) as usize];
-                let src = &piece.rgba[..(copy_h * width * 4) as usize];
-                dst.copy_from_slice(src);
-            }
-            y += piece.height;
+            y += copy_h;
         }
         return Ok(Texture {
             width,
@@ -2566,6 +2575,39 @@ mod tests {
             assert_eq!(err.code, code::UNSUPPORTED);
         }
         assert!(store.issues().is_empty(), "非资产 ref 不进入缺失清单");
+    }
+
+    /// H-01:透明灰归一化在解码进资产缓存时原地完成一次;同 key 缓存复用
+    /// 同一份像素(不每次 `CG[FILE]` 扫描/clone),注入资产同样归一化。
+    #[test]
+    fn decoded_asset_normalizes_transparent_gray_once_and_caches() {
+        let pixels = [
+            10, 20, 30, 0, // alpha=0 且 RGB 非零 → 0x808080,0
+            1, 2, 3, 255, // 不透明像素保持不变
+        ];
+        let img = RgbaImage::from_raw(2, 1, pixels.to_vec()).expect("image");
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(img.as_raw(), 2, 1, ExtendedColorType::Rgba8)
+            .expect("encode fixture png");
+        let mut store = store(&[(b"img/mask.png", png)], vec![ImageFormat::Png]);
+        let first = store.resolve_shared(b"img/mask").expect("resolve");
+        assert_eq!(
+            first.rgba,
+            vec![0x80, 0x80, 0x80, 0, 1, 2, 3, 255],
+            "解码缓存原地归一化透明灰"
+        );
+        let second = store.resolve_shared(b"img/mask").expect("cached resolve");
+        assert!(std::sync::Arc::ptr_eq(&first, &second), "同 key 复用同一缓存像素");
+        assert_eq!(store.decoded_count(), 1, "归一化/解析都不得二次解码");
+
+        store.insert_rgba(b"injected", 1, 1, vec![9, 8, 7, 0]);
+        let injected = store.resolve_shared(b"injected").expect("injected");
+        assert_eq!(
+            injected.rgba,
+            vec![0x80, 0x80, 0x80, 0],
+            "宿主注入的合成资产按同一表面口径归一化"
+        );
     }
 
     /// 影片纹理覆盖时把旧缓冲还回来(解码线程复用),且新纹理内容正确。

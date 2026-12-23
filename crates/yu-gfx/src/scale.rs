@@ -24,6 +24,21 @@ struct YSample {
     ty1: f64,
 }
 
+/// 双线性结果取整:`f64::round()` 对非负值等价于 `trunc(x + 0.5)`,
+/// 但 `f64::round` 在 MSVC x86-64 基线目标上会走 libm 调用(每像素 4 次);
+/// 像素加权和恒为非负且 ≤255,`(v + 0.5) as u8` 用单条 `cvttsd2si` 完成
+/// 同值取整+饱和(255.x → 255,与 `.round().clamp(0,255)` 逐位一致)。
+#[inline]
+fn round_clamp_u8(v: f64) -> u8 {
+    // 不能用 `(v + 0.5) as u8`:0.49999999999999994 + 0.5 在 f64 下进位成
+    // 1.0,会与 `round()` 的向下取整结果差 1 LSB。先截断取整数部分,再比较
+    // 精确余数是否 >= 0.5,对非负有限值逐位等价于 `round().clamp(0,255)`。
+    let whole = v as u32;
+    let frac = v - f64::from(whole);
+    let rounded = whole + u32::from(frac >= 0.5);
+    rounded.min(255) as u8
+}
+
 #[inline]
 fn texel_bounds(src: &Texture, sw: i64, sh: i64, x: i64, y: i64) -> [u8; 4] {
     if x < 0 || y < 0 || x >= sw || y >= sh {
@@ -75,14 +90,16 @@ fn render_bilinear_rows(
                     for c in 0..4 {
                         let top = f64::from(p00[c]) * xs.tx1 + f64::from(p10[c]) * xs.tx;
                         let bot = f64::from(p01[c]) * xs.tx1 + f64::from(p11[c]) * xs.tx;
-                        out[c] = (top * ys.ty1 + bot * ys.ty).round().clamp(0.0, 255.0) as u8;
+                        out[c] = round_clamp_u8(top * ys.ty1 + bot * ys.ty);
                     }
                     dst_px.copy_from_slice(&out);
                 }
             }
             (row0, row1) if x_all_left => {
                 // 整行落在源外:输出全透明(保留旧实现越界=0)。
+                // 调用方可能复用未清零的输出缓冲,必须显式写满整行。
                 let _ = (row0, row1);
+                dst_row.fill(0);
             }
             (row0, row1) => {
                 for (dx, xs) in xs.iter().enumerate() {
@@ -123,8 +140,7 @@ fn render_bilinear_rows(
                     for c in 0..4 {
                         let top = f64::from(p00[c]) * xs.tx1 + f64::from(p10[c]) * xs.tx;
                         let bot = f64::from(p01[c]) * xs.tx1 + f64::from(p11[c]) * xs.tx;
-                        dst_row[di + c] =
-                            (top * ys.ty1 + bot * ys.ty).round().clamp(0.0, 255.0) as u8;
+                        dst_row[di + c] = round_clamp_u8(top * ys.ty1 + bot * ys.ty);
                     }
                 }
             }
@@ -169,8 +185,12 @@ pub fn scale_region_into(
     let cw = (x1 - x0 + 1).max(1);
     let ch = (y1 - y0 + 1).max(1);
     let out_len = (dst_w as usize) * (dst_h as usize) * 4;
-    out.clear();
-    out.resize(out_len, 0);
+    // 调用方可能从表面池拿到同长度、内容未清零的缓冲(整块覆写约定):
+    // 仅长度不符时 resize;所有渲染路径都必须写满输出(含越界零边)。
+    if out.len() != out_len {
+        out.clear();
+        out.resize(out_len, 0);
+    }
     let out = out.as_mut_slice();
     let sw = i64::from(src.width);
     let sh = i64::from(src.height);
@@ -193,6 +213,11 @@ pub fn scale_region_into(
             let sy1 = y0
                 .saturating_add(i64::from(dst_h) - 1)
                 .min(sh - 1);
+            let full_cover =
+                x0 == 0 && y0 == 0 && i64::from(dst_w) == sw && i64::from(dst_h) == sh;
+            if !full_cover {
+                out.fill(0);
+            }
             if sx1 >= sx0 && sy1 >= sy0 {
                 let row_bytes = (sx1 - sx0 + 1) as usize * 4;
                 let dst_x = (sx0 - x0) as usize * 4;
@@ -295,7 +320,11 @@ pub fn scale_region_into(
     maybe_parallel_rows(&ys, out, dst_stride, render);
 }
 
-/// 大输出按行切分到作用域线程(纯像素并行,逐行独立、结果确定)。
+/// 大输出按行并行(纯像素并行,逐行独立、结果确定)。
+///
+/// 走 rayon 常驻线程池而不是每次 `std::thread::scope` 现建 OS 线程:
+/// 本机实测 8 线程 scope 单次空任务开销 1.26ms,而 `SIZE2` 本身约 2.7ms,
+/// 旧实现近一半时间耗在线程创建/回收;常驻池按行切分保持逐位一致。
 fn maybe_parallel_rows<T: Sync>(
     ys: &[T],
     out: &mut [u8],
@@ -304,33 +333,14 @@ fn maybe_parallel_rows<T: Sync>(
 ) {
     let rows = ys.len();
     let pixels = rows.saturating_mul(dst_stride / 4);
-    let threads = if pixels >= 300_000 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(8)
-            .min(rows.max(1))
-    } else {
-        1
-    };
-    if threads <= 1 {
+    if pixels < 300_000 || rows == 0 {
         render(ys, out);
         return;
     }
-    let rows_per = rows.div_ceil(threads);
-    std::thread::scope(|scope| {
-        let mut y_start = 0usize;
-        for chunk in out.chunks_mut(rows_per * dst_stride) {
-            let chunk_rows = chunk.len() / dst_stride;
-            if chunk_rows == 0 {
-                continue;
-            }
-            let ys_chunk = &ys[y_start..y_start + chunk_rows];
-            let render = &render;
-            scope.spawn(move || render(ys_chunk, chunk));
-            y_start += chunk_rows;
-        }
-    });
+    use rayon::prelude::*;
+    out.par_chunks_mut(dst_stride)
+        .zip(ys.par_iter())
+        .for_each(|(chunk, y)| render(std::slice::from_ref(y), chunk));
 }
 
 #[cfg(test)]
@@ -446,6 +456,71 @@ mod tests {
             assert_eq!(
                 got.rgba, want.rgba,
                 "mismatch at {w}x{h} region={region:?} bilinear={bilinear}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonnegative_round_clamp_matches_f64_round() {
+        for v in [
+            0.0,
+            0.25,
+            0.499_999_999_999_999_94,
+            0.5,
+            0.500_000_000_000_000_1,
+            1.499_999_999_999_999_8,
+            1.5,
+            2.5,
+            127.5,
+            254.499_999_999_999_97,
+            254.5,
+            255.0,
+            255.499_999_999_999_97,
+            255.5,
+            255.9,
+        ] {
+            assert_eq!(
+                round_clamp_u8(v),
+                v.round().clamp(0.0, 255.0) as u8,
+                "value {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn scale_region_into_overwrites_stale_buffer() {
+        let mut seed = 0x2468_ace0u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        let mut rgba = Vec::new();
+        for _ in 0..(7 * 5 * 4) {
+            rgba.push(next() as u8);
+        }
+        let src = Texture {
+            width: 7,
+            height: 5,
+            rgba,
+        };
+        let cases: &[(u32, u32, Option<(i64, i64, i64, i64)>, bool)] = &[
+            (13, 9, None, false),
+            (13, 9, None, true),
+            (5, 4, Some((-2, -1, 2, 2)), false),
+            (5, 4, Some((-2, -1, 2, 2)), true),
+            (20, 16, Some((10, 10, 12, 12)), true),
+            (20, 3, Some((10, 1, 12, 3)), true),
+            (20, 3, Some((10, 1, 12, 3)), false),
+            (7, 5, Some((2, 1, 8, 5)), true),
+            (7, 5, None, true),
+        ];
+        for &(w, h, region, bilinear) in cases {
+            let want = reference(&src, w, h, region, bilinear);
+            let mut out = vec![0xAAu8; (w as usize) * (h as usize) * 4];
+            scale_region_into(&src, w, h, region, bilinear, &mut out);
+            assert_eq!(
+                out, want.rgba,
+                "stale buffer mismatch {w}x{h} region={region:?} bilinear={bilinear}"
             );
         }
     }

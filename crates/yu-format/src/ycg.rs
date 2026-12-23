@@ -133,6 +133,9 @@ pub fn decode(bytes: &[u8]) -> Result<YcgImage, Diag> {
             pixels.extend_from_slice(&body[..expected]);
         }
         // 1 = 两段 zlib:raw1/packed1 @0x20/@0x24,raw2/packed2 @0x30/@0x34。
+        // 官方 0.479 `FUN_004254e4` 把两段直接解压到目标缓冲偏移
+        // (`dst+0` / `dst+raw1`);这里同样直接写入最终 `pixels`,不再分配
+        // 每段临时 `decoded` Vec 再整段拷贝。
         1 => {
             let raw1 = u32_at(bytes, 0x20) as usize;
             let packed1 = u32_at(bytes, 0x24) as usize;
@@ -143,6 +146,8 @@ pub fn decode(bytes: &[u8]) -> Result<YcgImage, Diag> {
                     "YCG 两段长度 raw1={raw1}+raw2={raw2} != 像素字节 {expected}"
                 )));
             }
+            pixels.resize(expected, 0);
+            let mut written = 0usize;
             let mut offset = HEADER_BYTES;
             for (packed, raw, which) in [(packed1, raw1, 1u8), (packed2, raw2, 2u8)] {
                 let end = offset.checked_add(packed).ok_or_else(|| {
@@ -160,21 +165,49 @@ pub fn decode(bytes: &[u8]) -> Result<YcgImage, Diag> {
                     continue;
                 }
                 let mut decoder = ZlibDecoder::new(&bytes[offset..end]);
-                let mut decoded = Vec::with_capacity(raw);
-                decoder.read_to_end(&mut decoded).map_err(|error| {
-                    Diag::fatal(code::YCG_CODEC, Boundary::Format).with_detail(format!(
-                        "YCG 第 {which} 段 zlib 解压失败: {error}"
-                    ))
-                })?;
-                if decoded.len() != raw {
+                let dst = &mut pixels[written..written + raw];
+                let mut filled = 0usize;
+                while filled < raw {
+                    match decoder.read(&mut dst[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(error) => {
+                            return Err(Diag::fatal(code::YCG_CODEC, Boundary::Format)
+                                .with_detail(format!(
+                                    "YCG 第 {which} 段 zlib 解压失败: {error}"
+                                )))
+                        }
+                    }
+                }
+                if filled != raw {
                     return Err(Diag::fatal(code::YCG_CODEC, Boundary::Format).with_detail(
-                        format!(
-                            "YCG 第 {which} 段长度不符: 头部 {raw},实际 {}",
-                            decoded.len()
-                        ),
+                        format!("YCG 第 {which} 段长度不符: 头部 {raw},实际 {filled}"),
                     ));
                 }
-                pixels.extend_from_slice(&decoded);
+                // 多解出的字节/缺失的尾部校验:再读一次走同一 ZlibDecoder 错误
+                // 口径;长度不符时按旧实现统计完整实际长度。
+                let mut extra = [0u8; 1];
+                match decoder.read(&mut extra) {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        let mut rest = Vec::new();
+                        decoder.read_to_end(&mut rest).map_err(|error| {
+                            Diag::fatal(code::YCG_CODEC, Boundary::Format).with_detail(format!(
+                                "YCG 第 {which} 段 zlib 解压失败: {error}"
+                            ))
+                        })?;
+                        let actual = raw + 1 + rest.len();
+                        return Err(Diag::fatal(code::YCG_CODEC, Boundary::Format).with_detail(
+                            format!("YCG 第 {which} 段长度不符: 头部 {raw},实际 {actual}"),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(Diag::fatal(code::YCG_CODEC, Boundary::Format).with_detail(
+                            format!("YCG 第 {which} 段 zlib 解压失败: {error}"),
+                        ))
+                    }
+                }
+                written += raw;
                 offset = end;
             }
         }

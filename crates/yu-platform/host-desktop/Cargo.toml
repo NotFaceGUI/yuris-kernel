@@ -30,7 +30,7 @@ yu-sound = { path = "../../yu-sound" }
 
 # `REGINFO` 的桌面注册表读取(官方 A 版 API;非 Windows 目标不启用)。
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # 取证探针(probe_buttons/probe_layer_status)需要直接读合成契约与 CP932 解码。

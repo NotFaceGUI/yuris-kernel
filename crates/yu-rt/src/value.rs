@@ -1087,6 +1087,42 @@ impl VariableStore {
         true
     }
 
+    /// 数组元素写 i64 的 Plan IR 快路径(仅 `ElemType::Int` 目标且下标合法)。
+    ///
+    /// 语义与 [`Self::write_owned`] 的同型 Int 分支一致(`coerce_to_owned`
+    /// 对 `Value::Int` 是恒等;`flat_offset` 同口径);下标越界/维数不匹配/
+    /// 目标非 INT 数组时返回 `false`,由调用方回落完整路径产出同一诊断。
+    #[inline]
+    pub fn write_indexed_int(&mut self, r: VarRef, indices: &[i64], value: i64) -> bool {
+        let partial = self.partial_index;
+        let Some(slot) = self.cell_mut(r) else {
+            return false;
+        };
+        if slot.ty != ElemType::Int {
+            return false;
+        }
+        let flat = if indices.is_empty() {
+            if slot.is_scalar() {
+                Some(0usize)
+            } else {
+                None
+            }
+        } else if partial && indices.len() < slot.dims.len() {
+            linear_offset_prefix_for(Some(r), &slot.dims, indices).ok()
+        } else {
+            linear_offset_for(Some(r), &slot.dims, indices).ok()
+        };
+        let Some(flat) = flat else {
+            return false;
+        };
+        let Some(cell) = slot.data.get_mut(flat) else {
+            return false;
+        };
+        *cell = Value::Int(value);
+        self.bump();
+        true
+    }
+
     /// `coerce_to` 逐分支同语义)。
     pub fn write_owned(
         &mut self,

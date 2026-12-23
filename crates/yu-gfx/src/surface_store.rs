@@ -21,7 +21,7 @@ use crate::{CopyKind, CopyRegion, ImageParams, LayerId, SizeU32};
 use crate::imagefilters;
 use crate::imageop;
 use crate::scale::{scale_region, scale_region_into};
-use crate::texture::Texture;
+use crate::texture::{normalize_transparent_alpha_zero, Texture};
 
 /// 不可变表面版本(`Arc` 共享;`rewrite_pixels` 时按 COW 克隆外壳)。
 #[derive(Clone, Debug)]
@@ -390,10 +390,11 @@ impl SurfaceStore {
     }
 
     /// 注入资产像素(宿主 `CG[FILE]` 解码完成后调用;按 key 缓存)。
-    pub fn provide_asset(&mut self, key: Vec<u8>, width: u32, height: u32, rgba: Vec<u8>) {
+    pub fn provide_asset(&mut self, key: Vec<u8>, width: u32, height: u32, mut rgba: Vec<u8>) {
         if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
             return;
         }
+        normalize_transparent_alpha_zero(&mut rgba);
         if self.perf_enabled {
             self.perf
                 .asset_provide_calls
@@ -727,6 +728,45 @@ impl SurfaceStore {
         Some(SurfaceAck { version })
     }
 
+    /// 不改变像素、仅推进当前表面版本(恒定动作的官方写语义)。
+    ///
+    /// 官方 `CGACT[MERGE*]` 即使上层全透明/无交集也会写一次目标表面,
+    /// 生成新版本并清除 blank/置脏;文本字形链依赖这次版本推进提交候选。
+    /// 复用原像素 `Arc`(不复制整图),只更新表面版本与元数据。
+    fn touch_image_pixels(&mut self, layer: &LayerId, frame: u64) -> Option<SurfaceAck> {
+        self.layers.get(layer)?.current.as_ref()?.pixels.as_ref()?;
+        let version = self.alloc_version();
+        let old_bytes;
+        let perf_enabled = self.perf_enabled;
+        {
+            let entry = self.layers.get_mut(layer)?;
+            let current = entry.current.as_mut()?;
+            old_bytes = current.bytes;
+            if perf_enabled {
+                self.perf.rewrite_calls.set(self.perf.rewrite_calls.get() + 1);
+            }
+            let tex = Arc::make_mut(current);
+            tex.version = version;
+            tex.meta.width = tex.width;
+            tex.meta.height = tex.height;
+            tex.meta.display_size = Some(SizeU32 {
+                width: tex.width,
+                height: tex.height,
+            });
+            tex.meta.blank = false;
+            entry.meta = tex.meta.clone();
+            entry.last_frame = frame;
+        }
+        self.stats.created += 1;
+        self.stats.live_bytes = self
+            .stats
+            .live_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(old_bytes);
+        self.dirty_layers.insert(layer.clone());
+        Some(SurfaceAck { version })
+    }
+
     /// 用新生成的像素整体替换当前表面(缩放/尺寸变更/旋转等输出新缓冲的
     /// 动作):旧像素只被待物化根/组场景或快照引用时**不复制旧缓冲**,
     /// 直接写入池化输出缓冲;旧缓冲在无人引用时回收复用。
@@ -829,9 +869,7 @@ impl SurfaceStore {
 
     fn base_texture(&self, base: &SurfaceBase, size: Option<SizeU32>) -> Option<Arc<Texture>> {
         match base {
-            SurfaceBase::Asset { key, .. } => self
-                .asset_texture(key)
-                .map(normalize_loaded_asset_alpha_zero),
+            SurfaceBase::Asset { key, .. } => self.asset_texture(key),
             SurfaceBase::Solid { fill, size: bsize } => {
                 let s = size
                     .or(*bsize)
@@ -865,9 +903,7 @@ impl SurfaceStore {
                 .get(id)
                 .and_then(|t| t.pixels.clone()),
             SurfaceSource::Base(base) => match base {
-                SurfaceBase::Asset { key, .. } => self
-                    .asset_texture(key)
-                    .map(normalize_loaded_asset_alpha_zero),
+                SurfaceBase::Asset { key, .. } => self.asset_texture(key),
                 SurfaceBase::Movie { .. } => None,
                 SurfaceBase::Screen => self.root_texture(),
                 SurfaceBase::Solid { .. } | SurfaceBase::Empty => self.base_texture(base, None),
@@ -898,36 +934,15 @@ fn target_old_or_source(
     }
 }
 
-/// 官方 `CG[FILE]` 装载成功后的透明灰归一化(0.495 `FUN_0040c748`;
-/// 0.479 同形 `0x428468`,调用点 `0x423fbb`):遍历层表面 `+0x90`,
-/// 凡 alpha 字节为 0 的像素写入 `0x00808080`(BGRA `80 80 80 00`)。
-///
-/// 这一步对全部成功装载的图像资产生效(不只是 `FILE=""`),因此
-/// `CGINFO[ONMOUSE]`/`COLOR`/`COPY`/像素运算读到的透明像素 RGB 是
-/// `0x808080` 而不是 0。0.479 存/读档面板的全透明占位 mask 依赖它
-/// 使 `ONMOUSE >= 1` 命中;不透明的黑 mask(koto 锁图标)alpha 非 0,
-/// 保持黑色未命中。
-fn normalize_loaded_asset_alpha_zero(tex: Arc<Texture>) -> Arc<Texture> {
-    if !tex.rgba.chunks_exact(4).any(|px| px[3] == 0) {
-        return tex;
-    }
-    let mut rgba = tex.rgba.clone();
-    for px in rgba.chunks_exact_mut(4) {
-        if px[3] == 0 {
-            px.copy_from_slice(&TRANSPARENT_GRAY_RGBA);
-        }
-    }
-    Arc::new(Texture {
-        width: tex.width,
-        height: tex.height,
-        rgba,
-    })
-}
-
 fn filled_texture(width: u32, height: u32, rgba: [u8; 4]) -> Texture {
-    let mut data = Vec::with_capacity(width as usize * height as usize * 4);
-    for _ in 0..(width as usize * height as usize) {
-        data.extend_from_slice(&rgba);
+    let pixels = (width as usize).saturating_mul(height as usize);
+    let len = pixels.saturating_mul(4);
+    // `vec![0u8; len]` 走 `alloc_zeroed`(大块冷页按需提供),避免
+    // `with_capacity + 逐像素 extend_from_slice` 的标量写入;非零色再由
+    // 16 字节模式(大块并行)一次写满。
+    let mut data = vec![0u8; len];
+    if rgba != [0, 0, 0, 0] {
+        crate::imageop::fill_rgba_pattern(&mut data, rgba);
     }
     Texture {
         width,
@@ -947,7 +962,7 @@ fn copy_texture_into(dst: &mut Texture, src: &Texture) {
 }
 
 /// 从缓冲池取一块容量足够的缓冲;池空时按需分配。
-fn take_scratch(pool: &mut Vec<Vec<u8>>, min_capacity: usize) -> Vec<u8> {
+fn take_pooled(pool: &mut Vec<Vec<u8>>, min_capacity: usize) -> Vec<u8> {
     if let Some(index) = pool
         .iter()
         .enumerate()
@@ -955,11 +970,37 @@ fn take_scratch(pool: &mut Vec<Vec<u8>>, min_capacity: usize) -> Vec<u8> {
         .min_by_key(|(_, buf)| buf.capacity())
         .map(|(index, _)| index)
     {
-        let mut buf = pool.swap_remove(index);
-        buf.clear();
-        return buf;
+        return pool.swap_remove(index);
     }
     Vec::with_capacity(min_capacity)
+}
+
+fn take_scratch(pool: &mut Vec<Vec<u8>>, min_capacity: usize) -> Vec<u8> {
+    let mut buf = take_pooled(pool, min_capacity);
+    buf.clear();
+    buf
+}
+
+/// 取一块长度恰为 `len` 的缓冲用于整块覆写。
+///
+/// 复用池里同长度(或更长可截断)的缓冲,保留旧字节(调用方必须写满每个
+/// 字节),省掉 `clear + resize(len, 0)` 的整图清零:过渡/缩放每次都写满
+/// 输出,旧实现先清零再并行写是双倍内存流量。需要扩长的池缓冲不在此处
+/// `resize` 补零(那会先 memset 整个新尾部,马上又被覆写);直接走
+/// `vec![0u8; len]` 的 `alloc_zeroed` 分配,冷页由内核按需提供。
+fn take_scratch_for_overwrite(pool: &mut Vec<Vec<u8>>, len: usize) -> Vec<u8> {
+    if let Some(index) = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, buf)| buf.len() >= len)
+        .min_by_key(|(_, buf)| buf.capacity())
+        .map(|(index, _)| index)
+    {
+        let mut buf = pool.swap_remove(index);
+        buf.truncate(len);
+        return buf;
+    }
+    vec![0u8; len]
 }
 
 /// 回收缓冲;限制数量与单块容量,避免常驻占用失控。
@@ -1086,20 +1127,34 @@ impl SurfaceStore {
                     }
                 };
                 if full && matches!(action_lc, "rectpaint" | "rectpaint3") {
-                    // 整层覆写:不需要保留旧像素;若旧表面仍被待物化
-                    // 场景/快照共享,直接写池化新缓冲可省一次整屏 COW 拷贝。
-                    self.replace_image_pixels_with_pool(target, frame, |old, pool| {
-                        let old = old.expect("target pixels checked");
-                        let mut out = take_scratch(pool, old.rgba.len());
-                        out.clear();
-                        out.resize(old.rgba.len(), 0);
-                        imageop::fill_rect_paint_full(&mut out, act, set);
-                        Texture {
-                            width: old.width,
-                            height: old.height,
-                            rgba: out,
-                        }
-                    })?
+                    // 旧像素唯一且非共享时直接原地覆写(并行填色);否则整层
+                    // 覆写不需要保留旧像素,写池化新缓冲省一次整图 COW 拷贝。
+                    let unique = self
+                        .layers
+                        .get(target)
+                        .and_then(|l| l.current.as_ref())
+                        .is_some_and(|t| {
+                            Arc::strong_count(t) == 1
+                                && t.pixels
+                                    .as_ref()
+                                    .is_some_and(|p| Arc::strong_count(p) == 1)
+                        });
+                    if unique {
+                        self.rewrite_image_pixels_with_pool(target, frame, |texture, _pool| {
+                            imageop::fill_rect_paint_full(&mut texture.rgba, act, set);
+                        })?
+                    } else {
+                        self.replace_image_pixels_with_pool(target, frame, |old, pool| {
+                            let old = old.expect("target pixels checked");
+                            let mut out = take_scratch_for_overwrite(pool, old.rgba.len());
+                            imageop::fill_rect_paint_full(&mut out, act, set);
+                            Texture {
+                                width: old.width,
+                                height: old.height,
+                                rgba: out,
+                            }
+                        })?
+                    }
                 } else {
                     self.rewrite_image_pixels(target, frame, |texture| {
                         let _ = imageop::apply_rect_paint(texture, act, set, region);
@@ -1117,9 +1172,7 @@ impl SurfaceStore {
                         Some(src) => src.as_ref(),
                         None => old.expect("target pixels checked"),
                     };
-                    let mut out = take_scratch(pool, src.rgba.len());
-                    out.clear();
-                    out.resize(src.rgba.len(), 0);
+                    let mut out = take_scratch_for_overwrite(pool, src.rgba.len());
                     for (dst, px) in out.chunks_exact_mut(4).zip(src.rgba.chunks_exact(4)) {
                         dst[0] = 255 - px[0];
                         dst[1] = 255 - px[1];
@@ -1335,7 +1388,7 @@ impl SurfaceStore {
                         } else {
                             source_arc.expect("source checked").as_ref()
                         };
-                        let mut out = take_scratch(pool, need);
+                        let mut out = take_scratch_for_overwrite(pool, need);
                         scale_region_into(src, dw, dh, region, bilinear, &mut out);
                         Texture {
                             width: dw,
@@ -1374,6 +1427,29 @@ impl SurfaceStore {
                 let dy = params.y.map(|v| v.round() as i64).unwrap_or(0);
                 let source_alpha = params.source_alpha.clamp(0, 256) as u32;
                 let target_alpha = params.target_alpha.clamp(0, 256) as u32;
+                // 合并族恒等快路径:先判掉完全无写入/no-op,避免
+                // `rewrite_image_pixels` 在目标像素被场景共享时整张 COW
+                // 克隆(1332×3351 立绘约 17.8MB,典型 1.5ms/次,实际只改
+                // 1 个像素或全透明上层)。官方 MERGE/MERGE2 在 ua=0 时
+                // 权重为 0;MERGE2 在 dstA=256 时同样恒等(dstA<256 会
+                // 压暗下层 alpha,不能跳过)。
+                if matches!(action_lc, "merge" | "merge2") {
+                    let uw = i64::from(src.width);
+                    let uh = i64::from(src.height);
+                    let intersection_empty = dx.max(0) >= (dx + uw).min(i64::from(cur_w))
+                        || dy.max(0) >= (dy + uh).min(i64::from(cur_h));
+                    let identity_alpha = action_lc == "merge" || target_alpha == 256;
+                    let transparent_identity = identity_alpha
+                        && (source_alpha == 0
+                            || src.rgba.chunks_exact(4).all(|p| p[3] == 0));
+                    if intersection_empty || transparent_identity {
+                        // 像素不变但官方仍写一次目标表面(版本推进/dirty/blank 清除),
+                        // 不能直接 unchanged_ack:文本字形链按表面版本提交。
+                        let ack = self.touch_image_pixels(target, frame)?;
+                        self.note_image_output(target);
+                        return Some(Ok(ack));
+                    }
+                }
                 self.rewrite_image_pixels(target, frame, |lower| match action_lc {
                     "merge" => imagefilters::apply_merge_at_layers(
                         lower,
@@ -1456,7 +1532,7 @@ impl SurfaceStore {
                             source_arc.expect("source checked").as_ref()
                         };
                         let need = (to.width as usize) * (to.height as usize) * 4;
-                        let mut out = take_scratch(pool, need);
+                        let mut out = take_scratch_for_overwrite(pool, need);
                         imageop::blend_transition_into(from_tex, &to, set, &mut out);
                         Texture {
                             width: to.width,
@@ -2549,6 +2625,74 @@ mod tests {
     }
 
     #[test]
+    fn large_full_rectpaint3_shared_then_in_place() {
+        let mut store = SurfaceStore::new();
+        let (w, h) = (512u32, 512u32); // 1MiB,命中并行整面填充阈值
+        let a = layer(":/W0/BIG");
+        store.provide_asset(b"big".to_vec(), w, h, vec![9u8; (w * h * 4) as usize]);
+        store.create(
+            &a,
+            &SurfaceBase::Asset {
+                key: b"big".to_vec(),
+                format: crate::ImageFormat::Png,
+            },
+            Some(SizeU32 { width: w, height: h }),
+            None,
+            1,
+        );
+        // 资产共享 → replace 路径(新缓冲整面写满)。
+        let params = ImageParams {
+            set: Some(0x1122_3344),
+            ..Default::default()
+        };
+        let v1 = store
+            .image(
+                1,
+                &a,
+                &SurfaceSource::Layer(a.clone()),
+                None,
+                None,
+                "rectpaint3",
+                &params,
+            )
+            .unwrap()
+            .version;
+        let px = store.read_layer_by_id(&a).unwrap();
+        assert_eq!((px.width, px.height), (w, h));
+        assert!(px
+            .rgba
+            .chunks_exact(4)
+            .all(|px| px == [0x22, 0x33, 0x44, 0x11]));
+        // 旧资产像素不受写影响。
+        assert!(store
+            .asset(b"big")
+            .unwrap()
+            .rgba
+            .chunks_exact(4)
+            .all(|px| px == [9, 9, 9, 9]));
+        // 现在目标像素唯一 → 原地并行覆写。
+        let params = ImageParams {
+            set: Some(0x8000_0000),
+            ..Default::default()
+        };
+        let v2 = store
+            .image(
+                2,
+                &a,
+                &SurfaceSource::Layer(a.clone()),
+                None,
+                None,
+                "rectpaint3",
+                &params,
+            )
+            .unwrap()
+            .version;
+        assert_ne!(v1, v2);
+        let px = store.read_layer_by_id(&a).unwrap();
+        assert!(px.rgba.chunks_exact(4).all(|px| px == [0, 0, 0, 0x80]));
+    }
+
+    #[test]
     fn root_copy_reads_current_root_surface() {
         let mut store = SurfaceStore::new();
         let root = layer(":/W0");
@@ -2732,6 +2876,65 @@ mod tests {
             store.sample_layer_by_id(&b, 0, 0),
             Some([0x80, 0x80, 0x80, 0x00])
         );
+    }
+
+    #[test]
+    fn transparent_upper_merge_is_identity_without_rewrite() {
+        let mut store = SurfaceStore::new();
+        let lower = layer(":/W0/L");
+        let upper = layer(":/W0/U");
+        create(&mut store, &lower, Some([10, 20, 30, 255]));
+        let before = store.layer_by_id(&lower).unwrap().version;
+        store.create(
+            &upper,
+            &SurfaceBase::Solid {
+                fill: Some([9, 9, 9, 0]),
+                size: Some(SizeU32 { width: 1, height: 1 }),
+            },
+            Some(SizeU32 { width: 1, height: 1 }),
+            None,
+            1,
+        );
+        let params = ImageParams {
+            x: Some(0.0),
+            y: Some(0.0),
+            ..Default::default()
+        };
+        let ack = store
+            .image(
+                2,
+                &lower,
+                &SurfaceSource::Layer(upper.clone()),
+                None,
+                None,
+                "merge",
+                &params,
+            )
+            .unwrap();
+        assert!(
+            ack.version > before,
+            "恒定 MERGE 仍需推进目标表面版本(官方写入语义/文本链依赖)"
+        );
+        assert_eq!(store.sample_layer_by_id(&lower, 0, 0), Some([10, 20, 30, 255]));
+        // MERGE2 + 下层 alpha<256 会压暗 alpha,不能走恒等快路径。
+        let params2 = ImageParams {
+            x: Some(0.0),
+            y: Some(0.0),
+            target_alpha: 128,
+            ..Default::default()
+        };
+        store
+            .image(
+                3,
+                &lower,
+                &SurfaceSource::Layer(upper),
+                None,
+                None,
+                "merge2",
+                &params2,
+            )
+            .unwrap();
+        assert_eq!(store.sample_layer_by_id(&lower, 0, 0), Some([10, 20, 30, 127]));
     }
 
     #[test]

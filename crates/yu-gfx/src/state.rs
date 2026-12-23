@@ -434,6 +434,11 @@ pub struct GfxState {
     psb_probe: Option<Box<dyn crate::PsbProbe>>,
     /// 已确认是 `.psb` 的资产键。引擎预热/缺资产扫描据此跳过图片解码。
     emote_assets: BTreeSet<Vec<u8>>,
+    /// 已探测为非 E-mote 的图层缓存 `(layer -> (seq, asset))`:
+    /// 普通 PNG 图层的每次 `CG` 更新都重复走 `psb_probe` 会白付
+    /// `EmoteHost::probe_layer` 的 LayerId 分配 + 两次 BTreeMap 查找;
+    /// 图层 seq/资产未变时直接跳过(语义仍是探针返回 None)。
+    emote_miss: FxHashMap<LayerId, (u64, Vec<u8>)>,
     /// 宿主外部画面的代次(E-mote 每帧推进时由引擎递增)。
     ///
     /// 屏幕快照的契约比对是“图层字段 → 指纹”,同一 `.psb` 资产键跨帧不变;
@@ -646,6 +651,7 @@ impl GfxState {
             missing_cg_reported: BTreeSet::new(),
             psb_probe: None,
             emote_assets: BTreeSet::new(),
+            emote_miss: FxHashMap::default(),
             external_rev: 0,
             pointer: (0, 0),
             surface_store: std::rc::Rc::new(std::cell::RefCell::new(
@@ -743,6 +749,12 @@ impl GfxState {
     /// 发现 `.psb` 后资产不再进图片预热队列:后端按宿主注册的实时画面
     /// 解析 `TextureRef::Asset`,不经过图片解码器。
     fn note_emote_layer(&mut self, id: &LayerId) {
+        // 没有 PSB 探针(纯 PNG/YCG 游戏)时先返回:旧实现先查层、克隆
+        // 资产 key(堆分配)并算尺寸,再发现 probe 为 None。CG 每帧上万次,
+        // 这是纯浪费。
+        if self.psb_probe.is_none() {
+            return;
+        }
         let (seq, asset, size) = {
             let Some(node) = self.nodes.get(id) else {
                 return;
@@ -750,6 +762,13 @@ impl GfxState {
             let TextureRef::Asset(key) = &node.layer.texture else {
                 return;
             };
+            if self
+                .emote_miss
+                .get(id)
+                .is_some_and(|(s, a)| *s == node.layer.seq && a.as_slice() == key.as_slice())
+            {
+                return;
+            }
             (node.layer.seq, key.clone(), node.layer.image_size())
         };
         let Some(probe) = self.psb_probe.as_mut() else {
@@ -764,6 +783,7 @@ impl GfxState {
             self.preloaded.insert(asset);
         } else {
             self.preload_pending.remove(&asset);
+            self.emote_miss.insert(id.clone(), (seq, asset));
         }
         if let Some(node) = self.nodes.get_mut(id) {
             Arc::make_mut(&mut node.layer).emote = emote_size.is_some();
@@ -3378,6 +3398,14 @@ impl GfxState {
         // 分配,但只在非 ID/IDNO 参数上写入(数量很小)。
         let mut params: smallvec::SmallVec<[(std::rc::Rc<str>, EngineValue, bool); 8]> =
             smallvec::SmallVec::new();
+        // `FILE` 在解析期直接取走:旧路径先 `EngineValue::from_value` clone
+        // 一次、`take_file` 再 clone 成 `TextureRef::Asset`,每个 `CG[FILE]`
+        // 两次堆分配;这里只 clone 一次,且保持首 FILE 语义与诊断顺序
+        // (类型错误仍延迟到 `file_diags` 统一入账)。
+        let mut file: Option<TextureRef> = None;
+        let mut file_seen = false;
+        let mut file_diags: Vec<Diag> = Vec::new();
+        let mut has_mid = false;
         for a in args {
             let Some(name) = self.cg_names.get(usize::from(a.slot)).cloned().flatten() else {
                 self.arg_slot_missing("CG", a.slot);
@@ -3392,7 +3420,28 @@ impl GfxState {
                     Some(n) => idno = Some(n),
                     None => self.arg_type("CG", "IDNO", "整数", &a.value),
                 },
-                _ => params.push((name, EngineValue::from_value(&a.value), a.offset)),
+                "FILE" => {
+                    if !file_seen {
+                        file_seen = true;
+                        file = match &a.value {
+                            Value::Str(b) if b.is_empty() => Some(TextureRef::SolidBlack1x1),
+                            Value::Str(b) => Some(TextureRef::Asset(b.clone())),
+                            _ => {
+                                file_diags.push(error::recoverable(
+                                    error::code::ARG_TYPE,
+                                    "参数 `FILE` 期望字符串",
+                                ));
+                                None
+                            }
+                        };
+                    }
+                }
+                _ => {
+                    if &*name == "MID" {
+                        has_mid = true;
+                    }
+                    params.push((name, EngineValue::from_value(&a.value), a.offset));
+                }
             }
         }
         let Some(id) = id else {
@@ -3402,8 +3451,6 @@ impl GfxState {
             );
             return;
         };
-        let mut file_diags = Vec::new();
-        let mut file = take_file(&params, &mut file_diags);
         // 取证:`YU_CG_FILE_TRACE=1` 记录每条 `CG[FILE]` 的 ID/键
         // (诊断按 detail 去重;只留唯一 ID/key 组合)。
         if cg_file_trace() {
@@ -3523,7 +3570,9 @@ impl GfxState {
             for d in diags {
                 self.push_diag("CG", d);
             }
-            self.record_mask_op(&parsed.path, &params);
+            if has_mid {
+                self.record_mask_op(&parsed.path, &params);
+            }
             return;
         }
 
@@ -3724,7 +3773,9 @@ impl GfxState {
                 layer_fill,
             );
         }
-        self.record_mask_op(&parsed.path, &params);
+        if has_mid {
+            self.record_mask_op(&parsed.path, &params);
+        }
         // `.psb` 识别必须在本命令返回前完成(同一 tick 的 CGINFO[TEX])。
         self.note_emote_layer(&parsed.path);
         // 取证:`YU_CG_FILE_TRACE=1` 时记录 CG 后该层的可见状态(位置/
@@ -4002,9 +4053,9 @@ impl GfxState {
             params.push((name, EngineValue::from_value(&a.value), a.offset));
         }
 
-        let paths: Vec<Option<LayerId>> = (0..4)
-            .map(|i| ids[i].map(|b| path::normalize(b, idnos[i], b.ends_with(b"/")).path))
-            .collect();
+        let paths: [Option<LayerId>; 4] = [0usize, 1, 2, 3].map(|i| {
+            ids[i].map(|b| path::normalize(b, idnos[i], b.ends_with(b"/")).path)
+        });
         let Some(source) = paths[0].clone() else {
             self.push_diag(
                 "CGACT",
@@ -6570,29 +6621,6 @@ fn flag(params: &[(std::rc::Rc<str>, EngineValue, bool)], name: &str) -> bool {
     })
 }
 
-fn take_file(
-    params: &[(std::rc::Rc<str>, EngineValue, bool)],
-    diags: &mut Vec<Diag>,
-) -> Option<TextureRef> {
-    for (name, value, _offset) in params {
-        if &**name != "FILE" {
-            continue;
-        }
-        return match value {
-            EngineValue::Str(b) if b.is_empty() => Some(TextureRef::SolidBlack1x1),
-            EngineValue::Str(b) => Some(TextureRef::Asset(b.clone())),
-            _ => {
-                diags.push(error::recoverable(
-                    error::code::ARG_TYPE,
-                    "参数 `FILE` 期望字符串",
-                ));
-                None
-            }
-        };
-    }
-    None
-}
-
 fn mark_param_unimplemented(layer: &mut Layer, reason: &'static str) {
     if matches!(layer.param_status, LayerStatus::Executable) {
         layer.param_status = LayerStatus::Unimplemented(reason);
@@ -6804,30 +6832,28 @@ fn value_truthy(v: &EngineValue) -> bool {
     }
 }
 
-/// 一次扫描得到“被置位的参数名”,避免每个动作重复全表查找。
-fn active_params(params: &[(std::rc::Rc<str>, EngineValue, bool)]) -> BTreeSet<&str> {
-    params
-        .iter()
-        .filter(|(_, v, _)| value_truthy(v))
-        .map(|(n, _, _)| &**n)
-        .collect()
-}
-
+/// 统计同一命令里被置位的图像动作数(不分配 BTreeSet)。
+///
+/// 旧实现每条 `CGACT` 构造两次 `BTreeSet<&str>`(active_params 被
+/// count_image_actions 与 first_image_action 各调一次);参数通常 1–4 个,
+/// 直接线性扫描即可,保持“同名动作只计一次”的语义。
 fn count_image_actions(params: &[(std::rc::Rc<str>, EngineValue, bool)]) -> usize {
-    let active = active_params(params);
     IMAGE_ACTIONS
         .iter()
-        .filter(|(candidate, _)| active.contains(candidate))
+        .filter(|(candidate, _)| {
+            params
+                .iter()
+                .any(|(name, v, _)| &**name == *candidate && value_truthy(v))
+        })
         .count()
 }
 
 fn first_image_action(
     params: &[(std::rc::Rc<str>, EngineValue, bool)],
 ) -> Option<(&'static str, ImageAction)> {
-    let active = active_params(params);
     // 参数顺序即编译器窗口顺序;取第一个出现的动作。
-    for (name, _, _) in params {
-        if !active.contains(&**name) {
+    for (name, v, _) in params {
+        if !value_truthy(v) {
             continue;
         }
         for (candidate, action) in IMAGE_ACTIONS {

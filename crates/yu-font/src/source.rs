@@ -163,6 +163,13 @@ pub struct FontSource {
     /// 一句话一帧 ~50ms 尖峰)。按需读入一次后常驻共享;只缓存实际用到的
     /// 文件,不做全库预热。
     data_cache: Mutex<HashMap<PathBuf, Arc<Vec<u8>>>>,
+    /// `FaceId → 该 face 的 cmap 表字节`(仅文件面;`None` = 文件/字体结构不可用)。
+    ///
+    /// 缺字回退探测只需要 cmap;旧实现每个候选 face 都 `std::fs::read` 整个
+    /// 字体文件(实测每个新缺字 5–19ms,全表扫描可到 176ms)。保留整份字体
+    /// 字节会常驻数百 MB,因此只缓存很小的 cmap 表:首次探测逐表按偏移读取,
+    /// 之后的缺字查询只解析内存里的 cmap,不重复读盘也不保留整份字体。
+    cmap_cache: Mutex<HashMap<FaceId, Option<Arc<Vec<u8>>>>>,
     /// `FaceId → 字体自身是否声明 Bold`(OS/2 fsSelection / head macStyle)。
     ///
     /// 只在该 family 首次需要判定时读字体字节;不是 weight 阈值猜测。
@@ -338,6 +345,7 @@ impl FontSource {
             default_hit: None,
             default_face_id: None,
             data_cache: Mutex::new(HashMap::new()),
+            cmap_cache: Mutex::new(HashMap::new()),
             bold_cache: Mutex::new(HashMap::new()),
         }
         .finish())
@@ -430,6 +438,7 @@ impl FontSource {
             default_hit: None,
             default_face_id: None,
             data_cache: Mutex::new(HashMap::new()),
+            cmap_cache: Mutex::new(HashMap::new()),
             bold_cache: Mutex::new(HashMap::new()),
         }
         .finish())
@@ -505,6 +514,7 @@ impl FontSource {
             default_hit: None,
             default_face_id: None,
             data_cache: Mutex::new(HashMap::new()),
+            cmap_cache: Mutex::new(HashMap::new()),
             bold_cache: Mutex::new(HashMap::new()),
         }
         .finish())
@@ -860,13 +870,14 @@ impl FontSource {
         })
     }
 
-    /// Whether `face` has a glyph for `ch`, **without** retaining the font
-    /// bytes in [`Self::data_cache`].
+    /// Whether `face` has a glyph for `ch`, **without** retaining the full
+    /// font bytes in [`Self::data_cache`].
     ///
     /// 逐字形缺字回退要扫描几十上百个候选 face;若都走 `with_face_data`,
     /// 命中前读过的每个字体文件都会永久留在内存里(Android 的 Noto CJK
-    /// 单个就 ~20MB)。探测路径只读当前文件、解析 charmap、立即丢弃;
-    /// 真正命中的 face 到栅格化时才走 `with_face_data` 缓存。
+    /// 单个就 ~20MB)。文件面只在首次探测时按表偏移读取 cmap(并校验
+    /// 头/目录结构与 `Face::parse` 同口径),之后同 face 的缺字查询复用
+    /// 已缓存的 cmap 字节,不再为每个新字符重读整份字体文件。
     ///
     /// 读取/解析失败按「没有该字形」处理(与可选回退的语义一致,不把
     /// 候选字体的坏文件升级成主路径错误)。
@@ -876,14 +887,30 @@ impl FontSource {
             return false;
         };
         if let Some(path) = &record.source_path {
-            let Ok(bytes) = std::fs::read(path) else {
+            let cached = self
+                .cmap_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&face)
+                .cloned();
+            let cmap = match cached {
+                Some(cached) => cached,
+                None => {
+                    let loaded = read_face_cmap_table(path, record.index).map(Arc::new);
+                    self.cmap_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(face, loaded.clone());
+                    loaded
+                }
+            };
+            let Some(cmap) = cmap else {
                 return false;
             };
-            let Ok(face) = ttf_parser::Face::parse(&bytes, record.index) else {
-                return false;
-            };
-            let gid = face.glyph_index(ch).map(|g| g.0).unwrap_or(0);
-            return gid != 0 || ch == '\0';
+            if ch == '\0' {
+                return true;
+            }
+            return cmap_has_char(&cmap, ch);
         }
         matches!(self.glyph_index(face, ch), Ok(Some(gid)) if gid != 0)
     }
@@ -961,6 +988,125 @@ impl FontSource {
                 .with_detail(format!("face index {} is not in this source", face.0))
         })
     }
+}
+
+/// Query a raw `cmap` table exactly like `ttf_parser::Face::glyph_index`
+/// (walks Unicode subtables in file order; first non-zero mapping wins).
+fn cmap_has_char(cmap: &[u8], ch: char) -> bool {
+    let Some(table) = ttf_parser::cmap::Table::parse(cmap) else {
+        return false;
+    };
+    let code = u32::from(ch);
+    for subtable in table.subtables {
+        if subtable.is_unicode() && subtable.glyph_index(code).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read only the `cmap` table bytes of one sfnt/TTC face.
+///
+/// Returns `Some(cmap)`(缺失/越界的 cmap 记录返回 `Some(empty)`)当且仅当
+/// 该 face 的 `head`/`hhea`/`maxp`/`cmap` 视图能通过
+/// `ttf_parser::Face::from_raw_tables` 校验 —— 与旧 `Face::parse` 后调用
+/// `Face::glyph_index` 的判定口径一致,但不整读/不保留字体文件。
+fn read_face_cmap_table(path: &std::path::Path, index: u32) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).ok()?;
+    let face_offset = if &magic == b"ttcf" {
+        let mut header = [0u8; 8]; // version + numFonts
+        file.read_exact(&mut header).ok()?;
+        let num_fonts = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+        if index >= num_fonts {
+            return None;
+        }
+        let offsets_end = 12u64.checked_add(u64::from(num_fonts).checked_mul(4)?)?;
+        let offset_pos = 12u64.checked_add(u64::from(index).checked_mul(4)?)?;
+        file.seek(SeekFrom::Start(offset_pos)).ok()?;
+        let mut raw = [0u8; 4];
+        file.read_exact(&mut raw).ok()?;
+        let face_offset = u64::from(u32::from_be_bytes(raw));
+        if face_offset < offsets_end {
+            return None;
+        }
+        face_offset
+    } else {
+        if index != 0 {
+            return None;
+        }
+        match &magic {
+            b"\x00\x01\x00\x00" | b"true" | b"OTTO" => {}
+            _ => return None,
+        }
+        0
+    };
+    file.seek(SeekFrom::Start(face_offset)).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    match &header[0..4] {
+        b"\x00\x01\x00\x00" | b"true" | b"OTTO" => {}
+        _ => return None,
+    }
+    let num_tables = usize::from(u16::from_be_bytes([header[4], header[5]]));
+    let mut records = vec![0u8; num_tables.checked_mul(16)?];
+    file.read_exact(&mut records).ok()?;
+    let mut head = None;
+    let mut hhea = None;
+    let mut maxp = None;
+    let mut cmap = None;
+    for record in records.chunks_exact(16) {
+        let tag = &record[0..4];
+        if !matches!(tag, b"head" | b"hhea" | b"maxp" | b"cmap") {
+            continue;
+        }
+        let offset = u64::from(u32::from_be_bytes([
+            record[8], record[9], record[10], record[11],
+        ]));
+        let length = usize::try_from(u32::from_be_bytes([
+            record[12], record[13], record[14], record[15],
+        ]))
+        .ok()?;
+        let range = offset
+            .checked_add(length as u64)
+            .filter(|end| *end <= file_len)
+            .map(|_| (offset, length));
+        match tag {
+            b"head" => head = Some(range),
+            b"hhea" => hhea = Some(range),
+            b"maxp" => maxp = Some(range),
+            _ => cmap = Some(range),
+        }
+    }
+    let read_range = |file: &mut std::fs::File, range: (u64, usize)| -> Option<Vec<u8>> {
+        let (offset, length) = range;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut bytes = vec![0u8; length];
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    // `Face::parse` 要求 head/hhea/maxp 可解析;缺失或越界时旧路径返回
+    // 无该字形,因此这里同样判失败(不缓存半成品)。
+    let head_bytes = read_range(&mut file, head.flatten()?)?;
+    let hhea_bytes = read_range(&mut file, hhea.flatten()?)?;
+    let maxp_bytes = read_range(&mut file, maxp.flatten()?)?;
+    let cmap_bytes = match cmap.flatten() {
+        Some(range) => Some(read_range(&mut file, range)?),
+        None => None,
+    };
+    let mut tables = ttf_parser::RawFaceTables::default();
+    tables.head = &head_bytes;
+    tables.hhea = &hhea_bytes;
+    tables.maxp = &maxp_bytes;
+    tables.cmap = cmap_bytes.as_deref();
+    if ttf_parser::Face::from_raw_tables(tables).is_err() {
+        return None;
+    }
+    Some(cmap_bytes.unwrap_or_default())
 }
 
 /// Parse the first matching pair in a format-0 `kern` subtable.
@@ -1057,5 +1203,53 @@ mod tests {
     fn bad_font_bytes_are_a_diag_not_a_panic() {
         let err = FontSource::from_bytes(vec![0u8; 32], FaceOrigin::Embedded).unwrap_err();
         assert_eq!(err.code, code::font::BAD_FACE);
+    }
+
+    /// cmap 缓存探测必须与旧 `Face::parse + glyph_index` 逐项一致;覆盖
+    /// 普通字体与 TTC 内非 0 号 face(读取整份字体只用于本测试对拍)。
+    #[test]
+    fn face_has_char_cache_matches_full_face_parse() {
+        let Ok(source) = FontSource::load_system_fonts() else {
+            println!("SKIP[font:source] no system fonts");
+            return;
+        };
+        let sample = ['A', 'あ', '漢', '进', '门', '\0', '\u{10FFFF}'];
+        let mut checked = 0usize;
+        let mut saw_ttc_face = false;
+        for (index, record) in source.faces.iter().enumerate() {
+            let Some(path) = &record.source_path else {
+                continue;
+            };
+            let is_ttc_face = record.index > 0 && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ttc"));
+            if index >= 8 && !is_ttc_face {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let Ok(face) = ttf_parser::Face::parse(&bytes, record.index) else {
+                continue;
+            };
+            let id = FaceId(index as u32);
+            for &ch in &sample {
+                let old = face
+                    .glyph_index(ch)
+                    .map(|g| g.0)
+                    .is_some_and(|gid| gid != 0)
+                    || ch == '\0';
+                let new = source.face_has_char(id, ch);
+                assert_eq!(new, old, "face={} U+{:04X}", id.index(), ch as u32);
+                let cached = source.face_has_char(id, ch);
+                assert_eq!(cached, new, "cached face={} U+{:04X}", id.index(), ch as u32);
+                checked += 1;
+            }
+            saw_ttc_face |= record.index > 0;
+            if checked >= sample.len() * 8 && saw_ttc_face {
+                break;
+            }
+        }
+        if checked == 0 {
+            println!("SKIP[font:source] no readable system font files");
+        }
     }
 }

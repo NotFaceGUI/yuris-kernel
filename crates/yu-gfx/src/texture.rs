@@ -9,6 +9,30 @@ pub struct Texture {
     pub rgba: Vec<u8>,
 }
 
+/// 官方 `CG[FILE]` 成功装载后的透明灰归一化(0.495 `FUN_0040c748`;
+/// 0.479 同形 `0x428468`):把 alpha==0 像素的 RGB 原地写为 `0x808080`,
+/// alpha 保持不变。解码进缓存/装载表面时只做一次,避免每次 `CG[FILE]`
+/// 对整图扫描、克隆再写回。
+pub(crate) fn normalize_transparent_alpha_zero(rgba: &mut [u8]) {
+    const GRAY: [u8; 3] = [0x80, 0x80, 0x80];
+    let normalize = |slice: &mut [u8]| {
+        for px in slice.chunks_exact_mut(4) {
+            if px[3] == 0 {
+                px[..3].copy_from_slice(&GRAY);
+            }
+        }
+    };
+    // 大图(1332×3351 约 17.8MB)解码后一次归一化也按块并行;
+    // 每像素只依赖自身 alpha,分块与顺序结果逐字节一致。
+    const CHUNK_BYTES: usize = 64 * 1024;
+    if rgba.len() >= 1_000_000 {
+        use rayon::prelude::*;
+        rgba.par_chunks_mut(CHUNK_BYTES).for_each(normalize);
+    } else {
+        normalize(rgba);
+    }
+}
+
 /// `CG[FILE=""]` 的 1×1 空白面**直接绘制/像素读取**口径是黑。
 ///
 /// 对透明灰 `[0x80,0x80,0x80,0]` 的直接绘制会显示为黑(屏幕/按钮底),

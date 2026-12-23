@@ -215,12 +215,12 @@ pub struct QoiImage {
     pub rgba: Vec<u8>,
 }
 
-/// 解码一帧 QOI。
+/// 校验 QOI 头并返回 `(width, height)`。
 ///
 /// `expect` 是 YDG 帧表声明的 (宽, 帧高);QOI 自带头必须与宽一致、
 /// 与帧高一致(官方 `FUN_00449a08` 把帧高写入工作项,解码器按帧高
 /// 推进目标行)。
-pub fn decode_qoi(bytes: &[u8], expect: (u16, u16)) -> Result<QoiImage, Diag> {
+fn validate_qoi_header(bytes: &[u8], expect: (u16, u16)) -> Result<(u32, u32), Diag> {
     if bytes.len() < 22 || &bytes[..4] != b"qoif" {
         return Err(broken(code::MAGIC, "QOI 头魔数不匹配"));
     }
@@ -252,8 +252,24 @@ pub fn decode_qoi(bytes: &[u8], expect: (u16, u16)) -> Result<QoiImage, Diag> {
     if u64::from(height) > 400_000_000 / u64::from(width) || pixels > 64 * 1024 * 1024 {
         return Err(broken(code::LIMIT, format!("QOI 像素数超限: {width}x{height}")));
     }
+    Ok((width, height))
+}
 
-    let mut out = Vec::with_capacity((pixels * 4) as usize);
+/// 把 QOI 像素解码到调用方提供的目标缓冲(长度至少 `width*height*4`)。
+///
+/// YDG 拼图/独立 QOI 可借此直接写入最终画布,不产生中间 `QoiImage`/
+/// `Texture` 与整片拷贝。`expect`/错误文案与 [`decode_qoi`] 完全一致。
+pub fn decode_qoi_into(bytes: &[u8], expect: (u16, u16), dst: &mut [u8]) -> Result<(), Diag> {
+    let (width, height) = validate_qoi_header(bytes, expect)?;
+    let pixels = u64::from(width) * u64::from(height);
+    let needed = (pixels * 4) as usize;
+    if dst.len() < needed {
+        return Err(broken(
+            code::COUNT,
+            format!("QOI 目标缓冲不足: 需要 {needed}, 实际 {}", dst.len()),
+        ));
+    }
+    let dst = &mut dst[..needed];
     let mut index = [[0u8; 4]; 64];
     let mut px = [0u8, 0, 0, 255];
     let mut p = 14usize;
@@ -282,10 +298,12 @@ pub fn decode_qoi(bytes: &[u8], expect: (u16, u16)) -> Result<QoiImage, Diag> {
             }
             0xc0..=0xfd => {
                 let run = usize::from(op & 0x3f) + 1;
-                for _ in 0..run.min((pixels - produced) as usize) {
-                    out.extend_from_slice(&px);
+                let n = run.min((pixels - produced) as usize);
+                for _ in 0..n {
+                    let at = produced as usize * 4;
+                    dst[at..at + 4].copy_from_slice(&px);
+                    produced += 1;
                 }
-                produced += run as u64;
                 index[(usize::from(px[0]) * 3
                     + usize::from(px[1]) * 5
                     + usize::from(px[2]) * 7
@@ -310,7 +328,8 @@ pub fn decode_qoi(bytes: &[u8], expect: (u16, u16)) -> Result<QoiImage, Diag> {
                 p += 4;
             }
         }
-        out.extend_from_slice(&px);
+        let at = produced as usize * 4;
+        dst[at..at + 4].copy_from_slice(&px);
         produced += 1;
         index[(usize::from(px[0]) * 3
             + usize::from(px[1]) * 5
@@ -318,6 +337,14 @@ pub fn decode_qoi(bytes: &[u8], expect: (u16, u16)) -> Result<QoiImage, Diag> {
             + usize::from(px[3]) * 11)
             % 64] = px;
     }
+    Ok(())
+}
+
+/// 解码一帧 QOI 到新分配的 RGBA8 缓冲(独立 `.qoi`/测试入口)。
+pub fn decode_qoi(bytes: &[u8], expect: (u16, u16)) -> Result<QoiImage, Diag> {
+    let (width, height) = validate_qoi_header(bytes, expect)?;
+    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+    decode_qoi_into(bytes, expect, &mut out)?;
     Ok(QoiImage {
         width,
         height,
@@ -355,6 +382,17 @@ mod tests {
     #[test]
     fn qoi_rejects_size_mismatch() {
         assert!(decode_qoi(&qoi_2px(), (3, 1)).is_err());
+    }
+
+    #[test]
+    fn qoi_into_matches_owned_decode() {
+        let bytes = qoi_2px();
+        let owned = decode_qoi(&bytes, (2, 1)).unwrap();
+        let mut dst = vec![0xAAu8; 8];
+        decode_qoi_into(&bytes, (2, 1), &mut dst).unwrap();
+        assert_eq!(dst, owned.rgba);
+        let mut short = vec![0u8; 4];
+        assert!(decode_qoi_into(&bytes, (2, 1), &mut short).is_err());
     }
 
     /// 官方防溢出判据是 `height < 400000000 / width`;早期实现误写成

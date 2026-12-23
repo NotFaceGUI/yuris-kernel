@@ -33,38 +33,17 @@ fn parallel_rows_range(
     let rows = y_end - y_start;
     let slice = &mut out[y_start * stride..y_end * stride];
     let pixels = rows.saturating_mul(stride / 4);
-    let threads = if pixels >= 200_000 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(8)
-            .min(rows)
-    } else {
-        1
-    };
-    if threads <= 1 {
+    if pixels < 200_000 {
         for (i, row) in slice.chunks_exact_mut(stride).enumerate() {
             render(y_start + i, row);
         }
         return;
     }
-    let rows_per = rows.div_ceil(threads);
-    std::thread::scope(|scope| {
-        let mut base = y_start;
-        for chunk in slice.chunks_mut(rows_per * stride) {
-            let n = chunk.len() / stride;
-            if n == 0 {
-                continue;
-            }
-            let render = &render;
-            scope.spawn(move || {
-                for (i, row) in chunk.chunks_exact_mut(stride).enumerate() {
-                    render(base + i, row);
-                }
-            });
-            base += n;
-        }
-    });
+    use rayon::prelude::*;
+    slice
+        .par_chunks_mut(stride)
+        .enumerate()
+        .for_each(|(i, row)| render(y_start + i, row));
 }
 
 /// 在纹理上执行一次 RECTPAINT 族填充。
@@ -133,8 +112,13 @@ pub fn apply_rect_paint(
         match mode {
             1 | 3 => {
                 let px = opaque.expect("mode 1/3 has pixel");
-                for chunk in span.chunks_exact_mut(4) {
-                    chunk.copy_from_slice(&px);
+                if px == [0, 0, 0, 0] {
+                    // 立绘缓冲清透明是高频整面动作:零填充可走 memset/宽存储。
+                    span.fill(0);
+                } else {
+                    for chunk in span.chunks_exact_mut(4) {
+                        chunk.copy_from_slice(&px);
+                    }
                 }
             }
             _ => {
@@ -174,19 +158,52 @@ pub fn fill_rect_paint_full(rgba: &mut [u8], action: ImageAction, set: i64) {
                     ((set >> 24) & 0xFF) as u8,
                 ]
             };
-            for chunk in rgba.chunks_exact_mut(4) {
-                chunk.copy_from_slice(&px);
-            }
+            fill_rgba_pattern(rgba, px);
         }
         _ => {
             let alpha = (set & 0xFF) as u8;
-            for chunk in rgba.chunks_exact_mut(4) {
-                chunk[3] = alpha;
-            }
+            fill_chunks(rgba, move |chunk| {
+                for c in chunk.chunks_exact_mut(4) {
+                    c[3] = alpha;
+                }
+            });
         }
     }
 }
 
+/// 整块填充单色 RGBA(`[0,0,0,0]` 走 `fill(0)`;其余 16 字节模式并行写)。
+pub(crate) fn fill_rgba_pattern(rgba: &mut [u8], px: [u8; 4]) {
+    if px == [0, 0, 0, 0] {
+        fill_chunks(rgba, |chunk| chunk.fill(0));
+        return;
+    }
+    // 16 字节模式填充,减少纯色整面清屏的存储指令数;
+    // 尾部不足 16 字节的部分按像素补齐。
+    let pattern = [
+        px[0], px[1], px[2], px[3], px[0], px[1], px[2], px[3], px[0], px[1], px[2], px[3], px[0],
+        px[1], px[2], px[3],
+    ];
+    fill_chunks(rgba, move |chunk| {
+        let mut chunks = chunk.chunks_exact_mut(16);
+        for c in &mut chunks {
+            c.copy_from_slice(&pattern);
+        }
+        for c in chunks.into_remainder().chunks_exact_mut(4) {
+            c.copy_from_slice(&px);
+        }
+    });
+}
+
+/// 大缓冲整面填充按块并行(每块 64KB,避免逐像素线程调度开销)。
+fn fill_chunks(rgba: &mut [u8], fill: impl Fn(&mut [u8]) + Sync + Send) {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    if rgba.len() >= 1_000_000 {
+        use rayon::prelude::*;
+        rgba.par_chunks_mut(CHUNK_BYTES).for_each(fill);
+    } else {
+        fill(rgba);
+    }
+}
 /// `REVERSE=1`:RGB 逐通道取反(`255-x`),alpha 不变。
 ///
 /// 证据:`j2-micro-rev`(官方)左半 `(32,64,96)` → `(223,191,159)`,
@@ -234,6 +251,23 @@ mod tests {
                 .take((w * h * 4) as usize)
                 .collect(),
         }
+    }
+
+    #[test]
+    fn large_rectpaint_full_matches_uniform_pattern() {
+        let (w, h) = (1024usize, 1024usize); // 4MB > 并行阈值
+        let mut rgba = vec![0xAAu8; w * h * 4];
+        fill_rect_paint_full(&mut rgba, ImageAction::RectPaint3, 0x00000000);
+        assert!(rgba.iter().all(|b| *b == 0), "zero full clear");
+        let mut rgba = vec![0u8; w * h * 4];
+        fill_rect_paint_full(&mut rgba, ImageAction::RectPaint3, 0x8040C020);
+        assert!(rgba
+            .chunks_exact(4)
+            .all(|px| px == [0x40, 0xC0, 0x20, 0x80]));
+        // 非 16 字节整倍尾部保持原行为(仍按 4 字节像素写)。
+        let mut small = vec![9u8; 12];
+        fill_rect_paint_full(&mut small, ImageAction::RectPaint3, 0x00000000);
+        assert!(small.iter().all(|b| *b == 0));
     }
 
     #[test]
@@ -479,19 +513,58 @@ pub fn apply_meido(texture: &mut Texture, set: i64) {
 /// 精灵缓冲(2048²)里大部分行/列是全零,旧实现逐像素走完全图。
 fn row_span_rgba(row: &[u8], width: usize) -> (usize, usize) {
     let width = width.min(row.len() / 4);
+    if width == 0 {
+        return (usize::MAX, 0);
+    }
+    let bytes = &row[..width * 4];
     let mut first = usize::MAX;
-    for (x, px) in row[..width * 4].chunks_exact(4).enumerate() {
-        if (px[0] | px[1] | px[2] | px[3]) != 0 {
-            first = x;
+    let mut chunks = bytes.chunks_exact(16);
+    let chunk_count = chunks.len();
+    for (ci, c) in chunks.by_ref().enumerate() {
+        if (c[0] | c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[7] | c[8] | c[9] | c[10]
+            | c[11] | c[12] | c[13] | c[14] | c[15])
+            != 0
+        {
+            for p in 0..4 {
+                let o = p * 4;
+                if (c[o] | c[o + 1] | c[o + 2] | c[o + 3]) != 0 {
+                    first = ci * 4 + p;
+                    break;
+                }
+            }
             break;
+        }
+    }
+    if first == usize::MAX {
+        for (i, px) in chunks.remainder().chunks_exact(4).enumerate() {
+            if (px[0] | px[1] | px[2] | px[3]) != 0 {
+                first = chunk_count * 4 + i;
+                break;
+            }
         }
     }
     if first == usize::MAX {
         return (usize::MAX, 0);
     }
     let mut last = width - 1;
+    while last >= first + 4 {
+        let base = last - 3;
+        let c = &bytes[base * 4..base * 4 + 16];
+        if (c[0] | c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[7] | c[8] | c[9] | c[10]
+            | c[11] | c[12] | c[13] | c[14] | c[15])
+            != 0
+        {
+            for p in (0..4).rev() {
+                let o = p * 4;
+                if (c[o] | c[o + 1] | c[o + 2] | c[o + 3]) != 0 {
+                    return (first, base + p);
+                }
+            }
+        }
+        last -= 4;
+    }
     while last > first {
-        let px = &row[last * 4..last * 4 + 4];
+        let px = &bytes[last * 4..last * 4 + 4];
         if (px[0] | px[1] | px[2] | px[3]) != 0 {
             break;
         }
@@ -506,19 +579,50 @@ fn row_span_rgba(row: &[u8], width: usize) -> (usize, usize) {
 /// 透明就完全不用读目标行、也不用写。
 pub fn alpha_span(row: &[u8], width: usize) -> (usize, usize) {
     let width = width.min(row.len() / 4);
+    if width == 0 {
+        return (usize::MAX, 0);
+    }
+    let bytes = &row[..width * 4];
     let mut first = usize::MAX;
-    for (x, px) in row[..width * 4].chunks_exact(4).enumerate() {
-        if px[3] != 0 {
-            first = x;
+    let mut chunks = bytes.chunks_exact(16);
+    let chunk_count = chunks.len();
+    for (ci, c) in chunks.by_ref().enumerate() {
+        if (c[3] | c[7] | c[11] | c[15]) != 0 {
+            for p in 0..4 {
+                if c[p * 4 + 3] != 0 {
+                    first = ci * 4 + p;
+                    break;
+                }
+            }
             break;
+        }
+    }
+    if first == usize::MAX {
+        for (i, px) in chunks.remainder().chunks_exact(4).enumerate() {
+            if px[3] != 0 {
+                first = chunk_count * 4 + i;
+                break;
+            }
         }
     }
     if first == usize::MAX {
         return (usize::MAX, 0);
     }
     let mut last = width - 1;
+    while last >= first + 4 {
+        let base = last - 3;
+        let c = &bytes[base * 4..base * 4 + 16];
+        if (c[3] | c[7] | c[11] | c[15]) != 0 {
+            for p in (0..4).rev() {
+                if c[p * 4 + 3] != 0 {
+                    return (first, base + p);
+                }
+            }
+        }
+        last -= 4;
+    }
     while last > first {
-        if row[last * 4 + 3] != 0 {
+        if bytes[last * 4 + 3] != 0 {
             break;
         }
         last -= 1;
@@ -699,8 +803,12 @@ pub fn blend_transition_into(from: &Texture, to: &Texture, blend: i64, out: &mut
     }
     let ww = w as usize;
     let len = ww * (h as usize) * 4;
-    out.clear();
-    out.resize(len, 0);
+    // 调用方可能复用同长度、未清零的池缓冲:所有行(含跨度外)必须写满,
+    // 仅长度不符时 resize。这样省掉一次单线程整图清零(约 17–20MB)。
+    if out.len() != len {
+        out.clear();
+        out.resize(len, 0);
+    }
     let out = out.as_mut_slice();
     let fw = from.width as usize;
     let fh = from.height as usize;
@@ -712,7 +820,8 @@ pub fn blend_transition_into(from: &Texture, to: &Texture, blend: i64, out: &mut
     // 小图顺序执行,避免作用域线程创建开销)。
     parallel_rows_range(out, stride, 0, h as usize, |y, out_row| {
         let Some(to_row) = to.rgba.get(y * ww * 4..(y + 1) * ww * 4) else {
-            // 短缓冲(畸形输入):其余行保持零面,与旧实现 `unwrap_or(0)` 同义。
+            // 短缓冲(畸形输入):该行零面,与旧实现 `unwrap_or(0)` 同义。
+            out_row.fill(0);
             return;
         };
         let from_row = if y < fh {
@@ -727,9 +836,18 @@ pub fn blend_transition_into(from: &Texture, to: &Texture, blend: i64, out: &mut
             x1 = x1.max(fx1);
         }
         if x0 > x1 {
+            out_row.fill(0);
             return;
         }
         let x1 = x1.min(ww - 1);
+        // 跨度外显式清零(池缓冲可能残留上一次画面)。
+        if x0 > 0 {
+            out_row[..x0 * 4].fill(0);
+        }
+        let tail = (x1 + 1) * 4;
+        if tail < stride {
+            out_row[tail..].fill(0);
+        }
         let out_span = &mut out_row[x0 * 4..(x1 + 1) * 4];
         let to_span = &to_row[x0 * 4..(x1 + 1) * 4];
         // 满权重(SET>=255):结果与 from 无关;to 全透明像素按零面(不保留
@@ -910,50 +1028,71 @@ pub fn transition2_into(
     let table = transition2_weight_table(256 - set as i32, set2);
     let copy_from = set == 0;
     let copy_to = set >= 255;
-    for ty in y_start..y_end {
-        let sy = (ty - dy) as usize;
-        let w = (x_end - x_start) as usize;
-        let frow = &from.rgba[sy * from_stride + ux0 * 4..][..w * 4];
-        // 官方按三源同尺寸读;尺寸不一致时源 B/遮罩越界按零,且必须按
-        // **源坐标**判断,不能把 `ux0` 一段直接切进行缓冲(会读到下一行)。
-        let trow = if sy < to.height as usize && ux0 < to.width as usize {
-            let start = sy * to_stride + ux0 * 4;
-            let avail = (to.width as usize - ux0) * 4;
-            Some(&to.rgba[start..start + avail.min(w * 4)])
-        } else {
-            None
-        };
-        let mrow = if sy < mask.height as usize && ux0 < mask.width as usize {
-            let start = sy * mask_stride + ux0 * 4;
-            let avail = (mask.width as usize - ux0) * 4;
-            Some(&mask.rgba[start..start + avail.min(w * 4)])
-        } else {
-            None
-        };
-        for i in 0..w {
-            let fi = i * 4;
-            let mut px_a = [0u8; 4];
-            px_a.copy_from_slice(&frow[fi..fi + 4]);
-            let mut px_b = [0u8; 4];
-            if let Some(row) = trow {
-                if fi + 4 <= row.len() {
-                    px_b.copy_from_slice(&row[fi..fi + 4]);
-                }
-            }
-            let px = if copy_from {
-                px_a
-            } else if copy_to {
-                px_b
+    let x_start_usize = x_start as usize;
+    parallel_rows_range(
+        &mut out.rgba,
+        out_stride,
+        y_start as usize,
+        y_end as usize,
+        |ty_usize, out_row| {
+            let ty = ty_usize as i64;
+            let sy = (ty - dy) as usize;
+            let w = (x_end - x_start) as usize;
+            let frow = &from.rgba[sy * from_stride + ux0 * 4..][..w * 4];
+            // 官方按三源同尺寸读;尺寸不一致时源 B/遮罩越界按零,且必须按
+            // **源坐标**判断,不能把 `ux0` 一段直接切进行缓冲(会读到下一行)。
+            let trow = if sy < to.height as usize && ux0 < to.width as usize {
+                let start = sy * to_stride + ux0 * 4;
+                let avail = (to.width as usize - ux0) * 4;
+                Some(&to.rgba[start..start + avail.min(w * 4)])
             } else {
+                None
+            };
+            let mrow = if sy < mask.height as usize && ux0 < mask.width as usize {
+                let start = sy * mask_stride + ux0 * 4;
+                let avail = (mask.width as usize - ux0) * 4;
+                Some(&mask.rgba[start..start + avail.min(w * 4)])
+            } else {
+                None
+            };
+            let dst_base = x_start_usize * 4;
+            if copy_from {
+                out_row[dst_base..dst_base + w * 4].copy_from_slice(frow);
+                return;
+            }
+            if copy_to {
+                let dst = &mut out_row[dst_base..dst_base + w * 4];
+                match trow {
+                    Some(row) => {
+                        let n = row.len().min(w * 4);
+                        dst[..n].copy_from_slice(&row[..n]);
+                        if n < w * 4 {
+                            dst[n..].fill(0);
+                        }
+                    }
+                    None => dst.fill(0),
+                }
+                return;
+            }
+            for i in 0..w {
+                let fi = i * 4;
+                let mut px_a = [0u8; 4];
+                px_a.copy_from_slice(&frow[fi..fi + 4]);
+                let mut px_b = [0u8; 4];
+                if let Some(row) = trow {
+                    if fi + 4 <= row.len() {
+                        px_b.copy_from_slice(&row[fi..fi + 4]);
+                    }
+                }
                 let mb = mrow
                     .and_then(|row| (fi + 4 <= row.len()).then(|| row[fi + 2]))
                     .unwrap_or(0);
-                transition2_pixel(px_a, px_b, table[mb as usize])
-            };
-            let di = (ty as usize) * out_stride + ((x_start as usize) + i) * 4;
-            out.rgba[di..di + 4].copy_from_slice(&px);
-        }
-    }
+                let px = transition2_pixel(px_a, px_b, table[mb as usize]);
+                let di = (x_start_usize + i) * 4;
+                out_row[di..di + 4].copy_from_slice(&px);
+            }
+        },
+    );
     out
 }
 
@@ -1228,6 +1367,66 @@ mod blend_tests {
 
     /// `TRANSITION` 带落点:只写求交矩形,矩形外保留目标旧像素。
     #[test]
+    fn blend_transition_into_overwrites_stale_buffer() {
+        let mut seed = 0xfeed_faceu32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        let (w, h) = (37u32, 29u32);
+        let mut from = Texture {
+            width: w,
+            height: h,
+            rgba: vec![0; (w * h * 4) as usize],
+        };
+        let mut to = from.clone();
+        for b in from.rgba.iter_mut() {
+            *b = (next() % 256) as u8;
+        }
+        for b in to.rgba.iter_mut() {
+            *b = (next() % 256) as u8;
+        }
+        for blend in [0i64, 64, 200, 255] {
+            let want = blend_transition(&from, &to, blend);
+            let mut stale = vec![0xAAu8; want.rgba.len()];
+            blend_transition_into(&from, &to, blend, &mut stale);
+            assert_eq!(stale, want.rgba, "blend {blend}");
+        }
+    }
+
+    #[test]
+    fn blend_transition_parallel_matches_reference() {
+        // 输出 > 200_000 像素,命中 rayon 行并行路径。
+        let mut seed = 0x0bad_f00d_cafe_babeu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (w, h) = (640u32, 480u32);
+        let mut from = Texture {
+            width: w,
+            height: h,
+            rgba: vec![0; (w * h * 4) as usize],
+        };
+        let mut to = from.clone();
+        for byte in from.rgba.iter_mut() {
+            *byte = (next() % 256) as u8;
+        }
+        for byte in to.rgba.iter_mut() {
+            *byte = (next() % 256) as u8;
+        }
+        for blend in [0i64, 1, 127, 128, 254, 255] {
+            assert_eq!(
+                blend_transition(&from, &to, blend),
+                blend_reference(&from, &to, blend),
+                "blend {blend}"
+            );
+        }
+    }
+
+    #[test]
     fn transition_into_writes_only_anchored_rect() {
         let base = solid(4, 4, [10, 20, 30, 255]);
         let from = solid(2, 2, [0, 0, 0, 255]);
@@ -1298,6 +1497,70 @@ mod blend_tests {
     }
 
     /// 源 B/遮罩比源 A 窄时,源坐标越界必须按零,不能读到下一行。
+    #[test]
+    fn span_scanners_match_naive_scan() {
+        fn naive_rgba(row: &[u8], width: usize) -> (usize, usize) {
+            let width = width.min(row.len() / 4);
+            let mut first = usize::MAX;
+            let mut last = 0usize;
+            for x in 0..width {
+                if row[x * 4..x * 4 + 4].iter().any(|b| *b != 0) {
+                    if first == usize::MAX {
+                        first = x;
+                    }
+                    last = x;
+                }
+            }
+            if first == usize::MAX {
+                (usize::MAX, 0)
+            } else {
+                (first, last)
+            }
+        }
+        fn naive_alpha(row: &[u8], width: usize) -> (usize, usize) {
+            let width = width.min(row.len() / 4);
+            let mut first = usize::MAX;
+            let mut last = 0usize;
+            for x in 0..width {
+                if row[x * 4 + 3] != 0 {
+                    if first == usize::MAX {
+                        first = x;
+                    }
+                    last = x;
+                }
+            }
+            if first == usize::MAX {
+                (usize::MAX, 0)
+            } else {
+                (first, last)
+            }
+        }
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for width in 0..70usize {
+            let mut row = vec![0u8; width * 4];
+            for px in row.chunks_exact_mut(4) {
+                if next() % 29 == 0 {
+                    let v = (next() % 256) as u8;
+                    px[(next() % 4) as usize] = v.max(1);
+                }
+            }
+            assert_eq!(
+                row_span_rgba(&row, width),
+                naive_rgba(&row, width),
+                "rgba width {width}"
+            );
+            assert_eq!(
+                alpha_span(&row, width),
+                naive_alpha(&row, width),
+                "alpha width {width}"
+            );
+        }
+    }
+
     #[test]
     fn transition2_pads_narrow_b_and_mask_with_zero() {
         let base = solid(2, 1, [9, 9, 9, 255]);
