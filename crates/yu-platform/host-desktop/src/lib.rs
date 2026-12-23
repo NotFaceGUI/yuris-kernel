@@ -847,7 +847,7 @@ struct App {
     egui_state: Option<egui_winit::State>,
     egui_renderer: Option<egui_wgpu::Renderer>,
     last_surface: Option<Arc<Surface>>,
-    /// 本轮 tick 已 acquire 的 swapchain 帧与游戏直出 encoder。
+    /// 当前 tick 已 acquire 的 swapchain 帧与游戏直出 encoder。
     pending_present: Option<PendingPresent>,
     next_frame: Instant,
     started: Instant,
@@ -908,9 +908,9 @@ struct App {
     fps_meter: FpsMeter,
     /// 帧步进推进器(暂停/推进 N 帧/录制/抓取)。
     stepper: stepper::Stepper,
-    /// F1 官方节拍器:16.16ms 周期判定与下一 tick skip 标志。
+    /// 官方节拍器:16.16ms 周期判定与下一 tick skip 标志。
     pacer: pacer::FramePacer,
-    /// F1 实际跳过呈现的 tick 数(统计/调试面板)。
+    /// 实际跳过呈现的 tick 数(统计/调试面板)。
     present_skipped: u64,
     /// 最近一次实时节拍判定(fps/skip/lag 统计)。
     last_pace: Option<(u32, bool, pacer::PaceStep)>,
@@ -1725,7 +1725,7 @@ impl App {
         self.fps_meter.fps()
     }
 
-    /// 构造 F1 面板快照并交给 `ui::debug_window`。
+    /// 构造调试面板快照并交给 `ui::debug_window`。
     ///
     /// 所有 `Engine` 读数在这里复制成值;`Diagnostics` 以引用传入(它每帧
     /// 已在 `diagnostics.observe` 里聚合好,不在这里复制大表)。
@@ -1847,7 +1847,7 @@ impl App {
         // 画面像素静止不进横幅:静态等待界面(标题/读档/文本等点击)可以
         // 无限期不变,窗口聚焦点击也会被记进输入计数器,“点了没命中”
         // 的推断误报(2026-10-31 主人令剔除)。像素停帧仍作为原始读数
-        // 留在 F1 面板,不当报警。
+        // 留在调试面板,不当报警。
         let notable = stuck.last_fatal.is_some()
             || stuck.logic_stall_frames >= 60
             || (!stuck.drawable && stuck.logic_stall_frames > 5);
@@ -2555,7 +2555,7 @@ impl App {
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.wait_target()));
     }
 
-    /// F1 桌面实时节拍(官方 `0x41aa70` 同构):
+    /// 桌面实时节拍(官方 `0x41aa70` 同构):
     /// - 目标周期取外部强制 `--fps`(缺省 60);脚本 `FPS[SET]` 不覆盖调度周期,
     ///   只保留 VM 内部语义并提供 `FPS[SKIP]` 开关;16.16 定点;
     /// - 提前完成:睡到 `frame_started + target`(保留相位,WAIT_LEAD 提前唤醒);
@@ -3011,7 +3011,7 @@ impl ApplicationHandler for App {
         let engine_frame = self.engine.frame();
         let stepped = tick_kind == stepper::TickKind::Step;
         let live_realtime = tick_kind == stepper::TickKind::Live && !self.opts.fixed_step;
-        // F1:上一 tick 判出的 skip 标志只作用于这一 tick,且仅桌面实时路径
+        // 上一 tick 判出的 skip 标志只作用于这一 tick,且仅桌面实时路径
         // 消费;固定步长/步进/暂停帧始终完整渲染。
         let skip_present = if live_realtime {
             self.pacer.take_skip()

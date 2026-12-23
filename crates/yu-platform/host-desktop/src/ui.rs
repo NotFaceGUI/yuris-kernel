@@ -83,7 +83,7 @@ pub struct UiSnapshot<'a> {
     pub drawable: bool,
     pub textures_cached: usize,
     pub textures_decoded: usize,
-    /// F1 官方节拍:外部强制调度 fps、当前脚本 `FPS[SET]/[SKIP]` 与呈现跳过统计。
+    /// 官方节拍:外部强制调度 fps、当前脚本 `FPS[SET]/[SKIP]` 与呈现跳过统计。
     pub target_fps: u32,
     pub script_fps: u32,
     pub script_fps_skip: bool,
@@ -122,7 +122,7 @@ pub struct UiActions {
     pub clear_log: bool,
 }
 
-/// F1 主面板。
+/// 调试主面板。
 pub fn debug_window(ctx: &egui::Context, snap: &UiSnapshot<'_>) -> UiActions {
     let mut actions = UiActions::default();
     egui::Window::new("yu-desktop")

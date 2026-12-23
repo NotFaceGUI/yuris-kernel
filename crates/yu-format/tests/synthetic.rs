@@ -449,12 +449,11 @@ fn ystb_synthetic_labels_and_windows() {
     assert_eq!(again, segs);
 }
 
-/// 复现 F1:非首位 `#` 参数(TASK 的 slot 34)必须按**窗口 slot id** 命中,
+/// 非首位 `#` 参数(TASK 的 slot 34)必须按**窗口 slot id** 命中,
 /// 而不是按窗口在指令里的发射位置。
 ///
 /// 证据:ERIS `yst00008.ybn` 第 232 条 TASK 的 4 个窗口 id = 0/34/3/4,
-/// 其中 34 对应 ysc `TASK` 参数表第 34 项 `#`(REA 实测;见
-/// `docs/tasks/task-e-fixes.md` F1)。
+/// 其中 34 对应 ysc `TASK` 参数表第 34 项 `#`(REA 实测)。
 #[test]
 fn ystb_label_refs_index_by_window_slot() {
     let mut commands: Vec<Command> = (0..119)
@@ -558,7 +557,7 @@ fn ystb_wrong_key_reports_key_error() {
     assert_eq!(err.code, code::YBN_KEY, "错 key 应报 fmt.ybn.key:{err:?}");
 }
 
-/// 复现 F3:宽高在引擎里是 u32(`FUN_0045dbb0` 读 dword),且范围检查按
+/// 宽高在引擎里是 u32(`FUN_0045dbb0` 读 dword),且范围检查按
 /// 无符号减法:`width-0x80 <= 0x1F80`(即 0x80..=0x2000)、
 /// `height-0x10 <= 0x1FF0`(即 0x10..=0x2000);宽高必须同时为 0 或同时有效。
 #[test]

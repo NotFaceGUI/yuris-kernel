@@ -221,7 +221,7 @@ fn corpus_acceptance() {
         uniq.len()
     );
 
-    // ---- F1 钉死:yst00008 第 232 条 TASK 的 slot 34 `#` 标签 ----
+    // ---- 锁定:yst00008 第 232 条 TASK 的 slot 34 `#` 标签 ----
     // 证据:ysl 记录 `es.SS.FADE.TASK` = (script_no=8, field_b=232)、
     // `es.SS.FADE.TASK.MAIN` = (8, 234);ysc TASK 参数表第 34 项为 `#`。
     {

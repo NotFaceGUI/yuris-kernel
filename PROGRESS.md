@@ -21145,7 +21145,7 @@ cargo test -p yu-gfx --locked --offline
 cargo test -p yu-rt --locked --offline --test fixture --test plan_ir
   → 168 passed + 1 passed
 cargo test -p yu-host-mobile --lib --locked --offline
-  → 31 passed / 4 failed(Windows std::env::temp_dir 忽略 TEMP 指向 E:\Temp,
+  → 31 passed / 4 failed(Windows std::env::temp_dir 忽略 TEMP 指向自定义临时目录,
     probe_scratch 无法创建目录;非本轮语义改动)
 cargo run --release -p yu-cli -- case <project-eris> --all
   → 未执行完成(超时/样本依赖;见 blocker)

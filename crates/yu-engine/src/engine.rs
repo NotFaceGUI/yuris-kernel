@@ -1221,7 +1221,7 @@ pub struct TickPhases {
 /// 一帧内部渲染去向:离屏(读回/headless/Android)或桌面直出(写入宿主目标)。
 enum RenderSink<'a> {
     Offscreen,
-    /// F1 官方 `FPS[SKIP]`:只推进 VM/状态/逻辑帧,跳过本 tick 的 GPU render。
+    /// 官方 `FPS[SKIP]`:只推进 VM/状态/逻辑帧,跳过本 tick 的 GPU render。
     Skip,
     #[cfg(feature = "backend-wgpu")]
     Direct {
@@ -2400,7 +2400,7 @@ pub(crate) fn emote_external_maps(
         Ok(outcome.report)
     }
 
-    /// F1 官方 `FPS[SKIP]` 的下一 tick:完整执行 VM tick/命令/事件/状态传播/
+    /// 官方 `FPS[SKIP]` 的下一 tick:完整执行 VM tick/命令/事件/状态传播/
     /// 逻辑帧推进,仅跳过本 tick 的 render 与呈现(宿主也不 acquire/present)。
     ///
     /// 官方 0x4040f8 始终执行 tick/任务泵/状态传播,`0x5d1760` 只跳过下一
@@ -2422,7 +2422,7 @@ pub(crate) fn emote_external_maps(
 
     /// 当前脚本 `FPS[SET]/[SKIP]` 值(初值来自 `EngineOptions.fps` 与 VM 默认)。
     ///
-    /// F1-01:只读暴露给宿主做官方节拍/呈现跳过;不产生事件或诊断。
+    /// 只读暴露给宿主做官方节拍/呈现跳过;不产生事件或诊断。
     pub fn script_fps_skip(&self) -> (u32, bool) {
         match self.vm.as_ref() {
             Some(vm) => (vm.fps().max(1), vm.skip()),
@@ -2830,7 +2830,7 @@ pub(crate) fn emote_external_maps(
 
         let render_started = Instant::now();
         if matches!(&sink, RenderSink::Skip) {
-            // F1 官方 skip tick:保留上一帧呈现面/渲染报告,不调用 renderer;
+            // skip tick:保留上一帧呈现面/渲染报告,不调用 renderer;
             // 但本 tick 的 VM/状态/frame 诊断/逻辑帧已经全部推进。
             let prev = self.last_report.clone();
             let out = FrameReport {

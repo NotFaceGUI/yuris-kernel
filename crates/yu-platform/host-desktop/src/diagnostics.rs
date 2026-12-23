@@ -1,4 +1,4 @@
-//! 宿主侧诊断账本:把 `Engine` 已公开的读数聚合成 F1 面板能显示的形状。
+//! 宿主侧诊断账本:把 `Engine` 已公开的读数聚合成调试面板能显示的形状。
 //!
 //! # 边界
 //!
@@ -160,7 +160,7 @@ impl StuckReport {
     }
 }
 
-/// F1 面板的一帧快照(在 UI 闭包外复制,避免借用冲突)。
+/// 调试面板的一帧快照(在 UI 闭包外复制,避免借用冲突)。
 #[derive(Clone, Debug, Default)]
 pub struct Diagnostics {
     pub diag_rows: Vec<DiagRow>,

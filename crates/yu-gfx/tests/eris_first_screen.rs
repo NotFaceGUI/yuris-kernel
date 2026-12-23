@@ -257,7 +257,7 @@ fn eris_first_screen_display_list() {
         yu_gfx::BlendMode::Normal | yu_gfx::BlendMode::Subtract
     )));
 
-    // F3:真实 MODE 2 / A=0 / E=0 图层。
+    // 真实 MODE 2 / A=0 / E=0 图层。
     let mode2 = f
         .layers
         .iter()

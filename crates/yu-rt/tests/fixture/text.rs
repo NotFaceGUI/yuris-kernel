@@ -101,7 +101,7 @@ fn word_text_out_and_returncode_form_the_text_stream() {
     let mut b = ProjectBuilder::new();
     b.labels = vec![("SYSTEM_START", 0, 0, 0)];
     b.entry(0, 0);
-    // CP932 字节常量(本 crate 不带编码表,编码归任务 B;实测锚点直写):
+    // CP932 字节常量(本 crate 不带编码表;测试内联实测锚点):
     // こ=82 B1 ん=82 F1 / 世=90 A2 界=8A 45
     let cp932_kon = vec![0x82u8, 0xB1, 0x82, 0xF1];
     let cp932_sekai = vec![0x90u8, 0xA2, 0x8A, 0x45];

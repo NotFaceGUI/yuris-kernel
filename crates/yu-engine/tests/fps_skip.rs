@@ -1,8 +1,8 @@
-//! F1: 脚本 `FPS[SET]/[SKIP]` 宿主可读暴露与官方 skip tick 语义回归。
+//! 脚本 `FPS[SET]/[SKIP]` 宿主可读暴露与官方 skip tick 语义回归。
 //!
-//! - F1-01: `FPS[SET=n SKIP=b]` 后 `Engine::script_fps_skip()` 读到同值,
+//! - `FPS[SET=n SKIP=b]` 后 `Engine::script_fps_skip()` 读到同值,
 //!   不新增事件/诊断;
-//! - F1-02: `tick_realtime_skip_render_at` 只跳过 render,VM/命令/状态/逻辑帧
+//! - `tick_realtime_skip_render_at` 只跳过 render,VM/命令/状态/逻辑帧
 //!   全部推进;同一脚本序列下最终变量/帧号/像素与每帧完整渲染路径一致。
 
 #[path = "../../yu-rt/tests/support/mod.rs"]
