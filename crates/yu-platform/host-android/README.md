@@ -42,7 +42,8 @@ nativeShutdown()          → drop Engine
 
 ## 音频
 
-`src/sound.rs` 是交付层,不解释声音语义:
+`src/sound.rs` 原本地死副本已删除;交付层统一由 `yu-host-mobile::sound` 提供,
+本 crate 在 `src/lib.rs` re-export(`pub use yu_host_mobile::sound;`),不解释声音语义:
 
 ```text
 混音线程(THREAD_PRIORITY_AUDIO)     oboe 回调(实时线程)
