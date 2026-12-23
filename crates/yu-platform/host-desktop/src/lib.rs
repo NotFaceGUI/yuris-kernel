@@ -2881,7 +2881,7 @@ impl ApplicationHandler for App {
         };
         enum TickOutput {
             Offscreen(yu_engine::engine::RenderedFrame),
-            Direct(yu_engine::engine::FrameReport),
+            Direct,
         }
         let outcome = panic_guard::catch(
             Phase::Tick,
@@ -2904,12 +2904,12 @@ impl ApplicationHandler for App {
                         height: item.height,
                         content_rect: item.content_rect,
                     };
-                    let report = if fixed {
+                    if fixed {
                         self.engine.tick_to_target(&target, &mut item.encoder)
                     } else {
                         self.engine.tick_realtime_to_target(&target, &mut item.encoder)
                     }?;
-                    Ok(TickOutput::Direct(report))
+                    Ok(TickOutput::Direct)
                 }
                 None => {
                     let rendered = if fixed {
@@ -2928,7 +2928,7 @@ impl ApplicationHandler for App {
                     TickOutput::Offscreen(rendered) => {
                         self.last_surface = Some(rendered.surface);
                     }
-                    TickOutput::Direct(_) => {
+                    TickOutput::Direct => {
                         self.pending_present = pending.take();
                         self.last_surface = None;
                     }
