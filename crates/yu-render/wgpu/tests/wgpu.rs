@@ -1560,3 +1560,103 @@ fn green_columns(surface: &yu_backend_soft::Surface, y0: usize) -> Vec<usize> {
         .map(|(x, _)| x)
         .collect()
 }
+
+/// B3 回归:`ReadbackPool` 同步槽(尺寸复用/轮换)与流式槽互不干扰,
+/// `reset_stream` 只丢流式槽的挂起状态而保留同步槽。
+#[test]
+fn readback_pool_gpu_sync_and_stream_slots_are_isolated() {
+    use yu_backend_wgpu::{GpuContext, ReadbackPool};
+
+    fn clear_encoder(
+        ctx: &GpuContext,
+        width: u32,
+        height: u32,
+        color: wgpu::Color,
+    ) -> (wgpu::Texture, wgpu::CommandEncoder) {
+        let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("yu-backend-wgpu readback pool test"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("yu-backend-wgpu readback pool test encoder"),
+            });
+        {
+            let attachments = [Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(color),
+                    store: wgpu::StoreOp::Store,
+                },
+            })];
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("yu-backend-wgpu readback pool clear"),
+                color_attachments: &attachments,
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        (texture, encoder)
+    }
+
+    let Some(renderer) = renderer_or_skip(store(&[])) else {
+        return;
+    };
+    let ctx = renderer.gpu();
+    let mut pool = ReadbackPool::new();
+
+    // 同帧多次同步读:不同尺寸各占同步槽,同尺寸复用槽;都在独立 encoder 里先清后读。
+    let (red, enc) = clear_encoder(ctx, 2, 2, wgpu::Color::RED);
+    let out = pool.read_now(ctx, &red, 2, 2, enc).expect("sync red 2x2");
+    assert_eq!((out.width, out.height), (2, 2));
+    assert_eq!(out.rgba, vec![255, 0, 0, 255].repeat(4));
+
+    let (blue, enc) = clear_encoder(ctx, 4, 4, wgpu::Color::BLUE);
+    let out = pool.read_now(ctx, &blue, 4, 4, enc).expect("sync blue 4x4");
+    assert_eq!((out.width, out.height), (4, 4));
+    assert_eq!(out.rgba, vec![0, 0, 255, 255].repeat(16));
+
+    let (green, enc) = clear_encoder(ctx, 2, 2, wgpu::Color::GREEN);
+    let out = pool.read_now(ctx, &green, 2, 2, enc).expect("sync green 2x2");
+    assert_eq!(out.rgba, vec![0, 255, 0, 255].repeat(4));
+
+    // 流式槽读写不改变同步槽的结果。
+    let (white, enc) = clear_encoder(ctx, 3, 1, wgpu::Color::WHITE);
+    let out = pool
+        .stream_read_now(ctx, &white, 3, 1, enc)
+        .expect("stream white 3x1");
+    assert_eq!((out.width, out.height), (3, 1));
+    assert_eq!(out.rgba, vec![255, 255, 255, 255].repeat(3));
+
+    let (red2, enc) = clear_encoder(ctx, 2, 2, wgpu::Color::RED);
+    let out = pool.read_now(ctx, &red2, 2, 2, enc).expect("sync red again");
+    assert_eq!(out.rgba, vec![255, 0, 0, 255].repeat(4));
+
+    // 重启代际:reset_stream 后流式槽仍可独立读;同步槽池不受影响。
+    pool.reset_stream();
+    let (white2, enc) = clear_encoder(ctx, 3, 1, wgpu::Color::WHITE);
+    let out = pool
+        .stream_read_now(ctx, &white2, 3, 1, enc)
+        .expect("stream after reset");
+    assert_eq!(out.rgba, vec![255, 255, 255, 255].repeat(3));
+    let (blue2, enc) = clear_encoder(ctx, 4, 4, wgpu::Color::BLUE);
+    let out = pool.read_now(ctx, &blue2, 4, 4, enc).expect("sync blue again");
+    assert_eq!(out.rgba, vec![0, 0, 255, 255].repeat(16));
+}

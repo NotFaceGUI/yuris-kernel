@@ -1239,6 +1239,59 @@ mod tests {
         assert_eq!(chars.iter().collect::<String>(), "映射成功");
     }
 
+    /// B2 共享 `TextComposer` 的配置入口:fallback/tunnel/transform 都改写
+    /// 唯一实例(并让解码缓存失效);引擎与渲染器/会话共享句柄时同源。
+    #[test]
+    fn fallback_tunnel_transform_config_stays_on_unique_composer() {
+        let mut text = TextComposer::new(test_rasterizer_factory());
+        text.set_font_fallback(true);
+        assert!(text.tuning.font_fallback);
+        if text.warm() {
+            assert!(
+                text.renderer.as_ref().expect("renderer").fallback(),
+                "warm 后切换 fallback 必须作用到已建 renderer"
+            );
+            text.set_font_fallback(false);
+            assert!(!text.renderer.as_ref().expect("renderer").fallback());
+        } else {
+            println!("SKIP[text:no-system-font] renderer 不可用,仅验证 tuning 标志");
+        }
+        text.set_font_fallback(true);
+
+        let bytes = [0xF0u8, 0x40];
+        let _ = text.decode_display_cached(yu_format::Codec::Cp932, &bytes);
+        assert!(!text.decode_cache.is_empty(), "解码缓存应先有内容");
+        let tunnel = TunnelTable::from_pairs([([0xF0, 0x40], '甲')]).expect("tunnel");
+        text.set_tunnel(Some(tunnel));
+        assert!(text.tunnel.is_some());
+        assert!(
+            text.decode_cache.is_empty(),
+            "set_tunnel 必须清空解码缓存"
+        );
+        let (chars, _) = text.decode_display(yu_format::Codec::Cp932, &bytes);
+        assert_eq!(chars, vec!['甲']);
+
+        let _ = text.decode_display_cached(yu_format::Codec::Cp932, &bytes);
+        assert!(!text.decode_cache.is_empty());
+        let transform = std::sync::Arc::new(yu_format::text::TextTransform {
+            rules: vec![yu_format::text::TextRule::ReplaceChars(
+                yu_format::text::CharMap::from_pairs("甲", "乙").unwrap(),
+            )],
+        });
+        text.set_transform(Some(transform));
+        assert!(text.transform.is_some());
+        assert!(
+            text.decode_cache.is_empty(),
+            "set_transform 必须清空解码缓存"
+        );
+        let (chars, _) = text.decode_display(yu_format::Codec::Cp932, &bytes);
+        assert_eq!(chars, vec!['乙']);
+        text.set_tunnel(None);
+        text.set_transform(None);
+        let (chars, _) = text.decode_display(yu_format::Codec::Cp932, &bytes);
+        assert_ne!(chars, vec!['甲'], "恢复默认后隧道/变换都不再生效");
+    }
+
     fn system_composer() -> Option<TextComposer> {
         match FontSource::load_system_fonts() {
             Ok(source) => Some(TextComposer::with_source(source, test_rasterizer_factory())),
