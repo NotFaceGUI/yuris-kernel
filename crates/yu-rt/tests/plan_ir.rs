@@ -449,3 +449,350 @@ fn plan_ir_matches_reference_on_word_and_returncode() {
     assert_eq!(planned, reference);
     assert_eq!(reference.0, b"ABC".to_vec());
 }
+
+/// 复杂左值 `FastOp::LetComplex`:嵌套数组下标 / 多下标 / 复合赋值
+/// 必须与参考 `eval_lvalue_instrs_with` 逐值、逐诊断一致。
+#[test]
+fn plan_ir_matches_reference_on_let_complex_lvalue() {
+    use yu_rt::value::{Value, VarRef, VarSpace};
+
+    let make = |plan_ir: bool| {
+        let mut b = ProjectBuilder::new();
+        let sys = b.sysvars.len() as u16;
+        let arr = VarRef::new(VarSpace::At, sys);
+        let idx = VarRef::new(VarSpace::At, sys + 1);
+        let scalar = VarRef::new(VarSpace::At, sys + 2);
+        b.vars = vec![
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys, value_type: 1, dims: vec![2, 2], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 1, value_type: 1, dims: vec![1], init: Init::Int(1) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 2, value_type: 1, dims: vec![], init: Init::Int(0) },
+        ];
+        b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+        b.entry(0, 0);
+        // @arr[@idx[0], 0] 载荷:基址引用 + 内层数组取值 + 第二下标 + 左值标记。
+        let nested_lvalue = ex::cat(&[
+            ex::r#ref(0x40, arr.id),
+            ex::r#ref(0x40, idx.id),
+            ex::i8_(0),
+            ex::aload(),
+            ex::i8_(0),
+            ex::aload(),
+        ]);
+        // RHS 表达式同一形态(末条 aload 是取值,不剥）。
+        let nested_value = nested_lvalue.clone();
+        b.scripts = vec![vec![
+            // 0: LET @arr[@idx[0],0] = 5
+            GroupSpec::new(OP_LET)
+                .window(0, nested_lvalue.clone())
+                .window(0, ex::i8_(5)),
+            // 1: LET @arr[@idx[0],0] += 3  (slot 高字节 = 1)
+            GroupSpec::new(OP_LET)
+                .window_tagged(0, 0, 0x0100, nested_lvalue.clone())
+                .window(0, ex::i8_(3)),
+            // 2: LET @scalar = @arr[@idx[0],0]
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x40, scalar.id))
+                .window(0, nested_value),
+            // 3: END
+            GroupSpec::new(OP_END),
+        ]];
+        let cfg = yu_rt::BootConfig {
+            plan_ir,
+            record_events: false,
+            ..yu_rt::BootConfig::default()
+        };
+        let mut vm = yu_rt::Vm::boot(Box::new(b.build()), cfg).expect("boot");
+        vm.set_command_hit_counters(true);
+        let report = vm.tick_at(0, &yu_rt::input::InputTimeline::new());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let (fast, slow, reference) = vm.plan_ir_runtime_counts();
+        if plan_ir {
+            assert!(fast > 0 && reference == 0, "LetComplex 应走 FastOp: fast={fast} slow={slow} ref={reference}");
+        } else {
+            assert_eq!(fast, 0, "关 Plan 时不得走 FastOp");
+        }
+        (
+            vm.store().read(arr, &[1, 0]).unwrap(),
+            vm.store().read(arr, &[0, 0]).unwrap(),
+            vm.store().read(scalar, &[]).unwrap(),
+            report.main_finished,
+            vm.diags().len(),
+        )
+    };
+    let reference = make(false);
+    let planned = make(true);
+    assert_eq!(planned, reference);
+    assert_eq!(reference.0, Value::Int(8));
+    assert_eq!(reference.1, Value::Int(0));
+    assert_eq!(reference.2, Value::Int(8));
+    assert!(reference.3);
+
+    // 错误顺序:左值下标类型错误先于 RHS 求值;Plan 与参考诊断逐字段一致。
+    let make_err = |plan_ir: bool| {
+        let mut b = ProjectBuilder::new();
+        let sys = b.sysvars.len() as u16;
+        let arr = VarRef::new(VarSpace::At, sys);
+        let str_sys = b
+            .sysvars
+            .iter()
+            .position(|(name, _, _)| *name == "_STR")
+            .expect("_STR sysvar") as u16;
+        b.vars = vec![
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys, value_type: 1, dims: vec![2], init: Init::Int(0) },
+        ];
+        b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+        b.entry(0, 0);
+        let bad_lvalue = ex::cat(&[
+            ex::r#ref(0x40, arr.id),
+            ex::s("x"),
+            ex::aload(),
+        ]);
+        let side_effect_rhs = ex::cat(&[
+            ex::r#ref(0x40, str_sys),
+            ex::i32_(9999),
+            ex::aload(),
+        ]);
+        b.scripts = vec![vec![
+            GroupSpec::new(OP_LET)
+                .window(0, bad_lvalue)
+                .window(0, side_effect_rhs),
+            GroupSpec::new(OP_END),
+        ]];
+        let cfg = yu_rt::BootConfig {
+            plan_ir,
+            record_events: false,
+            ..yu_rt::BootConfig::default()
+        };
+        let mut vm = yu_rt::Vm::boot(Box::new(b.build()), cfg).expect("boot");
+        vm.set_command_hit_counters(true);
+        let report = vm.tick_at(0, &yu_rt::input::InputTimeline::new());
+        let diags = vm
+            .diags()
+            .iter()
+            .map(|d| (d.code.to_string(), d.detail.clone()))
+            .collect::<Vec<_>>();
+        (report.errors, diags, vm.plan_ir_runtime_counts())
+    };
+    let reference_err = make_err(false);
+    let planned_err = make_err(true);
+    assert_eq!(planned_err.0, reference_err.0, "错误文案必须与参考一致");
+    assert_eq!(planned_err.1, reference_err.1, "诊断列表/顺序必须与参考一致");
+    assert_eq!(planned_err.1.len(), 1, "左值错误先于 RHS,不得出现 _STR 读侧诊断");
+    assert!(planned_err.0[0].contains("rt.var.type"), "{:?}", planned_err.0);
+    assert!(reference_err.0[0].contains("下标必须是整数"), "{:?}", reference_err.0);
+    assert_eq!(reference_err.2 .0, 0);
+}
+
+/// 动态 GOSUB/GO 标签:标签表达式只求值一次、标签先于参数求值、
+/// 空/缺失/非字符串错误文案与参考 `label_from_window_opt` 逐字一致。
+#[test]
+fn plan_ir_matches_reference_on_dynamic_labels() {
+    use yu_rt::value::{Value, VarRef, VarSpace};
+
+    let run = |plan_ir: bool, mode: &str| {
+        let mut b = ProjectBuilder::new();
+        // 精确 555 + 独立运行面:v555 `_STR` 读侧静默回退可作“表达式求值次数”观测点。
+        b.ysc_version = 555;
+        let sys = b.sysvars.len() as u16;
+        let a = VarRef::new(VarSpace::At, sys);
+        let lbl = VarRef::new(VarSpace::Dollar, sys + 1);
+        let str_sys = b
+            .sysvars
+            .iter()
+            .position(|(name, _, _)| *name == "_STR")
+            .expect("_STR sysvar") as u16;
+        let init_lbl: &'static [u8] = match mode {
+            "gosub_empty" | "go_empty" => b"",
+            "gosub_missing" | "go_missing" | "gosub_label_before_args" => b"NO.SUCH.LABEL",
+            "gosub_ok" => b"SUB",
+            "go_ok" => b"DONE",
+            _ => b"",
+        };
+        b.vars = vec![
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys, value_type: 1, dims: vec![], init: Init::Int(5) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 1, value_type: 3, dims: vec![], init: Init::Str(init_lbl) },
+        ];
+        let side_effect = ex::cat(&[
+            ex::r#ref(0x40, str_sys),
+            ex::i32_(9999),
+            ex::aload(),
+        ]);
+        let dynamic_str_label = ex::get(0x24, lbl.id);
+        let dynamic_int_label = ex::get(0x40, a.id);
+        let (labels, script): (Vec<(&'static str, u32, u16, u8)>, Vec<GroupSpec>) = match mode {
+            "gosub_empty" => (
+                vec![("SYSTEM_START", 0, 0, 0)],
+                vec![
+                    GroupSpec::new(OP_GOSUB).window(0, dynamic_str_label),
+                    GroupSpec::new(OP_END),
+                ],
+            ),
+            "gosub_missing" => (
+                vec![("SYSTEM_START", 0, 0, 0)],
+                vec![
+                    GroupSpec::new(OP_GOSUB).window(0, dynamic_str_label),
+                    GroupSpec::new(OP_END),
+                ],
+            ),
+            "gosub_non_str" => (
+                vec![("SYSTEM_START", 0, 0, 0)],
+                vec![
+                    GroupSpec::new(OP_GOSUB).window(0, dynamic_int_label),
+                    GroupSpec::new(OP_END),
+                ],
+            ),
+            "go_empty" => (
+                vec![("SYSTEM_START", 0, 0, 0)],
+                vec![
+                    GroupSpec::new(OP_GO).window(0, dynamic_str_label),
+                    GroupSpec::new(OP_END),
+                ],
+            ),
+            "go_missing" => (
+                vec![("SYSTEM_START", 0, 0, 0)],
+                vec![
+                    GroupSpec::new(OP_GO).window(0, dynamic_str_label),
+                    GroupSpec::new(OP_END),
+                ],
+            ),
+            "go_non_str" => (
+                vec![("SYSTEM_START", 0, 0, 0)],
+                vec![
+                    GroupSpec::new(OP_GO).window(0, dynamic_int_label),
+                    GroupSpec::new(OP_END),
+                ],
+            ),
+            "gosub_eval_once" => (
+                vec![("SYSTEM_START", 0, 0, 0)],
+                vec![
+                    GroupSpec::new(OP_GOSUB).window(0, side_effect),
+                    GroupSpec::new(OP_END),
+                ],
+            ),
+            "gosub_label_before_args" => (
+                vec![("SYSTEM_START", 0, 0, 0)],
+                vec![
+                    GroupSpec::new(OP_GOSUB)
+                        .window(0, dynamic_str_label)
+                        .window(1, side_effect),
+                    GroupSpec::new(OP_END),
+                ],
+            ),
+            "gosub_ok" => (
+                vec![("SYSTEM_START", 0, 0, 0), ("SUB", 3, 0, 0)],
+                vec![
+                    GroupSpec::new(OP_GOSUB)
+                        .window(0, dynamic_str_label)
+                        .window(1, ex::i8_(7)),
+                    GroupSpec::new(OP_LET)
+                        .window(0, ex::r#ref(0x40, a.id))
+                        .window(0, ex::cat(&[
+                            ex::get(0x40, a.id),
+                            ex::i8_(1),
+                            ex::op(0x2b),
+                        ])),
+                    GroupSpec::new(OP_END),
+                    GroupSpec::new(OP_LET)
+                        .window(0, ex::r#ref(0x40, a.id))
+                        .window(0, ex::i8_(42)),
+                    GroupSpec::new(OP_RETURN),
+                ],
+            ),
+            "go_ok" => (
+                vec![("SYSTEM_START", 0, 0, 0), ("DONE", 2, 0, 0)],
+                vec![
+                    GroupSpec::new(OP_GO).window(0, dynamic_str_label),
+                    GroupSpec::new(OP_LET)
+                        .window(0, ex::r#ref(0x40, a.id))
+                        .window(0, ex::i8_(99)),
+                    GroupSpec::new(OP_LET)
+                        .window(0, ex::r#ref(0x40, a.id))
+                        .window(0, ex::i8_(6)),
+                    GroupSpec::new(OP_END),
+                ],
+            ),
+            other => panic!("unknown mode {other}"),
+        };
+        b.labels = labels;
+        b.entry(0, 0);
+        b.scripts = vec![script];
+        let cfg = yu_rt::BootConfig {
+            plan_ir,
+            record_events: false,
+            ..yu_rt::BootConfig::default()
+        };
+        let mut vm = yu_rt::Vm::boot(Box::new(b.build()), cfg).expect("boot");
+        vm.install_other_runtime();
+        vm.set_command_hit_counters(true);
+        let report = vm.tick_at(0, &yu_rt::input::InputTimeline::new());
+        let diags = vm
+            .diags()
+            .iter()
+            .map(|d| (d.code.to_string(), d.detail.clone()))
+            .collect::<Vec<_>>();
+        let a_val = vm.store().read(a, &[]).unwrap();
+        let (fast, slow, reference) = vm.plan_ir_runtime_counts();
+        if plan_ir {
+            assert!(fast > 0 && reference == 0, "{mode}: fast={fast} slow={slow} ref={reference}");
+        } else {
+            assert_eq!(fast, 0, "{mode}: 关 Plan 时不得走 FastOp");
+        }
+        (report.errors, diags, a_val, report.main_finished)
+    };
+
+    // 成功路径:动态 GOSUB 带参数 + 动态 GO;全 FastOp。
+    for mode in ["gosub_ok", "go_ok"] {
+        let r = run(false, mode);
+        let p = run(true, mode);
+        assert_eq!(p, r, "{mode}");
+        assert!(p.0.is_empty(), "{mode}: {:?}", p.0);
+        assert_eq!(p.2, Value::Int(if mode == "gosub_ok" { 43 } else { 6 }));
+    }
+    // 错误路径:错误文案/诊断顺序/状态逐字段一致,并锁定空标签冒号文案。
+    for mode in [
+        "gosub_empty",
+        "gosub_missing",
+        "gosub_non_str",
+        "go_empty",
+        "go_missing",
+        "go_non_str",
+        "gosub_eval_once",
+        "gosub_label_before_args",
+    ] {
+        let r = run(false, mode);
+        let p = run(true, mode);
+        assert_eq!(p, r, "{mode}");
+        match mode {
+            "gosub_empty" => {
+                assert_eq!(p.0.len(), 1, "{:?}", p.0);
+                assert!(p.0[0].contains("标签不存在:(空标签)"), "{:?}", p.0);
+            }
+            "gosub_missing" => {
+                assert_eq!(p.0.len(), 1, "{:?}", p.0);
+                assert!(p.0[0].contains("标签不存在:NO.SUCH.LABEL"), "{:?}", p.0);
+            }
+            "gosub_non_str" | "go_non_str" => {
+                assert_eq!(p.0.len(), 1, "{:?}", p.0);
+                assert!(p.0[0].contains("标签参数必须是字符串"), "{:?}", p.0);
+            }
+            "go_empty" => {
+                assert!(p.0.is_empty(), "{:?}", p.0);
+                assert_eq!(p.2, Value::Int(5), "空 GO 标签必须 no-op");
+            }
+            "go_missing" => {
+                assert_eq!(p.0.len(), 1, "{:?}", p.0);
+                assert!(p.0[0].contains("标签不存在:NO.SUCH.LABEL"), "{:?}", p.0);
+            }
+            "gosub_eval_once" => {
+                let read_diags = p.1.iter().filter(|(code, _)| code == "rt.var.undeclared").count();
+                assert_eq!(read_diags, 1, "标签表达式只能求值一次: {:?}", p.1);
+                assert!(p.0[0].contains("标签不存在:(空标签)"), "{:?}", p.0);
+            }
+            "gosub_label_before_args" => {
+                assert_eq!(p.1.iter().filter(|(code, _)| code == "rt.var.undeclared").count(), 0, "标签失败不得先求值参数: {:?}", p.1);
+                assert!(p.0[0].contains("标签不存在:NO.SUCH.LABEL"), "{:?}", p.0);
+            }
+            _ => {}
+        }
+    }
+}

@@ -252,6 +252,13 @@ pub enum FastOp {
         op: AssignOp,
         rhs: ExprProgram,
     },
+    /// 通用左值窗口(预编译栈程序,执行后取首 Ref 为基址、其余为下标)。
+    LetComplex {
+        pc: u32,
+        lvalue: Vec<ExprOp>,
+        op: AssignOp,
+        rhs: ExprProgram,
+    },
     If {
         pc: u32,
         cond: ExprProgram,
@@ -358,6 +365,12 @@ pub enum FastOp {
         target: IrTarget,
         args: ArgsPlan,
     },
+    /// 动态标签 `GOSUB`:运行时求值标签表达式后再解析标签(顺序同参考)。
+    GosubDynamic {
+        pc: u32,
+        label: ExprProgram,
+        args: ArgsPlan,
+    },
     Return {
         pc: u32,
         values: RetPlan,
@@ -369,6 +382,11 @@ pub enum FastOp {
         base_b: u8,
         /// 空标签(= `GO #` 无操作)时为 true;此时 target 无意义。
         empty_ok: bool,
+    },
+    /// 动态标签 `GO`:运行时求值标签表达式(空标签 = 无操作)。
+    GoDynamic {
+        pc: u32,
+        label: ExprProgram,
     },
     Noop {
         pc: u32,
@@ -386,6 +404,7 @@ impl FastOp {
         match self {
             LetScalar { pc, .. }
             | LetArray { pc, .. }
+            | LetComplex { pc, .. }
             | If { pc, .. }
             | Else { pc, .. }
             | IfEnd { pc }
@@ -403,8 +422,10 @@ impl FastOp {
             | LoopEnd { pc, .. }
             | DeclareScalar { pc, .. }
             | Gosub { pc, .. }
+            | GosubDynamic { pc, .. }
             | Return { pc, .. }
             | Go { pc, .. }
+            | GoDynamic { pc, .. }
             | Noop { pc }
             | Slow { pc, .. } => *pc,
         }

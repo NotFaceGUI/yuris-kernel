@@ -277,6 +277,13 @@ impl Vm {
                 self.plan_exec_let(st, &dst.var, &dst.indices, *op, rhs)?;
                 Ok(StepOutcome::Continue)
             }
+            FastOp::LetComplex {
+                lvalue, op, rhs, ..
+            } => {
+                let (var, indices) = self.eval_plan_lvalue_ops(st, lvalue)?;
+                self.plan_exec_let_values(st, var, &indices, *op, rhs)?;
+                Ok(StepOutcome::Continue)
+            }
             FastOp::If {
                 pc,
                 cond,
@@ -362,6 +369,9 @@ impl Vm {
             FastOp::Gosub { pc, target, args } => {
                 self.plan_exec_gosub(st, *pc, *target, args)
             }
+            FastOp::GosubDynamic { pc, label, args } => {
+                self.plan_exec_gosub_dynamic(st, *pc, label, args)
+            }
             FastOp::Return { pc, values } => self.plan_exec_return(st, *pc, values),
             FastOp::Go {
                 pc,
@@ -370,6 +380,7 @@ impl Vm {
                 base_b,
                 empty_ok,
             } => self.plan_exec_go(st, *pc, *target, *base_a, *base_b, *empty_ok),
+            FastOp::GoDynamic { pc, label } => self.plan_exec_go_dynamic(st, *pc, label),
         }
     }
 
@@ -720,6 +731,44 @@ impl Vm {
         instrs: &[crate::expr::RawInstr],
         int_flavor: bool,
     ) -> Option<Vec<ExprOp>> {
+        let (ops, kinds) = self.compile_raw_ops(instrs, int_flavor)?;
+        if kinds.len() != 1 || kinds[0] {
+            return None;
+        }
+        Some(ops)
+    }
+
+    /// 通用左值窗口:首条是基址引用,其余指令构成下标计算栈程序;末条
+    /// `0x29` 是左值标记(剥离)。与参考 `eval_lvalue_instrs_with` 同形。
+    fn compile_lvalue_ops(&self, instrs: &[crate::expr::RawInstr]) -> Option<Vec<ExprOp>> {
+        let first = instrs.first()?;
+        if !matches!(first.op, 0x56 | 0x76) || first.payload.len() != 3 {
+            return None;
+        }
+        let base = VarRef::new(
+            VarSpace::from_prefix(first.payload[0]),
+            u16::from_le_bytes([first.payload[1], first.payload[2]]),
+        );
+        let _ = self.plan_var_ref(base)?;
+        let body = match instrs.last() {
+            Some(last) if last.op == 0x29 => &instrs[..instrs.len() - 1],
+            _ => instrs,
+        };
+        let (ops, kinds) = self.compile_raw_ops(body, false)?;
+        if kinds.first() != Some(&true)
+            || kinds.len() < 1
+            || kinds.iter().skip(1).any(|is_ref| *is_ref)
+        {
+            return None;
+        }
+        Some(ops)
+    }
+
+    fn compile_raw_ops(
+        &self,
+        instrs: &[crate::expr::RawInstr],
+        int_flavor: bool,
+    ) -> Option<(Vec<ExprOp>, Vec<bool>)> {
         let raw_var = |ins: &crate::expr::RawInstr| -> Option<VarRef> {
             if ins.payload.len() != 3 {
                 return None;
@@ -831,10 +880,7 @@ impl Vm {
                 _ => return None,
             }
         }
-        if kinds.len() != 1 || kinds[0] {
-            return None;
-        }
-        Some(ops)
+        Some((ops, kinds))
     }
 
     fn compile_expr_window(
@@ -1337,18 +1383,31 @@ impl Vm {
                 if cmd.windows.len() != 2 {
                     return slow("let.windows");
                 }
-                let Some(plan) = &cmd.windows[0].lvalue_plan else {
-                    return slow("let.lvalue");
-                };
-                let Some(var) = self.plan_var_ref(plan.var) else {
-                    return slow("let.var");
-                };
                 let code = (cmd.windows[0].rec.slot >> 8) as u8;
                 let Some(op) = AssignOp::from_code(code) else {
                     return slow("let.op");
                 };
                 let Some(rhs) = self.compile_expr_window(&cmd.windows[1], false) else {
                     return slow("let.rhs");
+                };
+                let Some(plan) = &cmd.windows[0].lvalue_plan else {
+                    // 复杂左值(嵌套数组/多下标/复合索引):用通用栈程序,
+                    // 与参考 `eval_lvalue_instrs_with` 同形。
+                    let Some(instrs) = cmd.windows[0].instrs.as_deref() else {
+                        return slow("let.lvalue");
+                    };
+                    let Some(lvalue) = self.compile_lvalue_ops(instrs) else {
+                        return slow("let.lvalue");
+                    };
+                    return FastOp::LetComplex {
+                        pc,
+                        lvalue,
+                        op,
+                        rhs,
+                    };
+                };
+                let Some(var) = self.plan_var_ref(plan.var) else {
+                    return slow("let.var");
                 };
                 if plan.indices.is_empty() {
                     FastOp::LetScalar {
@@ -1439,13 +1498,22 @@ impl Vm {
                 if cmd.windows.is_empty() {
                     return slow("gosub.windows");
                 }
-                let Some(target) = self.compile_gosub_label(&cmd.windows[0]) else {
-                    return slow("gosub.label");
-                };
                 let Some(args) = self.compile_args(cmd, 1, "GOSUB", true) else {
                     return slow("gosub.args");
                 };
-                FastOp::Gosub { pc, target, args }
+                if let Some(target) = self.compile_gosub_label(&cmd.windows[0]) {
+                    FastOp::Gosub { pc, target, args }
+                } else {
+                    // 动态标签:运行时求值标签表达式再解析(常量缺失标签
+                    // 仍回退参考路径保持原诊断顺序)。
+                    if matches!(cmd.windows[0].const_value, Some(Value::Str(_))) {
+                        return slow("gosub.label");
+                    }
+                    let Some(label) = self.compile_expr_window(&cmd.windows[0], false) else {
+                        return slow("gosub.label");
+                    };
+                    FastOp::GosubDynamic { pc, label, args }
+                }
             }
             K::Return => {
                 let Some(values) = self.compile_args(cmd, 0, "RETURN", false) else {
@@ -1465,7 +1533,10 @@ impl Vm {
                     return slow("go.windows");
                 }
                 let Some(Value::Str(name)) = &cmd.windows[0].const_value else {
-                    return slow("go.dynamic");
+                    let Some(label) = self.compile_expr_window(&cmd.windows[0], false) else {
+                        return slow("go.dynamic");
+                    };
+                    return FastOp::GoDynamic { pc, label };
                 };
                 if name.is_empty() {
                     return FastOp::Go {
@@ -1629,73 +1700,13 @@ impl Vm {
         }
     }
 
-    pub(crate) fn eval_plan_expr(
+    /// Plan 表达式栈机(表达式与通用左值共用同一 op 语义)。
+    fn eval_plan_ops_stack(
         &mut self,
         st: &ExecState,
-        expr: &ExprProgram,
-    ) -> Result<Value, Diag> {
-        if !expr.supported {
-            return Err(diag::fatal(
-                code::rt::EXPR_UNSUPPORTED,
-                Boundary::Script,
-                "Plan ExprProgram 不支持(应回退 Slow)",
-            ));
-        }
-        // 常见形态:简单表达式直接分派,避免 SmallVec 栈与逐 op 循环。
-        // `int_flavor` 的通用表达式走下面的整数路径栈机。
-        if let [ExprOp::PushRef(slot), ExprOp::PushInt(i), ExprOp::ArrayLoad] =
-            expr.ops.as_slice()
-        {
-            let var = slot.var_ref();
-            let v = self.read_var(st, var, &[*i])?;
-            if var.id < self.sys_count {
-                self.drain_other_read_diags();
-            }
-            return Ok(v);
-        }
-        if !expr.int_flavor {
-            match expr.ops.as_slice() {
-                [ExprOp::PushInt(v)] => return Ok(Value::Int(*v)),
-                [ExprOp::PushFloat(v)] => return Ok(Value::Float(*v)),
-                [ExprOp::PushStr(b)] => return Ok(Value::Str(b.clone())),
-                [ExprOp::LoadVar(slot)] => return self.plan_read_operand(st, slot),
-                [ExprOp::LoadVar(slot), ExprOp::PushInt(k), cop] => {
-                    return self.plan_eval_var_op_const(st, slot, cop, *k, false);
-                }
-                [ExprOp::PushInt(k), ExprOp::LoadVar(slot), cop] => {
-                    return self.plan_eval_var_op_const(st, slot, cop, *k, true);
-                }
-                [ExprOp::LoadVar(a), ExprOp::LoadVar(b), cop] => {
-                    let op = expr_op_to_byte(cop).ok_or_else(|| {
-                        diag::fatal(
-                            code::rt::EXPR_UNSUPPORTED,
-                            Boundary::Script,
-                            "Plan ExprOp 非二元运算",
-                        )
-                    })?;
-                    let av = self.plan_read_operand(st, a)?;
-                    let bv = self.plan_read_operand(st, b)?;
-                    return self.plan_binary_values(op, av, bv);
-                }
-                [ExprOp::PushRef(slot), ExprOp::PushInt(i), ExprOp::ArrayLoad, ExprOp::PushInt(k), cop] => {
-                    if let Some(op) = expr_op_to_byte(cop) {
-                        let var = slot.var_ref();
-                        let v = self.read_var(st, var, &[*i])?;
-                        if var.id < self.sys_count {
-                            self.drain_other_read_diags();
-                        }
-                        let out = if let Value::Int(a) = &v {
-                            crate::expr::binary_int_i64(op, *a, *k)
-                        } else {
-                            crate::expr::binary(op, &v, &Value::Int(*k))?
-                        };
-                        return Ok(out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let int_flavor = expr.int_flavor;
+        ops: &[ExprOp],
+        int_flavor: bool,
+    ) -> Result<smallvec::SmallVec<[PlanStack; 8]>, Diag> {
         let read_ref = |vm: &mut Self, var: VarRef| -> Result<Value, Diag> {
             let value = vm.read_var(st, var, &[]);
             if var.id < vm.sys_count {
@@ -1704,7 +1715,7 @@ impl Vm {
             value
         };
         let mut stack: smallvec::SmallVec<[PlanStack; 8]> = smallvec::SmallVec::new();
-        for op in &expr.ops {
+        for op in ops {
             match op {
                 ExprOp::PushInt(v) => stack.push(PlanStack::Val(Value::Int(*v))),
                 ExprOp::PushFloat(v) => stack.push(PlanStack::Val(Value::Float(*v))),
@@ -1844,6 +1855,76 @@ impl Vm {
                 }
             }
         }
+        Ok(stack)
+    }
+
+    pub(crate) fn eval_plan_expr(
+        &mut self,
+        st: &ExecState,
+        expr: &ExprProgram,
+    ) -> Result<Value, Diag> {
+        if !expr.supported {
+            return Err(diag::fatal(
+                code::rt::EXPR_UNSUPPORTED,
+                Boundary::Script,
+                "Plan ExprProgram 不支持(应回退 Slow)",
+            ));
+        }
+        // 常见形态:简单表达式直接分派,避免 SmallVec 栈与逐 op 循环。
+        // `int_flavor` 的通用表达式走下面的整数路径栈机。
+        if let [ExprOp::PushRef(slot), ExprOp::PushInt(i), ExprOp::ArrayLoad] =
+            expr.ops.as_slice()
+        {
+            let var = slot.var_ref();
+            let v = self.read_var(st, var, &[*i])?;
+            if var.id < self.sys_count {
+                self.drain_other_read_diags();
+            }
+            return Ok(v);
+        }
+        if !expr.int_flavor {
+            match expr.ops.as_slice() {
+                [ExprOp::PushInt(v)] => return Ok(Value::Int(*v)),
+                [ExprOp::PushFloat(v)] => return Ok(Value::Float(*v)),
+                [ExprOp::PushStr(b)] => return Ok(Value::Str(b.clone())),
+                [ExprOp::LoadVar(slot)] => return self.plan_read_operand(st, slot),
+                [ExprOp::LoadVar(slot), ExprOp::PushInt(k), cop] => {
+                    return self.plan_eval_var_op_const(st, slot, cop, *k, false);
+                }
+                [ExprOp::PushInt(k), ExprOp::LoadVar(slot), cop] => {
+                    return self.plan_eval_var_op_const(st, slot, cop, *k, true);
+                }
+                [ExprOp::LoadVar(a), ExprOp::LoadVar(b), cop] => {
+                    let op = expr_op_to_byte(cop).ok_or_else(|| {
+                        diag::fatal(
+                            code::rt::EXPR_UNSUPPORTED,
+                            Boundary::Script,
+                            "Plan ExprOp 非二元运算",
+                        )
+                    })?;
+                    let av = self.plan_read_operand(st, a)?;
+                    let bv = self.plan_read_operand(st, b)?;
+                    return self.plan_binary_values(op, av, bv);
+                }
+                [ExprOp::PushRef(slot), ExprOp::PushInt(i), ExprOp::ArrayLoad, ExprOp::PushInt(k), cop] => {
+                    if let Some(op) = expr_op_to_byte(cop) {
+                        let var = slot.var_ref();
+                        let v = self.read_var(st, var, &[*i])?;
+                        if var.id < self.sys_count {
+                            self.drain_other_read_diags();
+                        }
+                        let out = if let Value::Int(a) = &v {
+                            crate::expr::binary_int_i64(op, *a, *k)
+                        } else {
+                            crate::expr::binary(op, &v, &Value::Int(*k))?
+                        };
+                        return Ok(out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut stack = self.eval_plan_ops_stack(st, &expr.ops, expr.int_flavor)?;
         if stack.len() != 1 {
             return Err(diag::fatal(
                 code::rt::EXPR_MALFORMED,
@@ -1962,6 +2043,79 @@ impl Vm {
         Ok(())
     }
 
+    /// 求值通用左值栈程序:首 Ref 为基址,其后值均为整数下标(错误顺序
+    /// 与参考 `eval_lvalue_instrs_with` 一致)。
+    fn eval_plan_lvalue_ops(
+        &mut self,
+        st: &ExecState,
+        ops: &[ExprOp],
+    ) -> Result<(VarRef, smallvec::SmallVec<[i64; 4]>), VmError> {
+        let mut stack = self.eval_plan_ops_stack(st, ops, false)?;
+        let at = stack
+            .iter()
+            .position(|s| matches!(s, PlanStack::Ref(_)))
+            .ok_or_else(|| {
+                diag::fatal(
+                    code::rt::EXPR_MALFORMED,
+                    Boundary::Script,
+                    "左值窗口不含变量引用",
+                )
+            })?;
+        let mut indices = smallvec::SmallVec::<[i64; 4]>::new();
+        for slot in stack.iter().skip(at + 1) {
+            match slot {
+                PlanStack::Val(Value::Int(v)) => indices.push(*v),
+                PlanStack::Val(other) => {
+                    return Err(diag::fatal(
+                        code::rt::VAR_TYPE,
+                        Boundary::Script,
+                        format!("下标必须是整数,得到 {}", other.type_name()),
+                    )
+                    .into())
+                }
+                PlanStack::Ref(r) => {
+                    return Err(diag::fatal(
+                        code::rt::EXPR_MALFORMED,
+                        Boundary::Script,
+                        format!("下标表混入变量引用 {}", r.display()),
+                    )
+                    .into())
+                }
+            }
+        }
+        let var = match stack.remove(at) {
+            PlanStack::Ref(r) => r,
+            PlanStack::Val(_) => unreachable!("at 由 Ref 位置确定"),
+        };
+        Ok((var, indices))
+    }
+
+    fn plan_exec_let_values(
+        &mut self,
+        st: &mut ExecState,
+        var: VarRef,
+        indices: &[i64],
+        op: AssignOp,
+        rhs: &ExprProgram,
+    ) -> Result<(), VmError> {
+        let rhs_value = self.eval_plan_expr(st, rhs)?;
+        let var = self.canonical_var(var);
+        if indices.is_empty() {
+            return self.plan_assign_scalar(var, op, rhs_value);
+        }
+        match op {
+            AssignOp::Set => self.store.write_owned(var, indices, rhs_value)?,
+            _ => {
+                let code = assign_op_code(op);
+                let cur = self.store.read(var, indices)?;
+                let value =
+                    crate::vm::handlers::helpers::compound(code, &cur, &rhs_value)?;
+                self.store.write(var, indices, &value)?;
+            }
+        }
+        Ok(())
+    }
+
     fn plan_exec_let(
         &mut self,
         st: &mut ExecState,
@@ -1985,22 +2139,7 @@ impl Vm {
                 }
             }
         }
-        let rhs_value = self.eval_plan_expr(st, rhs)?;
-        let var = self.canonical_var(var.var_ref());
-        if indices.is_empty() {
-            return self.plan_assign_scalar(var, op, rhs_value);
-        }
-        match op {
-            AssignOp::Set => self.store.write_owned(var, &indices, rhs_value)?,
-            _ => {
-                let code = assign_op_code(op);
-                let cur = self.store.read(var, &indices)?;
-                let value =
-                    crate::vm::handlers::helpers::compound(code, &cur, &rhs_value)?;
-                self.store.write(var, &indices, &value)?;
-            }
-        }
-        Ok(())
+        self.plan_exec_let_values(st, var.var_ref(), &indices, op, rhs)
     }
 
     fn plan_exec_declare_scalar(
@@ -2584,6 +2723,76 @@ impl Vm {
             pc,
         )?;
         Ok(StepOutcome::Continue)
+    }
+
+    /// 动态标签解析(与参考 `label_from_window_opt` 同错误文案/顺序)。
+    fn resolve_dynamic_label(
+        &mut self,
+        st: &ExecState,
+        expr: &ExprProgram,
+        empty_ok: bool,
+    ) -> Result<Option<crate::vm::LabelTarget>, VmError> {
+        let value = self.eval_plan_expr(st, expr)?;
+        let Value::Str(name) = value else {
+            return Err(diag::fatal(
+                code::rt::VAR_TYPE,
+                Boundary::Script,
+                format!("标签参数必须是字符串,得到 {}", value.type_name()),
+            )
+            .into());
+        };
+        if name.is_empty() {
+            return if empty_ok {
+                Ok(None)
+            } else {
+                Err(diag::fatal(
+                    code::rt::LABEL,
+                    Boundary::Script,
+                    "标签不存在:(空标签)".to_string(),
+                )
+                .into())
+            };
+        }
+        self.find_label_target(&name).map(Some).ok_or_else(|| {
+            let detail = format!(
+                "标签不存在:{}",
+                crate::vm::handlers::helpers::cp932_lossy(&name)
+            );
+            VmError::Fatal(diag::fatal(code::rt::LABEL, Boundary::Script, detail))
+        })
+    }
+
+    fn plan_exec_gosub_dynamic(
+        &mut self,
+        st: &mut ExecState,
+        pc: u32,
+        label: &ExprProgram,
+        args: &ArgsPlan,
+    ) -> Result<StepOutcome, VmError> {
+        let Some(label) = self.resolve_dynamic_label(st, label, false)? else {
+            unreachable!("empty_ok=false 返回错误");
+        };
+        let target = IrTarget {
+            script_id: label.script_id,
+            pc: label.pc,
+        };
+        self.plan_exec_gosub(st, pc, target, args)
+    }
+
+    fn plan_exec_go_dynamic(
+        &mut self,
+        st: &mut ExecState,
+        pc: u32,
+        label: &ExprProgram,
+    ) -> Result<StepOutcome, VmError> {
+        let Some(label) = self.resolve_dynamic_label(st, label, true)? else {
+            return Ok(StepOutcome::Continue);
+        };
+        let target = IrTarget {
+            script_id: label.script_id,
+            pc: label.pc,
+        };
+        self.plan_exec_go(st, pc, target, label.base_a, label.base_b, false)
     }
 
     fn plan_exec_go(
