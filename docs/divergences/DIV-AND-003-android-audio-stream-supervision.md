@@ -1,6 +1,7 @@
 # DIV-AND-003 · 音频交付层:AAudio 断流必须重建;模拟器音频不可作为听感判据
 
 - 状态:`fixed(port)`(2026-11-01)
+- 2026-12-23 注:音频交付层源文件现位于 `crates/yu-platform/host-mobile/src/sound.rs`(`host-android/src/sound.rs` 重复死副本已删除,`host-android/src/lib.rs` re-export `yu_host_mobile::sound`);本档案以下早期路径记录保留作历史。
 - 影响面:`yu-platform/host-android`、`yu-sound`(仅新增计数,语义不变)
 - 关联:DIV-AND-002(跨平台硬编码收口)、`PROGRESS.md` 成果
   `AUDIO-ANDROID-DEVICE`

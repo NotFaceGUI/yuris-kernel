@@ -1,6 +1,6 @@
 # DIV-GFX-108 · v2 表面模型取证结论与 G1–G6 门禁状态(2026-12-20)
 
-- 状态: **部分 fixed(结构落地 + CPU 表面像素参考);G1–G5 已补 0.495 静态证据;G6 已补 LET/v555 帧证据(见 DIV-RT-090)**
+- 状态: **部分 fixed(结构落地 + CPU 表面像素参考);G1–G5 已补 0.495 静态证据;G6 已补 LET/v555 帧证据(见 DIV-RT-090)；2026-12-23 主人已豁免旧测试/golden 门禁，批次 B/C 继续清理但门禁保持 RED（见文末）**
 - 证据基线:官方 0.495 SDK `yu-ris.exe` SHA-256 `4f5eefa3…`(报告 §2.0/§12/§14)
 - 关联:`DIV-GFX-051/058/063/066/068/072/075/076/082/084/085/088/097/098/105/107`
 
@@ -169,3 +169,10 @@
   像素只经命令时刻 `SurfaceSession` 的 `paint_draws`/`paint_layout` 写入层表面。
 - **布局 DTO 收口**：`TextLayoutFrame.target` 改为必填 `LayerId`，移除兼容
   `origin` 字段；JSON/探针同步。
+
+## 2026-12-23 批次 0 门禁记录（主人已豁免旧测试/golden，继续清理；门禁仍 RED）
+
+- 当前 HEAD `cf119ae` 在 `<project-eris>` release `case --all` 为 **0 passed / 9 failed**：9/9 `display_json_sha256` 与 `ops_total` 不等，2/9 `png_sha256`、2/9 `save_state_sha256` 不等；`yu-gfx` `eris_first_screen` 2 项 `total ops` 期望 5 实际 4（注：2026-12-23 审查轮 debug 复跑 `eris_first_screen` 4/4 passed，旧 2 FAIL 不再复现；`<project-eris>` case golden 仍 9/9 FAIL，不更新 golden）。
+- 该提交落地本档案 G1/G4 及 `DIV-GFX-109`/`DIV-GFX-110` 与 `TASK/RESTART` 修正，但未更新 `cases/*.json` 与 `eris_first_screen` 期望，且 PROGRESS 验证段未包含真实样本 case 结果。当前失败与“官方语义修复后 golden 漂移”一致，**不得直接 `--update` 掩盖**。
+- **2026-12-23 主人裁决**：主人明确指示“测试不用管，继续按任务书一口气清理完”。因此不更新 golden/cases/`eris_first_screen`，批次 B/C 与后续清理继续；上述门禁保持 **RED** 挂账，任务书退出条件 2 尚未满足，后续汇报不得写成门禁已恢复/全绿。
+- 详见 `docs/tasks/v2-pre-perf-cleanup-audit.md`、`PROGRESS.md` 成果 `V2-PRE-PERF-A` / `V2-PRE-PERF-BC`；原始输出 `target/tmp/pre-perf/case-eris-all.log`、`test-yu-gfx.log`。

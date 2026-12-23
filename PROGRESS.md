@@ -22624,3 +22624,199 @@ cargo test -p yu-gfx --tests --locked --offline --no-fail-fast
 cargo test -p yu-engine --tests --locked --offline --no-fail-fast
   → lib 107 passed;capture_snapshot 7 passed;其余集成全绿
 ```
+
+## 成果 V2-PRE-PERF-A · 批次 0/A 门禁核对、遗漏审计与四类桌面基线（2026-12-23，阻塞待主人确认）
+
+> 历史记录：主人随后已豁免旧测试/golden 并指示继续批次 B/C（见本节末尾“任务书复选框与下一步”及 `V2-PRE-PERF-BC`/`V2-PRE-PERF-REVIEW`）；门禁仍 RED，退出条件 2 未满足。
+
+按 `docs/tasks/v2-pre-perf-cleanup-task-book.md` 执行批次 0/A；**未修改任何产品源码、golden、游戏数据/样本，未执行 git 写操作**；新增审计/基线文档 `docs/tasks/v2-pre-perf-cleanup-audit.md`（未提交），原始日志/CSV/JSON/临时脚本在未跟踪 `target/tmp/pre-perf/`。
+
+### 批次 0 正确性门禁：RED（阻塞，需主人裁决）
+
+- `cargo build --release -p yu-cli --locked --offline` → exit 0（2.71s）；`cargo check --workspace --all-targets --locked --offline` → exit 0（`target/tmp/pre-perf/build-release.log`、`cargo-check.log`）。
+- `<project-eris>` release `case --all` → **0 passed; 9 failed; 9 total**（`target/tmp/pre-perf/case-eris-all.log`）：9/9 `display_json_sha256` 与 `ops_total` 不等；另 `png_sha256` 2/9（`symptom-ingame-config`/`symptom-ingame-save`）、`save_state_sha256` 2/9（`save-load-loop`/`save-title-flow`）不等。
+- `cargo test -p yu-gfx --tests --locked --offline --no-fail-fast` → `tests/eris_first_screen.rs` 2 failed（`total ops` left=4 right=5），其余套件通过（`test-yu-gfx.log`）。
+- `cargo test -p yu-engine --tests --locked --offline --no-fail-fast` → lib 107 passed、其余集成通过；`tests/export.rs` 首次因 `TEMP` 不可写失败，改用 `<side-repo>/workbench/tmp` 复跑 `cargo test -p yu-engine --test export` → 3 passed（环境问题，`test-yu-engine-export.log`）。
+- 归因（待主人确认，不擅自改 golden）：`cf119ae` 落地 `CG[FILE]` 透明灰归一化（DIV-GFX-109）、`CGACT` 组/根前置重算（DIV-GFX-110）、`TASK/RESTART` 续帧语义，但未更新 `cases/*.json` 与 `eris_first_screen` 期望；`cf119ae` 的 PROGRESS 验证段未包含真实样本 case 结果。当前失败与“语义修复后 golden 漂移”一致，但更新 golden 属正确性决策，需主人确认后再处理；B/C 在此之前不开工。
+
+### 审计清单亮点（完整表见审计文档）
+
+- **已确认残留/需修改**：双 `TextureStore` + `insert_shared`/`cached_shared`/`provide_asset_arc`/`shared_preloads`/双 `prefetch_assets`（B1/H-07）；`SurfaceStore.assets` 第三张资产表无回收/清理（内存无界风险，B1）；双 `TextComposer`/`FontSource` 导致每次启动 2 次系统字体枚举（B2/H-09）；`wgpu` 三份 `ReadbackCache` + 仅写不读的 `snapshot_registry` 死镜像（B3）；`SurfaceStore.history` 写-only、`readback_cache`/`put_pixels` 生产未用（B4）；`SnapshotSource` trait 死代码、`TickOutcome.direct`/`TickOutput::Direct(FrameReport)` 字段未读、`#[allow(dead_code)]` helper（B4）。
+- **文档失实**：`yu-rt/src/tables.rs:128-135` 仍有 `YscmTable.format: CommandTable`（PROGRESS `V2-VM-REDUNDANCY-2` 声称已删，`git show 097c161 --stat` 未触及 `tables.rs`）；`ParamTable::from_tables` 仍整份 clone `YscmTable` 并另建名字投影（B4）。
+- **VM 残留**：`plan_exec.rs:1493` `_ => slow("handler")` 仍覆盖 SAVE/LOAD/FONT/SOUND/FILEINFO/FILEACT/SOUNDINFO/TASKINFO/MATH 等；参考 `eval_window` 与 Plan `ExprProgram` 两套求值；`ExecState`/`TaskNode` 双 `script_id/pc` 每次回写、`exec` map+`exec_slot` 双持有、`GosubFrame` 内嵌 `V555Frame`（批次 C；`VariableStore` 与任务 TINT 寄存器需先按官方语义审计再决定）。
+- **外围重复**：`yu-sound` 的 `wav_chunk` 在 `decode.rs`/`meta.rs` 重复、整段与流式两套 OGG 解码、`mixer.rs`/`movie.rs` 两套重采样混音；`host-android` 与 `host-mobile` 的 `sound.rs`/`logging.rs`/`movie.rs`/`present*.wgsl` 字节完全相同；CLI `bench/case/desktop/run` 各自 boot/帧循环/统计 harness；两套自动编码检测（`yu-vfs::encoding::detect` 生产无调用，`yu-format::codec::auto::detect` 由 `export.rs` 使用）；PNG/BMP/GIF/JPEG/WebP 头仍由 `yu-rt::image` 本地解析（B4）。
+- 已删干净核验：`SurfaceCommand/SurfaceDriver/SurfaceServices/SessionServices/surface_commands/emit_surface/SessionServices/SurfaceSink/MockSurfaceSink/SurfaceKey/latest/surface_epochs/surface_versions` 与 `RenderService/WgpuSnapshotSource/present.wgsl/bind_screen` 在 `crates/` 无桌面生产残留（仅测试局部 `StoreSampler` 结构名）。
+
+### 四类桌面 release 基线（详见 `target/tmp/pre-perf/desktop/summary.txt`）
+
+命令口径：`run --mode desktop --no-sound --plan-ir=on --frame-stats ... --spike-log ... --spike-ms 20 --perf-probe --tick-split --asset-timing --log-file ... --log-level info --save-root target/tmp/pre-perf/save-*`；脚本 `target/tmp/pre-perf/scripts/{koto-normal,koto-fastforward,koto-dense}.json`，存档读档用 `<project-eris>` `cases/save-load-loop.json`；均 exit=0、`readback_bytes_sum=0`。
+
+| 场景 | 帧数 | interval p50/p95/p99/max ms | work p50/p95/p99/max ms | tick p50/p95/p99/max ms | render avg/p95 ms | RSS max / Private max MiB | 资产 decode 合计 / 最大单张 | 字体枚举 |
+|---|---:|---|---|---|---|---|---|---|
+| 正常游玩 `<game-b>`（koto-normal） | 1500 | 16.62/17.09/17.19/99.90 | 1.15/2.35/7.62/93.01 | 0.86/1.64/6.82/92.25 | 0.11/0.37 | 508.4 / 738.3 | 119 项 / 72.6ms / 17.7ms（17.85MB 1332x3351 PNG） | 2 次（87+75ms） |
+| 快进/高频推进 `<game-b>`（koto-fastforward） | 2000 | 16.61/17.09/17.28/99.87 | 1.26/7.34/13.90/90.87 | 0.96/6.73/13.10/90.08 | 0.11/0.33 | 668.5 / 897.0 | 127 项 / 133.9ms / 22.8ms（19.57MB 1638x2987 PNG） | 2 次（86+75ms） |
+| CG/立绘密集 `<game-b>`（koto-dense） | 950 | 16.63/17.06/17.21/100.12 | 1.14/2.33/9.18/94.66 | 0.86/1.89/8.64/93.89 | 0.08/0.28 | 503.9 / 735.2 | 116 项 / 55.4ms / 18.2ms（2 张 17.85MB PNG） | 2 次（80+79ms） |
+| 存档读档 `<project-eris>`（eris-save-load） | 1400 | 16.60/17.07/17.44/83.34 | 1.08/2.05/8.85/72.15 | 0.79/1.55/8.24/70.52 | 0.10/0.17 | 336.1 / 557.8 | 186 项 / 32.2ms / 4.4ms | 2 次（84+79ms） |
+
+- 辅助 headless（`bench <project-eris> --frames 300 --skip-wasm --skip-server --plan-ir=on --render=on --perf-probe`，exit 0，`target/tmp/pre-perf/bench-eris.log`）：steady avg 1.42ms / p50 0.86 / p95 1.16 / p99 6.33 / max 70.88；tick split vm=1.00ms；render plan 0.03/encode 0.01/readback 0.21ms；apply 2579 calls/22.97ms；materialize 5 calls/50.72ms（offscreen 24.23ms/screen 26.48ms/layer 24.36ms/transition 25.95ms）；assets resolve 167/16.20ms/misses=0；`perf store` installs 10/12.72MB, new_tex 1576/70.84MB, asset_provide 167/22.35MB, retire 976。
+- `<project-eris>` `case symptom-enter-story --bench --perf-probe --plan-ir=on`（原始 `target/tmp/pre-perf/case-eris-symptom-enter-story.log`，因 golden 门禁失败 exit 2，但指标可读）：p50 1.11 / p95 1.80 / p99 6.21 / max 107.78ms；`plan_ir fast=15641886 slow=53239 reference=0`；Slow 多数 SAVE 274/LOAD 270/LET 207/GOSUB 50/FONT 36/SOUND 34/SOUNDINFO 25/GO 24/FILEINFO 22/MATH 19/TASKINFO 19/FILEACT 14；surface apply 122.73ms、text paint 95.22ms（160 calls/610 glyphs/cache 66.9%）、materialize 8/101.41ms、assets resolve 172/16.63ms/misses=0。
+- SKIP（未伪造）：movie/emote/Android/iOS/官方同场基线；`<game-a>`/`<v555-1>`/`<v479-x>` 等跨游戏桌面基线待门禁恢复后按任务书 §3 补齐。
+
+### 任务书复选框与下一步
+
+- 任务书 §0.1/§0.2/§8 未勾选任何新项（`H-01~H-21` 全部保持未勾选；§0.1 因正确性门禁未通过保持未勾选）；本批次作为阻塞态记录在审计文档与本节。
+- 请主人确认：1) `cf119ae` 后 golden 门禁按“官方语义修复后更新 expected/eris_first_screen”处理还是视作回归修代码；2) 批次 B/C 优先级与是否进入实现。确认前不修改源码/golden、不进入 B/C。
+
+## 成果 V2-PRE-PERF-BC (2026-12-23) · 批次 B/C 单实例/单一真源/死代码清理与 VM Slow 收口（未提交工作区）
+
+> 指令口径：主人明确“测试不用管，继续按任务书一口气清理完”。未执行任何 git 写操作；仅改产品源码 + 文档，未改 golden/游戏样本/存档字节契约。
+
+### B1 `TextureStore`/预取单实例
+
+- `SurfaceSession` 创建唯一 `Rc<RefCell<TextureStore>>`；`WgpuRenderer` 改持有同一共享句柄，新增 `new_with_context_and_tuning_shared`/`new_with_options_and_tuning_shared`/`textures_handle`，旧构造入口仍包 `Rc<RefCell<_>>` 兼容测试/示例；引擎 `Engine::new` 从会话取句柄，重启时保留渲染器跨代际 store 并回挂会话。
+- 删除 `TextureStore::insert_shared`/`cached_shared` 与 `SurfaceStore::provide_asset_arc` 跨 store 桥接；删除 `shared_preloads`、`sweep` 反向共享和引擎双重 `prefetch_assets` 提交；`MOVIE` 注入只写一次。
+- `SurfaceStore.assets` 改为测试/独立拥有的强表 + 生产 `asset_refs: Weak<Texture>` 投影（唯一像素真源 = `TextureStore`，LRU 回收后自动失效），会话注入改 `provide_asset_weak`，每 300 帧清理死弱引用；保留 `asset_provide` 诊断计数口径。
+
+### B2 `TextComposer`/`FontSource` 单实例
+
+- `SurfaceSession` 创建唯一 `Rc<RefCell<TextComposer>>`，渲染器共享同一句柄（`set_text_composer_handle`）；删除会话配置块与第二份 `warm`/`check`；字体枚举、warm、`--font`/`--font-lock`/`patch_font`/隧道/变换/UIF/host font bytes/缺字回退都作用于同一实例；`Engine::new` 在共享后同步 boot 期间被补丁/翻译打开的 `font_fallback`；重启沿用渲染器文本合成器。
+- `Switch`：桌面启动日志系统字体枚举由 **2 次** 降为 **1 次**（`font_system_enumerations=1`）；`FONTINFO` 与 glyph 统计同源。`font_summary`/`forced_font` 改返回 owned `String`（RefCell 不能返回借用），同步调整 `patch_font_boot` 3 处 `.as_deref()`。
+
+### B3 wgpu 读回/快照登记
+
+- 删除无读者的 `snapshot_registry`/`snapshot_registry_rev`/`refresh_snapshot_registry` 与 `TargetSet.snapshot_rev` 镜像；`TargetSet.snapshots` 保持唯一权威快照表（`snapshot_refs` 仅调试 `dump_layers` 用）。
+- 三份 `ReadbackCache` 合并为 `ReadbackPool`：1 个主屏流式槽（跨帧保留挂起映射/`last`）+ 最多 2 个独立同步槽按尺寸匹配复用（供缩放/快照/`dump_layers`）；`reset` 只重置流式槽（与原行为一致）；公开 `ReadbackCache` 仍保留兼容测试。
+- 删除从未构造的 `DrawKind::TransitionPsd` 分支与仅写不读的 `FramePlan.transition_buffers` 管线（`DrawKind::TransitionPsc`/bind groups 保持）。
+
+### B4 元数据/编码/死代码/外围
+
+- `YscmTable.format` 改 `Arc<CommandTable>`；`BootTables.yscm` 改 `Arc<YscmTable>`（表克隆/共享 O(1)）；`ParamTable` 持有 `Arc<YscmTable>`，`from_tables` 不再整表 clone；`SoundHost`/`SaveHost` 改持 `Arc<YscmTable>`。
+- 自动编码检测算法归位 `yu-format::codec::text_encoding`（原 `yu-vfs::encoding` 全文迁入并保留单测）；`yu-vfs::encoding` 变薄 re-export，保留 `Decision`/候选顺序/证据行 API；`yu-format::codec::auto::detect`（export 采样池评分）语义不变。
+- 图片头尺寸解析归位 `yu-format::image_header::dimensions`（YCG/YDG 委托同 crate 模块；PNG/WebP/BMP/GIF/JPEG 头单点）；`yu-rt::image::pixel_size` 变薄委托；`last_component`/`has_extension`/`ends_with_ascii_ci`/`strip_image_extension` 归位 `yu-format::image_ext`，`yu-gfx::texture_store` 与 `yu-rt` 扩展名判定共用。
+- 删除 `SnapshotSource` trait（含 README 旧条）、`TickOutcome.direct` 字段、`TickOutput::Direct(FrameReport)` 未读字段（改 unit 变体）、`TransitionPsd`/`transition_buffers`、`movie::PROBE_ERROR`、`current_task`/`param_names`/`coerce_param` 三个 `#[allow(dead_code)]` helper。
+- `SurfaceStore` 删除写-only `history`/`history()`、`readback_cache`/`put_pixels`；`read_layer_pixels/sample_layer_by_id` 直接读当前版本不可变像素；迁移内部单测 `read_layer_pixels_and_sample_use_version_pixels`。
+- `yu-save::image_block::encode` 直接在输出缓冲就地 R/B 交换（去临时 BGRA Vec + 整段二次拷贝，保留尾随<4 字节行为）；`yu-render-core::png::png_bytes_rgba` 避免 `capture.rs` restore 克隆整图构造 `Surface`；存档字节布局/压缩不变。
+- `yu-sound::decode::wav_chunk` 提为 `pub(crate)` 供 `meta` 复用，删 meta 重复实现。
+- 删除 `host-android` 与 `host-mobile` 字节相同的未引用死文件 `src/sound.rs`/`logging.rs`/`movie.rs`/`present.wgsl`（android lib 已 re-export mobile；`present.rs` 用 shared `present_blit`）。
+- CLI 新增 `stats.rs` 共用 `percentile/sorted_percentile`（bench/case 分位口径不变）；`HostTuning::apply_to_options` 统一 run/desktop/case/bench 的 `plan_ir/tuning/gpu_backend/gpu_adapter` 映射。
+
+### C VM 简化残留（本轮落地部分）
+
+- `plan_exec.rs` 抽出共享表达式栈机 `eval_plan_ops_stack`，`eval_plan_expr` 与左值求值共用同一 op 语义；新增 `FastOp::LetComplex`（通用左值指令流预编译为栈程序，支持嵌套数组取值/多下标/复合索引，基址仍限定用户变量，诊断/错误顺序对齐参考 `eval_lvalue_instrs_with`）、`FastOp::GosubDynamic`、`FastOp::GoDynamic`（动态标签运行时求值，错误文案/空标签/深度处理复用参考语义）。
+- 结果（`case symptom-enter-story --bench --perf-probe --plan-ir=on`，release；golden 仍按主人指示忽略）：`plan_ir fast=15641886 slow=53239 reference=0` → `fast=15643607 slow=51518 reference=0`（-1721 slow 步；LET slow 207→62 仅剩 sysvar `let.var` 57，GO 24→0，GOSUB 50→28 剩常量缺失/空标签 label 回退）；`display_json_sha256` actual 与基线逐字节相同（`127b219d...`），`ops_total` actual=23 不变。
+- 审计判定延后项（需独立 gate，不在本轮冒险改）：`SAVE/LOAD/FONT/SOUND/SOUNDINFO/FILEINFO/FILEACT/MATH/TASKINFO/EMOTE` 等 handler Slow 站点（涉及事件顺序/宿主交互/诊断密集，需逐命令预编译窗口或共享执行体）；`eval_window` 参考栈机与 Plan 栈机仍各自保留（共享底层 `expr::binary`/`compound` 与 Plan 栈机 op 语义，完整统一需 V-02 独立差分）；`ExecState`/`TaskNode` 双 pc、`GosubFrame/V555Frame`、`VariableStore` vs 任务 TINT/TFLT/TSTR 寄存器已逐项核对（后者是不同官方空间；双 pc 是调度/`SCRIPTPOS` 高风险面），留独立结构 gate。
+
+### 验证（本机 release/debug）
+
+```text
+cargo check --workspace --all-targets --locked --offline                → exit 0
+cargo build --release -p yu-cli --locked --offline                      → exit 0
+cargo test -p yu-rt --tests --locked --offline --no-fail-fast           → PASS（lib 185；consistency 4；corpus 11；corpus_golden 4；corpus_v2 3；fixture 169 passed/7 ignored；golden 3；plan_ir 7；translation_calls 2；translation_scenario 2）
+cargo test -p yu-engine --tests --locked --offline --no-fail-fast       → PASS（lib 107；capture_snapshot 7；emote_eris 1；export 3；movie_audio_log 1；patch_font_boot 2；project_layout 1；text_sync 2；translation 2）
+cargo test -p yu-save --lib --locked --offline                          → PASS（52 passed; 3 ignored；需 YURIS_SAMPLE_ERIS_ROOT 指向 <project-eris> 且设 YURIS_SAMPLE_SDK0495）
+cargo test -p yu-format -p yu-vfs -p yu-sound --tests --locked --offline
+   → yu-format PASS（111 lib + corpus_eris 1 + corpus_v2 2 + legacy_yssd 1 + legacy_ystl 1 + legacy_ysv 1 + synthetic 23 + yssd_legacy 2 + yssd_roundtrip 2）
+     yu-vfs PASS（51 lib + equivalence 16 + legacy_sample 3 + nul_xor 2 + real_sample 11）
+     yu-sound 未设 YURIS_SAMPLE_SDK0495 时 PASS（lib 21 + state 56；gated OGG 用例 SKIP）
+     yu-sound 设 YURIS_SAMPLE_SDK0495 时 FAIL 2（state 54 passed/2 failed：gated_ogg_load... 装载当帧 decoded_frames=67008≠0、gated_ogg_loop_wrap... seeks=0；与本轮 yu-sound 改动（仅 wav_chunk 去重/Arc yscm）无关，留后续音频项归因）
+cargo test -p yu-gfx --tests --locked --offline --no-fail-fast          → PASS（lib 117 + 各集成；含本轮新增 asset_weak 1；eris_first_screen 4/4 passed；旧审计 2 failed 不再复现，但仍不改 golden）
+cargo test -p yu-backend-wgpu --tests --locked --offline --no-fail-fast → FAIL 3（仅 `v2_surfaces` 10 passed/3 failed：root/group/transition CPU 参考阶段期望与 cf119ae 语义漂移一致；lib 17、external_texture 7、pipeline_plan 3、plan_scaling 1 ignored、wgpu 20（含新增 GPU readback 槽测试）、wgsl_check 1 均 PASS）
+release 桌面四场景复测（target/tmp/pre-perf/post-desktop/summary.txt）：
+  koto-normal 1500f exit0 readback=0 ws_max=496.4MiB(基线508.4) priv_max=732.2MiB(738.3) font枚举1(基线2)
+  koto-fastforward 2000f exit0 readback=0 ws_max=656.2MiB(668.5) priv_max=891.6MiB(897.0) font枚举1
+  koto-dense 950f exit0 readback=0 ws_max=488.0MiB(503.9) priv_max=724.1MiB(735.2) font枚举1
+  eris-save-load 1400f exit0 readback=0 ws_max=334.3MiB(336.1) priv_max=558.2MiB(557.8) font枚举1
+```
+
+- 风险/回退：B1 弱引用资产投影只改所有权不改像素；回退点为 `surface_store.rs`/`surface_session.rs`/`engine.rs`/`wgpu/lib.rs` 改动；B2 共享 composer 若遇回退单测/桌面字体需查 `set_text_composer_handle`/重启回挂；B3 `ReadbackPool` 槽池行为按原单缓冲语义（流式槽独立、同步槽最多2）；B4 各小项彼此独立可单文件回退；C 的 `LetComplex`/动态 Goto 仅把 Slow 路径提前到 FastOp，保留 `--plan-ir=off` oracle 与参考路径作回退。
+- 遗留环境 SKIP：Android/iOS 实机、movie/emote 脚本场景桌面基线未复测；`eris_first_screen`/`v2_surfaces` 旧期望未改（按主人指示忽略测试/golden；本轮 debug 复跑 `eris_first_screen` 4/4 passed，`v2_surfaces` 仍 3 failed）。
+
+## 成果 V2-PRE-PERF-REVIEW (2026-12-23) · 审查问题修正、B1/B2/B3/C 回归测试与四场景/跨游戏复测（未提交工作区）
+
+> 指令口径：主人指出上一轮文档虚假完成状态/空标签文案 bug/缺少 B1/B2/B3/C 最小回归测试与完整复测；本轮先修审查问题（文档+冒号文案），再补测试、重跑基线。未执行任何 git 写操作，未改 golden/cases/游戏样本/存档契约。
+
+### 审查修正与新增回归
+
+- **空标签文案 bug**：`crates/yu-rt/src/vm/plan_exec.rs` `resolve_dynamic_label` 空标签文案改为 `标签不存在:(空标签)`，与参考 `handlers/control.rs:743/796` 逐字一致。
+- **`crates/yu-rt/tests/plan_ir.rs`（plan_ir 7 passed；新增 2）**：
+  - `plan_ir_matches_reference_on_let_complex_lvalue`：嵌套数组 `@arr[@idx[0],0]` 写入/复合加/回读、二维下标/多下标/通用左值栈机，与参考 `eval_lvalue_instrs_with` 逐值逐诊断一致；错误顺序测试确认左值下标类型错误先于 RHS 求值（RHS `_STR[9999]` 诊断不得出现）。
+  - `plan_ir_matches_reference_on_dynamic_labels`：动态 GOSUB/GO 空标签/缺失标签/非字符串错误文案逐字一致（锁定冒号文案）；`go_empty` 为 no-op；用精确 555 `_STR[9999]` 读侧静默回退作副作用探针，确认标签表达式只求值一次、GOSUB 标签失败时不得先求值参数；动态 GOSUB 带参 + 动态 GO 成功路径 fast>0、ref=0、结果一致。
+- **B1 回归**：
+  - `crates/yu-gfx/tests/asset_weak.rs::weak_asset_eviction_reload_and_diagnostics_match_single_store`：唯一 store 首次解码+透明灰归一化→预算回收弱引用失效→prune→隐藏层(A=0)保留像素→再 CG 重新解码→ONMOUSE/ONMOUSE2 采样→CGACT `:/W0/` 根前置重算+COPY2 合成→SAVE 读层→CGEND/reclaim/回收后 ensure_asset_shared + SurfaceStore.load 像素一致→缺资产 `asset_misses`/`perf.asset_misses`/`TextureStore.issues` 同源；合法资产不新增 miss/issue。
+  - `crates/yu-gfx/src/surface_store.rs::tests::weak_asset_refs_expire_and_prune_removes_dead_keys`：弱引用升级/失效/prune 清死键/live 保留/`provide_asset` 接管移除旧弱引用/非法尺寸忽略。
+- **B2 回归**：
+  - `crates/yu-gfx/src/text_compose.rs::tests::fallback_tunnel_transform_config_stays_on_unique_composer`：fallback 切换作用到已建 renderer，`set_tunnel`/`set_transform` 清解码缓存并改变解码结果，恢复后失效。
+  - `crates/yu-engine/tests/patch_font_boot.rs::shared_text_composer_survives_restart_and_keeps_config`：`WgpuRenderer::text_composer_handle` 与 `SurfaceSession::text_handle` `Rc::ptr_eq`；patch_font 强制字体、warm 幂等、`FONTINFO[NUM]` 与 composer `font_families().len()` 一致、renderer/session glyph 统计相同；`restart()` 保留同一 composer 指针/force_font/font_summary；`--font-lock` 同样共享唯一实例。
+- **B3 回归**：
+  - `crates/yu-render/wgpu/src/readback.rs::tests::readback_pool_slots_isolated_and_reset_stream_preserves_scratch`：同步槽最多 2 个、同尺寸复用、新尺寸轮换、流式槽不受影响、`reset_stream` 只清流式槽。
+  - `crates/yu-render/wgpu/tests/wgpu.rs::readback_pool_gpu_sync_and_stream_slots_are_isolated`：真实 GPU 同帧多次同步读(2x2/4x4/2x2 复用槽)、流式槽独立读、`reset_stream` 后流式/同步槽均可继续精确读回（`wgpu` 20 passed）。
+- **文档修正**：任务书顶部状态/§0.1/§0.2；`v2-surface-direct-delete-task-book.md` §8 #11/#16/#18/#19/#21-#24；`docs/tasks/v2-pre-perf-cleanup-audit.md` §0/§1/§4/§5.1；`DIV-GFX-108` 顶部与尾部主人豁免/门禁 RED；`host-android/README.md` `src/sound.rs` 过时引用；上节验证计数矛盾已改为明确 PASS/FAIL/SKIP。
+- **复选框状态**：`H-07` 验收完成已勾；`H-09` 保持未勾（单实例/枚举1次/glyph同源已验证，`paint_layout`/`paint_draws` 每字分配检查留 Phase 5）；`H-11`/`H-15`/`H-21` 保持未勾并写明剩余；§0.1 第 32 条按“改动前先写测试”字面保持未勾；`§8 #16` 保持未勾（门禁 RED）。
+
+### 本轮验证（原始日志 `target/tmp/pre-perf/review-*`）
+
+```text
+cargo check --workspace --all-targets --locked --offline          → exit 0 (review-check.log)
+cargo build --workspace --all-targets --locked --offline          → exit 0 (review-build-all.log)
+cargo build --release -p yu-cli --locked --offline                → exit 0 (review-build-release.log)
+cargo test -p yu-rt --tests --locked --offline --no-fail-fast     → PASS (lib 185; plan_ir 7; fixture 169/7 ignored; 其余全绿) (review-test-rt.log)
+cargo test -p yu-engine --tests --locked --offline --no-fail-fast → PASS (lib 107; patch_font_boot 2; 其余全绿) (review-test-engine.log)
+cargo test -p yu-gfx --tests --locked --offline --no-fail-fast    → PASS (lib 117; asset_weak 1; eris_first_screen 4/4; 其余全绿) (review-test-gfx.log)
+cargo test -p yu-backend-wgpu --tests --locked --offline --no-fail-fast → FAIL 3 (仅 v2_surfaces root/group/transition 旧期望漂移;
+    lib 17 / wgpu 20 / external_texture 7 / pipeline_plan 3 / wgsl_check 1 PASS) (review-test-wgpu.log)
+cargo test -p yu-format -p yu-vfs -p yu-sound -p yu-save --tests --locked --offline --no-fail-fast
+  yu-format: PASS (111 lib + yssd_roundtrip 2 等全绿)
+  yu-vfs: PASS (51 lib + equivalence 16 + real_sample 11 等全绿)
+  yu-save: 首次因未设 YURIS_SAMPLE_ERIS_ROOT 1 failed；设置后 --lib 52 passed/3 ignored PASS (review-test-save.log)
+  yu-sound: 未设 YURIS_SAMPLE_SDK0495: PASS (lib 21 + state 56, gated SKIP; review-test-sound-default.log)
+            设 YURIS_SAMPLE_SDK0495: FAIL 2 (state 54 passed/2 failed: gated_ogg_load... decoded_frames=67008≠0;
+            gated_ogg_loop_wrap... seeks=0；yu-sound 本轮 diff 仅 wav_chunk 去重/Arc yscm，未改 OGG/state/stream；review-test-other.log)
+release <project-eris> case --all → 0 passed; 9 failed; 9 total (review-case-eris-all.log；与 A 审计一致，全部 display/ops 漂移，
+    2/9 png、2/9 save_state 不等；按主人豁免不更新 golden)
+release <project-eris> case symptom-enter-story --bench --perf-probe --plan-ir=on → exit 2 golden FAIL，指标可读：
+  frames=1000 wall=2.08s p50=1.48 p95=3.80 p99=7.31 max=109.88ms；plan_ir fast=15643607 slow=51518 reference=0；
+  Slow 分布 SAVE 242 / LOAD 238 / LET 62(let.var57) / GOSUB 28 / FONT 36 / SOUND 34 / SOUNDINFO 25 / FILEINFO 22 /
+  TASKINFO 19 / MATH 18 / FILEACT 14 / EMOTE 13；display_json_sha256 actual=127b219d... 与基线一致；ops_total actual=23
+  （expected=124）；caseperf apply=50.79ms text_paint=10.65ms glyphs=610 cache hit=0.669 materialize=8/119.79ms
+  assets resolve=172/22.53ms misses=0（review-case-eris-symptom.log）
+release <project-eris> bench --frames 300 --skip-wasm --skip-server --plan-ir=on --render=on --perf-probe → exit 0
+  on/off 守恒 display_sha256 一致 (c3f20172ee76)；steady 300f 680ms 441.1fps avg=2.27 p50=1.24 p95=3.46 p99=15.39 max=91.18ms；
+  tick split vm=1.32 build=0.15；render plan=0.05 readback=0.66；surface apply 2579/13.95ms；materialize 5/59.20ms；
+  assets resolve 167/6.50ms misses=0；plan_ir steady fast=0 slow=0 ref=0（review-bench-eris.log / .csv / .json）
+跨游戏 R0 expected（target/tmp/p6-r0/cases，release）：
+  unionism  FAIL ops expected=541 actual=41; display expected=4d389c.. actual=7f3b3d..; save expected=3381cf.. actual=205a5c..
+  dorei2    FAIL ops expected=217 actual=19; display expected=613764.. actual=babf32..; png expected=d2dbac.. actual=83956d..; save expected=0a4dd9.. actual=a0f892..
+  kuro2     FAIL ops expected=117 actual=18; display expected=79d066.. actual=104d60..（png/save 未报 diff）
+  shikisho  FAIL ops expected=33 actual=14; display expected=c87516.. actual=7ec25f..; png expected=ef4d29.. actual=af65f7..
+  → 4/4 FAIL：expected 仍是 cf119ae 之前旧职责模型（ops/display 大漂移）；本轮不改 expected；
+  但 cf119ae 基线二进制（git archive HEAD 只读复制到 target/tmp/pre-perf/head-cf119ae 后构建，
+  review-build-cf119ae.log exit 0）对同 4 case 及 eris symptom 的 actual 与当前逐字节一致
+  （review-cf119ae-cross-*.log / review-cf119ae-case-symptom.log）⇒ 非 B/C 新增漂移，是 cf119ae 旧 expected。
+  <game-b> 无预存 expected：用 cf119ae 对临时 koto-start case（target/tmp/pre-perf/koto-case-check）
+  生成期望 display=a4c0c0ea... / png=840fc90d... / ops=18 后当前 release PASS（review-current-koto-verify.log）。
+  <game-a> kemonomichi2.exe 未在 <games> 找到 → SKIP。
+```
+
+### 四场景桌面 release 前后对比（同参数；`desktop/summary.txt` → `review-desktop/summary.txt`）
+
+| 指标 | normal 基线→本轮 | fastforward 基线→本轮 | dense 基线→本轮 | eris-save-load 基线→本轮 |
+|---|---:|---:|---:|---:|
+| 帧/稳态帧 | 1500/1495→1500/1495 | 2000/1995→2000/1995 | 950/945→950/945 | 1400/1395→1400/1395 |
+| interval ms avg/p50/p95/p99/max | 16.87/16.62/17.09/17.19/99.90 → 16.91/16.63/17.07/17.24/100.23 | 16.93/16.61/17.09/17.28/99.87 → 17.00/16.64/17.06/17.37/100.11 | 16.97/16.63/17.06/17.21/100.12 → 17.00/16.64/17.05/17.15/100.07 | 16.97/16.60/17.07/17.44/83.34 → 17.03/16.63/17.05/17.33/99.95 |
+| work ms avg/p50/p95/p99/max | 1.56/1.15/2.35/7.62/93.01 → 2.13/1.73/2.68/9.13/96.71 | 2.15/1.26/7.34/13.90/90.87 → 2.85/1.86/8.56/16.44/97.09 | 1.65/1.14/2.33/9.18/94.66 → 2.13/1.65/2.72/10.32/96.69 | 1.51/1.08/2.05/8.85/72.15 → 2.01/1.71/2.36/9.74/71.75 |
+| tick ms avg/p50/p95/p99/max | 1.25/0.86/1.64/6.82/92.25 → 1.66/1.28/2.11/8.40/95.78 | 1.82/0.96/6.73/13.10/90.08 → 2.35/1.37/7.92/15.78/96.22 | 1.35/0.86/1.89/8.64/93.89 → 1.68/1.22/2.21/9.68/95.74 | 1.17/0.79/1.55/8.24/70.52 → 1.50/1.23/1.74/9.05/70.29 |
+| render ms avg/p50/p95/max | 0.11/0.05/0.37/4.56 → 0.12/0.10/0.20/4.75 | 0.11/0.07/0.33/1.93 → 0.14/0.11/0.30/5.84 | 0.08/0.05/0.28/0.74 → 0.10/0.09/0.19/0.49 | 0.10/0.08/0.17/2.32 → 0.14/0.14/0.22/0.64 |
+| draw ms avg/p95/max | 0.16/0.24/1.73 → 0.26/0.35/0.59 | 0.17/0.26/1.54 → 0.27/0.36/0.55 | 0.16/0.25/1.74 → 0.26/0.34/0.59 | 0.18/0.28/1.55 → 0.27/0.37/0.72 |
+| uploads / upload_bytes | 450/199,100,020 → 450/195,471,420 | 1068/676,090,920 → 1070/670,600,044 | 250/119,826,964 → 250/119,826,964 | 529/58,773,804 → 532/59,731,028 |
+| readback_bytes_sum | 0→0 | 0→0 | 0→0 | 0→0 |
+| long >16.7/20/33/50 | 563/8/8/3 → 523/9/9/4 | 705/16/16/7 → 768/18/17/8 | 371/7/6/3 → 381/7/6/4 | 488/11/11/5 → 519/14/14/5 |
+| WS max / avg MiB | 508.4/385.1 → 499.2/376.8 | 668.5/451.7 → 656.7/445.0 | 503.9/350.1 → 488.9/339.1 | 336.1/305.5 → 333.2/301.4 |
+| Private max / avg MiB | 738.3/601.9 → 730.5/594.1 | 897.0/671.2 → 890.8/669.6 | 735.2/563.2 → 724.7/556.2 | 557.8/525.5 → 556.5/523.1 |
+| assets / decode_total / bytes | 119/72,599µs/80,830,212 → 119/88,352µs/80,830,212 | 127/133,898µs/189,574,332 → 127/151,108µs/189,574,332 | 116/55,393µs/69,940,212 → 116/59,720µs/69,940,212 | 186/32,248µs/25,275,036 → 186/37,450µs/25,275,036 |
+| 最大单资产 decode | 17,725µs → 19,296µs (`cg/stand/1kot` 17,854,128B) | 22,814µs → 24,031µs (`cg/stand/1tak` 19,570,824B) | 18,201µs → 18,847µs (`cg/stand/1kot`) | 4,438µs → 4,905µs (`cgsys/title/back` 1.92MB) |
+| font 枚举 / 启动 | 2(87+75ms)/total 1144.4ms → 1(124ms)/total 1315.0ms | 2(86+75ms)/1090.9ms → 1(123ms)/1078.0ms | 2(80+79ms)/1078.9ms → 1(118ms)/1084.4ms | 2(84+79ms)/795.2ms → 1(111ms)/892.7ms |
+| spike_rows | 7 → 9 | 15 → 16 | 6 → 7 | 13 → 13 |
+
+- 结论/归因：四场景 exit 0、readback=0、内存四场景均低于基线、字体枚举 2→1；但**本轮同机背景存在高负载进程**（Kettu/AzurPromilia 等），启动 `gpu init` 与字体枚举耗时明显高于基线，tick/work 绝对值整体变慢（不能把该轮绝对值当作 B/C 回归或净加速的干净结论）。保留原值不作粉饰；后续 H-09/H-11/H-15/H-21 需在空闲机复测。前一轮 B/C 后测（`post-desktop/summary.txt`）为中间参考：tick avg 1.58/2.09/1.55/1.39ms、WS max 496.4/656.2/488.0/334.3MiB。
+- 风险/回退：B1 弱引用投影只改所有权不改像素（回退点 `surface_store.rs`/`surface_session.rs`/`engine.rs`/`wgpu/lib.rs`）；B2 共享 composer 失败回退查 `set_text_composer_handle`/重启回挂；B3 `ReadbackPool` 槽池流式槽独立、同步槽最多 2；B4 各小项可单文件回退；C 的 `LetComplex`/动态 Goto 与表达式栈机保留 `--plan-ir=off` oracle/参考路径回退；本轮冒号修复为单行诊断文案。
+- 未完成/下一步：门禁 9/9 case + 跨游戏 4/4 expected 仍 FAIL（cf119ae 旧 golden 未更新，主人豁免，退出条件 2 未满足）；`v2_surfaces` 3 项旧阶段期望未改；`yu-sound` 设 SDK 样本时 2 个 gated OGG 用例 FAIL 待音频项归因；`H-09`/`H-11`/`H-15`/`H-21` 剩余项与 `<game-a>`/`<game-b>` 跨游戏基线按复选框/后续 gate 继续；Android/iOS/movie/emote 桌面基线仍 SKIP。

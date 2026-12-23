@@ -444,19 +444,19 @@ cargo test -p yu-cli --lib --locked --offline
 - [x] `SurfaceStore` 改为具体 inherent 方法，删除 `SurfaceSink::apply`
 - [x] `SurfaceStore` 去 `SurfaceKey` 双表/命令 key 克隆（epoch 收进条目）
 - [x] 删除 `SurfaceSession::apply` / 兼容 prepare/rewrite 路径
-- [ ] 统一渲染器/会话 `TextureStore`（当前仍两套缓存，用 `Arc<Texture>` 桥接）
+- [x] 统一渲染器/会话 `TextureStore`（B1 已落地：`SurfaceSession`/`WgpuRenderer` 共享唯一 `Rc<RefCell<TextureStore>>`，删除 `insert_shared`/`cached_shared`/`provide_asset_arc`/双预取；`SurfaceStore.asset_refs` 弱引用投影 + 周期清理；回归见 `yu-gfx` `asset_weak` 与 `surface_store` 单测）
 - [x] 迁移全部测试与示例到真实表面状态断言
 - [x] `WgpuRenderer` 增加直出 swapchain target 接口
 - [x] `host-desktop` 删除游戏帧全屏 blit，先 acquire 再让引擎直出
 - [x] 桌面 spike 验证：无 blit、readback=0、帧率恢复
-- [x] 全量测试 + `<game-a>` / 跨游戏 / `<project-eris>` 9/9 / 哈希逐字节一致
+- [ ] 全量测试 + `<game-a>` / 跨游戏 / `<project-eris>` 9/9 / 哈希逐字节一致（当前门禁 RED：`<project-eris>` case 9/9 FAIL、跨游戏 pre-cf119ae expected 4/4 FAIL；经 cf119ae 基线构建对拍确认 actual 与当前逐字节一致、非 B/C 新增漂移；`yu-gfx eris_first_screen` 本轮 4/4 passed；2026-12-23 主人豁免旧测试/golden 不更新，退出条件 2 未满足）
 - [ ] 统一像素容器（`Surface`/`Texture`/`PixelSurface`/`CapturedImage`）（`PixelSurface`/`Surface` 已为 `yu_gfx::Texture` 别名；`CapturedImage` 跨层 DTO 待评估）
-- [ ] 统一 `TextureStore` / `TextComposer` / `FontSource` 单实例与缓存
-- [ ] 删除 `RenderService`、合并 wgpu 三份 `ReadbackCache` 与多套快照/层登记（`RenderService`/`WgpuSnapshotSource`/`screen_surface` 已删；三份读回缓存与 `TargetSet` 快照登记待合并）
+- [x] 统一 `TextureStore` / `TextComposer` / `FontSource` 单实例与缓存（B1/B2 已落地：共享唯一 store/composer，删除双实例/双预取/二次 warm；启动字体枚举 2→1 次；回归见 `yu-gfx/tests/asset_weak.rs`、`text_compose` 配置单测、`yu-engine/tests/patch_font_boot.rs` 共享/重启用例）
+- [ ] 删除 `RenderService`、合并 wgpu 三份 `ReadbackCache` 与多套快照/层登记（部分完成：`RenderService`/`WgpuSnapshotSource`/`screen_surface` 已删；三份读回缓存合并为 `ReadbackPool`（流式槽 + 最多 2 同步槽）；`snapshot_registry` 死镜像删除；`GfxState`/`SurfaceStore`/`TargetSet` 三处快照登记分属显示元数据/CPU 像素/GPU 纹理并已在代码注明；`present.rs` 每帧临时集合留 Phase 5）
 - [x] 收敛 `GfxState` `snapshot_*`/`surface_versions`/`surface_epochs` 重复元数据（`surface_versions`/epoch 已删；5 张 `snapshot_*` 表已合并为单一 `SnapshotMeta` 表）
-- [ ] VM：合并参考 handler / Plan IR 语义实现，消除重复 `fill_cmd` 与 slow 切换（大部分完成：IFBLEND/WORD/RETURNCODE/DomainCall(CG/CGACT/CGEND)/Info(CGINFO等)/VARACT/VARINFO/LOOPBREAK/END/WAIT 已 Plan FastOp 并与参考共用语义体；Slow 运行时只剩 0.21% 步数的 LOAD/SAVE/FONT/SOUND/动态 GOSUB/GO/LET 复杂左值等）
-- [ ] VM：合并/按需化 `command_hits`/`prof_*`/plan 计数与双值存储/帧结构（计数已按需；sysvar 与 other handler 已启动期预编译枚举；双值存储/帧结构待做）
-- [ ] 统一 CP932 边界、图片头探测、命令/参数元数据、编码检测入口（CP932 边界/隧道对/YCG-YDG/vfs Codec/YscmTable 副本已归位 `yu-format`；编码自动检测入口仍待做）
-- [ ] 收敛 `yu-save` 图片块/像素转换、`yu-sound` 公共音频核心、host/CLI 重复 harness
+- [ ] VM：合并参考 handler / Plan IR 语义实现，消除重复 `fill_cmd` 与 slow 切换（部分完成：LET 复杂左值/动态 GOSUB/GO 并入 FastOp，共享表达式栈机；ERIS symptom `slow 53239→51518`；`SAVE/LOAD/FONT/SOUND/INFO/FILE/MATH/TASKINFO` 等剩余 Slow 站点需逐命令证据，留独立 gate）
+- [ ] VM：合并/按需化 `command_hits`/`prof_*`/plan 计数与双值存储/帧结构（部分完成：计数按需开关、sysvar/other 启动期预编译、`ParamTable` 共享 `Arc`；`ExecState`/`TaskNode` 双 pc、`GosubFrame`/`V555Frame` 与任务 TINT/TFLT/TSTR 经审计保留/延后，高风险独立 gate）
+- [x] 统一 CP932 边界、图片头探测、命令/参数元数据、编码检测入口（C-01..C-04 已落地：`YscmTable.format: Arc<CommandTable>`、`BootTables.yscm`/`ParamTable` 共享 `Arc`、编码检测迁入 `yu-format::codec::text_encoding` + `yu-vfs` 薄 re-export、图片头/扩展名工具归位 `yu-format`；C-05 热路径派生名字缓存保留并明确共享源）
+- [ ] 收敛 `yu-save` 图片块/像素转换、`yu-sound` 公共音频核心、host/CLI 重复 harness（部分完成：`image_block::encode` 就地交换、`png_bytes_rgba` 去 restore clone、`wav_chunk` 去重、`host-android` 4 个重复死文件删除、CLI `stats.rs`/`HostTuning::apply_to_options`；OGG 整段/流式与 mixer/movie 混音、bench/case/desktop/run 帧循环保留后续音频/harness 清理项）
 - [x] 更新 `PROGRESS.md`（成果记录与原始命令/结果）
 - [ ] Phase 5：VM / 图像动作 / 资产解码 / 渲染性能攻坚（路径对齐之后）

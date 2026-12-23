@@ -40,7 +40,7 @@ L3 宿主                 yu-cli(--mode desktop / headless) · host-android
 
 桌面 cpal 回调是普通线程、缓冲大,阻塞几毫秒也不出事;安卓 oboe/AAudio 回调
 跑在实时优先级、预算几毫秒,**等锁/分配/解码就是爆音**。因此安卓宿主的
-交付层(`host-android/src/sound.rs`)与桌面不同构,但语义等价:
+交付层(现归位 `host-mobile/src/sound.rs`;`host-android/src/sound.rs` 原死副本已删,`host-android` re-export `yu_host_mobile::sound`)与桌面不同构,但语义等价:
 
 ```text
 mixer 线程(THREAD_PRIORITY_AUDIO)    oboe 回调(实时线程)
