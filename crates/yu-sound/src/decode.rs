@@ -76,7 +76,7 @@ impl Pcm {
 
 /// 走 RIFF chunk 链找指定 chunk（`fmt `/`data`），不假设它是第一个 chunk
 /// （JUNK/LIST 前置也成立）。返回 chunk 数据区的 `(偏移, 长度)`。
-fn wav_chunk(bytes: &[u8], want: &[u8; 4]) -> Option<(usize, usize)> {
+pub(crate) fn wav_chunk(bytes: &[u8], want: &[u8; 4]) -> Option<(usize, usize)> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
     }

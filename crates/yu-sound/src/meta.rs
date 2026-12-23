@@ -20,7 +20,7 @@
 
 use yu_log::Diag;
 
-use crate::decode::Codec;
+use crate::decode::{wav_chunk, Codec};
 use crate::error::{self, code};
 
 /// 头部可得的音频元数据。
@@ -385,34 +385,6 @@ fn probe_wav(name: &[u8], bytes: &[u8]) -> Result<AudioMeta, Diag> {
         sample_rate,
         total_frames,
     })
-}
-
-/// 走 RIFF chunk 链找指定 chunk(`fmt `/`data`),不假设它是第一个 chunk。
-/// 与 `decode` 的内部实现同口径(返回数据区 `(偏移, 长度)`)。
-fn wav_chunk(bytes: &[u8], want: &[u8; 4]) -> Option<(usize, usize)> {
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return None;
-    }
-    let mut off = 12usize;
-    while off + 8 <= bytes.len() {
-        let id = &bytes[off..off + 4];
-        let size = u32::from_le_bytes([
-            bytes[off + 4],
-            bytes[off + 5],
-            bytes[off + 6],
-            bytes[off + 7],
-        ]) as usize;
-        let data = off + 8;
-        if id == want && data + size <= bytes.len() {
-            return Some((data, size));
-        }
-        if size == 0 && id != want {
-            off += 8;
-        } else {
-            off = data.saturating_add(size).saturating_add(size & 1);
-        }
-    }
-    None
 }
 
 fn display(bytes: &[u8]) -> String {
