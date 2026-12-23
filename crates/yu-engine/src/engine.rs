@@ -1046,7 +1046,7 @@ impl Renderer {
 
     /// 系统字体源摘要(face 数 + 引擎默认 family 落到的文件)。
     #[must_use]
-    pub fn font_summary(&self) -> Option<&str> {
+    pub fn font_summary(&self) -> Option<String> {
         match self {
             #[cfg(feature = "backend-wgpu")]
             Renderer::Wgpu { renderer } => renderer.font_summary(),
@@ -1056,7 +1056,7 @@ impl Renderer {
     }
 
     /// 当前强制字体 family(`None` = 脚本语义)。
-    fn force_font(&self) -> Option<&str> {
+    fn force_font(&self) -> Option<String> {
         match self {
             #[cfg(feature = "backend-wgpu")]
             Renderer::Wgpu { renderer } => renderer.force_font(),
@@ -1133,8 +1133,9 @@ impl Renderer {
         }
     }
 
-    /// 纹理缓存(`MOVIE` 影片帧注入等宿主合成资产用)。
-    fn textures_mut(&mut self) -> &mut TextureStore {
+    /// 纹理缓存(与 `SurfaceSession` 共享同一 `TextureStore`;`MOVIE` 影片帧
+    /// 注入等宿主合成资产用)。
+    fn textures_mut(&mut self) -> std::cell::RefMut<'_, TextureStore> {
         match self {
             #[cfg(feature = "backend-wgpu")]
             Renderer::Wgpu { renderer } => renderer.textures_mut(),
@@ -1231,7 +1232,6 @@ enum RenderSink<'a> {
 struct TickOutcome {
     surface: Option<Arc<Surface>>,
     report: FrameReport,
-    direct: bool,
 }
 
 /// 引擎实例。重启单元 = `Vm` + `GfxState`;渲染器与纹理缓存保留。
@@ -1472,28 +1472,32 @@ impl Engine {
         let boot_ms = boot_started.elapsed().as_secs_f64() * 1000.0;
 
         let renderer_started = Instant::now();
-        let store = TextureStore::new_with_tuning(
-            Box::new(project.mount()?),
-            CODEC,
-            probe_order.clone(),
-            opts.tuning,
-        );
+        // 唯一 `TextureStore`:生产路径由 `SurfaceSession` 创建并由渲染器共享
+        // 同一句柄(解码/预取/预算回收只有一份);无会话(仅测试/无数据源)
+        // 时这里自建一份供渲染器使用。
+        let textures_handle = match &surface_session {
+            Some(session) => session.borrow().textures_handle(),
+            None => Rc::new(RefCell::new(TextureStore::new_with_tuning(
+                Box::new(project.mount()?),
+                CODEC,
+                probe_order.clone(),
+                opts.tuning,
+            ))),
+        };
         let mut renderer = match opts.backend {
             #[cfg(feature = "backend-wgpu")]
             Backend::Wgpu => {
                 let wgpu = match &opts.gpu_context {
-                    Some(context) => {
-                        WgpuRenderer::new_with_context_and_tuning(
-                            store,
-                            context.clone(),
-                            opts.tuning,
-                            freetype_rasterizer_factory(),
-                        )
-                    }
+                    Some(context) => WgpuRenderer::new_with_context_and_tuning_shared(
+                        textures_handle,
+                        context.clone(),
+                        opts.tuning,
+                        freetype_rasterizer_factory(),
+                    ),
                     None => {
                         let device = device_options(&opts);
-                        WgpuRenderer::new_with_options_and_tuning(
-                            store,
+                        WgpuRenderer::new_with_options_and_tuning_shared(
+                            textures_handle,
                             &device,
                             opts.tuning,
                             freetype_rasterizer_factory(),
@@ -1512,6 +1516,20 @@ impl Engine {
                 return Err(Failure::usage("本构建未启用 backend-wgpu feature"));
             }
         };
+        // 唯一文本合成器:命令时刻绘制由 `SurfaceSession` 持有;渲染器只做
+        // 字体元数据/配置,共享同一句柄(系统字体枚举/预热只发生一次)。
+        if let Some(session) = &surface_session {
+            #[cfg(feature = "backend-wgpu")]
+            if let Renderer::Wgpu { renderer } = &mut renderer {
+                let text = session.borrow().text_handle();
+                renderer.set_text_composer_handle(text);
+                // 会话在 boot 内按当时 tuning 构造;补丁/翻译路线可能在 boot
+                // 之后才打开缺字回退,同步到唯一文本合成器。
+                renderer
+                    .text_composer()
+                    .set_font_fallback(opts.tuning.font_fallback);
+            }
+        }
         let (gpu_init_ms, pipelines_ms, pipeline_prewarm_ms) = match &renderer {
             #[cfg(feature = "backend-wgpu")]
             Renderer::Wgpu { renderer } => {
@@ -1637,47 +1655,6 @@ impl Engine {
             state.set_font_families(families);
             state.set_font_selection_meta(default_name, engine_families);
         }
-        // 表面会话的文本合成器必须与渲染器同配置(补丁字体/隧道/变换/
-        // 缺字回退/宿主字体),否则命令时刻写进表面的字形与显示路径不一致。
-        if let Some(session) = &surface_session {
-            let mut guard = session.borrow_mut();
-            let text = guard.text_mut();
-            if display.tunnel.is_some() {
-                text.set_tunnel(display.tunnel.clone());
-            }
-            if let Some(transform) = display.transform.clone() {
-                text.set_transform(Some(transform));
-            }
-            if !opts.font_bytes.is_empty() {
-                text.add_font_bytes(&opts.font_bytes);
-            }
-            text.set_font_fallback(opts.tuning.font_fallback);
-            if opts.warm_text {
-                let _ = text.warm();
-            }
-            match &opts.font {
-                FontChoice::Script => {}
-                FontChoice::Family(family) => {
-                    if opts.font_lock {
-                        text.set_force_font(Some(family.clone()));
-                    } else {
-                        text.set_default_font(Some(family.clone()));
-                    }
-                }
-                FontChoice::HostFont(index) => {
-                    if let Some(bytes) = opts.font_bytes.get(*index) {
-                        if let Some(family) = yu_font::families_from_bytes(bytes).into_iter().next()
-                        {
-                            if opts.font_lock {
-                                text.set_force_font(Some(family));
-                            } else {
-                                text.set_default_font(Some(family));
-                            }
-                        }
-                    }
-                }
-            }
-        }
         if let Some(session) = &surface_session {
             #[cfg(feature = "backend-wgpu")]
             if let Renderer::Wgpu { renderer } = &mut renderer {
@@ -1798,9 +1775,6 @@ impl Engine {
     /// 预枚举系统字体。已加载即 no-op(`run` 里按需补预热用)。
     pub fn warm_text(&mut self) {
         self.renderer.warm_text();
-        if let Some(session) = &self.surface_session {
-            let _ = session.borrow_mut().text_mut().warm();
-        }
     }
 
     /// 系统字体源摘要(face 数 + 引擎默认 family 落到的文件)。
@@ -1808,7 +1782,7 @@ impl Engine {
     /// 未预热且还没画过文本时为 `None`(此时调用 [`Engine::warm_text`] 或
     /// 直接看首帧 `text_diags` 的 `text.font_init`)。
     #[must_use]
-    pub fn font_summary(&self) -> Option<&str> {
+    pub fn font_summary(&self) -> Option<String> {
         self.renderer.font_summary()
     }
 
@@ -1844,18 +1818,12 @@ impl Engine {
     /// 与 [`Engine::set_force_font`] 同一状态的只读视图,供宿主/诊断确认
     /// “补丁字体到底有没有生效”。
     #[must_use]
-    pub fn forced_font(&self) -> Option<&str> {
+    pub fn forced_font(&self) -> Option<String> {
         self.renderer.force_font()
     }
 
     /// 运行期切换强制字体(`None` = 恢复脚本语义)。下一次文本绘制生效。
     pub fn set_force_font(&mut self, family: Option<String>) {
-        if let Some(session) = &self.surface_session {
-            session
-                .borrow_mut()
-                .text_mut()
-                .set_force_font(family.clone());
-        }
         self.renderer.set_force_font(family);
     }
 
@@ -1864,12 +1832,6 @@ impl Engine {
     /// 只影响脚本未指定或指定引擎默认 family 的文本;游戏内明确选择的
     /// 其它字体仍优先。
     pub fn set_default_font(&mut self, family: Option<String>) {
-        if let Some(session) = &self.surface_session {
-            session
-                .borrow_mut()
-                .text_mut()
-                .set_default_font(family.clone());
-        }
         self.renderer.set_default_font(family);
     }
 
@@ -2520,9 +2482,6 @@ pub(crate) fn emote_external_maps(
             let keys = vm.prefetch_declarations(self.opts.tuning.prefetch_window);
             if !keys.is_empty() {
                 let queued = self.renderer.prefetch_assets(&keys);
-                if let Some(session) = &self.surface_session {
-                    let _ = session.borrow_mut().prefetch_assets(&keys);
-                }
                 if queued > 0 && self.opts.tuning.asset_timing {
                     log::warn!(
                         target: "yu-engine",
@@ -2631,29 +2590,9 @@ pub(crate) fn emote_external_maps(
             let state = state.borrow();
             preloads.retain(|key| !state.is_emote_asset(key));
         }
-        // 命令时刻 `SurfaceSession` 已同步解码的资产直接共享 `Arc<Texture>`
-        // 给渲染器资产缓存,避免同一张图在会话/渲染器两处各解码一次。
-        let mut shared_preloads = 0u64;
-        if !preloads.is_empty() {
-            let session_store = self
-                .surface_session
-                .as_ref()
-                .map(|session| session.borrow().store_handle());
-            if let Some(store) = session_store {
-                let mut remaining = Vec::with_capacity(preloads.len());
-                for key in preloads {
-                    let shared = store.borrow().asset(&key);
-                    if let Some(texture) = shared {
-                        self.renderer.textures_mut().insert_shared(&key, texture);
-                        shared_preloads += 1;
-                    } else {
-                        remaining.push(key);
-                    }
-                }
-                preloads = remaining;
-            }
-        }
-        if preloads.is_empty() && shared_preloads == 0 {
+        // 会话与渲染器共享同一 `TextureStore`,预载/预取只需提交一次;
+        // 命令时刻会话已解码的资产天然命中同一缓存,无需反向共享桥接。
+        if preloads.is_empty() {
             self.last_preload_ms = 0.0;
             self.last_preload_assets = 0;
             self.last_preload_errors = 0;
@@ -2665,7 +2604,7 @@ pub(crate) fn emote_external_maps(
             let started = Instant::now();
             let queued = self.renderer.prefetch_assets(&preloads);
             self.last_preload_ms = started.elapsed().as_secs_f64() * 1000.0;
-            self.last_preload_assets = shared_preloads + preloads.len() as u64;
+            self.last_preload_assets = preloads.len() as u64;
             self.last_preload_errors = 0;
             if self.opts.tuning.asset_timing {
                 log::warn!(
@@ -2680,19 +2619,8 @@ pub(crate) fn emote_external_maps(
         } else {
             let started = Instant::now();
             let (assets, errors) = self.renderer.preload_assets(&preloads);
-            // 渲染器已解码的资产反向共享给 `SurfaceSession`,否则会话在
-            // 本 tick 文本阶段处理 `CG` 表面命令时会再次解码同一张图。
-            if let Some(session) = &self.surface_session {
-                let store = session.borrow().store_handle();
-                let mut store = store.borrow_mut();
-                for key in &preloads {
-                    if let Some(texture) = self.renderer.textures_mut().cached_shared(key) {
-                        store.provide_asset_arc(key.clone(), texture);
-                    }
-                }
-            }
             self.last_preload_ms = started.elapsed().as_secs_f64() * 1000.0;
-            self.last_preload_assets = shared_preloads + assets;
+            self.last_preload_assets = assets;
             self.last_preload_errors = errors;
             if self.opts.tuning.asset_timing {
                 log::warn!(
@@ -2851,40 +2779,7 @@ pub(crate) fn emote_external_maps(
             }
         }
         if !missing_assets.is_empty() {
-            // 优先复用命令时刻 `SurfaceSession` 已解码的 `Arc<Texture>`,
-            // 避免同一张 `CG[FILE]` 图在会话/渲染器两套缓存各解码一次
-            // (重资源 1800×1100/1920×880 单次 20–60ms)。
-            let mut shared_sweep = 0u64;
-            let mut remaining = Vec::with_capacity(missing_assets.len());
-            if let Some(session) = &self.surface_session {
-                let store = session.borrow().store_handle();
-                for key in missing_assets.drain(..) {
-                    let shared = store.borrow().asset(&key);
-                    if let Some(texture) = shared {
-                        self.renderer.textures_mut().insert_shared(&key, texture);
-                        shared_sweep += 1;
-                    } else {
-                        remaining.push(key);
-                    }
-                }
-            } else {
-                remaining = missing_assets;
-            }
-            let (assets, errors) = if remaining.is_empty() {
-                (shared_sweep, 0)
-            } else {
-                let (decoded, errors) = self.renderer.preload_assets(&remaining);
-                if let Some(session) = &self.surface_session {
-                    let store = session.borrow().store_handle();
-                    let mut store = store.borrow_mut();
-                    for key in &remaining {
-                        if let Some(texture) = self.renderer.textures_mut().cached_shared(key) {
-                            store.provide_asset_arc(key.clone(), texture);
-                        }
-                    }
-                }
-                (shared_sweep + decoded, errors)
-            };
+            let (assets, errors) = self.renderer.preload_assets(&missing_assets);
             let ms = sweep_started.elapsed().as_secs_f64() * 1000.0;
             self.last_preload_ms += ms;
             self.last_preload_assets += assets;
@@ -2998,11 +2893,7 @@ pub(crate) fn emote_external_maps(
         self.last_render = Some(report);
         push_history(&mut self.tick_history, tick_ms);
         push_history(&mut self.render_history, render_ms);
-        Ok(TickOutcome {
-            surface,
-            report: out,
-            direct,
-        })
+        Ok(TickOutcome { surface, report: out })
     }
 
     /// 用给定的输入时间线替换默认空时间线(用例回放)。
@@ -3503,19 +3394,16 @@ pub(crate) fn emote_external_maps(
         // 的解码线程复用,避免每帧 8.3MB 的分配/释放。
         let mut spare_frame = None;
         if let Some((width, height, rgba)) = pixels {
-            let session_rgba = self
-                .surface_session
-                .as_ref()
-                .map(|_| rgba.clone());
-            spare_frame = self
-                .renderer
-                .textures_mut()
-                .insert_rgba(MOVIE_KEY, width, height, rgba);
-            if let (Some(session), Some(rgba)) = (&self.surface_session, session_rgba) {
-                let _ = session
+            // 会话与渲染器共享同一 `TextureStore`:只写一次,不再克隆第二份.
+            spare_frame = if let Some(session) = &self.surface_session {
+                session
                     .borrow_mut()
-                    .insert_rgba(MOVIE_KEY, width, height, rgba);
-            }
+                    .insert_rgba(MOVIE_KEY, width, height, rgba)
+            } else {
+                self.renderer
+                    .textures_mut()
+                    .insert_rgba(MOVIE_KEY, width, height, rgba)
+            };
         }
         let geometry = vm.movie_state().geometry;
         let (win_w, win_h) = (self.viewport.width as f64, self.viewport.height as f64);
@@ -4255,7 +4143,14 @@ pub(crate) fn emote_external_maps(
         if let Some(session) = &self.surface_session {
             #[cfg(feature = "backend-wgpu")]
             if let Renderer::Wgpu { renderer } = &mut self.renderer {
-                renderer.set_surface_store(session.borrow().store_handle());
+                // 重启沿用渲染器跨代际保留的唯一 `TextureStore`/`TextComposer`
+                // (资产与字体只依赖游戏数据),会话改挂同一句柄,保持单实例。
+                let textures = renderer.textures_handle();
+                let text = renderer.text_composer_handle();
+                let mut guard = session.borrow_mut();
+                guard.replace_texture_store(textures);
+                guard.replace_text_composer(text);
+                renderer.set_surface_store(guard.store_handle());
             }
         }
         #[cfg(all(feature = "emote", not(target_arch = "wasm32")))]

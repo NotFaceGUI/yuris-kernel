@@ -37,6 +37,7 @@
 //! `fmt.ybn.unsupported`/`fmt.ybn.key` + 包装挂账。
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use yu_log::Boundary;
 
@@ -129,9 +130,10 @@ pub struct YscmTable {
     pub version: u32,
     pub commands: Vec<CommandDecl>,
     by_name: BTreeMap<String, usize>,
-    /// 原始 `yu-format` 命令表(V2 解码按名识别 `RETURNCODE`;
-    /// 运行核投影不丢字段的例外,只读)。
-    pub format: yu_format::yscm::CommandTable,
+    /// 原始 `yu-format` 命令表(V2 解码按名识别 `RETURNCODE`;只读)。
+    ///
+    /// 共享 `Arc`:表克隆/多实例共享同一底层数据,不再整份复制。
+    pub format: Arc<yu_format::yscm::CommandTable>,
 }
 
 impl YscmTable {
@@ -165,11 +167,12 @@ impl YscmTable {
                     .collect(),
             });
         }
+        let version = fmt.version;
         Ok(Self {
-            version: fmt.version,
+            version,
             commands,
             by_name,
-            format: fmt,
+            format: Arc::new(fmt),
         })
     }
 
@@ -755,7 +758,8 @@ impl ScriptFile {
 /// 启动所需全部表。
 #[derive(Clone, Debug)]
 pub struct BootTables {
-    pub yscm: YscmTable,
+    /// 共享只读命令表(`ParamTable` 等派生视图共享同一份,不整表克隆)。
+    pub yscm: Arc<YscmTable>,
     pub labels: LabelTable,
     pub vars: VarImage,
     pub scripts: ScriptList,
@@ -914,7 +918,7 @@ impl TableSet {
         }
         Ok(Self {
             boot: BootTables {
-                yscm,
+                yscm: Arc::new(yscm),
                 labels,
                 vars,
                 scripts,

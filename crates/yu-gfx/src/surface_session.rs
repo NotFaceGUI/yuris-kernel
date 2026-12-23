@@ -95,7 +95,7 @@ struct SessionPerf {
 
 struct SessionLookup<'a> {
     store: &'a Rc<RefCell<SurfaceStore>>,
-    textures: &'a mut TextureStore,
+    textures: &'a Rc<RefCell<TextureStore>>,
 }
 
 impl ComposeLookup for SessionLookup<'_> {
@@ -131,17 +131,32 @@ impl ComposeLookup for SessionLookup<'_> {
         if let Some(tex) = self.store.borrow().asset(key) {
             return Some(tex);
         }
-        let resolved = self.textures.resolve_shared(key).ok()?;
+        let resolved = self.textures.borrow_mut().resolve_shared(key).ok()?;
         self.store
             .borrow_mut()
-            .provide_asset_arc(key.to_vec(), Arc::clone(&resolved));
+            .provide_asset_weak(key.to_vec(), &resolved);
         Some(resolved)
     }
 
     fn movie(&mut self, asset: &[u8], frame: u32) -> Option<Arc<Texture>> {
         // 影片帧通常由引擎 `insert_rgba(:movie/current)` 注入;YMV 帧按需解。
-        self.textures.resolve_movie_shared(asset, frame).ok()
+        resolve_movie_shared_in(self.store, self.textures, asset, frame).ok()
     }
+}
+
+/// 解析共享 `TextureStore` + 在 `SurfaceStore` 留弱引用(唯一像素真源 =
+/// `TextureStore`;预算回收后弱引用自动失效)。
+fn resolve_movie_shared_in(
+    store: &Rc<RefCell<SurfaceStore>>,
+    textures: &Rc<RefCell<TextureStore>>,
+    asset: &[u8],
+    frame: u32,
+) -> Result<Arc<Texture>, Diag> {
+    let tex = textures.borrow_mut().resolve_movie_shared(asset, frame)?;
+    store
+        .borrow_mut()
+        .provide_asset_weak(crate::surface::movie_surface_key(asset), &tex);
+    Ok(tex)
 }
 
 /// 更新阶段冻结的场景查找结果:把 `update_root` 时刻各层/快照/资产/影片帧
@@ -191,7 +206,7 @@ impl ComposeLookup for FrozenLookup<'_> {
 /// (不执行像素合成)。
 struct SceneFreezer<'a> {
     store: &'a Rc<RefCell<SurfaceStore>>,
-    textures: &'a mut TextureStore,
+    textures: &'a Rc<RefCell<TextureStore>>,
     layers: FxHashMap<LayerId, Option<Arc<Texture>>>,
     snapshots: FxHashMap<u64, Option<Arc<Texture>>>,
     assets: FxHashMap<Vec<u8>, Option<Arc<Texture>>>,
@@ -238,11 +253,11 @@ impl SceneFreezer<'_> {
         }
         let value = match self.store.borrow().asset(key) {
             Some(tex) => Some(tex),
-            None => match self.textures.resolve_shared(key) {
+            None => match self.textures.borrow_mut().resolve_shared(key) {
                 Ok(tex) => {
                     self.store
                         .borrow_mut()
-                        .provide_asset_arc(key.to_vec(), Arc::clone(&tex));
+                        .provide_asset_weak(key.to_vec(), &tex);
                     Some(tex)
                 }
                 Err(_) => None,
@@ -258,7 +273,7 @@ impl SceneFreezer<'_> {
                 return cached.clone();
             }
         }
-        let value = self.textures.resolve_movie_shared(asset, frame).ok();
+        let value = resolve_movie_shared_in(self.store, self.textures, asset, frame).ok();
         self.movies
             .entry(asset.to_vec())
             .or_default()
@@ -285,7 +300,7 @@ impl SceneFreezer<'_> {
 
 fn freeze_scene(
     store: &Rc<RefCell<SurfaceStore>>,
-    textures: &mut TextureStore,
+    textures: &Rc<RefCell<TextureStore>>,
     frame: Arc<CompositorFrame>,
 ) -> FrozenScene {
     let mut freezer = SceneFreezer {
@@ -380,8 +395,11 @@ fn fallback_group_texture(frame: &CompositorFrame, layer: &yu_gfx::Layer) -> Arc
 /// 引擎持有的表面会话(命令时刻执行 + 读回 + 文本合成)。
 pub struct SurfaceSession {
     store: Rc<RefCell<SurfaceStore>>,
-    textures: TextureStore,
-    text: TextComposer,
+    /// 唯一权威资产生成/预算缓存(引擎与 `WgpuRenderer` 共享同一句柄)。
+    textures: Rc<RefCell<TextureStore>>,
+    /// 唯一权威文本合成器(命令时刻绘制;引擎与 `WgpuRenderer` 共享同一
+    /// 句柄,字体枚举/预热/配置只作用一次)。
+    text: Rc<RefCell<TextComposer>>,
     viewport: Viewport,
     clear: Clear,
     /// 资产解码失败次数(显式计数,不静默)。
@@ -452,8 +470,16 @@ impl SurfaceSession {
         }
         Self {
             store,
-            textures: TextureStore::new_with_tuning(source, codec, probe_order, tuning),
-            text: TextComposer::with_tuning(tuning, rasterizer_factory),
+            textures: Rc::new(RefCell::new(TextureStore::new_with_tuning(
+                source,
+                codec,
+                probe_order,
+                tuning,
+            ))),
+            text: Rc::new(RefCell::new(TextComposer::with_tuning(
+                tuning,
+                rasterizer_factory,
+            ))),
             viewport,
             clear,
             asset_misses: 0,
@@ -461,6 +487,27 @@ impl SurfaceSession {
             perf_enabled: tuning.perf_probe,
             perf: SessionPerf::default(),
         }
+    }
+
+    /// 唯一 `TextureStore` 共享句柄(引擎注入给 `WgpuRenderer`,两边共用同一
+    /// 解码/预取/预算缓存)。
+    pub fn textures_handle(&self) -> Rc<RefCell<TextureStore>> {
+        Rc::clone(&self.textures)
+    }
+
+    /// 重启代际切换:保留渲染器跨重启的资产生成缓存句柄。
+    pub fn replace_texture_store(&mut self, textures: Rc<RefCell<TextureStore>>) {
+        self.textures = textures;
+    }
+
+    /// 唯一文本合成器共享句柄(引擎注入给 `WgpuRenderer`)。
+    pub fn text_handle(&self) -> Rc<RefCell<TextComposer>> {
+        Rc::clone(&self.text)
+    }
+
+    /// 重启代际切换:保留渲染器跨重启的文本合成器(字体枚举/配置)。
+    pub fn replace_text_composer(&mut self, text: Rc<RefCell<TextComposer>>) {
+        self.text = text;
     }
 
     /// 性能探针快照(合并会话计数、存储计数与字形缓存统计)。
@@ -486,7 +533,7 @@ impl SurfaceSession {
             asset_resolve_us: self.perf.asset_resolve_us,
             asset_misses: self.perf.asset_misses,
             store: store_perf,
-            text_cache: self.text.glyph_cache_stats(),
+            text_cache: self.text.borrow().glyph_cache_stats(),
         }
     }
 
@@ -505,8 +552,8 @@ impl SurfaceSession {
         Rc::clone(&self.store)
     }
 
-    pub fn text_mut(&mut self) -> &mut TextComposer {
-        &mut self.text
+    pub fn text_mut(&mut self) -> std::cell::RefMut<'_, TextComposer> {
+        self.text.borrow_mut()
     }
 
     /// 外部画面注册到图层当前代次键(renderer/引擎每帧更新调用;未建层时
@@ -581,7 +628,7 @@ impl SurfaceSession {
         let (pixels, groups, compose_stats) = {
             let mut lookup = SessionLookup {
                 store: &self.store,
-                textures: &mut self.textures,
+                textures: &self.textures,
             };
             if self.perf_enabled {
                 let mut stats = ComposeStats {
@@ -712,12 +759,14 @@ impl SurfaceSession {
         self.materialize_pending();
         let mut lookup = SessionLookup {
             store: &self.store,
-            textures: &mut self.textures,
+            textures: &self.textures,
         };
         compose::compose_screen(frame, &mut lookup)
     }
 
     /// 影片/合成资产注入(与 `TextureStore::insert_rgba` 同键)。
+    ///
+    /// 像素只写入唯一 `TextureStore`,`SurfaceStore` 留弱引用(不复制缓冲)。
     pub fn insert_rgba(
         &mut self,
         key: &[u8],
@@ -725,10 +774,14 @@ impl SurfaceSession {
         height: u32,
         rgba: Vec<u8>,
     ) -> Option<Vec<u8>> {
-        self.store
+        let spare = self
+            .textures
             .borrow_mut()
-            .provide_asset(key.to_vec(), width, height, rgba.clone());
-        self.textures.insert_rgba(key, width, height, rgba)
+            .insert_rgba(key, width, height, rgba);
+        if let Ok(tex) = self.textures.borrow_mut().resolve_shared(key) {
+            self.store.borrow_mut().provide_asset_weak(key.to_vec(), &tex);
+        }
+        spare
     }
 
     /// 解析并注入共享资产(命令时刻 `CG[FILE]` / 源资产需要像素时调用)。
@@ -739,7 +792,7 @@ impl SurfaceSession {
             return Some(tex);
         }
         let started = self.perf_enabled.then(Instant::now);
-        match self.textures.resolve_shared(key) {
+        match self.textures.borrow_mut().resolve_shared(key) {
             Ok(tex) => {
                 if let Some(started) = started {
                     self.perf.asset_resolve_calls += 1;
@@ -747,7 +800,7 @@ impl SurfaceSession {
                 }
                 self.store
                     .borrow_mut()
-                    .provide_asset_arc(key.to_vec(), Arc::clone(&tex));
+                    .provide_asset_weak(key.to_vec(), &tex);
                 Some(tex)
             }
             Err(diag) => {
@@ -767,12 +820,6 @@ impl SurfaceSession {
                 None
             }
         }
-    }
-
-    /// 提交一批可能要用到的资产 key 到后台解码(需 `tuning.prefetch`;
-    /// 命中时 `resolve_shared` 直接从预取池提升,避免主线程同步解码)。
-    pub fn prefetch_assets(&mut self, keys: &[Vec<u8>]) -> u64 {
-        self.textures.prefetch_request(keys)
     }
 
     /// 解析 `TextureRef` 为共享纹理(ONMOUSE 采样等查询用;统一走会话
@@ -796,29 +843,28 @@ impl SurfaceSession {
                 .pixels_by_id(id)
                 .map(|(_, tex, _)| tex),
             TextureRef::Movie { asset, frame } => {
-                self.textures.resolve_movie_shared(asset, *frame).ok()
+                resolve_movie_shared_in(&self.store, &self.textures, asset, *frame).ok()
             }
             TextureRef::None => None,
         }
     }
 
-    /// 解析资产为共享纹理:优先会话资产表,否则从会话唯一 `TextureStore`
-    /// 解码并注入 `Arc`。供 `CGINFO[ONMOUSE/SX/SY]` 等查询复用,避免
-    /// 另开第三套 `TextureStore` 重复解码同一张图。
+    /// 解析资产为共享纹理:优先会话资产表,否则从唯一 `TextureStore`
+    /// 解码并注入弱引用。供 `CGINFO[ONMOUSE/SX/SY]` 等查询复用。
     pub fn resolve_asset_shared(&mut self, key: &[u8]) -> Option<Arc<Texture>> {
         if let Some(tex) = self.store.borrow().asset(key) {
             return Some(tex);
         }
-        let tex = self.textures.resolve_shared(key).ok()?;
+        let tex = self.textures.borrow_mut().resolve_shared(key).ok()?;
         self.store
             .borrow_mut()
-            .provide_asset_arc(key.to_vec(), Arc::clone(&tex));
+            .provide_asset_weak(key.to_vec(), &tex);
         Some(tex)
     }
 
     /// 解码 `YMV` 影片帧为共享纹理(失败显式计数并携带诊断)。
     pub fn resolve_movie_shared(&mut self, asset: &[u8], frame: u32) -> Result<Arc<Texture>, Diag> {
-        match self.textures.resolve_movie_shared(asset, frame) {
+        match resolve_movie_shared_in(&self.store, &self.textures, asset, frame) {
             Ok(tex) => Ok(tex),
             Err(diag) => {
                 self.asset_misses += 1;
@@ -857,7 +903,10 @@ impl SurfaceSession {
         if let Some(old) = self.pending.take() {
             self.recycle_scene_buffers(old);
         }
-        let scene = freeze_scene(&self.store, &mut self.textures, frame);
+        if frame.frame % 300 == 0 {
+            self.store.borrow_mut().prune_asset_refs();
+        }
+        let scene = freeze_scene(&self.store, &self.textures, frame);
         self.pending = Some(scene);
         if let Some(started) = started {
             self.perf.update_root_calls += 1;
@@ -1021,7 +1070,7 @@ impl SurfaceSession {
         if missing {
             return Ok(self.store.borrow_mut().text_fallback(target, frame));
         }
-        let text = &mut self.text;
+        let mut text = self.text.borrow_mut();
         let mut paint_stats = crate::text_compose::TextPaintStats::default();
         let text_started = self.perf_enabled.then(Instant::now);
         let ack = self.store.borrow_mut().rewrite_pixels(target, frame, |pixels| {
@@ -1065,7 +1114,7 @@ impl SurfaceSession {
             chars: 1,
             flags_source: TextFlagsSource::TextFlag,
         };
-        let text = &mut self.text;
+        let mut text = self.text.borrow_mut();
         let mut paint_stats = crate::text_compose::TextPaintStats::default();
         let text_started = self.perf_enabled.then(Instant::now);
         let ack = self.store.borrow_mut().rewrite_pixels(target, frame, |pixels| {

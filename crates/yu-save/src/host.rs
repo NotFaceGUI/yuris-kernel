@@ -26,11 +26,8 @@ pub struct SaveHost {
 }
 
 impl SaveHost {
-    pub fn new(state: Arc<Mutex<SaveState>>, yscm: YscmTable) -> Self {
-        Self {
-            state,
-            yscm: Arc::new(yscm),
-        }
+    pub fn new(state: Arc<Mutex<SaveState>>, yscm: Arc<YscmTable>) -> Self {
+        Self { state, yscm }
     }
 
     /// 共享状态句柄(`Engine` 用它取诊断/快照)。

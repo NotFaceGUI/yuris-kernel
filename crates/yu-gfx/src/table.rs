@@ -5,6 +5,7 @@
 //! 跨版本游戏换表即换语义(A5)。
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::error;
 use yu_rt::event::ArgValue;
@@ -13,7 +14,8 @@ use yu_rt::tables::{ParamDecl, YscmTable};
 /// 工程命令表投影(只读)。
 #[derive(Clone, Debug)]
 pub struct ParamTable {
-    inner: YscmTable,
+    /// 与 `TableSet` 共享同一只读 `YscmTable`(不整表克隆)。
+    inner: Arc<YscmTable>,
     /// 按命令序号预生成的参数名表(空名已在生成期过滤为 `None`)。
     ///
     /// `CG`/`CGACT`/`CGEND` 在场景构建帧可达 4 万次,每次要把每个参数名
@@ -25,6 +27,10 @@ pub struct ParamTable {
 
 impl ParamTable {
     pub fn new(inner: YscmTable) -> Self {
+        Self::from_shared(Arc::new(inner))
+    }
+
+    fn from_shared(inner: Arc<YscmTable>) -> Self {
         let mut names = Vec::with_capacity(inner.len());
         for i in 0..inner.len() {
             let row = u8::try_from(i)
@@ -47,7 +53,7 @@ impl ParamTable {
     }
 
     pub fn from_tables(tables: &yu_rt::TableSet) -> Self {
-        Self::new(tables.boot.yscm.clone())
+        Self::from_shared(Arc::clone(&tables.boot.yscm))
     }
 
     pub fn inner(&self) -> &YscmTable {

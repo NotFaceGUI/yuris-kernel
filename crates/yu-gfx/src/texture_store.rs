@@ -947,28 +947,6 @@ impl TextureStore {
     ///
     /// 返回被替换的旧纹理缓冲(**仅当没有其它引用时**);影片每帧 8.3MB,
     /// 调用方把它还给解码线程复用,避免每帧分配/释放。
-    /// 取已缓存资产(不触发加载/解码);用于两套 `TextureStore` 间共享 `Arc`。
-    pub fn cached_shared(&self, key: &[u8]) -> Option<std::sync::Arc<Texture>> {
-        let entry = self.cache.get(key)?;
-        entry.cached.result.as_ref().ok().map(std::sync::Arc::clone)
-    }
-
-    /// 注入已解码的共享纹理(命令时刻 `SurfaceSession` 解码结果)到资产缓存,
-    /// 避免同一张图在会话/渲染器两套 `TextureStore` 各解码一次。
-    pub fn insert_shared(&mut self, key: &[u8], texture: std::sync::Arc<Texture>) {
-        if let Some(entry) = self.cache.get(key) {
-            if entry.cached.result.is_ok() {
-                return;
-            }
-        }
-        let key: CacheKey = std::rc::Rc::from(key);
-        let cached = Cached {
-            resolved: Some(std::rc::Rc::clone(&key)),
-            result: Ok(texture),
-        };
-        self.insert_cached(key, cached);
-    }
-
     pub fn insert_rgba(
         &mut self,
         key: &[u8],
@@ -1209,7 +1187,7 @@ impl TextureStore {
         let key_text = script.decode(key, key).ok()?;
         let (dir, name) = split_dir_name(key, self.codec);
         let name_text = script.decode(name, name).ok()?;
-        let name_stem = strip_image_ext(&name_text);
+        let name_stem = strip_image_extension(&name_text);
         let dir_key = LookupKey::new(dir, self.codec).ok()?;
         let entries = self.source.list(&dir_key).ok()?;
         for entry in entries {
@@ -1220,7 +1198,7 @@ impl TextureStore {
                 let Ok(text) = codec.decode(&entry.name, &entry.name) else {
                     continue;
                 };
-                if strip_image_ext(&text).eq_ignore_ascii_case(name_stem) {
+                if strip_image_extension(&text).eq_ignore_ascii_case(name_stem) {
                     return Some(format!(
                         ";同名条目存在但编码不同: 脚本 {} `{}` ↔ 数据源 {} `{}`",
                         script.as_str(),
@@ -1722,69 +1700,15 @@ fn unimplemented(code: &'static str, path: Vec<u8>, detail: impl Into<String>) -
         .with_detail(detail)
 }
 
-/// 最后一个路径组件是否带扩展名(`.` 不在首位)。
-fn has_extension(key: &[u8], codec: Codec) -> bool {
-    let name = last_component(key, codec);
-    match name.iter().rposition(|&b| b == b'.') {
-        Some(0) | None => false,
-        Some(_) => true,
-    }
-}
-
-/// 最后一个路径组件，分隔符只在**单字节字符**位置上生效。
-///
-/// 不能对原始字节直接 `rsplit(b'\\')`：CP932 的尾字节区间(`0x40..=0x7E`)
-/// 含 `\`(`0x5C`)，`ソ`=`83 5C`、`表`=`95 5C` 会被劈成两段，`cg/ソ.png`
-/// 的“最后组件”会只剩 `.png`，随即被判成“无扩展名”，原 key 不参与探测，
-/// 实际存在的资产报 `asset.missing`。
-fn last_component(key: &[u8], codec: Codec) -> &[u8] {
-    let mut start = 0;
-    let mut i = 0;
-    while i < key.len() {
-        let step = if key[i] >= 0x80 && codec.is_lead(key[i]) && i + 1 < key.len() {
-            2
-        } else {
-            1
-        };
-        if step == 1 && (key[i] == b'/' || key[i] == b'\\') {
-            start = i + 1;
-        }
-        i += step;
-    }
-    &key[start..]
-}
+use yu_format::image_ext::{
+    ends_with_ascii_ci, has_extension, last_component, strip_image_extension,
+};
 
 /// 按编解码器把路径劈成 `(父目录含尾部分隔符, 文件名)`。
 fn split_dir_name(key: &[u8], codec: Codec) -> (&[u8], &[u8]) {
     let name = last_component(key, codec);
     let dir_len = key.len() - name.len();
     (&key[..dir_len], name)
-}
-
-/// 去掉已知图像扩展名(ASCII,大小写不敏感)。
-fn strip_image_ext(text: &str) -> &str {
-    const EXTS: [&str; 10] = [
-        ".png", ".bmp", ".jpg", ".jpeg", ".gif", ".psb", ".ydg", ".jxl", ".qoi", ".avif",
-    ];
-    let bytes = text.as_bytes();
-    for ext in EXTS {
-        if bytes.len() > ext.len()
-            && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
-        {
-            // 后缀首字节 `.` 是 ASCII ⇒ 切点在字符边界。
-            return &text[..bytes.len() - ext.len()];
-        }
-    }
-    text
-}
-
-/// 尾部 ASCII 后缀比较（大小写不敏感）。
-///
-/// 后缀首字节 `.`(`0x2E`)既不是 CP932 的 lead，也不在尾字节区间，因此后缀
-/// 不可能切进双字节字符；逐字节比较即可，不需要先把整串折小写（整串折小写
-/// 会改写双字节字符的尾字节）。
-fn ends_with_ascii_ci(name: &[u8], suffix: &[u8]) -> bool {
-    name.len() >= suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 fn known_extension_format(key: &[u8]) -> Option<ImageFormat> {

@@ -62,6 +62,10 @@ impl ReadbackCache {
         Ok((padded_row, size))
     }
 
+    fn required_size(width: u32, height: u32) -> Result<u64, Diag> {
+        Self::row_layout(width, height).map(|(_, size)| size)
+    }
+
     fn ensure_buffer(&mut self, ctx: &GpuContext, size: u64) -> Result<&wgpu::Buffer, Diag> {
         if self.size != size || self.buffer.is_none() {
             let buffer = ctx.checked_oom(&format!("readback buffer {size}B"), || {
@@ -410,6 +414,89 @@ impl ReadbackCache {
     }
 }
 
+/// 读回缓冲池(合并原主读回/缩放读回/快照读回三份缓存)。
+///
+/// - `stream`:主屏流式/精确读回槽,跨帧保留挂起映射与非阻塞 `last`;
+/// - `scratch`:同步读回槽池(最多 2 槽,按缓冲尺寸命中复用),供缩放/快照/
+///   调试读回使用。独立于流式槽 ⇒ 同帧多次读回不会互踩挂起映射。
+pub struct ReadbackPool {
+    stream: ReadbackCache,
+    scratch: Vec<ReadbackCache>,
+    next_scratch: usize,
+}
+
+impl ReadbackPool {
+    pub fn new() -> Self {
+        Self {
+            stream: ReadbackCache::new(),
+            scratch: Vec::new(),
+            next_scratch: 0,
+        }
+    }
+
+    /// 重启代际:丢弃流式槽的挂起映射(同步槽缓冲保留复用)。
+    pub fn reset_stream(&mut self) {
+        self.stream = ReadbackCache::new();
+    }
+
+    pub fn stream_read(
+        &mut self,
+        ctx: &GpuContext,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        encoder: wgpu::CommandEncoder,
+    ) -> Result<Surface, Diag> {
+        self.stream.read(ctx, texture, width, height, encoder)
+    }
+
+    pub fn stream_read_now(
+        &mut self,
+        ctx: &GpuContext,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        encoder: wgpu::CommandEncoder,
+    ) -> Result<Surface, Diag> {
+        self.stream.read_now(ctx, texture, width, height, encoder)
+    }
+
+    /// 同步精确读回:选尺寸匹配的空闲同步槽(否则新建/轮换),不复用流式槽。
+    /// 同步槽选择:优先复用尺寸匹配槽(至多 2 个),否则占用/轮换;
+    /// 永不触碰流式槽(`stream` 的挂起映射/`last` 语义独立)。
+    fn scratch_slot(&mut self, need: u64) -> usize {
+        if let Some(i) = self.scratch.iter().position(|cache| cache.size == need) {
+            i
+        } else if self.scratch.len() < 2 {
+            self.scratch.push(ReadbackCache::new());
+            self.scratch.len() - 1
+        } else {
+            let i = self.next_scratch % self.scratch.len();
+            self.next_scratch = self.next_scratch.wrapping_add(1);
+            i
+        }
+    }
+
+    pub fn read_now(
+        &mut self,
+        ctx: &GpuContext,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        encoder: wgpu::CommandEncoder,
+    ) -> Result<Surface, Diag> {
+        let need = ReadbackCache::required_size(width, height)?;
+        let slot = self.scratch_slot(need);
+        self.scratch[slot].read_now(ctx, texture, width, height, encoder)
+    }
+}
+
+impl Default for ReadbackPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 一次性同步读回纹理的一个子矩形。
 ///
 /// 与 [`read_texture`] 同定位(低频路径),但只拷 `width × height` 的子矩形。
@@ -681,5 +768,48 @@ mod tests {
         // 200×200,内容 60×60 居中偏右下:四个方向都要跨过 64px 带。
         let rgba = opaque_rect(200, 200, (70, 80, 129, 139));
         assert_eq!(trim_of(200, 200, &rgba, 15), Some((70, 80, 129, 139)));
+    }
+
+    #[test]
+    fn readback_pool_slots_isolated_and_reset_stream_preserves_scratch() {
+        let mut pool = ReadbackPool::new();
+        // 模拟流式槽已有挂起缓冲/上一帧结果;同步槽操作绝不能改写它。
+        pool.stream.size = 111;
+        pool.stream.last = Some(Surface::new(1, 1, [9, 9, 9, 255]));
+
+        // 前两次不同尺寸分别占槽 0/1。
+        assert_eq!(pool.scratch_slot(512), 0);
+        assert_eq!(pool.scratch_slot(1024), 1);
+        assert_eq!(pool.scratch.len(), 2);
+        pool.scratch[0].size = 512;
+        pool.scratch[1].size = 1024;
+
+        // 同尺寸命中复用,不再增长。
+        assert_eq!(pool.scratch_slot(512), 0);
+        assert_eq!(pool.scratch_slot(1024), 1);
+        assert_eq!(pool.scratch.len(), 2);
+
+        // 第三/第四种尺寸按轮换槽复用,仍保持最多 2 个同步槽。
+        assert_eq!(pool.scratch_slot(2048), 0);
+        pool.scratch[0].size = 2048;
+        assert_eq!(pool.scratch_slot(4096), 1);
+        pool.scratch[1].size = 4096;
+        assert_eq!(pool.scratch_slot(8192), 0);
+        assert_eq!(pool.scratch.len(), 2);
+
+        // stream 槽完全不受影响。
+        assert_eq!(pool.stream.size, 111);
+        assert!(pool.stream.last.is_some());
+
+        // reset_stream 只重置流式槽;同步槽的缓冲/尺寸保留复用。
+        pool.reset_stream();
+        assert_eq!(pool.stream.size, 0);
+        assert!(pool.stream.buffer.is_none());
+        assert!(pool.stream.last.is_none());
+        assert_eq!(pool.scratch.len(), 2);
+        assert_eq!(pool.scratch[0].size, 2048);
+        assert_eq!(pool.scratch[1].size, 4096);
+        assert_eq!(pool.scratch_slot(2048), 0);
+        assert_eq!(pool.scratch_slot(4096), 1);
     }
 }

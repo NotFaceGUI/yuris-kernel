@@ -18,11 +18,11 @@ use crate::state::{QueryField, SoundCommand, SoundState};
 #[derive(Clone)]
 pub struct SoundHost {
     state: Arc<Mutex<SoundState>>,
-    yscm: YscmTable,
+    yscm: Arc<YscmTable>,
 }
 
 impl SoundHost {
-    pub fn new(state: Arc<Mutex<SoundState>>, yscm: YscmTable) -> Self {
+    pub fn new(state: Arc<Mutex<SoundState>>, yscm: Arc<YscmTable>) -> Self {
         Self { state, yscm }
     }
 

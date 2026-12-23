@@ -130,18 +130,161 @@ fn hook_ini_font_is_auto_loaded_and_forced() {
     // 宿主未指定字体:补丁字体注入并强制。
     let engine = boot_with(&root, FontChoice::Script, false);
     assert_eq!(
-        engine.forced_font(),
+        engine.forced_font().as_deref(),
         Some(family.as_str()),
         "hook.ini 字体必须被自动加载并强制全部 FONT 请求"
     );
 
     // 宿主选了别的 family 但未锁:补丁字体接管(载体字只有它能解码)。
     let engine = boot_with(&root, FontChoice::Family("NoSuchFamilyXYZ".to_string()), false);
-    assert_eq!(engine.forced_font(), Some(family.as_str()));
+    assert_eq!(engine.forced_font().as_deref(), Some(family.as_str()));
 
     // 宿主显式 `font_lock`:尊重宿主选择。
     let engine = boot_with(&root, FontChoice::Family("NoSuchFamilyXYZ".to_string()), true);
-    assert_eq!(engine.forced_font(), Some("NoSuchFamilyXYZ"));
+    assert_eq!(engine.forced_font().as_deref(), Some("NoSuchFamilyXYZ"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// B2 回归:引擎装配后渲染器与 `SurfaceSession` 共享唯一 `TextComposer`;
+/// patch_font / `restart` / `FONTINFO` / glyph 统计同源,重启不重建字体源。
+#[test]
+fn shared_text_composer_survives_restart_and_keeps_config() {
+    use std::rc::Rc;
+    use yu_rt::value::Value;
+
+    let Some((family, bytes)) = sample_font() else {
+        eprintln!("skip: 无可用样本/系统字体,跳过共享 TextComposer 回归");
+        return;
+    };
+    let root = temp_root("shared-text");
+    let project_builder = || {
+        let mut builder = minimal_project();
+        for command in &mut builder.commands {
+            if command.0 == "FONTINFO" {
+                command.1 = vec![("NUM", 0, 0)];
+            }
+        }
+        builder
+    };
+    materialize(&project_builder().build(), &root.join("data"));
+    std::fs::write(root.join("patchfont.ttf"), &bytes).expect("font");
+    std::fs::write(
+        root.join("hook.ini"),
+        format!("[FONT]\nFONTNAME={family}\nFONTFILENAME=patchfont.ttf\n"),
+    )
+    .expect("hook.ini");
+
+    let mut engine = boot_with(&root, FontChoice::Script, false);
+    assert_eq!(
+        engine.forced_font().as_deref(),
+        Some(family.as_str()),
+        "patch_font 必须作用在唯一共享 composer 上"
+    );
+    let renderer_text = engine
+        .wgpu_renderer()
+        .expect("wgpu renderer")
+        .text_composer_handle();
+    let session_text = {
+        let gfx = engine.gfx_state().expect("gfx");
+        let session = gfx.surface_session().expect("surface session");
+        let handle = session.borrow().text_handle();
+        handle
+    };
+    assert!(
+        Rc::ptr_eq(&renderer_text, &session_text),
+        "渲染器与 SurfaceSession 必须持有同一个 TextComposer"
+    );
+
+    let summary = engine.font_summary().expect("font summary");
+    assert_eq!(
+        Some(summary.as_str()),
+        renderer_text.borrow().source_summary(),
+        "engine.font_summary 来自唯一 composer"
+    );
+    // warm 幂等:已枚举的字体源不会重建/重枚举。
+    engine.warm_text();
+    assert_eq!(
+        engine.font_summary().as_deref(),
+        Some(summary.as_str()),
+        "重复 warm 不得重建字体源"
+    );
+    // FONTINFO 清单由同一 composer 枚举结果注入。
+    let fontfamilies_len = renderer_text.borrow_mut().font_families().len();
+    let num = {
+        let gfx = engine.gfx_state().expect("gfx");
+        gfx.query_info(
+            "FONTINFO",
+            &[yu_rt::event::ArgValue::new(0, Value::Int(1))],
+        )
+        .expect("FONTINFO[NUM]")
+    };
+    assert_eq!(num, Value::Int(fontfamilies_len as i64));
+    assert!(fontfamilies_len > 0, "系统字体枚举结果不应为空");
+
+    // glyph 统计同源(同一实例,两处读取相同)。
+    let (renderer_stats, session_stats) = {
+        let stats = engine
+            .wgpu_renderer_mut()
+            .expect("renderer")
+            .text_composer()
+            .glyph_cache_stats();
+        let gfx = engine.gfx_state().expect("gfx");
+        let session = gfx.surface_session().expect("session");
+        let sstats = session.borrow_mut().text_mut().glyph_cache_stats();
+        (stats, sstats)
+    };
+    assert_eq!(renderer_stats, session_stats);
+    assert!(renderer_stats.is_some(), "warm 后应有 glyph 缓存统计");
+
+    // 运行期改字体直接落到共享实例,重启后仍保留(不重新 apply patch_font 覆盖)。
+    engine.set_force_font(Some("SharedComposerFamily".to_string()));
+    assert_eq!(renderer_text.borrow().force_font(), Some("SharedComposerFamily"));
+    engine.restart().expect("restart");
+    assert_eq!(
+        engine.forced_font().as_deref(),
+        Some("SharedComposerFamily"),
+        "restart 沿用渲染器跨代际 composer/配置"
+    );
+    let renderer_text_after = engine
+        .wgpu_renderer()
+        .expect("wgpu renderer")
+        .text_composer_handle();
+    let session_text_after = {
+        let gfx = engine.gfx_state().expect("gfx");
+        let session = gfx.surface_session().expect("surface session");
+        let handle = session.borrow().text_handle();
+        handle
+    };
+    assert!(Rc::ptr_eq(&renderer_text_after, &session_text_after));
+    assert!(
+        Rc::ptr_eq(&renderer_text, &renderer_text_after),
+        "restart 必须保留同一个 TextComposer 实例"
+    );
+    assert_eq!(
+        engine.font_summary().as_deref(),
+        Some(summary.as_str()),
+        "restart 不得重建字体源"
+    );
+
+    // `--font-lock`:宿主锁定字体同样通过共享 composer 生效。
+    let locked = boot_with(
+        &root,
+        FontChoice::Family("LockedFamilyXYZ".to_string()),
+        true,
+    );
+    assert_eq!(locked.forced_font().as_deref(), Some("LockedFamilyXYZ"));
+    let locked_renderer = locked
+        .wgpu_renderer()
+        .expect("wgpu renderer")
+        .text_composer_handle();
+    let locked_session = {
+        let gfx = locked.gfx_state().expect("gfx");
+        let session = gfx.surface_session().expect("session");
+        let handle = session.borrow().text_handle();
+        handle
+    };
+    assert!(Rc::ptr_eq(&locked_renderer, &locked_session));
 
     let _ = std::fs::remove_dir_all(&root);
 }

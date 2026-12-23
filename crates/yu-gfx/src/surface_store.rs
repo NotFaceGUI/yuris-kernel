@@ -9,7 +9,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -208,9 +208,12 @@ pub struct SurfaceStore {
     layers: FxHashMap<LayerId, LayerSurface>,
     snapshots: BTreeMap<u64, Arc<SurfaceTex>>,
     retired: Vec<Arc<SurfaceTex>>,
-    readback_cache: FxHashMap<(LayerId, u64), PixelSurface>,
-    /// 资产像素表(`CG[FILE]` 解码结果;由宿主命令时刻注入)。
+    /// 资产像素表(独立使用/测试夹具:本表拥有像素)。
     assets: FxHashMap<Vec<u8>, Arc<Texture>>,
+    /// 与共享 `TextureStore` 对齐的弱引用:生产会话只在这里留 `Weak`,
+    /// 像素唯一真源是 `TextureStore`(预算回收后弱引用自然失效,下次解析
+    /// 重新注入,不再由本表永久钉住整图)。
+    asset_refs: FxHashMap<Vec<u8>, Weak<Texture>>,
     /// 图像输出缓冲池(尺寸变更/缩放复用旧分配,避免每帧 GB 级 malloc)。
     scratch_buffers: Vec<Vec<u8>>,
     /// `SIZE` / `TRANSITION` 输入版本未变时的结果复用。
@@ -221,8 +224,6 @@ pub struct SurfaceStore {
     next_id: u64,
     next_version: u64,
     stats: SurfaceStoreStats,
-    /// 命令执行期的实际版本号历史(诊断/测试)。
-    history: Vec<(LayerId, SurfaceVersionId, &'static str)>,
     /// `DIFFUSION` 的跨命令随机流种子(官方 CRT `rand()` 种子 1)。
     diffusion_seed: u32,
     perf_enabled: bool,
@@ -235,8 +236,8 @@ impl Default for SurfaceStore {
             layers: FxHashMap::default(),
             snapshots: BTreeMap::new(),
             retired: Vec::new(),
-            readback_cache: FxHashMap::default(),
             assets: FxHashMap::default(),
+            asset_refs: FxHashMap::default(),
             scratch_buffers: Vec::new(),
             size_cache: FxHashMap::default(),
             transition_cache: FxHashMap::default(),
@@ -244,7 +245,6 @@ impl Default for SurfaceStore {
             next_id: 0,
             next_version: 0,
             stats: SurfaceStoreStats::default(),
-            history: Vec::new(),
             diffusion_seed: 1,
             perf_enabled: false,
             perf: SurfaceStorePerfCells::default(),
@@ -259,10 +259,6 @@ impl SurfaceStore {
 
     pub fn stats(&self) -> SurfaceStoreStats {
         self.stats
-    }
-
-    pub fn history(&self) -> &[(LayerId, SurfaceVersionId, &'static str)] {
-        &self.history
     }
 
     pub fn retired_len(&self) -> usize {
@@ -407,17 +403,19 @@ impl SurfaceStore {
                 .set(self.perf.asset_provide_bytes.get() + rgba.len() as u64);
         }
         self.assets.insert(
-            key,
+            key.clone(),
             Arc::new(Texture {
                 width,
                 height,
                 rgba,
             }),
         );
+        self.asset_refs.remove(&key);
     }
 
-    /// 注入共享资产像素(不复制整张纹理;`TextureStore` 的 `Arc` 直接共享)。
-    pub fn provide_asset_arc(&mut self, key: Vec<u8>, texture: Arc<Texture>) {
+    /// 注入共享资产的弱引用(像素仍由唯一 `TextureStore` 拥有):
+    /// 预算回收后条目自动失效,不再永久占用整图内存。
+    pub fn provide_asset_weak(&mut self, key: Vec<u8>, texture: &Arc<Texture>) {
         if texture.width == 0
             || texture.height == 0
             || texture.rgba.len() != texture.width as usize * texture.height as usize * 4
@@ -433,11 +431,24 @@ impl SurfaceStore {
                 .asset_provide_bytes
                 .set(self.perf.asset_provide_bytes.get() + bytes);
         }
-        self.assets.insert(key, texture);
+        self.assets.remove(&key);
+        self.asset_refs.insert(key, Arc::downgrade(texture));
+    }
+
+    /// 清理已被 `TextureStore` 回收的弱引用条目(键本身不再累积)。
+    pub fn prune_asset_refs(&mut self) {
+        self.asset_refs.retain(|_, weak| weak.strong_count() > 0);
+    }
+
+    fn asset_texture(&self, key: &[u8]) -> Option<Arc<Texture>> {
+        if let Some(texture) = self.assets.get(key) {
+            return Some(Arc::clone(texture));
+        }
+        self.asset_refs.get(key).and_then(Weak::upgrade)
     }
 
     pub fn asset(&self, key: &[u8]) -> Option<Arc<Texture>> {
-        self.assets.get(key).cloned()
+        self.asset_texture(key)
     }
 
     /// 回收一块不再被引用的像素缓冲到池(旧表面/待物化场景释放时调用)。
@@ -495,10 +506,6 @@ impl SurfaceStore {
         entry.current = Some(Arc::clone(&tex));
         self.dirty_layers.insert(layer.clone());
         let version = tex.version;
-        self.history.push((layer.clone(), version, "apply"));
-        if self.history.len() > 65536 {
-            self.history.drain(..32768);
-        }
         self.stats.live_bytes = self
             .stats
             .live_bytes
@@ -634,10 +641,6 @@ impl SurfaceStore {
                 .rewrite_cow_pixel_bytes
                 .set(self.perf.rewrite_cow_pixel_bytes.get() + old_bytes);
         }
-        self.history.push((layer.clone(), version, "rewrite"));
-        if self.history.len() > 65536 {
-            self.history.drain(..32768);
-        }
         self.stats.live_bytes = self
             .stats
             .live_bytes
@@ -715,10 +718,6 @@ impl SurfaceStore {
                 .rewrite_cow_pixel_bytes
                 .set(self.perf.rewrite_cow_pixel_bytes.get() + old_bytes);
         }
-        self.history.push((layer.clone(), version, "image"));
-        if self.history.len() > 65536 {
-            self.history.drain(..32768);
-        }
         self.stats.live_bytes = self
             .stats
             .live_bytes
@@ -777,10 +776,6 @@ impl SurfaceStore {
             }
         }
         self.stats.created += 1;
-        self.history.push((layer.clone(), version, "image"));
-        if self.history.len() > 65536 {
-            self.history.drain(..32768);
-        }
         self.stats.live_bytes = self
             .stats
             .live_bytes
@@ -790,27 +785,12 @@ impl SurfaceStore {
         Some(SurfaceAck { version })
     }
 
-    /// 注入像素(测试/CPU 读回路径)。
-    pub fn put_pixels(&mut self, layer: &LayerId, width: u32, height: u32, rgba: Vec<u8>) {
-        let version = self
-            .layers
-            .get(layer)
-            .and_then(|l| l.current.as_ref())
-            .map_or(0, |t| t.version.0);
-        self.readback_cache
-            .insert((layer.clone(), version), PixelSurface { width, height, rgba });
-    }
-
-    /// 读取某版本像素(缓存命中优先)。
+    /// 读取某版本像素(无整图读回缓存;直接读当前版本不可变像素)。
     pub fn read_layer_pixels(
         &mut self,
         layer: &LayerId,
         version: SurfaceVersionId,
     ) -> Option<PixelSurface> {
-        if let Some(hit) = self.readback_cache.get(&(layer.clone(), version.0)) {
-            self.stats.readback_hits += 1;
-            return Some(hit.clone());
-        }
         self.stats.readbacks += 1;
         self.layers
             .get(layer)
@@ -832,16 +812,6 @@ impl SurfaceStore {
 
     /// 按图层 ID 采样当前像素(坐标在表面像素空间;不复制整张表面)。
     pub fn sample_layer_by_id(&mut self, layer: &LayerId, x: i64, y: i64) -> Option<[u8; 4]> {
-        let version = self.layers.get(layer)?.current.as_ref()?.version;
-        if !self.readback_cache.is_empty() {
-            if let Some(px) = self.readback_cache.get(&(layer.clone(), version.0)) {
-                if x < 0 || y < 0 || x >= i64::from(px.width) || y >= i64::from(px.height) {
-                    return None;
-                }
-                let at = (y as usize * px.width as usize + x as usize) * 4;
-                return px.rgba.get(at..at + 4).map(|b| [b[0], b[1], b[2], b[3]]);
-            }
-        }
         let tex = self.layers.get(layer)?.current.as_ref()?.pixels.as_deref()?;
         if x < 0 || y < 0 || x >= i64::from(tex.width) || y >= i64::from(tex.height) {
             return None;
@@ -860,9 +830,7 @@ impl SurfaceStore {
     fn base_texture(&self, base: &SurfaceBase, size: Option<SizeU32>) -> Option<Arc<Texture>> {
         match base {
             SurfaceBase::Asset { key, .. } => self
-                .assets
-                .get(key)
-                .cloned()
+                .asset_texture(key)
                 .map(normalize_loaded_asset_alpha_zero),
             SurfaceBase::Solid { fill, size: bsize } => {
                 let s = size
@@ -898,9 +866,7 @@ impl SurfaceStore {
                 .and_then(|t| t.pixels.clone()),
             SurfaceSource::Base(base) => match base {
                 SurfaceBase::Asset { key, .. } => self
-                    .assets
-                    .get(key)
-                    .cloned()
+                    .asset_texture(key)
                     .map(normalize_loaded_asset_alpha_zero),
                 SurfaceBase::Movie { .. } => None,
                 SurfaceBase::Screen => self.root_texture(),
@@ -2250,8 +2216,7 @@ impl SurfaceStore {
                             .map(|t| (t.width, t.height)),
                         SurfaceSource::Root => self.root_texture().map(|t| (t.width, t.height)),
                         SurfaceSource::Base(SurfaceBase::Asset { key, .. }) => self
-                            .assets
-                            .get(key)
+                            .asset_texture(key)
                             .map(|t| (t.width, t.height)),
                         SurfaceSource::Base(SurfaceBase::Solid { size, .. }) => {
                             size.map(|s| (s.width, s.height))
@@ -2437,20 +2402,24 @@ mod tests {
     }
 
     #[test]
-    fn readback_cache_hits_and_sample_uses_version_pixels() {
+    fn read_layer_pixels_and_sample_use_version_pixels() {
         let mut store = SurfaceStore::new();
         let a = layer(":/W0/A");
+        store.provide_asset(b"px".to_vec(), 2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]);
         let ack = store.create(
             &a,
-            &SurfaceBase::Empty,
+            &SurfaceBase::Asset {
+                key: b"px".to_vec(),
+                format: crate::ImageFormat::Png,
+            },
             Some(SizeU32 { width: 2, height: 1 }),
             None,
             1,
         );
-        store.put_pixels(&a, 2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]);
         let px = store.read_layer_pixels(&a, ack.version).unwrap();
-        assert_eq!(px.width, 2);
-        assert_eq!(store.stats().readback_hits, 1);
+        assert_eq!((px.width, px.height), (2, 1));
+        assert_eq!(px.rgba, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(store.stats().readbacks, 1);
         assert_eq!(store.sample_layer_by_id(&a, 1, 0), Some([5, 6, 7, 8]));
         let _ = SurfaceVersionId(ack.version.0);
     }
@@ -2762,6 +2731,60 @@ mod tests {
         assert_eq!(
             store.sample_layer_by_id(&b, 0, 0),
             Some([0x80, 0x80, 0x80, 0x00])
+        );
+    }
+
+    #[test]
+    fn weak_asset_refs_expire_and_prune_removes_dead_keys() {
+        let mut store = SurfaceStore::new();
+        let key = b"pic".to_vec();
+        // 尺寸非法:直接忽略,不占表。
+        let bad = Arc::new(Texture {
+            width: 2,
+            height: 2,
+            rgba: vec![0; 3],
+        });
+        store.provide_asset_weak(b"bad".to_vec(), &bad);
+        assert!(store.assets.is_empty() && store.asset_refs.is_empty());
+
+        let live = Arc::new(Texture {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 255],
+        });
+        store.provide_asset_weak(key.clone(), &live);
+        store.provide_asset_weak(b"live".to_vec(), &live);
+        assert_eq!(store.asset_refs.len(), 2);
+        assert_eq!(
+            store.asset(&key).map(|t| t.rgba.clone()),
+            Some(vec![1, 2, 3, 255])
+        );
+
+        // live 仍被外部 Arc 持有:prune 不得清掉它。
+        store.prune_asset_refs();
+        assert_eq!(store.asset_refs.len(), 2);
+        assert!(store.asset(&key).is_some());
+
+        // 外部唯一强引用释放后:弱引用升级失败,prune 清掉死键。
+        drop(live);
+        assert!(store.asset(&key).is_none());
+        assert!(store.asset(b"live").is_none());
+        store.prune_asset_refs();
+        assert!(store.asset_refs.is_empty(), "死弱引用键必须被清理");
+
+        // provide_asset(测试/独立强表)接管同 key 时移除旧弱引用,避免双表。
+        let strong = Arc::new(Texture {
+            width: 1,
+            height: 1,
+            rgba: vec![9, 8, 7, 255],
+        });
+        store.provide_asset_weak(key.clone(), &strong);
+        assert_eq!(store.asset_refs.len(), 1);
+        store.provide_asset(key.clone(), 1, 1, vec![4, 5, 6, 255]);
+        assert!(store.asset_refs.is_empty());
+        assert_eq!(
+            store.asset(&key).map(|t| t.rgba.clone()),
+            Some(vec![4, 5, 6, 255])
         );
     }
 }

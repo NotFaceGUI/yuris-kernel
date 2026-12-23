@@ -251,7 +251,6 @@ pub(crate) fn plan_surfaces(
     let mut vertices: Vec<Vertex> = Vec::new();
     let mut planned_passes: Vec<PlannedPass> = Vec::new();
     let mut transition_bind_groups: Vec<wgpu::BindGroup> = Vec::new();
-    let mut transition_buffers: Vec<wgpu::Buffer> = Vec::new();
     let mut bases: BTreeMap<(LayerId, u64), Rc<TexRef>> = BTreeMap::new();
     let mut group_content_hash = 1u64;
 
@@ -292,7 +291,6 @@ pub(crate) fn plan_surfaces(
                 contents: &*contents,
                 bases: &mut bases,
                 transition_bind_groups: &mut transition_bind_groups,
-                transition_buffers: &mut transition_buffers,
                 dst_width: width,
                 dst_height: height,
                 counted: true,
@@ -355,7 +353,6 @@ pub(crate) fn plan_surfaces(
                 contents: &*contents,
                 bases: &mut bases,
                 transition_bind_groups: &mut transition_bind_groups,
-                transition_buffers: &mut transition_buffers,
                 dst_width: width,
                 dst_height: height,
                 counted: true,
@@ -427,7 +424,6 @@ pub(crate) fn plan_surfaces(
             passes: planned_passes,
             vertices,
             transition_bind_groups,
-            transition_buffers,
         },
         report,
         phases,

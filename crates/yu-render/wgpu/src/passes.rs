@@ -55,14 +55,6 @@ pub(crate) enum DrawKind {
     TransitionPsc {
         bind_index: u32,
     },
-    /// 引擎 psD(交叉淡化)过渡(`TA<1`)。
-    ///
-    /// 当前 gfx 对 `TA<1` 不生成 `Op::Transition`(回退普通层),该路径尚未
-    /// 接通;保留管线/着色器作为官方纯淡入淡出的实现位。
-    #[allow(dead_code)]
-    TransitionPsd {
-        bind_index: u32,
-    },
 }
 
 #[derive(Clone, Debug)]
@@ -89,9 +81,6 @@ pub(crate) struct FramePlan {
     pub vertices: Vec<Vertex>,
     /// 屏幕过渡 bind group(按 draw 索引)。
     pub transition_bind_groups: Vec<wgpu::BindGroup>,
-    /// 过渡 uniform buffer(保活,执行期由 bind group 引用)。
-    #[allow(dead_code)]
-    pub transition_buffers: Vec<wgpu::Buffer>,
 }
 
 impl FramePlan {
@@ -122,7 +111,6 @@ pub(crate) struct Planner<'a> {
     /// 基面解析缓存(资产上传/快照/离屏)。
     pub(crate) bases: &'a mut BTreeMap<(LayerId, u64), Rc<TexRef>>,
     pub(crate) transition_bind_groups: &'a mut Vec<wgpu::BindGroup>,
-    pub(crate) transition_buffers: &'a mut Vec<wgpu::Buffer>,
     pub(crate) dst_width: u32,
     pub(crate) dst_height: u32,
     /// COPY 源组的按需重绘不进入报告计数(soft 的同名路径同样回滚)。
@@ -381,7 +369,6 @@ impl Planner<'_> {
         )?;
         let bind_index = self.transition_bind_groups.len() as u32;
         self.transition_bind_groups.push(group);
-        self.transition_buffers.push(uniform);
         let (x, y) = (layer.transform.x, layer.transform.y);
         let (scale_x, scale_y) = layer.affine_scale();
         let draw_w = draw_w * scale_x;

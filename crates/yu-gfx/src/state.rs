@@ -1047,11 +1047,10 @@ impl GfxState {
                 let Some(session) = &self.surface_session else {
                     return Ok(());
                 };
-                let tex = session.borrow_mut().resolve_movie_shared(asset, *frame)?;
+                session.borrow_mut().resolve_movie_shared(asset, *frame)?;
                 let movie_key = crate::surface::movie_surface_key(asset);
-                self.surface_store
-                    .borrow_mut()
-                    .provide_asset_arc(movie_key.clone(), tex);
+                // `resolve_movie_shared` 已在共享 store 留弱引用;这里只把
+                // base 归一到该资产 key(像素唯一真源 = `TextureStore`)。
                 *base = SurfaceBase::Asset {
                     key: movie_key,
                     format: ImageFormat::Png,
