@@ -445,21 +445,18 @@ fn run_case(
             }
         }
     }
-    let opts = EngineOptions {
+    let mut opts = EngineOptions {
         backend: spec.backend,
         entry: spec.entry.clone(),
         record_events: spec.record_events,
         debug_mode,
-        plan_ir: host.plan_ir,
         save_root: save_root.clone(),
         translate: translate.cloned(),
-        tuning: host.render,
-        gpu_backend: host.gpu_backend,
-        gpu_adapter: host.gpu_adapter.clone(),
         // golden/用例必须保持严格校验,不能继承 auto 的宽松回退。
         compat: yu_engine::engine::CompatMode::Strict,
         ..EngineOptions::default()
     };
+    host.apply_to_options(&mut opts);
     let mut engine = Engine::new(project.clone(), opts)?;
     engine.set_timeline(build_timeline(&spec.inputs));
     // 基准口径(`--bench`):逐帧 tick 耗时 + 命令成本汇总,只写 stderr,
@@ -953,21 +950,10 @@ fn report_case_bench(
 ) {
     let mut sorted = tick_ms.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let pick = |pct: f64| -> f64 {
-        if sorted.is_empty() {
-            return 0.0;
-        }
-        let index = ((sorted.len() - 1) as f64 * pct).round() as usize;
-        sorted[index.min(sorted.len() - 1)]
-    };
+    let pick = |pct: f64| -> f64 { crate::stats::sorted_percentile(&sorted, pct * 100.0) };
     let pick_slice = |values: &[f64], pct: f64| -> f64 {
-        if values.is_empty() {
-            return 0.0;
-        }
         let mut copy = values.to_vec();
-        copy.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let index = ((copy.len() - 1) as f64 * pct).round() as usize;
-        copy[index.min(copy.len() - 1)]
+        crate::stats::percentile(&mut copy, pct * 100.0)
     };
     let total: f64 = sorted.iter().sum();
     output::error(format!(

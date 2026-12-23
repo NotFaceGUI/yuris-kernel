@@ -633,21 +633,16 @@ fn measure_boot(
     render: bool,
 ) -> CliResult<BootStats> {
     let created = Instant::now();
-    let mut engine = Engine::new(
-        project.clone(),
-        EngineOptions {
-            record_events,
-            debug_mode,
-            plan_ir: tuning.plan_ir,
-            render,
-            tuning: tuning.render,
-            gpu_backend: tuning.gpu_backend,
-            gpu_adapter: tuning.gpu_adapter.clone(),
-            // 基准/金标必须保持严格校验,不能继承 auto 的宽松回退。
-            compat: yu_engine::engine::CompatMode::Strict,
-            ..EngineOptions::default()
-        },
-    )?;
+    let mut opts = EngineOptions {
+        record_events,
+        debug_mode,
+        render,
+        // 基准/金标必须保持严格校验,不能继承 auto 的宽松回退。
+        compat: yu_engine::engine::CompatMode::Strict,
+        ..EngineOptions::default()
+    };
+    tuning.apply_to_options(&mut opts);
+    let mut engine = Engine::new(project.clone(), opts)?;
     engine.set_command_hit_counters(true);
     let process_after_new_ms = yu_log::console::process_elapsed_ms();
     let startup = engine.startup_timings();
@@ -1318,13 +1313,8 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn percentile(samples: &mut [f64], pct: f64) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let index = ((pct / 100.0) * (samples.len() - 1) as f64).round() as usize;
-    samples[index.min(samples.len() - 1)]
+pub fn percentile(samples: &mut [f64], pct: f64) -> f64 {
+    crate::stats::percentile(samples, pct)
 }
 
 fn gate(label: &str, value: f64, threshold: f64, op: &str) -> String {

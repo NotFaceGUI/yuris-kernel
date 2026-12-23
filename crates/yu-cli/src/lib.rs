@@ -22,6 +22,7 @@ pub mod logging;
 pub mod run;
 pub mod server;
 pub mod shader_plan;
+pub mod stats;
 pub mod unpack;
 pub mod ws;
 pub mod ws_client;

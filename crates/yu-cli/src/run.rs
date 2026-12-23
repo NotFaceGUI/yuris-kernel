@@ -133,12 +133,11 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     // 数据入口决策留痕(stdout 报告行扩展;排查「行为为何不同」的第一事实)。
     let dataset = project.describe();
     let (font, font_bytes) = crate::args::font_options(project.root(), font_arg)?;
-    let opts = EngineOptions {
+    let mut opts = EngineOptions {
         backend,
         entry,
         record_events,
         debug_mode,
-        plan_ir: host.plan_ir,
         save_root,
         font,
         font_lock,
@@ -151,13 +150,11 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         compat,
         emote_key,
         math3d_position_scale: math3d_scale,
-        tuning: host.render,
-        gpu_backend: host.gpu_backend,
-        gpu_adapter: host.gpu_adapter,
         // 真实运行:`@_TIME` 注入系统本地时间(存档菜单的现实日期)。
         local_time: crate::clock::local_now(),
         ..EngineOptions::default()
     };
+    host.apply_to_options(&mut opts);
     let mut engine = Engine::new(project, opts)?;
     // 字体枚举是懒加载(默认 warm_text=false),首帧前才预热的话启动摘要就
     // 是空的。这里显式预热一次,让 `--log-level info` 能看到字体事实。

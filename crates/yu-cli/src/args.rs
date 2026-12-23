@@ -320,6 +320,15 @@ fn text_flag(args: &mut ArgReader, cli: &str, env: &str) -> Option<String> {
 }
 
 impl HostTuning {
+    /// 把公共渲染/后端/Plan 参数写入 `EngineOptions`(run/desktop/case/bench
+    /// 共用同一映射,避免四处漏字段)。
+    pub fn apply_to_options(&self, opts: &mut crate::engine::EngineOptions) {
+        opts.plan_ir = self.plan_ir;
+        opts.tuning = self.render;
+        opts.gpu_backend = self.gpu_backend;
+        opts.gpu_adapter = self.gpu_adapter.clone();
+    }
+
     /// 解析所有渲染/诊断旗标(未给的项回退旧环境变量,再回退默认值)。
     pub fn from_args(args: &mut ArgReader) -> CliResult<Self> {
         use yu_backend_wgpu::GpuBackend;

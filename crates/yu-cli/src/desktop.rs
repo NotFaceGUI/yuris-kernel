@@ -215,13 +215,12 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     // 标题/图标来自引擎身份(游戏真名 + YU-RIS 版本 + 内核版本,
     // 见 `yu_engine::identity`);`--title` 显式覆盖标题,不动图标。
     let title_override = title;
-    let options = EngineOptions {
+    let mut options = EngineOptions {
         backend,
         entry,
         record_events: false,
         fps,
         debug_mode,
-        plan_ir: host_tuning.plan_ir,
         screen_color: 32,
         // 当前内核完整支持 `_DXMODE=0` 脚本分支(固定管线 + E-mote
         // `CGACT_SIZE` 路径);官方 Windows 带 YSEmote.dll 时 `_DXMODE=1`
@@ -234,10 +233,6 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         // 桌面宿主始终渲染(窗口就是产品本身)。
         render: true,
         streaming_present: true,
-        // 渲染/诊断参数(CLI 旗标 / 兼容环境变量 → 引擎参数)。
-        tuning: host_tuning.render,
-        gpu_backend: host_tuning.gpu_backend,
-        gpu_adapter: host_tuning.gpu_adapter,
         // GPU 上下文由宿主自建(桌面不注入,走引擎内默认创建)。
         gpu_context: None,
         save_root,
@@ -280,7 +275,9 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         save_fs: None,
         asset_source: None,
         platform: None,
+        ..EngineOptions::default()
     };
+    host_tuning.apply_to_options(&mut options);
     // **不做 GPU→CPU 自动回退**(soft 产品路径已删除):
     // 「GPU 模式变慢/画错」永远对不上号(用户看到的是 CPU 结果,却以为在
     // 看 GPU)。
