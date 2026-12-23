@@ -446,6 +446,12 @@ fn invisible_buffer_reverse_is_display_only_for_transition() {
         })
         .expect("mask 链应产出过渡 op");
     assert_eq!(op.to_layer.as_ref().map(|l| l.display()), Some(":/W0/TR".into()));
+    // 转场采配对层基图(源缓冲的图案资产本体),不携带源缓冲表面的
+    // REVERSE;v2 表面模型仍把 REVERSE 写在源缓冲/目标表面。
+    assert_eq!(op.to_base, Some(TextureRef::Asset(b"mask".to_vec())));
+    assert!(!op.mask_transform.reverse, "源缓冲层 REVERSE 不参与转场采样");
+    assert!(!op.mask_transform.flip_h);
+    assert!(!op.mask_transform.flip_v);
     let reversed = vec![245, 235, 225, 255].repeat(64);
     assert_eq!(
         layer_pixels(&gfx, ":/W0/TRBUF").expect("TRBUF surface").rgba,
@@ -509,6 +515,8 @@ fn pair_layer_reverse_is_carried_to_transition() {
         })
         .expect("配对层应产出过渡 op");
     assert_eq!(op.to_layer.as_ref().map(|l| l.display()), Some(":/W0/M".into()));
+    assert_eq!(op.to_base, Some(TextureRef::Asset(b"mask".to_vec())));
+    assert!(op.mask_transform.reverse, "配对层自身的 REVERSE 参与转场采样");
     assert_eq!(
         layer_pixels(&gfx, ":/W0/M").expect("M surface").rgba,
         vec![245, 235, 225, 255].repeat(16),
@@ -606,6 +614,8 @@ fn pieces_pair_reverse_wins_over_buffer_double_reverse() {
         })
         .expect("mask 链应产出过渡 op");
     assert_eq!(op.to_layer.as_ref().map(|l| l.display()), Some(":/W0/TR".into()));
+    assert_eq!(op.to_base, Some(TextureRef::Asset(b"mask".to_vec())));
+    assert!(op.mask_transform.reverse, "配对层自身 REVERSE 决定转场方向");
     // BUF 两次 REVERSE 净偶 → 原色;SIZE 复制进 TR;TR 自身一次 REVERSE →
     // 最终 TR 表面为反色。
     assert_eq!(
@@ -694,6 +704,8 @@ fn visible_size_source_reverse_is_not_carried_to_transition() {
         })
         .expect("mask 链应产出过渡 op");
     assert_eq!(op.to_layer.as_ref().map(|l| l.display()), Some(":/W0/TR".into()));
+    assert_eq!(op.to_base, Some(TextureRef::Asset(b"mask".to_vec())));
+    assert!(!op.mask_transform.reverse, "可见源层 BUF 的 REVERSE 不进入转场采样");
     let reversed = vec![245, 235, 225, 255];
     assert_eq!(
         layer_pixels(&gfx, ":/W0/BUF").expect("BUF surface").rgba,

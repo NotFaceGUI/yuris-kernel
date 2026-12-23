@@ -282,10 +282,14 @@ impl Planner<'_> {
         };
         let mask = match &transition.to {
             Some(to) => {
-                // 配对层直接读命令时刻表面;不再从旧 image_log 推导基图。
-                let resolved = match transition.to_layer.as_ref() {
-                    Some(id) => self.transition_source(Some(id), to),
-                    None => self.transition_source(None, to),
+                // 官方 `YS_Texture2` 取配对层**基图**(层 `+0x21c`),
+                // 不是 `CGACT` 加工表面(`+0x90`).
+                let resolved = match transition.to_base.as_ref() {
+                    Some(base) => self.transition_source(None, base),
+                    None => match transition.to_layer.as_ref() {
+                        Some(id) => self.transition_source(Some(id), to),
+                        None => self.transition_source(None, to),
+                    },
                 };
                 match resolved {
                     Ok(value) => value,
@@ -334,8 +338,9 @@ impl Planner<'_> {
         // 普通层 SPL201 UV=1.000868/1.001389,过渡层 `from` 1152x720 原先
         // 被钳成 [0,0,1,1];钳制导致过渡期间整幅背景被拉伸 1px。
         let (draw_uv, mask_uv) = (from.3, mask.3);
-        // 加工已写进表面,采样变换恒等(REVERSE/镜像已进像素)。
-        let mask_flags = 0i32;
+        let mask_flags = i32::from(transition.mask_transform.reverse)
+            | (i32::from(transition.mask_transform.flip_h) << 1)
+            | (i32::from(transition.mask_transform.flip_v) << 2);
         let uniform_values: Vec<f32> = vec![
             transition.fade as f32,
             f32::from(transition.ta),

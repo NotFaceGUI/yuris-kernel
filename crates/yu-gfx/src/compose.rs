@@ -961,23 +961,27 @@ fn draw_transition_op(
     let Some(from) = from else {
         return;
     };
-    let mask = transition
+    let mask_layer = transition
         .to_layer
         .as_ref()
-        .and_then(|id| lookup.layer(id))
-        .or_else(|| {
-            source_fallback(
-                frame,
-                lookup,
-                offscreens,
-                transition
-                    .to_layer
-                    .as_ref()
-                    .and_then(|id| frame.layers.iter().find(|l| &l.id == id))
-                    .map(|l| l.as_ref()),
-                to_ref,
-            )
-        });
+        .and_then(|id| frame.layers.iter().find(|l| &l.id == id))
+        .map(|l| l.as_ref());
+    let mask = match transition.to_base.as_ref() {
+        Some(base) => source_fallback(frame, lookup, offscreens, mask_layer, base),
+        None => transition
+            .to_layer
+            .as_ref()
+            .and_then(|id| lookup.layer(id))
+            .or_else(|| {
+                source_fallback(
+                    frame,
+                    lookup,
+                    offscreens,
+                    mask_layer,
+                    to_ref,
+                )
+            }),
+    };
     let Some(mask) = mask else {
         return;
     };
@@ -1005,7 +1009,7 @@ fn draw_transition_op(
             image: mask_ref,
             fade: transition.fade,
             fade2: f64::from(transition.ta),
-            transform: yu_gfx::MaskTransform::default(),
+            transform: transition.mask_transform,
         }),
         stats,
     );

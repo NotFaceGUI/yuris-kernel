@@ -431,16 +431,23 @@ fn draw_transition(
             return;
         }
     };
-    // 配对层直接读命令时刻表面(REVERSE/镜像加工已写进像素)。
+    // 官方 `YS_Texture2` 取配对层**基图**(层 `+0x21c`),不是 `CGACT`
+    // 加工表面(`+0x90`)。脚本对遮罩缓冲做的 `REVERSE` 等显示加工不进入
+    // 转场,因此优先用 gfx 追溯出的 `to_base`;没有基图时才回退加工表面。
     let mask_fill = layer_fill(transition.to_layer.as_ref());
-    let mask = resolve_source_with_override(
-        textures,
-        snapshots,
-        st,
-        transition.to_layer.as_ref(),
-        mask_fill,
-        to,
-    );
+    let mask = match transition.to_base.as_ref() {
+        Some(base) => {
+            resolve_source_with_override(textures, snapshots, st, None, mask_fill, base)
+        }
+        None => resolve_source_with_override(
+            textures,
+            snapshots,
+            st,
+            transition.to_layer.as_ref(),
+            mask_fill,
+            to,
+        ),
+    };
     let mask = match mask {
         Ok(image) => image,
         Err(reason) => {
@@ -475,7 +482,7 @@ fn draw_transition(
             image: mask_ref,
             fade: transition.fade,
             fade2: f64::from(transition.ta),
-            transform: yu_gfx::MaskTransform::default(),
+            transform: transition.mask_transform,
         }),
     );
     st.report.ops_drawn += 1;

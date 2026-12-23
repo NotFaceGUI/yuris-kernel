@@ -52,7 +52,7 @@ use crate::table::ParamTable;
 use crate::text::{
     TextDraw, TextFlagsSource, TextGlyph, TextGlyphStyle, TextLayoutFrame, TextRun, TextStyle,
 };
-use crate::transition::TransitionDraw;
+use crate::transition::{MaskTransform, TransitionDraw};
 
 /// 已解析参数(名字/值都取自 `self.params`,先复制出来以释放不可变借用)。
 struct OwnedArg {
@@ -439,6 +439,13 @@ pub struct GfxState {
     /// `EmoteHost::probe_layer` 的 LayerId 分配 + 两次 BTreeMap 查找;
     /// 图层 seq/资产未变时直接跳过(语义仍是探针返回 None)。
     emote_miss: FxHashMap<LayerId, (u64, Vec<u8>)>,
+    /// 过渡配对层最近一次可执行 `SIZE/SIZE2` 的源层基图(旧 v1
+    /// `transition_mask_base` 等价):`SPLTRBUF -> SPLTR` 的 `SIZE` 写入
+    /// 配对层后,转场采样回到源层基图,不携带源层表面的 REVERSE。
+    transition_mask_base: FxHashMap<LayerId, TextureRef>,
+    /// 配对 mask 自身 `REVERSE/HORIZONTAL/VERTICAL` 的奇偶归约(旧 v1
+    /// `transition_mask_transform` 等价)。
+    transition_mask_transform: FxHashMap<LayerId, MaskTransform>,
     /// 宿主外部画面的代次(E-mote 每帧推进时由引擎递增)。
     ///
     /// 屏幕快照的契约比对是“图层字段 → 指纹”,同一 `.psb` 资产键跨帧不变;
@@ -652,6 +659,8 @@ impl GfxState {
             psb_probe: None,
             emote_assets: BTreeSet::new(),
             emote_miss: FxHashMap::default(),
+            transition_mask_base: FxHashMap::default(),
+            transition_mask_transform: FxHashMap::default(),
             external_rev: 0,
             pointer: (0, 0),
             surface_store: std::rc::Rc::new(std::cell::RefCell::new(
@@ -3683,6 +3692,8 @@ impl GfxState {
                 _ => crate::surface::SurfaceBase::Empty,
             };
             self.surface_reset_base(&parsed.path, surface_base, replacement_size, None);
+            self.transition_mask_base.remove(&parsed.path);
+            self.transition_mask_transform.remove(&parsed.path);
             if let Some(node) = self.nodes.get_mut(&parsed.path) {
                 let layer = Arc::make_mut(&mut node.layer);
                 layer.texture = texture;
@@ -5413,6 +5424,50 @@ impl GfxState {
             && y2.is_none()
             && !region_from_fixed;
         let target_id = target.as_ref().unwrap_or(&source);
+        if executable {
+            // 配对 mask 的转场采样依据(旧 v1 `transition_mask_base` /
+            // `transition_mask_transform` 的等价增量维护):
+            // - `SIZE/SIZE2` 写入配对层:记录源层基图(图案资产本体),
+            //   源层表面上的 REVERSE 等显示加工不进入转场;
+            // - 配对层自身的 REVERSE/HORIZONTAL/VERTICAL 只翻转采样变换。
+            if matches!(
+                image_action,
+                ImageAction::SizeNearest | ImageAction::SizeBilinear
+            ) {
+                let base = self
+                    .nodes
+                    .get(&source)
+                    .map(|n| n.layer.texture.clone())
+                    .filter(|t| !matches!(t, TextureRef::None | TextureRef::SolidBlack1x1));
+                if let Some(base) = base {
+                    self.transition_mask_base.insert(target_id.clone(), base);
+                }
+            }
+            match image_action {
+                ImageAction::Reverse => {
+                    let t = self
+                        .transition_mask_transform
+                        .entry(target_id.clone())
+                        .or_default();
+                    t.reverse = !t.reverse;
+                }
+                ImageAction::Horizontal => {
+                    let t = self
+                        .transition_mask_transform
+                        .entry(target_id.clone())
+                        .or_default();
+                    t.flip_h = !t.flip_h;
+                }
+                ImageAction::Vertical => {
+                    let t = self
+                        .transition_mask_transform
+                        .entry(target_id.clone())
+                        .or_default();
+                    t.flip_v = !t.flip_v;
+                }
+                _ => {}
+            }
+        }
         self.emit_image_surface(
             target_id,
             &source,
@@ -5766,6 +5821,8 @@ impl GfxState {
             return;
         }
         self.missing_cg_reported.remove(path);
+        self.transition_mask_base.remove(path);
+        self.transition_mask_transform.remove(path);
         self.ensure_parents(path);
         let layer = Layer {
             id: path.clone(),
@@ -5810,6 +5867,8 @@ impl GfxState {
             return;
         }
         self.missing_cg_reported.remove(path);
+        self.transition_mask_base.remove(path);
+        self.transition_mask_transform.remove(path);
         let base = match &texture {
             TextureRef::Asset(k) => crate::surface::SurfaceBase::Asset {
                 key: k.clone(),
@@ -5894,6 +5953,8 @@ impl GfxState {
         while let Some(p) = stack.pop() {
             if let Some(node) = self.nodes.remove(&p) {
                 removed.insert(p.clone());
+                self.transition_mask_base.remove(&p);
+                self.transition_mask_transform.remove(&p);
                 // 只移除层节点;历史表面版本由 SurfaceStore/快照引用计数
                 // 维护,重新建同名层时创建新 epoch 表面。
                 stack.extend(node.children);
@@ -6126,6 +6187,7 @@ impl GfxState {
         Some(Op::Transition(TransitionDraw {
             from: TextureRef::Offscreen(id.clone()),
             to: Some(to),
+            to_base: None,
             fade,
             t: t.t,
             ta: t.ta,
@@ -6133,6 +6195,7 @@ impl GfxState {
             from_layer: Some(id.clone()),
             // 组过渡的 `from` 是组离屏纹理,配对层即 TID 本身。
             to_layer: Some(tid.clone()),
+            mask_transform: MaskTransform::default(),
             layer: l,
         }))
     }
@@ -6264,17 +6327,32 @@ impl GfxState {
                 if let Some(to) = to {
                     let mut l = Arc::clone(layer);
                     Arc::make_mut(&mut l).set_texture_status(LayerStatus::Executable);
-                    // 表面模型:转场直接读双方命令时刻层表面(`+0x90`),
-                    // `MaskTransform` 恒等(不再推导基图变换)。
+                    // 官方 `YS_Texture2` 取配对层**基图**(层 `+0x21c`),
+                    // 不是 CGACT 加工表面(`+0x90`)。配对层是空壳、图案由
+                    // SIZE 从另一层做进表面时,基图 = 图案资产本体。
+                    let to_base = self.transition_mask_base(tid);
+                    // 只有走基图时才需要补 mask 的显示变换;若后端回退到
+                    // 加工表面(`to_layer`),那步 REVERSE 已经算在表面里,
+                    // 再应用一次会把 mask 反回去。
+                    let mask_transform = if to_base.is_some() {
+                        self.transition_mask_transform
+                            .get(tid)
+                            .copied()
+                            .unwrap_or_default()
+                    } else {
+                        MaskTransform::default()
+                    };
                     return Op::Transition(TransitionDraw {
                         from,
                         to: Some(to),
+                        to_base,
                         fade,
                         t: t.t,
                         ta: t.ta,
                         tid: t.tid.clone(),
                         from_layer: Some(layer.id.clone()),
                         to_layer: Some(tid.clone()),
+                        mask_transform,
                         layer: l,
                     });
                 }
@@ -6312,6 +6390,19 @@ impl GfxState {
                 Some(n.layer.texture.clone())
             }
         })
+    }
+
+    /// 配对层的基图:层自身有真实基图时直接用;空壳层用最近一次可执行
+    /// `SIZE/SIZE2` 写入它的源层基图(`SPLTRBUF` 的图案资产本体)。
+    fn transition_mask_base(&self, tid: &LayerId) -> Option<TextureRef> {
+        let node = self.nodes.get(tid)?;
+        if !matches!(
+            node.layer.texture,
+            TextureRef::None | TextureRef::SolidBlack1x1
+        ) {
+            return Some(node.layer.texture.clone());
+        }
+        self.transition_mask_base.get(tid).cloned()
     }
 
     /// 当前域命令定位(仅诊断路径调用;构造 `DiagAt` 要两次分配)。

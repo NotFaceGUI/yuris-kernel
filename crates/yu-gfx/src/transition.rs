@@ -60,6 +60,14 @@ pub struct TransitionDraw {
     /// 配对纹理(引擎 `YS_Texture2`;`TID` 解析结果,`None` = 无配对)。
     /// 后端按 **R 通道**作为 mask 取样。
     pub to: Option<TextureRef>,
+    /// 配对层的**基图**(引擎 `YS_Texture2 = 层+0x21c`)。
+    ///
+    /// 官方转场取样的是层基图,不是 `CGACT` 加工表面(`+0x90`)。
+    /// 配对层本身是 `FILE=""` 的 1×1 空层、图案由
+    /// `CGACT[ID=$TRBUF ID2=$TR1 SIZE=1]` 做进表面时,基图取自该
+    /// 加工命令的 `source_texture`(图案资产本体);没有基图时后端
+    /// 回退 `to` + `to_layer` 的加工表面。
+    pub to_base: Option<TextureRef>,
     /// `YS_FadeVal` 原式计算结果(不 clamp)。
     pub fade: f64,
     /// `T` 原值;`>= 256` 时覆盖度为满(`is_complete`)。
@@ -76,6 +84,12 @@ pub struct TransitionDraw {
     pub from_layer: Option<LayerId>,
     /// `to`(mask)实际所属的图层,同上。
     pub to_layer: Option<LayerId>,
+    /// mask 在采样前的显示变换(REVERSE/镜像链的奇偶归约)。
+    ///
+    /// 只归约**配对层自身**(`TID` 指向的层)上的算子;`SIZE` 源层
+    /// (`SPLTRBUF<n>`)上的 `REVERSE` 只改源表面/显示,不参与转场采样
+    /// (见 `transition_mask_transform` 的运行取证)。
+    pub mask_transform: MaskTransform,
 }
 
 impl TransitionDraw {

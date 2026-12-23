@@ -23122,3 +23122,60 @@ cargo test -p yu-cli --tests --offline --no-fail-fast
 ### 回退记录（2026-12-23，主人指示）
 
 - **移除 `crates/yu-gfx/src/png_fast.rs`**：主人判定手写 PNG fast 为负收益，要求去除。已删除该文件、`lib.rs` 的 `mod png_fast`、`texture_store.rs` 中 `decode_asset`/`decode_asset_cached` 的快速路径调用，以及 `crates/yu-gfx/Cargo.toml` 的 `fdeflate`/`crc32fast` 直接依赖（`Cargo.lock` 仅保留其他改动所需的 `rayon` 常驻池依赖）。保留 `decode_asset_cached` 的通用解码 + 一次透明灰归一化缓存语义和既有 YDG/QOI/BMP/libpng 等路径；PNG 解码恢复 `image` crate 通用路径。验证：`cargo check --workspace --all-targets --offline` exit 0（`target/tmp/p5/remove-pngfast-check.log`）；`cargo test -p yu-gfx --lib --offline` 128 passed（`target/tmp/p5/remove-pngfast-gfx-lib-tests.log`）；`cargo build --release -p yu-cli --offline` exit 0（`target/tmp/p5/build-release-remove-pngfast.log`）。
+
+
+## 成果 V2-PRE-PERF-STARTUP-VM-555 (2026-12-23) · 启动链路 YPF/路径解析缓存与 555 Plan IR 热路径降本（未提交工作区）
+
+> 目标：在行为/像素/事件顺序/诊断文案与顺序/存档字节/`SCRIPTPOS` 逐字节不变的前提下，降 `<v555-1>` 启动耗时与 VM 热循环成本；本轮只改 `yu-vfs`/`yu-rt`/`yu-engine`，未改 golden/游戏数据/图像渲染路径，未执行 git 写操作。
+
+### 启动链路
+
+- **YPF 解析索引复用（`crates/yu-vfs/src/ypf.rs`、`crates/yu-engine/src/project.rs`）**
+  - `YpfSource` 拆出不可变 `YpfIndex`（`Arc`）+ 每源独立文件句柄/校验状态；新增 `YpfSource::index_handle` 与 `open_with_index`（复用索引时仍开独立 `File`，校验文件长度；异常回落重新解析）。
+  - `Project` 内 `pack_cache`（`Arc<Mutex<PackIndexCache>>`，键 = 路径+`ChecksumPolicy`）缓存已解析索引；`open_source`/`mount` 每次仍建独立 `YpfSource`（保留每源 `loose_warned` 诊断口径），只省掉重复读/解析索引。`set_checksum_policy` 切换 strict/loose 自动分键，不串缓存。
+- **VFS 路径与目录树 O(n²) 修复（`crates/yu-vfs/src/{key.rs,ypf.rs,lib.rs}`）**
+  - `LookupKey::new` 改为单遍扫描直接写入并折叠 `.`/`..`，去掉每分量的 `Vec<Vec<u8>>`/`Vec<u8>` 临时分配。
+  - `DirTree::insert_file/insert_dir` 用 `children.insert` 返回值判定首次插入，替换 `note_child_order` 的 `Vec::contains` 线性查重（大包同目录上万条目原为 O(n²)），保持首次出现顺序与覆盖语义。
+  - `detect_name_key` 增加全表命中快判：先用首条筛候选，首个全匹配直接返回；无全匹配时保留原逐项计分/平局逻辑（损坏包兼容）。
+- **启动实测**（release，`<v555-1>` `bench --frames 240 --skip-wasm --skip-server`；`ab-full3/full-{base,new}-*`）：
+  - `boot(off)`: base `1204.54/1199.80/1194.92 ms` → new `158.04/147.79/152.75 ms`（另批 `ab-final/vmonly`：基 ~1.30–1.62s → 0.161–0.181s）。
+  - `first drawable at frame`: base `2056.71/2040.39/2023.54 ms` → new `858.26/851.05/812.71 ms`（`ab-final/vmonly`：~2.3s → ~0.85–0.96s）。
+  - 分段探针：`ypf_pack_timing_fastkey.log` 中 `<v555-1>` `open_source[0]` 282.7→113.4ms、后续 `open_source` 214.8→11.2ms、`patch_profile` 739.5→48.9–64.9ms；单包 `vo1/vo2/st` 开包 110.9/71.3/56.4ms → 22.9/17.9/35.9ms（探针脚本未入库）。
+
+### VM（Plan IR / 555 热路径）
+
+- **Plan IR 数据结构瘦身（`crates/yu-rt/src/plan/mod.rs`、`crates/yu-rt/src/vm/plan_exec.rs`）**
+  - 删除 `VarSlotRef.name`（执行/指纹均未使用，仅编译期构造 `Var::display()` 分配）并改为 `Copy`；删除未使用的 `Dims`/`DeclareScalar.dims`；`VaractPlan` 与 `DeclareScalar.init_slotref` 装箱；`CompiledScript` 删除从未填充的 `targets`/`exprs`；`compile_cmd_plan` 去掉无用参数。
+  - 结构体尺寸：`FastOp` 152→72B、`ExprOp` 40→32B、`PlanArg` 96→72B（探针输出；单条 Plan 指令表的缓存占用减半以上）。
+- **Plan 编译降本（`crates/yu-rt/src/tables.rs`、`crates/yu-rt/src/vm.rs`、`crates/yu-rt/src/vm/plan_exec.rs`）**
+  - `CommandDecl.param_names: Rc<[String]>` 在装表时构建一次，`fill_cmd` 改为克隆引用；`fill_cmd` 参数由 `&ExecState` 改为 `(script_id, pc)`，Plan 编译循环不再为每个 pc 创建/丢弃 `ExecState`（原先每 pc 一次 `frames` Vec 分配）；`Cmd` 窗口缓冲跨 pc 复用，仅 Slow 站点 `take` 成 `Rc`。
+- **批量执行热循环/快路径（`crates/yu-rt/src/vm/plan_exec.rs`）**
+  - `step_plan_batch` 抽出 `step_plan_batch_impl::<const INSTRUMENTED: bool>`：无计数/无采样时编译期剔除命令计数与耗时采样分支，仅保留取指/执行/顺序判定；`exec_plan_op` 标记内联；控制流辅助删除 Plan 路径永不可达的 `record_events` Jump 分支并精简 `plan_exec_else` 参数。
+  - `LET` 直写快路径扩展：标量 `Set` 常量/纯 INT 标量/`_LC` 直写 `write_scalar_int`；数组 `Set` 支持 `[const/var/var±const]` 下标与 `const/var INT` 右值，走 `write_indexed_int`；任何不满足/越界/非 INT/未知系统变量均回落原求值路径（诊断/求值顺序不变）。
+  - 表达式/条件快路径：`eval_plan_expr` 与 `plan_condition` 增加变量下标 `PushRef+LoadVar+ArrayLoad`（及与常量/标量比较）、常量左值比较 `PushInt+LoadVar+cmp` 的纯读快路径，失败回落栈求值；新增回归 `yu-rt/tests/plan_ir.rs::plan_ir_matches_reference_on_let_direct_and_variable_index_paths`（先跑参考解释器对拍）。
+- **VM 实测**（release）：
+  - `<v555-1>` `bench --frames 240 --render=off --perf-probe --tick-split` 4 轮 A/B（`ab-final/vmonly-*`）：vm 平均 `1.05→0.94 ms`（中位 `1.04→0.93`），wall 平均 `2.73→2.55 ms`，p50 `0.71→0.58 ms`，p95 `6.55→6.21 ms`。全渲染 240 帧轮次受机器负载/movie 抖动（`ab-final2` base/new 交错）不宣称稳定全场景收益。
+  - 同二进制 headless 对拍（baseline→new，`--frames`）：`<project-eris>` 120f `2.47→2.05 ms`，`<game-b>` 60f `0.32→0.20 ms`，`<v479-x>` 60f `4.79→3.59 ms`，`<v500-relirium>` 60f `33.95→27.58 ms`，`<v555-pieces>` 60f `31.80→27.72 ms`；`<v555-1>` 240f `2.09→2.07 ms`（末 120 帧窗口，重帧 CEST 另见 startup 测）。
+  - 逐字节对拍：`<v555-1>` 240 帧、`<project-eris>` 120 帧、`<game-b>/<v479-x>/<v500-relirium>/<v555-pieces>` 60 帧的 `shot.png`/`display.json` / `rgba sha256` / `events drained` 全部相同（`target/tmp/p6/parity*`）。
+
+### 回归/验证原始证据（`target/tmp/p6/`）
+
+```text
+cargo test -p yu-vfs --offline --no-fail-fast -> lib 51 / tests 16+3+2+11 全过（test-yu-vfs.log）
+cargo test -p yu-rt --offline --no-fail-fast -> lib 185 / fixture 169 / plan_ir 8 等全过；consistency 4 项因缺 YURIS_SAMPLE_ERIS_YSBIN 按约定显式 SKIP panic；带 env 重跑 4 passed（test-yu-rt.log / test-yu-rt-consistency.log）
+cargo test -p yu-engine --tests --offline --no-fail-fast -> lib 107 + 各集成 target 全过（test-yu-engine.log）
+cargo check --workspace --all-targets --offline -> Finished（check-workspace-final.log）
+cargo build --workspace --all-targets --offline -> Finished（build-workspace-final.log）
+cargo build --release -p yu-cli --offline -> Finished（build-release-wip4.log）
+```
+
+### 备注/未做
+
+- 启动剩余成本主要在 wgpu 设备创建与系统字体枚举（不属于本轮 VM/VFS 简化范围）；`open_source` 每次仍需为复用索引新开 12 个文件句柄（~11–16ms/次），未改为跨挂载共享 `YpfSource` 以保持每源警告状态语义。
+- 临时探针 `crates/yu-cli/examples/{startup_probe,vm_profile_probe}.rs` 已删除。
+
+## 成果 MASK-TRANSITION-V2 (2026-12-23) · 恢复 v1 配对 mask 基图/变换归约，修复 `<v481-x>` 与 `<v555-pieces>` 转场方向反向
+
+- 根因：v2 表面模型删除了旧 v1 的 `TransitionDraw.to_base` / `MaskTransform`，转场直接采样配对层加工表面。脚本先对 `SPLTRBUF` 做 `CGACT[REVERSE]` 再 `SIZE` 写入配对层 `SPLTR`，导致源缓冲的反色被烘焙进 mask；`<v481-x>`（pair=0 + src=1）与 `<v555-pieces>` 反向（pair=0 + src=1）方向与旧 v1 实机对齐结果相反。
+- 修复：恢复 `TransitionDraw.to_base` + `mask_transform`；`GfxState` 轻量维护每层最近一次可执行 `SIZE/SIZE2` 的源层基图，以及仅配对层自身 `REVERSE/HORIZONTAL/VERTICAL` 的奇偶；`compose` / soft / wgpu 按基图采样并应用 mask 变换（wgpu shader 原有 `mask_flags` 支持重新接通）。
+- 验证：`cargo test -p yu-gfx --test transition --offline` 13 passed；`cargo test -p yu-gfx --lib --offline` 128 passed；`cargo test -p yu-backend-soft --test transition_alpha --offline` 2 passed；`cargo check --workspace --all-targets --offline` 通过；release 重建通过。
