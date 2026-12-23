@@ -42,14 +42,56 @@ impl LookupKey {
     }
 
     /// 从原始路径字节构造。空路径、纯分隔符都归一为根。
+    ///
+    /// 单遍扫描直接写入目标缓冲并折叠 `.`/`..`,不再为每个路径分量建
+    /// 临时 `Vec<Vec<u8>>`/`Vec<u8>`(大封包目录构建与资产查询热点)。
     pub fn new(raw: &[u8], codec: Codec) -> Result<Self, Diag> {
-        let components = split_components(raw, codec)?;
-        let mut bytes = Vec::new();
-        for (i, component) in components.iter().enumerate() {
-            if i > 0 {
-                bytes.push(b'/');
+        if raw.contains(&0) {
+            return Err(path_error(raw, "NUL byte in lookup key"));
+        }
+        let mut bytes = Vec::with_capacity(raw.len());
+        let mut starts: Vec<usize> = Vec::new();
+        let mut i = 0usize;
+        while i < raw.len() {
+            let start = i;
+            while i < raw.len() && raw[i] != b'/' && raw[i] != b'\\' {
+                i += 1;
             }
-            bytes.extend_from_slice(&normalize_component(component, codec));
+            let component = &raw[start..i];
+            if !component.is_empty() {
+                if component == b"." {
+                    // 当前目录:归一化时忽略。
+                } else if component == b".." {
+                    let Some(previous) = starts.pop() else {
+                        return Err(path_error(
+                            raw,
+                            "`..` escapes the mount root after lexical normalization",
+                        ));
+                    };
+                    bytes.truncate(previous.saturating_sub(1));
+                } else {
+                    if !bytes.is_empty() {
+                        bytes.push(b'/');
+                    }
+                    starts.push(bytes.len());
+                    let mut j = 0usize;
+                    while j < component.len() {
+                        let b = component[j];
+                        if b >= 0x80 && codec.is_lead(b) && j + 1 < component.len() {
+                            bytes.push(b);
+                            bytes.push(component[j + 1]);
+                            j += 2;
+                        } else {
+                            bytes.push(b.to_ascii_lowercase());
+                            j += 1;
+                        }
+                    }
+                }
+            }
+            if i >= raw.len() {
+                break;
+            }
+            i += 1; // 跳过 `/` 或 `\` 分隔符。
         }
         Ok(Self(bytes))
     }

@@ -121,6 +121,9 @@ pub struct ParamDecl {
 pub struct CommandDecl {
     pub name: String,
     pub params: Vec<ParamDecl>,
+    /// 参数名投影(按命令共享一份 `Rc`;`fill_cmd` 直接克隆引用,不必每个
+    /// 指令点重建 `Vec<String>` 并逐项克隆参数名)。
+    pub param_names: std::rc::Rc<[String]>,
 }
 
 /// `ysc.ybn` 命令表。**顺序即 opcode**(引擎 `DAT_007ace20[opcode]`,
@@ -154,17 +157,24 @@ impl YscmTable {
                 )
                 .at_table("ysc.ybn"));
             }
+            let params: Vec<ParamDecl> = c
+                .args
+                .iter()
+                .map(|a| ParamDecl {
+                    name: a.name.to_string(),
+                    kind: ParamKind::from_code(a.flag),
+                    checker: a.kind,
+                })
+                .collect();
+            let param_names = params
+                .iter()
+                .map(|p| p.name.clone())
+                .collect::<Vec<_>>()
+                .into();
             commands.push(CommandDecl {
                 name: c.name.to_string(),
-                params: c
-                    .args
-                    .iter()
-                    .map(|a| ParamDecl {
-                        name: a.name.to_string(),
-                        kind: ParamKind::from_code(a.flag),
-                        checker: a.kind,
-                    })
-                    .collect(),
+                params,
+                param_names,
             });
         }
         let version = fmt.version;

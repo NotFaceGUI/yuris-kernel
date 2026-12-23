@@ -398,6 +398,87 @@ fn plan_ir_general_expressions_arrays_strings_systems_and_batch() {
     assert_eq!(reference.5, Value::Str(b"AB".to_vec()));
 }
 
+/// 555 热路径直写/直读快路径:标量直写、常量/变量下标数组读写、常量左值比较。
+#[test]
+fn plan_ir_matches_reference_on_let_direct_and_variable_index_paths() {
+    use yu_rt::value::{Value, VarRef, VarSpace};
+
+    let make = |plan_ir: bool| {
+        let mut b = ProjectBuilder::new();
+        let sys = b.sysvars.len() as u16;
+        let idx = VarRef::new(VarSpace::At, sys);
+        let arr = VarRef::new(VarSpace::At, sys + 1);
+        let x = VarRef::new(VarSpace::At, sys + 2);
+        let y = VarRef::new(VarSpace::At, sys + 3);
+        b.vars = vec![
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys, value_type: 1, dims: vec![], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 1, value_type: 1, dims: vec![4], init: Init::Int(3) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 2, value_type: 1, dims: vec![], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 3, value_type: 1, dims: vec![], init: Init::Int(0) },
+        ];
+        b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+        b.entry(0, 0);
+        b.scripts = vec![vec![
+            // 0: LET @idx = 2
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x40, idx.id))
+                .window(0, ex::i8_(2)),
+            // 1: LET @arr[2] = 7
+            GroupSpec::new(OP_LET)
+                .window(0, ex::cat(&[ex::r#ref(0x40, arr.id), ex::i8_(2), ex::aload()]))
+                .window(0, ex::i8_(7)),
+            // 2: LET @x = @arr[2]
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x40, x.id))
+                .window(0, ex::cat(&[ex::r#ref(0x40, arr.id), ex::i8_(2), ex::aload()])),
+            // 3: LET @y = @arr[@idx]
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x40, y.id))
+                .window(0, ex::cat(&[
+                    ex::r#ref(0x40, arr.id),
+                    ex::get(0x40, idx.id),
+                    ex::aload(),
+                ])),
+            // 4: IF 9 > @x (true) -> 5, else/end -> 6
+            GroupSpec::new(OP_IF)
+                .window(0, ex::cat(&[ex::i8_(9), ex::get(0x40, x.id), ex::op(0x3e)]))
+                .jump(6)
+                .jump(6),
+            // 5: LET @y = @arr[@idx] + 1  (8)
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x40, y.id))
+                .window(0, ex::cat(&[
+                    ex::r#ref(0x40, arr.id),
+                    ex::get(0x40, idx.id),
+                    ex::aload(),
+                    ex::i8_(1),
+                    ex::op(0x2b),
+                ])),
+            // 6: IFEND
+            GroupSpec::new(OP_IFEND),
+            // 7: END
+            GroupSpec::new(OP_END),
+        ]];
+        let cfg = yu_rt::BootConfig {
+            plan_ir,
+            record_events: false,
+            ..yu_rt::BootConfig::default()
+        };
+        let mut vm = yu_rt::Vm::boot(Box::new(b.build()), cfg).expect("boot");
+        let report = vm.tick_at(0, &yu_rt::input::InputTimeline::new());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let r = |v: VarRef| vm.store().read(v, &[]).unwrap();
+        (r(idx), r(x), r(y), vm.store().read(arr, &[2]).unwrap())
+    };
+    let reference = make(false);
+    let planned = make(true);
+    assert_eq!(planned, reference);
+    assert_eq!(
+        reference,
+        (Value::Int(2), Value::Int(7), Value::Int(8), Value::Int(7))
+    );
+}
+
 /// `WORD` / `RETURNCODE` 预编译成 FastOp 后与参考解释器逐值一致:
 /// 文本缓冲、控制标志、任务位置与 yield 形态必须同口径。
 #[test]

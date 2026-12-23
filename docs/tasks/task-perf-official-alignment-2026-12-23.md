@@ -384,3 +384,11 @@ F4-01 取证并做小场景像素对拍，再启用自动解析；任何未对�
 - **2026-12-23 debug UI FPS 修正**：废弃窗口跨度 `(n-1)/span`（启动短间隔会瞬态拔高）与裸 count（从 0 爬升）；改为 `FpsMeter` 实际呈现间隔：5 间隔预热取中位数 + 逐间隔 EMA(0.05)，停顿 >=250ms 重新预热，预热/停顿显示 `-- FPS`，skip tick 不计。`yu-host-desktop --lib` 50 passed（`target/tmp/p5/fps-meter-host-tests.log`）；release `--fps 60 --frames 400` 末 320 帧中位 interval `16.666ms`，无 60fps 后门回拉（`target/tmp/p5/fps-forced-60-verify/frames.csv`）。
 
 - **2026-12-23 回退 png_fast**：按主人指示去除负收益的 `crates/yu-gfx/src/png_fast.rs`（连同 `fdeflate`/`crc32fast` 直接依赖与调用点）；PNG 恢复 `image` 通用解码 + 缓存前统一透明灰归一化。`cargo check --workspace --all-targets --offline` / `yu-gfx --lib` 128 passed / release 构建均通过（日志 `target/tmp/p5/remove-pngfast-*.log`、`build-release-remove-pngfast.log`）。F3-03 行内归一化随 png_fast 一并回退，F3 其余项状态不变。
+
+---
+
+## 11. 2026-12-23 续批：启动链路与 555 VM 热路径
+
+- **YPF/路径缓存与解析简化**：`YpfSource` 拆出 `Arc<YpfIndex>`，`Project` 缓存按 `(路径, ChecksumPolicy)` 复用已解析索引（每次打开仍独立文件句柄/警告状态）；`LookupKey::new` 单遍归一化；`DirTree` 用插入返回值维护枚举顺序，去掉 O(n²) `contains`；`detect_name_key` 首条快筛 + 全表命中快返。`<v555-1>` `bench --frames 240` `boot(off)` 1200ms 级→150ms 级、`first drawable` 约 2.0s→0.85s。
+- **Plan IR/VM 热路径**：`FastOp` 152→72B、`ExprOp` 40→32B、`PlanArg` 96→72B（移除未用 `VarSlotRef.name`/`Dims` 等、装箱大项）；`CommandDecl.param_names` 共享 `Rc`；`fill_cmd` 去 `ExecState` 并按 `(script_id,pc)` 复用缓冲；`step_plan_batch` 用 const 泛型剔除无采样/计数热循环分支；`LET` 标量/数组直写、变量下标数组读写、常量左值条件快路径（异常一律回落原路径）；新增 `plan_ir` 对照测试。
+- **验证**：`yu-vfs` 全测试、`yu-rt` 全测试（`consistency` 需带 `YURIS_SAMPLE_ERIS_YSBIN`）、`yu-engine` 全测试与 workspace `check/build --all-targets` 通过；`<v555-1>` 240f、`<project-eris>` 120f、`<game-b>/<v479-x>/<v500-relirium>/<v555-pieces>` 60f 与基线 `shot.png/display.json/rgba/events` 全同；`<v555-1>` 无渲染 VM-only 4 轮 A/B vm 1.05→0.94ms、p50 0.71→0.58ms、p95 6.55→6.21ms；全渲染轮次受机器负载波动不宣称稳定收益。原始证据见 `PROGRESS.md` 成果 `V2-PRE-PERF-STARTUP-VM-555` 与 `target/tmp/p6/`。

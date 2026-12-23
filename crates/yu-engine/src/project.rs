@@ -19,7 +19,9 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
+use yu_vfs::ypf::YpfIndex;
 use yu_vfs::{ChecksumPolicy, Codec, DataSource, DirSource, Mount, YpfSource};
 
 use crate::{Failure, EXIT_MISSING};
@@ -145,6 +147,43 @@ pub struct Project {
     /// 内容哈希命名 ⇒ 重复写入幂等;所有 `open_source()`/`mount()` 出来的
     /// 数据源共享同一份,渲染器纹理解析与 VM 资产解析看到相同字节。
     overlay: yu_vfs::SharedMem,
+    /// 封包目录索引缓存(路径+校验策略 → 已解析索引);每次打开仍建独立
+    /// 文件句柄与校验状态,但不再重读/重解析 YPF 索引。
+    pack_cache: Arc<Mutex<PackIndexCache>>,
+}
+
+#[derive(Default)]
+struct PackIndexCache {
+    entries: Vec<(PathBuf, ChecksumPolicy, Arc<YpfIndex>)>,
+}
+
+impl std::fmt::Debug for PackIndexCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackIndexCache")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+impl PackIndexCache {
+    fn get(&self, path: &Path, policy: ChecksumPolicy) -> Option<Arc<YpfIndex>> {
+        self.entries
+            .iter()
+            .find(|(known, known_policy, _)| known == path && *known_policy == policy)
+            .map(|(_, _, index)| Arc::clone(index))
+    }
+
+    fn insert(&mut self, path: PathBuf, policy: ChecksumPolicy, index: Arc<YpfIndex>) {
+        if let Some(slot) = self
+            .entries
+            .iter_mut()
+            .find(|(known, known_policy, _)| known == &path && *known_policy == policy)
+        {
+            slot.2 = index;
+        } else {
+            self.entries.push((path, policy, index));
+        }
+    }
 }
 
 /// `/api/status` 用的数据入口摘要。
@@ -324,6 +363,7 @@ impl Project {
             // 引擎启动路径由 `EngineOptions.compat` 显式改写。
             checksum_policy: ChecksumPolicy::Strict,
             overlay,
+            pack_cache: Arc::new(Mutex::new(PackIndexCache::default())),
         })
     }
 
@@ -433,12 +473,38 @@ impl Project {
 
     fn push_packs(&self, mount: &mut Mount) -> Result<(), Failure> {
         for path in &self.packs.base {
-            mount.push(Box::new(open_ypf(path, self.checksum_policy)?));
+            mount.push(Box::new(self.open_pack_cached(path)?));
         }
         for path in &self.packs.updates {
-            mount.push(Box::new(open_ypf(path, self.checksum_policy)?));
+            mount.push(Box::new(self.open_pack_cached(path)?));
         }
         Ok(())
+    }
+
+    /// 打开一个封包并复用已解析的 YPF 索引;文件变化或索引不匹配时重新解析。
+    fn open_pack_cached(&self, path: &Path) -> Result<YpfSource, Failure> {
+        let cached = {
+            let cache = self
+                .pack_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.get(path, self.checksum_policy)
+        };
+        if let Some(index) = cached {
+            if let Ok(source) =
+                YpfSource::open_with_index(path, CODEC, self.checksum_policy, index)
+            {
+                return Ok(source);
+            }
+        }
+        let source = open_ypf(path, self.checksum_policy)?;
+        let index = source.index_handle();
+        let mut cache = self
+            .pack_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert(path.to_path_buf(), self.checksum_policy, index);
+        Ok(source)
     }
 
     fn push_loose(&self, mount: &mut Mount) -> Result<(), Failure> {

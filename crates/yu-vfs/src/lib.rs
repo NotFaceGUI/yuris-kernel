@@ -151,15 +151,19 @@ impl DirTree {
             .map(|n| n.to_vec())
             .ok_or_else(|| collision(path, "dir-tree", "directory has no name"))?;
         self.dirs.insert(path.clone());
-        self.children
+        let fresh = self
+            .children
             .entry(parent.clone())
             .or_default()
             .insert(name.clone(), Entry {
                 name: name.clone(),
                 kind: EntryKind::Dir,
                 size: None,
-            });
-        Self::note_child_order(&mut self.child_order, parent, name);
+            })
+            .is_none();
+        if fresh {
+            Self::push_child_order(&mut self.child_order, parent, name);
+        }
         Ok(())
     }
 
@@ -181,29 +185,31 @@ impl DirTree {
             .map(|n| n.to_vec())
             .ok_or_else(|| collision(path, "dir-tree", "file has no name"))?;
         self.files.insert(path.clone());
-        self.children
+        let fresh = self
+            .children
             .entry(parent.clone())
             .or_default()
             .insert(name.clone(), Entry {
                 name: name.clone(),
                 kind: EntryKind::File,
                 size: Some(size),
-            });
-        Self::note_child_order(&mut self.child_order, parent, name);
+            })
+            .is_none();
+        if fresh {
+            Self::push_child_order(&mut self.child_order, parent, name);
+        }
         Ok(())
     }
 
-    /// 登记一个子项名(重复名保持首次出现的位置:后挂的包覆写同名文件时
-    /// 官方枚举仍只出现一次、位置不变)。
-    fn note_child_order(
+    /// 首次插入子项时记录枚举顺序(重复名由 `insert` 返回值判定:后挂的包
+    /// 覆写同名文件时官方枚举仍只出现一次、位置不变;避免逐条线性查重,
+    /// 大封包同目录上万条目时旧实现为 O(n²))。
+    fn push_child_order(
         order: &mut BTreeMap<LookupKey, Vec<Vec<u8>>>,
         parent: LookupKey,
         name: Vec<u8>,
     ) {
-        let names = order.entry(parent).or_default();
-        if !names.contains(&name) {
-            names.push(name);
-        }
+        order.entry(parent).or_default().push(name);
     }
 
     /// 按**数据源枚举顺序**列出子项(不是字典序;见 `child_order` 注释)。

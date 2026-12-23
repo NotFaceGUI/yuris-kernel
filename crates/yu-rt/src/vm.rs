@@ -3033,27 +3033,27 @@ impl Vm {
     }
 
     /// 取出当前 pc 的命令视图(写入复用缓冲;每命令零次 Vec/String 分配)。
-    fn fill_cmd(&mut self, st: &ExecState, cmd: &mut Cmd) -> Result<(), Diag> {
-        self.ensure_script(st.script_id)?;
+    fn fill_cmd(&mut self, script_id: u32, pc: u32, cmd: &mut Cmd) -> Result<(), Diag> {
+        self.ensure_script(script_id)?;
         // 先取走译文:下面 `script` 借用 `self.tables` 到循环结束,期间不能再
         // 可变借用 `self`。文本常量是站点级数据,克隆成本只在缓存首次构建。
         let literal_entries = self
             .translation
             .as_ref()
-            .map(|table| table.literals_for(st.script_id, st.pc))
+            .map(|table| table.literals_for(script_id, pc))
             .unwrap_or_default();
         let mut literal_applied = 0usize;
         let mut literal_missing = 0usize;
         let mut literal_errors: Vec<String> = Vec::new();
-        let script = self.tables.script(st.script_id).expect("刚刚装载");
-        let Some(group) = script.group(st.pc as usize) else {
+        let script = self.tables.script(script_id).expect("刚刚装载");
+        let Some(group) = script.group(pc as usize) else {
             return Err(diag::fatal(
                 code::rt::SCRIPT_ERROR,
                 Boundary::Script,
                 format!(
                     "s{} pc={} 越界(脚本 {} 组)",
-                    st.script_id,
-                    st.pc,
+                    script_id,
+                    pc,
                     script.group_count()
                 ),
             ));
@@ -3065,9 +3065,8 @@ impl Vm {
             .boot
             .yscm
             .command(group.opcode)
-            .map(|c| c.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>())
-            .unwrap_or_default() // silent-ok:无该命令 ⇒ 空表(与旧 `param_names` 同口径)
-            .into();
+            .map(|c| std::rc::Rc::clone(&c.param_names))
+            .unwrap_or_default(); // silent-ok:无该命令 ⇒ 空表(与旧 `param_names` 同口径)
         let name = match self.tables.boot.yscm.command(group.opcode) {
             Some(decl) => decl.name.as_str(),
             None => {
@@ -3076,8 +3075,8 @@ impl Vm {
                     Boundary::Script,
                     format!(
                         "s{} pc={}:opcode {} 不在工程 ysc.ybn({} 条命令)",
-                        st.script_id,
-                        st.pc,
+                        script_id,
+                        pc,
                         group.opcode,
                         self.tables.boot.yscm.len()
                     ),
@@ -3091,14 +3090,14 @@ impl Vm {
         let window_codec = self.script_codec;
         // 555 自定界补读的窗口(只报一次;记录 (参数槽, 声明长度, 实际长度))。
         let mut stale_windows: Vec<(u8, u32, u32)> = Vec::new();
-        for (window_index, rec) in script.group_windows(st.pc as usize).iter().enumerate() {
+        for (window_index, rec) in script.group_windows(pc as usize).iter().enumerate() {
             let strict = script.window_payload(rec).ok_or_else(|| {
                 diag::fatal(
                     code::fmt::OUT_OF_BOUNDS,
                     Boundary::Format,
                     format!(
                         "s{} pc={}:窗口载荷 {}+{} 超出共享池",
-                        st.script_id, st.pc, rec.offset, rec.length
+                        script_id, pc, rec.offset, rec.length
                     ),
                 )
             })?;
@@ -3161,7 +3160,7 @@ impl Vm {
                     }
                     Err(error) => literal_errors.push(format!(
                         "s{} pc{} 窗口 {window_index} 翻译常量重写失败: {error}(保留原文)",
-                        st.script_id, st.pc
+                        script_id, pc
                     )),
                 }
             }
@@ -3190,7 +3189,7 @@ impl Vm {
         cmd.opcode = group.opcode;
         cmd.name.clear();
         cmd.name.push_str(name);
-        cmd.pc = st.pc;
+        cmd.pc = pc;
         // `VARACT` 的参数名计划:站点级静态事实,执行期不再逐次扫描参数名。
         cmd.varact_plan = (name == "VARACT")
             .then(|| handlers::build_varact_plan(&cmd.param_names, &cmd.windows));
@@ -3207,7 +3206,7 @@ impl Vm {
             ));
         }
         for (kind, declared, actual) in stale_windows {
-            let key = (st.script_id, st.pc, u16::from(kind));
+            let key = (script_id, pc, u16::from(kind));
             if self.window_payload_reported.insert(key) {
                 self.report(diag::verbose(
                     code::rt::WINDOW_LENGTH_STALE,
@@ -3216,7 +3215,7 @@ impl Vm {
                         "s{} pc={}:窗口参数 {kind} 的 length={declared} 小于记录自定界 \
                          {actual} 字节;已按界定符补读(汉化/重打包遗留元数据,\
                          见 DIV-RT-068)",
-                        st.script_id, st.pc
+                        script_id, pc
                     ),
                 ));
             }
@@ -4110,7 +4109,7 @@ impl Vm {
         if script >= CMD_CACHE_SCRIPT_MAX || pc >= CMD_CACHE_PC_MAX {
             // 畸形输入:不建巨型缓存,交给 fill_cmd 的边界检查报错。
             let mut cmd = Cmd::default();
-            self.fill_cmd(st, &mut cmd)?;
+            self.fill_cmd(st.script_id, st.pc, &mut cmd)?;
             return Ok(Rc::new(cmd));
         }
         if let Some(hit) = self
@@ -4122,7 +4121,7 @@ impl Vm {
             return Ok(Rc::clone(hit));
         }
         let mut cmd = Cmd::default();
-        self.fill_cmd(st, &mut cmd)?;
+        self.fill_cmd(st.script_id, st.pc, &mut cmd)?;
         let cmd = Rc::new(cmd);
         self.insert_cmd_cache(script, pc, &cmd);
         Ok(cmd)

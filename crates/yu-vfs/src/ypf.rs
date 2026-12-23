@@ -68,7 +68,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use yu_log::{code, Boundary, Diag};
 
 /// 封包魔数。
@@ -744,8 +744,12 @@ pub enum ChecksumPolicy {
     Loose,
 }
 
-/// `.ypf` 数据源。
-pub struct YpfSource {
+/// `.ypf` 的不可变解析结果(目录索引、条目表、树与警告)。
+///
+/// 同一封包被多次打开(启动探测、VM、表面会话、声音加载器)时复用这份
+/// 索引,避免每次重新读取/解析整个 YPF 目录;每个 [`YpfSource`] 仍持有
+/// 独立的文件句柄与宽松校验警告状态。
+pub struct YpfIndex {
     path: PathBuf,
     codec: Codec,
     /// 封包在文件内的起始偏移(独立 `.ypf` = 0;EXE 内嵌 = YPF 魔数偏移)。
@@ -767,13 +771,26 @@ pub struct YpfSource {
     /// 精确比较 ⇒ 该层空、logo 中间缺一块。
     lookup_ci: HashMap<Vec<u8>, Option<usize>>,
     tree: DirTree,
-    file: Mutex<File>,
     warnings: Vec<Diag>,
+}
+
+/// `.ypf` 数据源:不可变索引(可跨打开复用) + 独立文件句柄/校验状态。
+pub struct YpfSource {
+    index: Arc<YpfIndex>,
+    file: Mutex<File>,
     /// 负载校验策略(见 [`ChecksumPolicy`])。
     checksum_policy: ChecksumPolicy,
     /// 宽松模式下首个失配已按 warn 留痕;后续同类降为 debug,避免
     /// 补丁包(常见数百条)把启动日志刷满。
     loose_warned: AtomicBool,
+}
+
+impl std::ops::Deref for YpfSource {
+    type Target = YpfIndex;
+
+    fn deref(&self) -> &Self::Target {
+        &self.index
+    }
 }
 
 impl YpfSource {
@@ -850,7 +867,7 @@ impl YpfSource {
             // 没有条目可参与布局裁决,profile 仅作占位;+0x0C 原样保留
             // (无索引可判定它是绝对 dataStart 还是相对索引长度)。
             let profile = candidate_profiles()[0];
-            return Ok(Self {
+            let index = YpfIndex {
                 path,
                 codec,
                 base_offset,
@@ -881,8 +898,11 @@ impl YpfSource {
                 lookup: HashMap::new(),
                 lookup_ci: HashMap::new(),
                 tree: DirTree::new(),
-                file: Mutex::new(file),
                 warnings: Vec::new(),
+            };
+            return Ok(Self {
+                index: Arc::new(index),
+                file: Mutex::new(file),
                 checksum_policy,
                 loose_warned: AtomicBool::new(false),
             });
@@ -964,7 +984,7 @@ impl YpfSource {
             }
         }
 
-        Ok(Self {
+        let index = YpfIndex {
             path,
             codec,
             base_offset,
@@ -982,8 +1002,50 @@ impl YpfSource {
             lookup,
             lookup_ci,
             tree,
-            file: Mutex::new(file),
             warnings,
+        };
+        Ok(Self {
+            index: Arc::new(index),
+            file: Mutex::new(file),
+            checksum_policy,
+            loose_warned: AtomicBool::new(false),
+        })
+    }
+
+    /// 取当前封包已解析的不可变索引,供同一进程后续打开复用。
+    #[must_use]
+    pub fn index_handle(&self) -> Arc<YpfIndex> {
+        Arc::clone(&self.index)
+    }
+
+    /// 复用已解析索引重新打开封包(仅新建独立文件句柄)。
+    ///
+    /// `index` 必须来自同一个未变化的文件;文件长度变化时返回错误,调用方
+    /// 应回退到 [`Self::open_with_policy`] 重新解析。
+    pub fn open_with_index(
+        path: impl AsRef<Path>,
+        codec: Codec,
+        checksum_policy: ChecksumPolicy,
+        index: Arc<YpfIndex>,
+    ) -> Result<Self, Diag> {
+        let path = path.as_ref();
+        if index.codec != codec || index.path != path {
+            return Err(Diag::fatal(code::vfs::YPF_BAD_HEADER, Boundary::Data)
+                .at_data(path_bytes(path), 0)
+                .with_detail("cached YPF index does not match pack path/codec".to_string()));
+        }
+        let file = File::open(path).map_err(|e| io_error(path, e))?;
+        let total_len = file.metadata().map_err(|e| io_error(path, e))?.len();
+        if total_len != index.base_offset.saturating_add(index.header.file_len) {
+            return Err(Diag::fatal(code::vfs::YPF_BAD_HEADER, Boundary::Data)
+                .at_data(path_bytes(path), 0)
+                .with_detail(format!(
+                    "cached YPF index length mismatch: file is {total_len} bytes"
+                )));
+        }
+        Ok(Self {
+            index,
+            file: Mutex::new(file),
             checksum_policy,
             loose_warned: AtomicBool::new(false),
         })
@@ -1551,14 +1613,32 @@ fn detect_name_key(entries: &[RawEntry], alg: HashAlg, hint: u8, exhaustive: boo
         candidates.extend((0u16..=255u16).map(|k| k as u8));
     }
 
-    let mut best_key = hint;
-    let mut best_score = None;
+    let mut unique = Vec::with_capacity(candidates.len());
     let mut seen = [false; 256];
     for key in candidates {
-        if seen[key as usize] {
-            continue;
+        if !std::mem::replace(&mut seen[key as usize], true) {
+            unique.push(key);
         }
-        seen[key as usize] = true;
+    }
+    // 合法包全表命中时直接返回首个全匹配 key:先用首条筛掉绝大多数候选,
+    // 避免对每个错误 key 重算整表 Murmur2;未全匹配时再走原逐项计分回退,
+    // 保证损坏/歧义包的 best_key 与旧实现逐字节一致。
+    if let Some(first) = entries.first() {
+        for &key in &unique {
+            if alg.hash_xor(&first.name_enc, key) != first.name_hash {
+                continue;
+            }
+            if entries[1..]
+                .iter()
+                .all(|entry| alg.hash_xor(&entry.name_enc, key) == entry.name_hash)
+            {
+                return key;
+            }
+        }
+    }
+    let mut best_key = hint;
+    let mut best_score = None;
+    for key in unique {
         let score = entries
             .iter()
             .filter(|e| alg.hash_xor(&e.name_enc, key) == e.name_hash)

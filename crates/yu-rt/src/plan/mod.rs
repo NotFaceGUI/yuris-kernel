@@ -42,10 +42,9 @@ pub struct IrTarget {
     pub pc: u32,
 }
 
-/// 变量槽引用(纯数据:源码前缀字节 + 运行时槽号 + 显示名)。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 变量槽引用(只保留运行时槽号与空间前缀;名字不参与执行/指纹)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VarSlotRef {
-    pub name: Vec<u8>,
     pub slot: u32,
     /// `VarSpace::prefix()`(0x40 `@` / 0x24 `$` / 旧式前缀等)。
     pub space: u8,
@@ -94,11 +93,6 @@ impl AssignOp {
             _ => return None,
         })
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Dims {
-    pub extents: Vec<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -320,7 +314,8 @@ pub enum FastOp {
     /// `varact_apply` 语义体。
     Varact {
         pc: u32,
-        plan: crate::vm::VaractPlan,
+        /// `VaractPlan` 较大且只在 `VARACT` 命中时使用;装箱缩小整张 ops 表。
+        plan: Box<crate::vm::VaractPlan>,
         args: Vec<VaractArgPlan>,
     },
     /// `VARINFO`:窗口预编译为左值/表达式计划,运行时求值后走共享
@@ -354,11 +349,10 @@ pub enum FastOp {
         dst: VarSlotRef,
         /// 1=INT 2=FLT 3=STR(`ElemType` 线码)。
         ty: u8,
-        dims: Dims,
         init: Option<ExprProgram>,
         /// v555 引用槽初始化(`INT @p = $array[i]`):按 lvalue 求下标后
         /// 判断字符串数组→槽号 id,否则回落到 `init` 表达式。
-        init_slotref: Option<LValueRef>,
+        init_slotref: Option<Box<LValueRef>>,
     },
     Gosub {
         pc: u32,
@@ -460,8 +454,6 @@ pub struct CompiledScript {
     pub opcodes: Vec<u8>,
     pub ir_to_pc: Vec<u32>,
     pub pc_to_ir: Vec<Option<u32>>,
-    pub targets: Vec<IrTarget>,
-    pub exprs: Vec<ExprProgram>,
     pub debug: Vec<DebugSite>,
 }
 
@@ -495,8 +487,6 @@ impl CompiledScript {
             opcodes,
             ir_to_pc,
             pc_to_ir,
-            targets: Vec::new(),
-            exprs: Vec::new(),
             debug: Vec::new(),
         }
     }
