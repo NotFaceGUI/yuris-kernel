@@ -390,14 +390,23 @@ fn draw_image_direct_normal(
     let dst_stride = dst.width as usize * 4;
     let src_x0 = (x0 - left) as usize;
     let count = (x1 - x0) as usize;
+    let full_alpha = alpha == 255;
     for py in y0..y1 {
         let sy = (py - top) as usize;
         let src_row = &image.rgba[sy * src_stride + src_x0 * 4
             ..sy * src_stride + (src_x0 + count) * 4];
         let dst_base = py as usize * dst_stride + x0 as usize * 4;
         let dst_row = &mut dst.rgba[dst_base..dst_base + count * 4];
+        if full_alpha && src_row.chunks_exact(4).all(|p| p[3] == 255) {
+            dst_row.copy_from_slice(src_row);
+            continue;
+        }
         for (src, out) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-            let sa = mul255(src[3], alpha) as u32;
+            let sa = if full_alpha {
+                u32::from(src[3])
+            } else {
+                u32::from(mul255(src[3], alpha))
+            };
             if sa == 0 {
                 continue;
             }
@@ -411,6 +420,395 @@ fn draw_image_direct_normal(
                 out[c] = ((u32::from(src[c]) * sa + u32::from(out[c]) * inv + 127) / 255) as u8;
             }
             out[3] = ((sa * sa + dst_a * inv + 127) / 255) as u8;
+        }
+    }
+}
+
+/// 一维采样表项:源字节偏移与定点权重(fx/fy 为 0..65535,直接/点采样为 0)。
+#[derive(Clone, Copy)]
+struct AxisEntry {
+    off0: usize,
+    off1: usize,
+    weight: u32,
+}
+
+/// 按 `sample` / `axis_sample` 的同一整数规则生成一维采样表。
+///
+/// `start_dest` 为首个目标坐标,`unit` 为源相邻元素字节跨度(X 轴 4、Y 轴
+/// 源行字节数)。`direct` 为真时源与目标在该轴等长,采样退化为直读。
+fn build_axis_entries(
+    start_dest: usize,
+    count: usize,
+    dest_len: u32,
+    src_len: u32,
+    unit: usize,
+    filter: FilterMode,
+    direct: bool,
+) -> Vec<AxisEntry> {
+    let mut entries = Vec::with_capacity(count);
+    if count == 0 || src_len == 0 {
+        return entries;
+    }
+    let src_last = src_len - 1;
+    if direct {
+        for i in 0..count {
+            let off = (start_dest + i) * unit;
+            entries.push(AxisEntry {
+                off0: off,
+                off1: off,
+                weight: 0,
+            });
+        }
+        return entries;
+    }
+    if src_len == 1 {
+        for _ in 0..count {
+            entries.push(AxisEntry {
+                off0: 0,
+                off1: 0,
+                weight: 0,
+            });
+        }
+        return entries;
+    }
+    match filter {
+        FilterMode::Point => {
+            for i in 0..count {
+                let d = (start_dest + i) as u32;
+                let s = ((i64::from(d) * 2 + 1)
+                    .saturating_mul(i64::from(src_len))
+                    / (i64::from(dest_len) * 2)) as u32;
+                let off = s.min(src_last) as usize * unit;
+                entries.push(AxisEntry {
+                    off0: off,
+                    off1: off,
+                    weight: 0,
+                });
+            }
+        }
+        FilterMode::Linear | FilterMode::Anisotropic => {
+            for i in 0..count {
+                let d = (start_dest + i) as u32;
+                let (idx, fx) = axis_sample(d, dest_len, src_len);
+                let x0 = idx as usize;
+                let x1 = (x0 + 1).min(src_len as usize - 1);
+                entries.push(AxisEntry {
+                    off0: x0 * unit,
+                    off1: x1 * unit,
+                    weight: fx,
+                });
+            }
+        }
+    }
+    entries
+}
+
+/// 双线性混合单通道(与 `sample` 的 16.16 权重和单次舍入逐位一致)。
+#[inline]
+fn sample_mix(a: u8, b: u8, c: u8, d: u8, w00: u64, w10: u64, w01: u64, w11: u64) -> u8 {
+    let sum = u64::from(a) * w00
+        + u64::from(b) * w10
+        + u64::from(c) * w01
+        + u64::from(d) * w11
+        + (1 << 31);
+    (sum >> 32).min(255) as u8
+}
+
+#[inline]
+fn bilinear_weights(fx: u32, fy: u32) -> (u64, u64, u64, u64) {
+    let fx = u64::from(fx);
+    let fy = u64::from(fy);
+    let ifx = 65_536 - fx;
+    let ify = 65_536 - fy;
+    (ifx * ify, fx * ify, ifx * fy, fx * fy)
+}
+
+/// 整数落点、整数目标尺寸、无翻转、Normal 的过渡快路径。
+///
+/// 源图与配对 mask 由定点采样表驱动;采样/混合公式与通用路径逐位一致,
+/// mask 只需 R 通道并可预先按 256 项表查覆盖度 alpha。
+#[allow(clippy::too_many_arguments)]
+fn draw_transition_integral_normal(
+    dst: &mut Texture,
+    image: ImageRef<'_>,
+    mask: TransitionMask<'_>,
+    left: i64,
+    top: i64,
+    dest_w: u32,
+    dest_h: u32,
+    alpha: u8,
+    filter: FilterMode,
+) {
+    let dst_w = dst.width as i64;
+    let dst_h = dst.height as i64;
+    let x0 = left.max(0);
+    let y0 = top.max(0);
+    let x1 = (left + i64::from(dest_w)).min(dst_w);
+    let y1 = (top + i64::from(dest_h)).min(dst_h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let mut alpha_by_mask = [0u8; 256];
+    for (r, slot) in alpha_by_mask.iter_mut().enumerate() {
+        let mask_r = if mask.transform.reverse {
+            255 - r as u8
+        } else {
+            r as u8
+        };
+        let mask_value = (f64::from(mask_r) + 1.0) / 256.0;
+        let coverage = (mask.fade - 0.5 * mask_value)
+            .mul_add(mask.fade2, 0.0)
+            .clamp(0.0, 1.0);
+        let coverage = (coverage * 255.0).round().clamp(0.0, 255.0) as u8;
+        *slot = mul255(alpha, coverage);
+    }
+    let dest_x0 = (x0 - left) as usize;
+    let dest_y0 = (y0 - top) as usize;
+    let count_x = (x1 - x0) as usize;
+    let count_y = (y1 - y0) as usize;
+    let src_stride = image.width as usize * 4;
+    let mask_stride = mask.image.width as usize * 4;
+    let dst_stride = dst.width as usize * 4;
+    let src_xs = build_axis_entries(
+        dest_x0,
+        count_x,
+        dest_w,
+        image.width,
+        4,
+        filter,
+        image.width == dest_w,
+    );
+    let src_ys = build_axis_entries(
+        dest_y0,
+        count_y,
+        dest_h,
+        image.height,
+        src_stride,
+        filter,
+        image.height == dest_h,
+    );
+    let mask_xs = build_axis_entries(
+        dest_x0,
+        count_x,
+        dest_w,
+        mask.image.width,
+        4,
+        filter,
+        mask.image.width == dest_w,
+    );
+    let mask_ys = build_axis_entries(
+        dest_y0,
+        count_y,
+        dest_h,
+        mask.image.height,
+        mask_stride,
+        filter,
+        mask.image.height == dest_h,
+    );
+    let src_point = src_xs.iter().all(|e| e.weight == 0)
+        && src_ys.iter().all(|e| e.weight == 0);
+    let mask_point = mask_xs.iter().all(|e| e.weight == 0)
+        && mask_ys.iter().all(|e| e.weight == 0);
+    for (ri, ye) in src_ys.iter().enumerate() {
+        let py = (y0 + ri as i64) as usize;
+        let dst_base = py * dst_stride;
+        let mye = mask_ys[ri];
+        let fy0_off = ye.off0;
+        let fy1_off = ye.off1;
+        let mfy0_off = mye.off0;
+        let mfy1_off = mye.off1;
+        for (ci, xe) in src_xs.iter().enumerate() {
+            let px = (x0 + ci as i64) as usize;
+            let i00 = fy0_off + xe.off0;
+            let src = if src_point {
+                [
+                    image.rgba[i00],
+                    image.rgba[i00 + 1],
+                    image.rgba[i00 + 2],
+                    image.rgba[i00 + 3],
+                ]
+            } else {
+                let (w00, w10, w01, w11) = bilinear_weights(xe.weight, ye.weight);
+                let i10 = fy0_off + xe.off1;
+                let i01 = fy1_off + xe.off0;
+                let i11 = fy1_off + xe.off1;
+                [
+                    sample_mix(
+                        image.rgba[i00],
+                        image.rgba[i10],
+                        image.rgba[i01],
+                        image.rgba[i11],
+                        w00,
+                        w10,
+                        w01,
+                        w11,
+                    ),
+                    sample_mix(
+                        image.rgba[i00 + 1],
+                        image.rgba[i10 + 1],
+                        image.rgba[i01 + 1],
+                        image.rgba[i11 + 1],
+                        w00,
+                        w10,
+                        w01,
+                        w11,
+                    ),
+                    sample_mix(
+                        image.rgba[i00 + 2],
+                        image.rgba[i10 + 2],
+                        image.rgba[i01 + 2],
+                        image.rgba[i11 + 2],
+                        w00,
+                        w10,
+                        w01,
+                        w11,
+                    ),
+                    sample_mix(
+                        image.rgba[i00 + 3],
+                        image.rgba[i10 + 3],
+                        image.rgba[i01 + 3],
+                        image.rgba[i11 + 3],
+                        w00,
+                        w10,
+                        w01,
+                        w11,
+                    ),
+                ]
+            };
+            let mxe = mask_xs[ci];
+            let r = if mask_point {
+                mask.image.rgba[mfy0_off + mxe.off0]
+            } else {
+                let (mw00, mw10, mw01, mw11) = bilinear_weights(mxe.weight, mye.weight);
+                sample_mix(
+                    mask.image.rgba[mfy0_off + mxe.off0],
+                    mask.image.rgba[mfy0_off + mxe.off1],
+                    mask.image.rgba[mfy1_off + mxe.off0],
+                    mask.image.rgba[mfy1_off + mxe.off1],
+                    mw00,
+                    mw10,
+                    mw01,
+                    mw11,
+                )
+            };
+            let di = dst_base + px * 4;
+            blend_normal_pixel(&mut dst.rgba[di..di + 4], src, alpha_by_mask[r as usize]);
+        }
+    }
+}
+
+/// 整数落点、整数目标尺寸、无翻转、Normal 的普通图层定点采样快路径。
+#[allow(clippy::too_many_arguments)]
+fn draw_integral_scaled_normal(
+    dst: &mut Texture,
+    image: ImageRef<'_>,
+    left: i64,
+    top: i64,
+    dest_w: u32,
+    dest_h: u32,
+    alpha: u8,
+    filter: FilterMode,
+) {
+    let dst_w = dst.width as i64;
+    let dst_h = dst.height as i64;
+    let x0 = left.max(0);
+    let y0 = top.max(0);
+    let x1 = (left + i64::from(dest_w)).min(dst_w);
+    let y1 = (top + i64::from(dest_h)).min(dst_h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let dest_x0 = (x0 - left) as usize;
+    let dest_y0 = (y0 - top) as usize;
+    let count_x = (x1 - x0) as usize;
+    let count_y = (y1 - y0) as usize;
+    let src_stride = image.width as usize * 4;
+    let dst_stride = dst.width as usize * 4;
+    let src_xs = build_axis_entries(
+        dest_x0,
+        count_x,
+        dest_w,
+        image.width,
+        4,
+        filter,
+        image.width == dest_w,
+    );
+    let src_ys = build_axis_entries(
+        dest_y0,
+        count_y,
+        dest_h,
+        image.height,
+        src_stride,
+        filter,
+        image.height == dest_h,
+    );
+    let src_point =
+        src_xs.iter().all(|e| e.weight == 0) && src_ys.iter().all(|e| e.weight == 0);
+    for (ri, ye) in src_ys.iter().enumerate() {
+        let py = (y0 + ri as i64) as usize;
+        let dst_base = py * dst_stride;
+        let y0_off = ye.off0;
+        let y1_off = ye.off1;
+        for (ci, xe) in src_xs.iter().enumerate() {
+            let px = (x0 + ci as i64) as usize;
+            let i00 = y0_off + xe.off0;
+            let src = if src_point {
+                [
+                    image.rgba[i00],
+                    image.rgba[i00 + 1],
+                    image.rgba[i00 + 2],
+                    image.rgba[i00 + 3],
+                ]
+            } else {
+                let (w00, w10, w01, w11) = bilinear_weights(xe.weight, ye.weight);
+                let i10 = y0_off + xe.off1;
+                let i01 = y1_off + xe.off0;
+                let i11 = y1_off + xe.off1;
+                [
+                    sample_mix(
+                        image.rgba[i00],
+                        image.rgba[i10],
+                        image.rgba[i01],
+                        image.rgba[i11],
+                        w00,
+                        w10,
+                        w01,
+                        w11,
+                    ),
+                    sample_mix(
+                        image.rgba[i00 + 1],
+                        image.rgba[i10 + 1],
+                        image.rgba[i01 + 1],
+                        image.rgba[i11 + 1],
+                        w00,
+                        w10,
+                        w01,
+                        w11,
+                    ),
+                    sample_mix(
+                        image.rgba[i00 + 2],
+                        image.rgba[i10 + 2],
+                        image.rgba[i01 + 2],
+                        image.rgba[i11 + 2],
+                        w00,
+                        w10,
+                        w01,
+                        w11,
+                    ),
+                    sample_mix(
+                        image.rgba[i00 + 3],
+                        image.rgba[i10 + 3],
+                        image.rgba[i01 + 3],
+                        image.rgba[i11 + 3],
+                        w00,
+                        w10,
+                        w01,
+                        w11,
+                    ),
+                ]
+            };
+            let di = dst_base + px * 4;
+            blend_normal_pixel(&mut dst.rgba[di..di + 4], src, alpha);
         }
     }
 }
@@ -685,6 +1083,42 @@ fn draw_image(
     if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
         return;
     }
+    if let Some(mask) = transition {
+        if !flip_x
+            && !flip_y
+            && blend.engine_effective() == BlendMode::Normal
+            && x.is_finite()
+            && y.is_finite()
+            && x.fract() == 0.0
+            && y.fract() == 0.0
+            && width.fract() == 0.0
+            && height.fract() == 0.0
+            && width > 0.0
+            && height > 0.0
+            && width <= f64::from(u32::MAX)
+            && height <= f64::from(u32::MAX)
+            && !mask.transform.flip_h
+            && !mask.transform.flip_v
+            && mask.image.width > 0
+            && mask.image.height > 0
+            && image.rgba.len() >= image.width as usize * image.height as usize * 4
+            && mask.image.rgba.len() >= mask.image.width as usize * mask.image.height as usize * 4
+            && dst.rgba.len() >= dst.width as usize * dst.height as usize * 4
+        {
+            draw_transition_integral_normal(
+                dst,
+                image,
+                mask,
+                left as i64,
+                top as i64,
+                width as u32,
+                height as u32,
+                alpha,
+                filter,
+            );
+            return;
+        }
+    }
     // 常见立绘路径:原尺寸、无翻转、Normal,但坐标带亚像素(如 Y=0.5)。
     // 统计仍记 general_ops(口径不变),内部按行/列复刻 sample_subpixel。
     if !flip_x
@@ -700,6 +1134,37 @@ fn draw_image(
     {
         draw_image_subpixel_normal(
             dst, image, x, y, alpha, filter, clip_x0, clip_y0, clip_x1, clip_y1,
+        );
+        return;
+    }
+    // 整数落点、整数目标尺寸但被缩放(如组/过渡表面 800→801)的 Normal 路径:
+    // 按 `sample` 的同一固定点采样表绘制,与通用 f64 路径逐位一致。
+    if !flip_x
+        && !flip_y
+        && transition.is_none()
+        && blend.engine_effective() == BlendMode::Normal
+        && x.is_finite()
+        && y.is_finite()
+        && x.fract() == 0.0
+        && y.fract() == 0.0
+        && width.fract() == 0.0
+        && height.fract() == 0.0
+        && width > 0.0
+        && height > 0.0
+        && width <= f64::from(u32::MAX)
+        && height <= f64::from(u32::MAX)
+        && image.rgba.len() >= image.width as usize * image.height as usize * 4
+        && dst.rgba.len() >= dst.width as usize * dst.height as usize * 4
+    {
+        draw_integral_scaled_normal(
+            dst,
+            image,
+            left as i64,
+            top as i64,
+            width as u32,
+            height as u32,
+            alpha,
+            filter,
         );
         return;
     }
@@ -1289,6 +1754,45 @@ mod tests {
         }
     }
 
+    /// 原尺寸整数直绘快路径必须与通用 f64 路径逐字节一致(含全不透明行与半透明像素)。
+    #[test]
+    fn direct_normal_fast_path_matches_general_reference() {
+        let mut image_tex = test_texture(7, 5, 0x0a0b_0c0d);
+        // 构造一整行全不透明 alpha=255,其余保留随机 alpha。
+        for x in 0..7 {
+            image_tex.rgba[(2 * 7 + x) * 4 + 3] = 255;
+        }
+        let image = ImageRef::from_texture(&image_tex);
+        for &(x, y) in &[(-1.0, 0.0), (0.0, 0.0), (1.0, -2.0)] {
+            for &alpha in &[1u8, 64, 128, 255] {
+                let mut fast = test_texture(9, 7, 0x9e37_79b9);
+                let mut slow = fast.clone();
+                let mut stats = ComposeStats {
+                    enabled: true,
+                    ..ComposeStats::default()
+                };
+                draw_image(
+                    &mut fast,
+                    image,
+                    x,
+                    y,
+                    7.0,
+                    5.0,
+                    alpha,
+                    BlendMode::Normal,
+                    FilterMode::Linear,
+                    None,
+                    &mut stats,
+                );
+                draw_normal_reference(&mut slow, image, x, y, alpha, FilterMode::Linear);
+                assert_eq!(
+                    fast.rgba, slow.rgba,
+                    "mismatch x={x} y={y} alpha={alpha}"
+                );
+            }
+        }
+    }
+
     /// 亚像素 Normal 快路径必须与原通用 f64 路径逐字节一致。
     #[test]
     fn subpixel_normal_fast_path_matches_general_reference() {
@@ -1338,5 +1842,407 @@ mod tests {
             }
         }
         assert!(checked > 0);
+    }
+
+    /// 过渡整体直绘快路径必须与通用 f64 过渡路径逐字节一致。
+    #[test]
+    fn transition_integral_fast_path_matches_general_reference() {
+        let image_tex = test_texture(9, 7, 0x2468_ace1);
+        let mask_tex = test_texture(9, 7, 0x1357_9bdf);
+        let image = ImageRef::from_texture(&image_tex);
+        let mask_image = ImageRef::from_texture(&mask_tex);
+        for &(fade, fade2) in &[
+            (0.0, 128.0),
+            (0.25, 128.0),
+            (0.5078125, 128.0),
+            (1.0, 4.0),
+        ] {
+            for &reverse in &[false, true] {
+                for &alpha in &[16u8, 128, 255] {
+                    let mut fast = test_texture(9, 7, 0x9e37_79b9);
+                    let mut slow = fast.clone();
+                    let mut fast_stats = ComposeStats {
+                        enabled: true,
+                        ..ComposeStats::default()
+                    };
+                    let mask = TransitionMask {
+                        image: mask_image,
+                        fade,
+                        fade2,
+                        transform: yu_gfx::MaskTransform {
+                            reverse,
+                            flip_h: false,
+                            flip_v: false,
+                        },
+                    };
+                    draw_image(
+                        &mut fast,
+                        image,
+                        0.0,
+                        0.0,
+                        9.0,
+                        7.0,
+                        alpha,
+                        BlendMode::Normal,
+                        FilterMode::Linear,
+                        Some(mask),
+                        &mut fast_stats,
+                    );
+                    // 参考:通用路径的对应 direct/integral 分支(f64 覆盖度 +
+                    // f64 混合闭包)。
+                    for py in 0..7usize {
+                        for px in 0..9usize {
+                            let src = image.pixel(px as u32, py as u32);
+                            let mut mask_px = mask_image.pixel(px as u32, py as u32);
+                            if reverse {
+                                mask_px[0] = 255 - mask_px[0];
+                            }
+                            let mask_value = (f64::from(mask_px[0]) + 1.0) / 256.0;
+                            let coverage = (fade - 0.5 * mask_value)
+                                .mul_add(fade2, 0.0)
+                                .clamp(0.0, 1.0);
+                            let coverage = (coverage * 255.0).round().clamp(0.0, 255.0) as u8;
+                            let alpha_px = mul255(alpha, coverage);
+                            let src_alpha = mul255(src[3], alpha_px);
+                            let di = (py * 9 + px) * 4;
+                            let dst_px = [
+                                slow.rgba[di],
+                                slow.rgba[di + 1],
+                                slow.rgba[di + 2],
+                                slow.rgba[di + 3],
+                            ];
+                            let out = blend_pixel_with_stage(
+                                dst_px,
+                                src,
+                                alpha,
+                                src_alpha,
+                                BlendMode::Normal,
+                                true,
+                            );
+                            slow.rgba[di..di + 4].copy_from_slice(&out);
+                        }
+                    }
+                    assert_eq!(
+                        fast.rgba, slow.rgba,
+                        "mismatch fade={fade} fade2={fade2} reverse={reverse} alpha={alpha}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 整数落点、含缩放的过渡通用参考实现(`sample` + f64 混合)。
+    #[allow(clippy::too_many_arguments)]
+    fn transition_integral_reference(
+        dst: &mut Texture,
+        image: ImageRef<'_>,
+        mask_image: ImageRef<'_>,
+        x: i64,
+        y: i64,
+        dest_w: u32,
+        dest_h: u32,
+        alpha: u8,
+        filter: FilterMode,
+        fade: f64,
+        fade2: f64,
+        reverse: bool,
+    ) {
+        let clip_x0 = x.max(0);
+        let clip_y0 = y.max(0);
+        let clip_x1 = (x + i64::from(dest_w)).min(i64::from(dst.width));
+        let clip_y1 = (y + i64::from(dest_h)).min(i64::from(dst.height));
+        let src_direct = dest_w == image.width && dest_h == image.height;
+        let mask_direct = dest_w == mask_image.width && dest_h == mask_image.height;
+        for py in clip_y0..clip_y1 {
+            for px in clip_x0..clip_x1 {
+                let dxf = (px as f64 + 0.5) - x as f64;
+                let dyf = (py as f64 + 0.5) - y as f64;
+                let dx = dxf.max(0.0) as u32;
+                let dy = dyf.max(0.0) as u32;
+                let src = if src_direct {
+                    let sx = dx.min(image.width - 1);
+                    let sy = dy.min(image.height - 1);
+                    image.pixel(sx, sy)
+                } else {
+                    sample(image, dx, dy, dest_w, dest_h, filter)
+                };
+                let mut mask_px = if mask_direct {
+                    let mx = dx.min(mask_image.width - 1);
+                    let my = dy.min(mask_image.height - 1);
+                    mask_image.pixel(mx, my)
+                } else {
+                    sample(mask_image, dx, dy, dest_w, dest_h, filter)
+                };
+                if reverse {
+                    mask_px[0] = 255 - mask_px[0];
+                }
+                let mask_value = (f64::from(mask_px[0]) + 1.0) / 256.0;
+                let coverage = (fade - 0.5 * mask_value)
+                    .mul_add(fade2, 0.0)
+                    .clamp(0.0, 1.0);
+                let coverage = (coverage * 255.0).round().clamp(0.0, 255.0) as u8;
+                let alpha_px = mul255(alpha, coverage);
+                let src_alpha = mul255(src[3], alpha_px);
+                let di = (py as usize * dst.width as usize + px as usize) * 4;
+                let dst_px = [
+                    dst.rgba[di],
+                    dst.rgba[di + 1],
+                    dst.rgba[di + 2],
+                    dst.rgba[di + 3],
+                ];
+                let out = blend_pixel_with_stage(
+                    dst_px,
+                    src,
+                    alpha,
+                    src_alpha,
+                    BlendMode::Normal,
+                    true,
+                );
+                dst.rgba[di..di + 4].copy_from_slice(&out);
+            }
+        }
+    }
+
+    /// 缩放与裁剪场景下过渡快路径必须与通用路径逐字节一致。
+    #[test]
+    fn transition_integral_scaled_fast_path_matches_general_reference() {
+        let image_tex = test_texture(7, 5, 0x2468_ace1);
+        let mask_tex = test_texture(5, 4, 0x1357_9bdf);
+        let image = ImageRef::from_texture(&image_tex);
+        let mask_image = ImageRef::from_texture(&mask_tex);
+        for filter in [FilterMode::Point, FilterMode::Linear, FilterMode::Anisotropic] {
+            for &(dest_w, dest_h) in &[(9u32, 6u32), (6, 4), (7, 5)] {
+                for &(x, y) in &[(-2i64, 1i64), (0, 0), (1, -1)] {
+                    for &(fade, fade2) in &[(0.0, 128.0), (0.5078125, 128.0), (1.0, 4.0)] {
+                        for &reverse in &[false, true] {
+                            for &alpha in &[64u8, 255] {
+                                let mut fast = test_texture(11, 8, 0x9e37_79b9);
+                                let mut slow = fast.clone();
+                                let mut stats = ComposeStats {
+                                    enabled: true,
+                                    ..ComposeStats::default()
+                                };
+                                let mask = TransitionMask {
+                                    image: mask_image,
+                                    fade,
+                                    fade2,
+                                    transform: yu_gfx::MaskTransform {
+                                        reverse,
+                                        flip_h: false,
+                                        flip_v: false,
+                                    },
+                                };
+                                draw_image(
+                                    &mut fast,
+                                    image,
+                                    x as f64,
+                                    y as f64,
+                                    dest_w as f64,
+                                    dest_h as f64,
+                                    alpha,
+                                    BlendMode::Normal,
+                                    filter,
+                                    Some(mask),
+                                    &mut stats,
+                                );
+                                transition_integral_reference(
+                                    &mut slow,
+                                    image,
+                                    mask_image,
+                                    x,
+                                    y,
+                                    dest_w,
+                                    dest_h,
+                                    alpha,
+                                    filter,
+                                    fade,
+                                    fade2,
+                                    reverse,
+                                );
+                                assert_eq!(
+                                    fast.rgba, slow.rgba,
+                                    "mismatch filter={filter:?} dest={dest_w}x{dest_h} x={x} y={y} fade={fade} fade2={fade2} reverse={reverse} alpha={alpha}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mask1x1 = test_texture(1, 1, 0x0bad_f00d);
+        let mask1_image = ImageRef::from_texture(&mask1x1);
+        for filter in [FilterMode::Point, FilterMode::Linear] {
+            for &alpha in &[64u8, 255] {
+                let mut fast = test_texture(11, 8, 0x9e37_79b9);
+                let mut slow = fast.clone();
+                let mut stats = ComposeStats {
+                    enabled: true,
+                    ..ComposeStats::default()
+                };
+                let mask = TransitionMask {
+                    image: mask1_image,
+                    fade: 0.5078125,
+                    fade2: 128.0,
+                    transform: yu_gfx::MaskTransform::default(),
+                };
+                draw_image(
+                    &mut fast,
+                    image,
+                    -1.0,
+                    2.0,
+                    9.0,
+                    6.0,
+                    alpha,
+                    BlendMode::Normal,
+                    filter,
+                    Some(mask),
+                    &mut stats,
+                );
+                transition_integral_reference(
+                    &mut slow,
+                    image,
+                    mask1_image,
+                    -1,
+                    2,
+                    9,
+                    6,
+                    alpha,
+                    filter,
+                    0.5078125,
+                    128.0,
+                    false,
+                );
+                assert_eq!(
+                    fast.rgba, slow.rgba,
+                    "1x1 mask mismatch filter={filter:?} alpha={alpha}"
+                );
+            }
+        }
+    }
+
+    /// 普通图层缩放积分快路径必须与通用采样路径逐字节一致。
+    #[test]
+    fn integral_scaled_normal_fast_path_matches_general_reference() {
+        let image_tex = test_texture(7, 5, 0x1234_5678);
+        let image = ImageRef::from_texture(&image_tex);
+        for filter in [FilterMode::Point, FilterMode::Linear, FilterMode::Anisotropic] {
+            for &(dest_w, dest_h) in &[(9u32, 6u32), (6, 4), (7, 5)] {
+                for &(x, y) in &[(-2i64, 1i64), (0, 0), (1, -1)] {
+                    for &alpha in &[1u8, 64, 128, 255] {
+                        let mut fast = test_texture(11, 8, 0x9e37_79b9);
+                        let mut slow = fast.clone();
+                        let mut stats = ComposeStats {
+                            enabled: true,
+                            ..ComposeStats::default()
+                        };
+                        draw_image(
+                            &mut fast,
+                            image,
+                            x as f64,
+                            y as f64,
+                            dest_w as f64,
+                            dest_h as f64,
+                            alpha,
+                            BlendMode::Normal,
+                            filter,
+                            None,
+                            &mut stats,
+                        );
+                        let clip_x0 = x.max(0);
+                        let clip_y0 = y.max(0);
+                        let clip_x1 = (x + i64::from(dest_w)).min(i64::from(slow.width));
+                        let clip_y1 = (y + i64::from(dest_h)).min(i64::from(slow.height));
+                        let direct = dest_w == image.width && dest_h == image.height;
+                        for py in clip_y0..clip_y1 {
+                            for px in clip_x0..clip_x1 {
+                                let dx = (px - x) as u32;
+                                let dy = (py - y) as u32;
+                                let src = if direct {
+                                    image.pixel(dx.min(image.width - 1), dy.min(image.height - 1))
+                                } else {
+                                    sample(image, dx, dy, dest_w, dest_h, filter)
+                                };
+                                let src_alpha = mul255(src[3], alpha);
+                                let di = (py as usize * slow.width as usize + px as usize) * 4;
+                                let dst_px = [
+                                    slow.rgba[di],
+                                    slow.rgba[di + 1],
+                                    slow.rgba[di + 2],
+                                    slow.rgba[di + 3],
+                                ];
+                                let out = blend_pixel_with_stage(
+                                    dst_px,
+                                    src,
+                                    alpha,
+                                    src_alpha,
+                                    BlendMode::Normal,
+                                    false,
+                                );
+                                slow.rgba[di..di + 4].copy_from_slice(&out);
+                            }
+                        }
+                        assert_eq!(
+                            fast.rgba, slow.rgba,
+                            "mismatch filter={filter:?} dest={dest_w}x{dest_h} x={x} y={y} alpha={alpha}"
+                        );
+                    }
+                }
+            }
+        }
+        let tiny = test_texture(1, 1, 0xfeed_beef);
+        let tiny_ref = ImageRef::from_texture(&tiny);
+        for filter in [FilterMode::Point, FilterMode::Linear] {
+            for &alpha in &[64u8, 255] {
+                let mut fast = test_texture(11, 8, 0x9e37_79b9);
+                let mut slow = fast.clone();
+                let mut stats = ComposeStats {
+                    enabled: true,
+                    ..ComposeStats::default()
+                };
+                draw_image(
+                    &mut fast,
+                    tiny_ref,
+                    -1.0,
+                    2.0,
+                    9.0,
+                    6.0,
+                    alpha,
+                    BlendMode::Normal,
+                    filter,
+                    None,
+                    &mut stats,
+                );
+                let clip_x0 = 0i64;
+                let clip_y0 = 2i64;
+                let clip_x1 = 8i64;
+                let clip_y1 = 8i64;
+                for py in clip_y0..clip_y1 {
+                    for px in clip_x0..clip_x1 {
+                        let src = tiny_ref.pixel(0, 0);
+                        let src_alpha = mul255(src[3], alpha);
+                        let di = (py as usize * slow.width as usize + px as usize) * 4;
+                        let dst_px = [
+                            slow.rgba[di],
+                            slow.rgba[di + 1],
+                            slow.rgba[di + 2],
+                            slow.rgba[di + 3],
+                        ];
+                        let out = blend_pixel_with_stage(
+                            dst_px,
+                            src,
+                            alpha,
+                            src_alpha,
+                            BlendMode::Normal,
+                            false,
+                        );
+                        slow.rgba[di..di + 4].copy_from_slice(&out);
+                    }
+                }
+                assert_eq!(
+                    fast.rgba, slow.rgba,
+                    "1x1 source mismatch filter={filter:?} alpha={alpha}"
+                );
+            }
+        }
     }
 }
