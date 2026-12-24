@@ -54,6 +54,47 @@ yu-trace: vfs/vm/frame 边界录制、回放、跨 producer diff
   (`yu-vfs` 取字节 + `frame.image_probe_order` + image 解码 + 缓存)。
 - 文字链路: `yu-font` 已独立完成,尚未桥接进 `yu-gfx`/后端(DIV-GFX-012)。
 
+## 成果 PR-MERGE-15-16-20 (2026-12-24) · 审查并合入远程 PR #15 / #16 / #20
+
+- **PR #15**(`68d67ab`,merge `18745be`):`crates/yu-engine/src/project.rs` 新增
+  `find_subdir_ci`,按 ASCII 大小写不敏感匹配子目录并用 `Path::is_dir()` 跟随符号链接;
+  `scan_dirs`/`looks_like_data_root` 改走该函数。审查结论:逻辑正确、无破坏性变更;
+  `symlinked_pac_directory_is_found` 带 `#[cfg(unix)]`,Windows 本机不执行,仅静态审查。
+- **PR #16**(`0d19ece`,merge `5407142`):`movie_playing()` 在 `movie.file.is_none()`
+  时直接返回 `false`,避免缺失影片下 `MOVIE[PLAY=1]` 意图位让 `MOVIEINFO[PLAY]` 恒报 1
+  导致脚本死等;回归测试补 `MOVIEINFO[PLAY]` 必须为 0 的断言。审查结论:LGTM。
+- **PR #20**(`40734ec`,merge `4fa6bb0`):新增 YUSUB v1 预编译翻译二进制格式
+  (`yu-rt::translation::yusub`,44 字节头 + 正文 + 字符串池)、`translation::load` 按
+  魔数/扩展名自动分流、`pack_yusub` 与 `yu-cli pack-translation`、格式文档与单测/启动
+  集成测试。审查要点:边界与 `checked_add` 校验、确定性排序、隧道码对摘要口径、
+  codec 不匹配与损坏显式报错、UIF `transform` 保留、全流程 `forbid(unsafe_code)`。
+  未发现阻塞问题;PR 原提交信息为英文,按原样保留不改写贡献者提交。
+- **验证(原始输出摘要)**:
+
+```text
+$ cargo build --workspace --all-targets
+  Finished `dev` profile [unoptimized + debuginfo] (通过)
+
+$ cargo test -p yu-log -p yu-format -p yu-render-core -p yu-gfx -p yu-rt -p yu-engine -p yu-sound --lib
+  yu-log 34 / yu-format 95 / yu-render-core 36 / yu-gfx 13
+  yu-rt 192 / yu-engine 115 / yu-sound 21 passed; 0 failed
+
+$ cargo test -p yu-cli --lib
+  16 passed; 0 failed(含新增 pack_translation 3 项)
+
+$ cargo test -p yu-engine --test yusub_boot
+  1 passed; 0 failed
+
+$ cargo test -p yu-rt --test fixture media::
+  7 passed; 0 failed(movie_missing_file_keeps_state_and_reports ok)
+
+$ cargo test -p yu-engine --lib pac_directory
+  2 passed; 0 failed(symlinked_pac 在 Windows 因 cfg(unix) 未执行 0 项)
+```
+
+- GitHub PR 分支上 `gh pr checks` 报 "no checks reported",本次以本地完整构建 + CI 同款
+  lib 测试集 + 新增集成/回归测试替代;三者均已本地合入 `master`(未推送远端)。
+
 ## 成果 REL-TY-CUT (2026-11-27) · 删除 Tyranor 轻量模块并从发布中移除
 
 - **删除**:`android/runtime` 整个独立 Gradle 模块(含 `TyranorRuntimeActivity`、
