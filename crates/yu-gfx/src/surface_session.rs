@@ -21,7 +21,6 @@ use std::time::Instant;
 use rustc_hash::FxHashMap;
 
 use crate::surface::{PixelSurface, SurfaceAck, SurfaceMeta, SurfaceVersionId, SurfaceView};
-use crate::text::{TextFlagsSource, TextLayoutFrame};
 use crate::{
     Clear, CompositorFrame, ImageFormat, LayerId, Op, OpStatus, PassTarget, SizeU32, TextureRef,
     Viewport,
@@ -1102,27 +1101,31 @@ impl SurfaceSession {
         glyph: &crate::text::TextGlyph,
         style: &crate::text::TextStyle,
     ) -> Result<SurfaceAck, Diag> {
+        self.paint_text_glyph_rotation(target, frame, glyph, style.rotation)
+    }
+
+    /// 同 [`Self::paint_text_glyph`],只带字形快照未覆盖的 `rotation`。
+    pub(crate) fn paint_text_glyph_rotation(
+        &mut self,
+        target: &LayerId,
+        frame: u64,
+        glyph: &crate::text::TextGlyph,
+        rotation: i64,
+    ) -> Result<SurfaceAck, Diag> {
         let missing = self.store.borrow().pixels(target).is_none();
         if missing {
             return Ok(self.store.borrow_mut().text_fallback(target, frame));
         }
-        let layout = TextLayoutFrame {
-            target: target.clone(),
-            style: style.clone(),
-            glyphs: vec![glyph.clone()],
-            line_height: style.line_height(),
-            chars: 1,
-            flags_source: TextFlagsSource::TextFlag,
-        };
         let mut text = self.text.borrow_mut();
         let mut paint_stats = crate::text_compose::TextPaintStats::default();
         let text_started = self.perf_enabled.then(Instant::now);
         let ack = self.store.borrow_mut().rewrite_pixels(target, frame, |pixels| {
-            paint_stats = text.paint_layout(
+            paint_stats = text.paint_glyph_rotation(
                 &mut pixels.rgba,
                 pixels.width,
                 pixels.height,
-                &layout,
+                glyph,
+                rotation,
             );
         });
         if let Some(started) = text_started {

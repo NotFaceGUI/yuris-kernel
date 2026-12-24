@@ -1313,7 +1313,7 @@ impl GfxState {
         self.surface_finish(kind::TEXT, started, result);
     }
 
-    fn surface_text_glyph(&mut self, target: &LayerId, glyph: &TextGlyph, style: &TextStyle) {
+    fn surface_text_glyph_rotation(&mut self, target: &LayerId, glyph: &TextGlyph, rotation: i64) {
         use crate::surface::kind;
         let started = self.surface_perf.then(std::time::Instant::now);
         let needed = self.surface_pending_layer(target);
@@ -1321,7 +1321,7 @@ impl GfxState {
         let result = match &self.surface_session {
             Some(session) => session
                 .borrow_mut()
-                .paint_text_glyph(target, self.frame, glyph, style),
+                .paint_text_glyph_rotation(target, self.frame, glyph, rotation),
             None => Ok(self
                 .surface_store
                 .borrow_mut()
@@ -1475,10 +1475,23 @@ impl GfxState {
     /// 同一 `(layer, page_clear_seq)` 内按 `applied` 增量应用;层或换页
     /// 世代变化时重置。`TEXT[CLEAR]` 不经过这里(它只清 VM 待显示缓冲)。
     pub fn apply_text_frame(&mut self, frame: &yu_rt::text::TextFrame) {
-        self.invalidate_frame();
         let id = text_layer_path(&frame.layer_id);
         let changed = self.text_surface.layer.as_ref() != Some(&id)
             || self.text_surface.page_seq != frame.page_clear_seq;
+        let current_text_changed = self.current_text != id;
+        // 待显示缓冲只做诊断镜像(自动模式下 VM 每 tick 提供当前行);
+        // 内容没变(长 WAIT 的同一行)时不重复克隆。
+        let pending_changed = self.text_pending.as_ref().is_none_or(|p| {
+            p.bytes != frame.bytes
+                || p.flags.as_deref() != Some(frame.flags.as_slice())
+                || p.style != self.style
+        });
+        // 增量帧在长 WAIT 期间是空的:`first_step` 已应用完、层/页与
+        // 待显示镜像都没变时不碰投影缓存,否则 `GfxState::frame` 的帧缓存
+        // 每 tick 都会失效(整棵层树重建 + 全量排序)。
+        if changed || current_text_changed || pending_changed || !frame.steps.is_empty() {
+            self.invalidate_frame();
+        }
         if changed {
             // 修订号必须全局单调(层切换/换页也不能回到 0),否则布局投影
             // 缓存会用旧层的同号项命中。
@@ -1490,20 +1503,14 @@ impl GfxState {
                 ..TextSurface::default()
             };
         }
-        self.current_text = id.clone();
-        // 待显示缓冲只做诊断镜像(自动模式下 VM 每 tick 提供当前行);
-        // 内容没变(长 WAIT 的同一行)时不重复克隆。
-        let pending_style = self.style.clone();
-        let pending_changed = self.text_pending.as_ref().is_none_or(|p| {
-            p.bytes != frame.bytes
-                || p.flags.as_deref() != Some(frame.flags.as_slice())
-                || p.style != pending_style
-        });
+        if current_text_changed {
+            self.current_text = id.clone();
+        }
         if pending_changed {
             self.text_pending = Some(TextPending {
                 bytes: frame.bytes.clone(),
                 flags: Some(frame.flags.clone()),
-                style: pending_style,
+                style: self.style.clone(),
                 frame: self.frame,
             });
         }
@@ -1519,8 +1526,8 @@ impl GfxState {
                     let glyph = text_glyph_from_draw(g);
                     self.text_surface.glyphs.push(glyph.clone());
                     if self.text_surface.layer.as_ref() == Some(&id) {
-                        let style = self.style.clone();
-                        self.surface_text_glyph(&id, &glyph, &style);
+                        let rotation = self.style.rotation;
+                        self.surface_text_glyph_rotation(&id, &glyph, rotation);
                     }
                 }
                 yu_rt::text::TextStep::PageClear => {
@@ -1564,8 +1571,9 @@ impl GfxState {
     /// 手动模式官方不自动绘制;引擎每 tick 用它把 `VmEvent::Text` 的
     /// 事件镜像收口,避免 ERIS 长篇正文把镜像撑成无界累积。
     pub fn clear_text_pending(&mut self) {
-        self.invalidate_frame();
-        self.text_pending = None;
+        if self.text_pending.take().is_some() {
+            self.invalidate_frame();
+        }
     }
 
     /// 清空自动文本状态(引擎重置/探针重置;**不是** `TEXT[CLEAR]` 语义)。

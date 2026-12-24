@@ -31,7 +31,7 @@ use yu_font::{
 use yu_font::{StylePolicy, TextStyle as FontStyle};
 use yu_format::text::{TextCodec, TextTransform, TunnelTable};
 use yu_format::Codec;
-use crate::{TextDraw, TextLayoutFrame};
+use crate::text::{TextDraw, TextLayoutFrame};
 
 use crate::tuning::RenderTuning;
 
@@ -79,6 +79,9 @@ pub struct TextComposer {
     /// 字体身份 → face 解析缓存(`FxHashMap` + 本地可哈希请求键;旧实现
     /// 每帧每个绘制项都 `format!("{request:?}")` 再查 `BTreeMap<String>`)。
     faces: FxHashMap<FaceKey, Option<(yu_font::FaceId, FaceFallback)>>,
+    /// 最近一次字体样式解析结果(同一 `FONT` 状态下逐字/逐帧大量绘制时
+    /// 免 `FaceKey` 分配与字体哈希查找)。
+    last_face: Option<(FaceKey, Option<(yu_font::FaceId, FaceFallback)>)>,
     /// `(face, sy)` → ascent 像素(`None` = 取不到);每个绘制项每帧都要用,
     /// 而 `ascent_px` 每次都要走字体源解析。
     ascent_cache: FxHashMap<(yu_font::FaceId, u16), Option<i32>>,
@@ -197,14 +200,23 @@ enum FaceKey {
 }
 
 impl FaceKey {
-    /// 从字体快照取请求身份(`TextStyle::font_request` 的同口径:NAME 优先)。
-    fn of_style(style: &yu_gfx::TextStyle) -> Self {
-        if let Some(name) = &style.name {
-            FaceKey::Name(name.clone())
-        } else if let Some(no) = style.font_no {
+    /// 从 `NAME`/`NO` 三元状态构造请求键(`NAME` 优先)。
+    fn from_parts(name: Option<&[u8]>, font_no: Option<i64>) -> Self {
+        if let Some(name) = name {
+            FaceKey::Name(name.to_vec())
+        } else if let Some(no) = font_no {
             FaceKey::No(no)
         } else {
             FaceKey::Default
+        }
+    }
+
+    /// 与 [`Self::from_parts`] 同口径,但直接比较样式字段,命中时零分配。
+    fn matches_parts(&self, name: Option<&[u8]>, font_no: Option<i64>) -> bool {
+        match self {
+            FaceKey::Name(bytes) => name == Some(bytes.as_slice()),
+            FaceKey::No(no) => name.is_none() && font_no == Some(*no),
+            FaceKey::Default => name.is_none() && font_no.is_none(),
         }
     }
 
@@ -246,6 +258,7 @@ impl TextComposer {
             renderer: None,
             failure: None,
             faces: FxHashMap::default(),
+            last_face: None,
             ascent_cache: FxHashMap::default(),
             decode_cache: FxHashMap::default(),
             load_ms: None,
@@ -282,6 +295,7 @@ impl TextComposer {
             renderer: Some(renderer),
             failure: None,
             faces: FxHashMap::default(),
+            last_face: None,
             ascent_cache: FxHashMap::default(),
             decode_cache: FxHashMap::default(),
             load_ms: None,
@@ -403,6 +417,7 @@ impl TextComposer {
     /// 清单,故 `set_force_font` 不必清它。
     fn invalidate_font_caches(&mut self, catalog: bool) {
         self.faces.clear();
+        self.last_face = None;
         self.ascent_cache.clear();
         if catalog {
             self.catalog_cache = None;
@@ -698,6 +713,7 @@ impl TextComposer {
                 self.failure = None;
                 // 字体身份变了,已解析的字体缓存全部失效。
                 self.faces.clear();
+                self.last_face = None;
                 self.ascent_cache.clear();
                 self.catalog_cache = None;
                 self.catalog_faces = None;
@@ -881,43 +897,93 @@ impl TextComposer {
         face
     }
 
-    /// gfx 字体快照 → `yu-font` 样式(带 face 解析)。
+    /// 针对当前绘制样式解析字体 face(最近一次结果直接复用,零分配命中)。
+    fn resolve_style_face_parts(
+        &mut self,
+        name: Option<&[u8]>,
+        font_no: Option<i64>,
+    ) -> Option<(yu_font::FaceId, FaceFallback)> {
+        if let Some((key, hit)) = &self.last_face {
+            if key.matches_parts(name, font_no) {
+                return hit.clone();
+            }
+        }
+        let key = FaceKey::from_parts(name, font_no);
+        let hit = self.resolve_face(&key);
+        self.last_face = Some((key, hit.clone()));
+        hit
+    }
+
+    /// gfx 字体样式字段 → `yu-font` 样式(带 face 解析)。
     ///
     /// 返回值第三项 = 是否走了 `BNO` 的“默认字体”回退(DIV-FONT-007
     /// 未取证);调用方据此发一次性报告,不静默回退。
-    fn font_style(&mut self, style: &yu_gfx::TextStyle) -> Option<(FontStyle, u16, FaceFallback)> {
-        let key = FaceKey::of_style(style);
-        let (face, fallback) = self.resolve_face(&key)?;
+    #[allow(clippy::too_many_arguments)]
+    fn font_style_parts(
+        &mut self,
+        name: Option<&[u8]>,
+        font_no: Option<i64>,
+        color: u32,
+        color2: Option<u32>,
+        size_x: i64,
+        size_y: i64,
+        bold: bool,
+        antialias: bool,
+        gradation: i64,
+        rotation: i64,
+        draw_mode: i64,
+    ) -> Option<(FontStyle, u16, FaceFallback)> {
+        let (face, fallback) = self.resolve_style_face_parts(name, font_no)?;
         // SX/SY=0 → 20:引擎默认样式(`FUN_00464fac`;见
         // `docs/font-contract.md` §3.3“引擎默认 SX=SY=20”)。
-        let sx = style.size_x.clamp(0, 0x100) as u16;
-        let sy = style.size_y.clamp(0, 0x100) as u16;
+        let sx = size_x.clamp(0, 0x100) as u16;
+        let sy = size_y.clamp(0, 0x100) as u16;
         let sx = if sx == 0 { 20 } else { sx };
         let sy = if sy == 0 { 20 } else { sy };
         let mut s = FontStyle::engine_default(face);
         s.sx = sx;
         s.sy = sy;
-        s.bold = style.bold;
-        s.aa = if style.antialias {
+        s.bold = bold;
+        s.aa = if antialias {
             AaMode::Grayscale
         } else {
             AaMode::None
         };
-        s.color = Rgb::from_rgb_u32(style.color & 0x00FF_FFFF);
+        s.color = Rgb::from_rgb_u32(color & 0x00FF_FFFF);
         // COLOR2 缺省回退 COLOR:引擎样式字段默认 `0xffffff`
         // (`docs/font-provenance.md`:COLOR2 槽 `+0x2c`,初值 `0x5d1708`,
         // 默认 `0xffffff`);脚本未给 COLOR2 时按单色绘制。该“未给”分支
         // 本身无单独手册例,保留回退并在审计表挂账。
-        s.color2 = Rgb::from_rgb_u32(style.color2.unwrap_or(style.color) & 0x00FF_FFFF);
+        s.color2 = Rgb::from_rgb_u32(color2.unwrap_or(color) & 0x00FF_FFFF);
         s.gradation =
-            Gradation::from_script(style.gradation).unwrap_or(Gradation::Direction { octant: 1 });
-        s.rotation = Rotation::from_script(style.rotation).unwrap_or(Rotation::None);
-        s.draw_mode = if style.draw_mode != 0 {
+            Gradation::from_script(gradation).unwrap_or(Gradation::Direction { octant: 1 });
+        s.rotation = Rotation::from_script(rotation).unwrap_or(Rotation::None);
+        s.draw_mode = if draw_mode != 0 {
             DrawMode::Blend
         } else {
             DrawMode::Replace
         };
         Some((s, sy, fallback))
+    }
+
+    /// gfx 字体快照 → `yu-font` 样式(带 face 解析)。
+    fn font_style(
+        &mut self,
+        style: &yu_gfx::TextStyle,
+    ) -> Option<(FontStyle, u16, FaceFallback)> {
+        self.font_style_parts(
+            style.name.as_deref(),
+            style.font_no,
+            style.color,
+            style.color2,
+            style.size_x,
+            style.size_y,
+            style.bold,
+            style.antialias,
+            style.gradation,
+            style.rotation,
+            style.draw_mode,
+        )
     }
 
     /// 在 `dst`(RGBA8,`w×h`)上绘制一个 `CGACT[TEXT]` 项。
@@ -1043,8 +1109,14 @@ impl TextComposer {
         h: u32,
         draws: &[TextDraw],
     ) -> TextPaintStats {
-        let refs: Vec<&TextDraw> = draws.iter().collect();
-        self.paint_draw_refs(dst, w, h, &refs)
+        let mut stats = TextPaintStats::default();
+        if w == 0 || h == 0 || dst.len() < (w as usize) * (h as usize) * 4 {
+            return stats;
+        }
+        for draw in draws {
+            self.paint_one(dst, w, h, draw, &mut stats);
+        }
+        stats
     }
 
     /// 同 [`Self::paint_draws`],但借用绘制项(增量烘焙免深拷贝)。
@@ -1061,6 +1133,119 @@ impl TextComposer {
         }
         for draw in draws {
             self.paint_one(dst, w, h, draw, &mut stats);
+        }
+        stats
+    }
+
+    /// 绘制单个自动文本字形(自动文本逐字路径)。
+    ///
+    /// 与构造只含一个 `TextGlyph` 的 [`TextLayoutFrame`] 再调 `paint_layout`
+    /// 完全同语义;直接复用单字形参数,省掉 `TextLayoutFrame`/`TextGlyph`/
+    /// `TextStyle` 的克隆与若干临时 Vec 分配。
+    pub fn paint_glyph(
+        &mut self,
+        dst: &mut [u8],
+        w: u32,
+        h: u32,
+        glyph: &crate::TextGlyph,
+        base_style: &yu_gfx::TextStyle,
+    ) -> TextPaintStats {
+        self.paint_glyph_rotation(dst, w, h, glyph, base_style.rotation)
+    }
+
+    /// 同 [`Self::paint_glyph`],只带绘制时刻 `FONT` 状态中被字形快照保留的
+    /// `rotation`,省掉逐字形克隆整份 `TextStyle`。
+    pub(crate) fn paint_glyph_rotation(
+        &mut self,
+        dst: &mut [u8],
+        w: u32,
+        h: u32,
+        glyph: &crate::TextGlyph,
+        rotation: i64,
+    ) -> TextPaintStats {
+        let mut stats = TextPaintStats::default();
+        if w == 0 || h == 0 || dst.len() < (w as usize) * (h as usize) * 4 {
+            return stats;
+        }
+        if !self.ensure() {
+            if let Some(why) = self.failure.clone() {
+                stats.note(&format!("text.font_unavailable: {why}"));
+            }
+            return stats;
+        }
+        if let Some(ms) = self.load_ms.take() {
+            stats.note(&format!("text.font_init: {ms}ms"));
+        }
+        let width = glyph.width.max(0) as u16;
+        let height = glyph.height.max(0) as u16;
+        // 与单字形 `TextLayoutFrame` 同口径:字形快照覆盖字体身份/字号/颜色,
+        // 只有 `rotation` 等未覆盖字段沿用绘制时刻的 FONT 状态。
+        let Some((font_style, sy, fallback)) = self.font_style_parts(
+            glyph.font_name.as_deref(),
+            glyph.font_no,
+            glyph.style.fg & 0x00FF_FFFF,
+            Some(glyph.style.bg & 0x00FF_FFFF),
+            i64::from(width),
+            i64::from(height),
+            glyph.style.bold,
+            glyph.style.antialias,
+            i64::from(glyph.style.gradation),
+            rotation,
+            i64::from(glyph.draw_mode),
+        ) else {
+            stats.note("text.font_missing");
+            return stats;
+        };
+        match &fallback {
+            FaceFallback::None => {}
+            FaceFallback::Name(bytes) => stats.note(&format!(
+                "text.font.name_fallback: {}",
+                String::from_utf8_lossy(bytes)
+            )),
+        }
+        let Some(ascent) = self.ascent_px(font_style.face, sy) else {
+            stats.note("text.metrics_unavailable");
+            return stats;
+        };
+        if let Some(ch) = self.decode_display_char(glyph.codec, &glyph.bytes) {
+            let blended = font_style.draw_mode == DrawMode::Blend;
+            let renderer = self.renderer.as_mut().expect("ensured above");
+            match renderer.render_glyph(ch, &font_style, StylePolicy::Reference) {
+                Ok(image) => {
+                    let gx = glyph.x as i32 + image.left;
+                    let gy = glyph.y as i32 + ascent + image.top;
+                    image.draw_onto(dst, w, h, gx, gy, blended);
+                    stats.glyphs += 1;
+                }
+                Err(diag) => {
+                    stats.missing += 1;
+                    stats.note(&format!("text.glyph_missing: {}", diag.code));
+                }
+            }
+        } else {
+            stats.missing += 1;
+            stats.note("text.decode_invalid");
+        }
+        stats.draws = 1;
+        if text_trace() {
+            eprintln!(
+                "[layouttrace] chars=1 drawn={} missing={}",
+                stats.glyphs, stats.missing
+            );
+            eprintln!(
+                "[glyphtrace] i=0 bytes={:?} x={} y={} fg={:06X} bg={:06X} grad={} sx={} sy={} aa={} bold={} mode={}",
+                String::from_utf8_lossy(&glyph.bytes),
+                glyph.x,
+                glyph.y,
+                glyph.style.fg & 0x00FF_FFFF,
+                glyph.style.bg & 0x00FF_FFFF,
+                glyph.style.gradation,
+                glyph.width,
+                glyph.height,
+                glyph.style.antialias,
+                glyph.style.bold,
+                glyph.draw_mode
+            );
         }
         stats
     }
@@ -1088,43 +1273,50 @@ impl TextComposer {
         }
         let base_style = &layout.style;
         // 预解析每个字形所需的字体样式:行内 `FONT` 变化时 `SX/SY/AA/BOLD`
-        // 逐字不同;`FaceKey` 只按字体身份解析,按 (SX,SY,AA,BOLD) 缓存。
-        let mut prepared: Vec<(FontStyle, i32)> = Vec::with_capacity(layout.glyphs.len());
+        // 逐字不同;`FaceKey` 只按字体身份解析,按样式字段缓存唯一槽。
+        // 字体名直接借用布局字形,不复制字节。
+        let mut style_slots: Vec<usize> = Vec::with_capacity(layout.glyphs.len());
         let mut style_cache: Vec<(
-            (u16, u16, bool, bool, Option<Vec<u8>>, Option<i64>),
+            Option<&[u8]>,
+            Option<i64>,
+            u16,
+            u16,
+            bool,
+            bool,
             FontStyle,
             i32,
         )> = Vec::new();
         let mut fallback_noted = false;
         for glyph in &layout.glyphs {
-            let key = (
-                glyph.width.max(0) as u16,
-                glyph.height.max(0) as u16,
-                glyph.style.antialias,
-                glyph.style.bold,
-                glyph.font_name.clone(),
-                glyph.font_no,
-            );
-            if let Some((_, font_style, ascent)) = style_cache
-                .iter()
-                .find(|(cached, _, _)| *cached == key)
-            {
-                prepared.push((font_style.clone(), *ascent));
+            let width = glyph.width.max(0) as u16;
+            let height = glyph.height.max(0) as u16;
+            if let Some(idx) = style_cache.iter().position(
+                |(font_name, font_no, w, h, aa, bold, _, _)| {
+                    *w == width
+                        && *h == height
+                        && *aa == glyph.style.antialias
+                        && *bold == glyph.style.bold
+                        && *font_no == glyph.font_no
+                        && *font_name == glyph.font_name.as_deref()
+                },
+            ) {
+                style_slots.push(idx);
                 continue;
             }
-            let mut style = base_style.clone();
             // 字体身份逐字快照:页内换字体只影响之后提交的字形。
-            style.name = glyph.font_name.clone();
-            style.font_no = glyph.font_no;
-            style.size_x = i64::from(key.0);
-            style.size_y = i64::from(key.1);
-            style.antialias = key.2;
-            style.bold = key.3;
-            style.gradation = i64::from(glyph.style.gradation);
-            style.color = glyph.style.fg & 0x00FF_FFFF;
-            style.color2 = Some(glyph.style.bg & 0x00FF_FFFF);
-            style.draw_mode = i64::from(glyph.draw_mode);
-            let Some((font_style, sy, fallback)) = self.font_style(&style) else {
+            let Some((font_style, sy, fallback)) = self.font_style_parts(
+                glyph.font_name.as_deref(),
+                glyph.font_no,
+                glyph.style.fg & 0x00FF_FFFF,
+                Some(glyph.style.bg & 0x00FF_FFFF),
+                i64::from(width),
+                i64::from(height),
+                glyph.style.bold,
+                glyph.style.antialias,
+                i64::from(glyph.style.gradation),
+                base_style.rotation,
+                i64::from(glyph.draw_mode),
+            ) else {
                 stats.note("text.font_missing");
                 return stats;
             };
@@ -1142,31 +1334,40 @@ impl TextComposer {
                 stats.note("text.metrics_unavailable");
                 return stats;
             };
-            style_cache.push((key, font_style.clone(), ascent));
-            prepared.push((font_style, ascent));
+            style_cache.push((
+                glyph.font_name.as_deref(),
+                glyph.font_no,
+                width,
+                height,
+                glyph.style.antialias,
+                glyph.style.bold,
+                font_style,
+                ascent,
+            ));
+            style_slots.push(style_cache.len() - 1);
         }
-        // 先解码再取 `renderer` 的 &mut,避免和 `decode_display_char(&self)` 打架。
-        let decoded: Vec<Option<char>> = layout
-            .glyphs
-            .iter()
-            .map(|glyph| self.decode_display_char(glyph.codec, &glyph.bytes))
-            .collect();
-        let renderer = self.renderer.as_mut().expect("ensured above");
-        for ((glyph, ch), (mut font_style, ascent)) in
-            layout.glyphs.iter().zip(decoded).zip(prepared)
-        {
-            let Some(ch) = ch else {
+        for (glyph, slot) in layout.glyphs.iter().zip(style_slots) {
+            let (_, _, _, _, _, _, base_font_style, ascent) = &style_cache[slot];
+            let mut font_style = *base_font_style;
+            let ascent = *ascent;
+            let Some(ch) = self.decode_display_char(glyph.codec, &glyph.bytes) else {
                 stats.missing += 1;
                 stats.note("text.decode_invalid");
                 continue;
             };
             // 颜色/渐变/合成模式是逐字符快照(官方 `+0x4c/+0x50/+0x5c`,
-            // 以及绘制时刻的 `+0x33` DRAWMODE)。
+            // 以及绘制时刻的 `+0x33` DRAWMODE);样式槽只缓存字体度量。
             font_style.color = Rgb::from_rgb_u32(glyph.style.fg & 0x00FF_FFFF);
             font_style.color2 = Rgb::from_rgb_u32(glyph.style.bg & 0x00FF_FFFF);
             font_style.gradation = Gradation::from_script(i64::from(glyph.style.gradation))
                 .unwrap_or(Gradation::Direction { octant: 1 });
+            font_style.draw_mode = if glyph.draw_mode != 0 {
+                DrawMode::Blend
+            } else {
+                DrawMode::Replace
+            };
             let blended = font_style.draw_mode == DrawMode::Blend;
+            let renderer = self.renderer.as_mut().expect("ensured above");
             match renderer.render_glyph(ch, &font_style, StylePolicy::Reference) {
                 Ok(image) => {
                     let gx = glyph.x as i32 + image.left;
@@ -1306,6 +1507,119 @@ mod tests {
         yu_format::Codec::Cp932
             .encode(text, b"test font name")
             .expect("test font name encodes")
+    }
+
+    #[test]
+    fn paint_glyph_matches_single_glyph_layout() {
+        let Some(mut text) = system_composer() else {
+            return;
+        };
+        // 基样式的这些字段必须被字形快照覆盖;`rotation` 不被字形覆盖,
+        // 走单字形直绘时仍要沿用基样式。
+        let style = crate::TextStyle {
+            name: Some(cp932("base ignored family")),
+            font_no: Some(999),
+            color: 0x00112233,
+            color2: Some(0x00445566),
+            size_x: 40,
+            size_y: 12,
+            bold: true,
+            antialias: false,
+            draw_mode: 0,
+            gradation: 4,
+            rotation: 2,
+            line_spacing: Some(7),
+            ..Default::default()
+        };
+        let glyph = crate::TextGlyph {
+            bytes: smallvec::SmallVec::from_slice(b"A"),
+            codec: Codec::Cp932,
+            full: false,
+            x: 3,
+            y: 5,
+            width: 24,
+            height: 24,
+            style: crate::text::TextGlyphStyle {
+                fg: 0x00123456,
+                bg: 0x00654321,
+                antialias: true,
+                gradation: 3,
+                bold: false,
+            },
+            draw_mode: 1,
+            bno: 0,
+            font_name: None,
+            font_no: None,
+        };
+        let layout = TextLayoutFrame {
+            target: crate::LayerId::new(b"T".to_vec()),
+            style: style.clone(),
+            glyphs: vec![glyph.clone()],
+            line_height: 24,
+            chars: 1,
+            flags_source: crate::TextFlagsSource::TextFlag,
+        };
+        let mut layout_pixels = vec![0x40u8; 64 * 64 * 4];
+        let mut glyph_pixels = layout_pixels.clone();
+        let layout_stats = text.paint_layout(&mut layout_pixels, 64, 64, &layout);
+        let glyph_stats = text.paint_glyph(&mut glyph_pixels, 64, 64, &glyph, &style);
+        assert_eq!(layout_stats, glyph_stats);
+        assert_eq!(layout_pixels, glyph_pixels);
+    }
+
+    #[test]
+    fn paint_layout_applies_per_glyph_color_gradation_and_draw_mode() {
+        let Some(mut text) = system_composer() else {
+            return;
+        };
+        let style = crate::TextStyle {
+            size_x: 24,
+            size_y: 24,
+            ..Default::default()
+        };
+        let glyph = |x: i64, fg: u32, bg: u32, gradation: u8, draw_mode: u8| {
+            crate::TextGlyph {
+                bytes: smallvec::SmallVec::from_slice(b"A"),
+                codec: Codec::Cp932,
+                full: false,
+                x,
+                y: 4,
+                width: 24,
+                height: 24,
+                style: crate::text::TextGlyphStyle {
+                    fg,
+                    bg,
+                    antialias: true,
+                    gradation,
+                    bold: false,
+                },
+                draw_mode,
+                bno: 0,
+                font_name: None,
+                font_no: None,
+            }
+        };
+        // 同一字体度量槽(同宽高/AA/BOLD/字体)但逐字符颜色、渐变与
+        // DRAWMODE 不同;第二次叠在同一位置,Replace/Blend 像素必不同。
+        let first = glyph(3, 0x00FF0000, 0x00FFFF00, 0, 0);
+        let second = glyph(3, 0x000000FF, 0x0000FF00, 4, 1);
+        let layout = TextLayoutFrame {
+            target: crate::LayerId::new(b"T".to_vec()),
+            style: style.clone(),
+            glyphs: vec![first.clone(), second.clone()],
+            line_height: 24,
+            chars: 2,
+            flags_source: crate::TextFlagsSource::TextFlag,
+        };
+        let mut layout_pixels = vec![0x40u8; 64 * 64 * 4];
+        let mut direct_pixels = layout_pixels.clone();
+        let layout_stats = text.paint_layout(&mut layout_pixels, 64, 64, &layout);
+        let rotation = style.rotation;
+        let _ = text.paint_glyph_rotation(&mut direct_pixels, 64, 64, &first, rotation);
+        let _ = text.paint_glyph_rotation(&mut direct_pixels, 64, 64, &second, rotation);
+        assert_eq!(layout_stats.draws, 2);
+        assert_eq!(layout_stats.glyphs, 2);
+        assert_eq!(layout_pixels, direct_pixels);
     }
 
     /// 宿主默认字体:引擎默认名/空名映射到它;显式其它 family 仍然生效;

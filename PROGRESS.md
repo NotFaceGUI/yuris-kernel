@@ -23210,3 +23210,18 @@ cargo build --release -p yu-cli --offline -> Finished（build-release-wip4.log�
 - 验证：
   - `cargo test -p yu-host-desktop --lib --offline` 53 passed（含窗口口径/短启动间隔/停顿预热/30fps→60fps 混合窗口/面板解析/面板行渲染）；`cargo check -p yu-cli --all-targets --offline` 通过。
   - debug 桌面冒烟：`--debug-ui=graph --frames 20 --no-sound` exit 0；`--debug-ui=bogus` 返回 usage 错误。
+
+## 成果 V2-TEXT-HOTPATH (2026-12-24) · 命令时刻文本热路径与空增量帧投影缓存
+
+- 根因：`CGACT[TEXT]` 每次 `paint_draws` 都先 `collect` 临时 `Vec<&TextDraw>`；自动文本逐字形走单字形 `TextLayoutFrame` 构造链，重复克隆 `TextStyle`/`TextGlyph`/字体名并做无缓存字体查找；`apply_text_frame` 与 `clear_text_pending` 每个空增量 tick 都无条件失效整帧投影缓存，长 `WAIT` 期间反复重建/排序全部层与 pass。
+- 改动：
+  - `crates/yu-gfx/src/text_compose.rs`：`paint_draws` 直接顺序绘制；新增最近一次字体解析单槽缓存 `last_face`（字体身份/默认字体变化时同步清空）；`paint_layout` 样式预解析改用借用字体名作键并复用度量槽，按字形刷新颜色/渐变/`DRAWMODE`（补齐原实现样式槽命中时遗漏逐字 `DRAWMODE` 的缺陷）；新增单字形直绘入口 `paint_glyph` / `paint_glyph_rotation`，省掉临时 `TextLayoutFrame`、字形 Vec 与基样式克隆。
+  - `crates/yu-gfx/src/surface_session.rs`：`paint_text_glyph` 改走单字形直绘；内部只传字形快照未覆盖的 `rotation`，保留公开方法签名。
+  - `crates/yu-gfx/src/state.rs`：`apply_text_frame` 仅在层/页、当前文本层、待显示镜像或增量步骤确实变化时失效帧缓存；待显示样式仅实际变化时克隆；自动字形绘制不再逐字克隆 `self.style`；`clear_text_pending` 仅在确实清掉待显示镜像时失效帧缓存。
+  - 单元测试新增 `paint_glyph_matches_single_glyph_layout` 与 `paint_layout_applies_per_glyph_color_gradation_and_draw_mode`。
+- 验证（均使用 `CL/CFLAGS/CXXFLAGS=-utf-8` 与工作区 `TEMP`）：
+  - `cargo test -p yu-gfx --offline`：lib 134 passed，全部集成 target 通过。
+  - `cargo test -p yu-engine --offline`：lib 107 passed，全部集成 target 通过。
+  - `cargo check --workspace --all-targets --offline`：通过（仅既有警告）。
+  - `cargo build --release -p yu-cli --offline`：通过。
+- 备注：本轮未宣称实测 FPS 提升；未改动 GPU 表面缓存方案，未引入 `unsafe`、运行时开关或游戏特化分支。
