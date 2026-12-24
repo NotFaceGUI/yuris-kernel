@@ -403,6 +403,21 @@ pub trait GraphicsHost {
         });
     }
 
+    /// `CG[ID,LINT]` 常见更新形态的借用快路径(仅 Plan IR 专用形态调用)。
+    ///
+    /// 返回 `true` = 宿主已按 `CG` 语义完成更新;返回 `false` = 调用方必须
+    /// 回落完整 [`Self::apply_domain`] 路径(保持诊断/状态逐字一致)。
+    fn apply_cg_lint_fast(
+        &mut self,
+        _id: &[u8],
+        _lint: i64,
+        _frame: u64,
+        _script: Option<u32>,
+        _pc: Option<u32>,
+    ) -> bool {
+        false
+    }
+
     /// 回答一条 INFO 查询;返回写入 `LET` 的值。
     ///
     /// 单值返回:查询方必须只请求一个字段;多字段顺序未取证时返回错误,

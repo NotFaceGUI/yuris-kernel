@@ -59,10 +59,23 @@ impl VarSlotRef {
     }
 }
 
+/// 编译后的数组下标表达式(保留原始二元 opcode;只含语义确定的简单形态)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IndexPlan {
+    Const(i64),
+    Var(VarSlotRef),
+    /// `var <op> const`,op ∈ + - * & | ^。
+    VarOpConst {
+        var: VarSlotRef,
+        op: u8,
+        value: i64,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LValueRef {
     pub var: VarSlotRef,
-    pub indices: Vec<ExprProgram>,
+    pub indices: Vec<IndexPlan>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,7 +147,7 @@ pub enum ExprOp {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExprProgram {
-    pub ops: Vec<ExprOp>,
+    pub ops: Box<[ExprOp]>,
     pub supported: bool,
     /// 官方整数路径(`Vm::eval_window_int`:float 常量向零截断、算术走 i64)。
     pub int_flavor: bool,
@@ -145,7 +158,8 @@ impl ExprProgram {
         Self {
             ops: vec![ExprOp::Fallback {
                 reason: reason.into(),
-            }],
+            }]
+            .into_boxed_slice(),
             supported: false,
             int_flavor: false,
         }
@@ -231,7 +245,196 @@ pub struct DomainArgPlan {
     pub expr: ExprProgram,
 }
 
+/// 常量有限循环的紧致执行体条目(只收 `LET ... = ...` 的 Set 形态)。
+#[derive(Clone, Debug, PartialEq)]
+pub enum TightOp {
+    LetScalarInt {
+        dst: VarSlotRef,
+        rhs: ExprProgram,
+        opcode: u8,
+    },
+    LetArrayIntValue {
+        dst: VarSlotRef,
+        indices: Vec<IndexPlan>,
+        rhs: ExprProgram,
+        opcode: u8,
+    },
+    LetArrayStrConst {
+        dst: VarSlotRef,
+        indices: Vec<IndexPlan>,
+        bytes: Vec<u8>,
+        opcode: u8,
+    },
+    LetArrayCopy {
+        dst: VarSlotRef,
+        indices: Vec<IndexPlan>,
+        rhs: ExprProgram,
+        opcode: u8,
+    },
+}
+
+impl TightOp {
+    pub fn opcode(&self) -> u8 {
+        match self {
+            TightOp::LetScalarInt { opcode, .. }
+            | TightOp::LetArrayIntValue { opcode, .. }
+            | TightOp::LetArrayStrConst { opcode, .. }
+            | TightOp::LetArrayCopy { opcode, .. } => *opcode,
+        }
+    }
+}
+
+/// 可整体执行的有限循环(循环头位于 `pc`,匹配 `LOOPEND` 位于 `end_pc`)。
+///
+/// 限额可以是编译期常量(包括大迭代循环,预算允许时走批量/紧致路径),
+/// 也可以是纯整数表达式(运行时求值一次后按同一紧致路径执行)。
+#[derive(Clone, Debug, PartialEq)]
+pub enum TightLoopLimit {
+    Const(i64),
+    Expr(ExprProgram),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TightLoop {
+    pub pc: u32,
+    pub end_pc: u32,
+    pub limit: TightLoopLimit,
+    pub body: Vec<TightOp>,
+}
+
+impl TightLoop {
+    /// 原逐命令口径下的逻辑命令数:循环头 1 + 每轮(循环体 + LOOPEND)。
+    pub fn command_count(&self, iterations: i64) -> usize {
+        1usize.saturating_add(
+            (iterations.max(0) as usize).saturating_mul(self.body.len().saturating_add(1)),
+        )
+    }
+}
+
+/// 可整体执行的简单 `IF ... [ELSE ...] IFEND`(条件为纯整数值、体仅 LET)。
+///
+/// `else_pc != 0` 表示带纯 `ELSE` 分支:IF 体末尾必须是 `IFBLEND`,
+/// `else_pc` 处是 `ELSE` 命令,后接 else 体直到 `IFEND`。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TightIf {
+    pub pc: u32,
+    pub ifend_pc: u32,
+    pub else_pc: u32,
+    pub cond: ExprProgram,
+    pub body: Vec<TightOp>,
+    pub else_body: Vec<TightOp>,
+}
+
+/// `CG[ID,LINT]` 专用形态参数计划(ID 在前、LINT 在后;失败回落通用域命令)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CgLintPlan {
+    pub args: [DomainArgPlan; 2],
+}
+
+/// 小循环块:循环体只含非控制/非让出 FastOp,按迭代顺序整段执行。
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockLoop {
+    pub pc: u32,
+    pub end_pc: u32,
+    pub limit: TightLoopLimit,
+    /// `[body_start, body_end)`(原始 pc,连续区间)。
+    pub body_start: u32,
+    pub body_end: u32,
+}
+
+impl BlockLoop {
+    pub fn command_count(&self, iterations: i64) -> usize {
+        let body_len = self.body_end.saturating_sub(self.body_start) as usize;
+        1usize.saturating_add(
+            (iterations.max(0) as usize).saturating_mul(body_len.saturating_add(1)),
+        )
+    }
+}
+
+/// 简单 IF 分支块:条件纯整数、分支体只含非控制/非让出 FastOp。
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockIf {
+    pub pc: u32,
+    pub ifend_pc: u32,
+    pub else_pc: u32,
+    pub cond: ExprProgram,
+    pub body_start: u32,
+    pub body_end: u32,
+    pub else_start: u32,
+    pub else_end: u32,
+}
+
+/// 通用左值计划(装箱存放,避免撑大 `FastOp` 枚举)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LetComplexPlan {
+    pub lvalue: Box<[ExprOp]>,
+    pub op: AssignOp,
+    pub rhs: ExprProgram,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InfoOpPlan {
+    pub name: String,
+    pub params: std::rc::Rc<[String]>,
+    pub args: Vec<InfoArgPlan>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VaractOpPlan {
+    pub plan: Box<crate::vm::VaractPlan>,
+    pub args: Box<[VaractArgPlan]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VarinfoOpPlan {
+    pub names: std::rc::Rc<[String]>,
+    pub args: Box<[VarinfoArgPlan]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DomainCallPlan {
+    pub domain: crate::event::Domain,
+    pub name: String,
+    pub args: Box<[DomainArgPlan]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeclareScalarPlan {
+    pub dst: VarSlotRef,
+    /// 1=INT 2=FLT 3=STR(`ElemType` 线码)。
+    pub ty: u8,
+    pub init: Option<ExprProgram>,
+    /// v555 引用槽初始化(`INT @p = $array[i]`):按 lvalue 求下标后
+    /// 判断字符串数组→槽号 id,否则回落到 `init` 表达式。
+    pub init_slotref: Option<Box<LValueRef>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GosubOpPlan {
+    pub target: IrTarget,
+    pub args: ArgsPlan,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GosubDynamicOpPlan {
+    pub label: ExprProgram,
+    pub args: ArgsPlan,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReturnOpPlan {
+    pub values: RetPlan,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GoDynamicOpPlan {
+    pub label: ExprProgram,
+}
+
 /// FastOp:每条原始命令一个 IR op(除纯控制流跳转外不融合)。
+///
+/// 热路径常驻的 LET/IF/LOOP 保持内联紧凑布局;冷门/大载荷命令统一装箱,
+/// 缩小整张 ops 流的内存占用与取指缓存压力。
 #[derive(Clone, Debug, PartialEq)]
 pub enum FastOp {
     LetScalar {
@@ -242,16 +445,14 @@ pub enum FastOp {
     },
     LetArray {
         pc: u32,
-        dst: LValueRef,
+        dst: Box<LValueRef>,
         op: AssignOp,
         rhs: ExprProgram,
     },
     /// 通用左值窗口(预编译栈程序,执行后取首 Ref 为基址、其余为下标)。
     LetComplex {
         pc: u32,
-        lvalue: Vec<ExprOp>,
-        op: AssignOp,
-        rhs: ExprProgram,
+        plan: Box<LetComplexPlan>,
     },
     If {
         pc: u32,
@@ -277,7 +478,7 @@ pub enum FastOp {
     /// `(script_id, pc)` 查表,语义与参考 `op_word` 共用同一 helper)。
     Word {
         pc: u32,
-        payload: Vec<u8>,
+        payload: Box<[u8]>,
     },
     /// `RETURNCODE`:行尾改行标记(窗口首记录的 line/voice 已编译期解码)。
     ReturnCode {
@@ -295,44 +496,43 @@ pub enum FastOp {
     /// `END[RESTART]`:所有非空窗口先按序求值,kind 0 写 restart,退出程序。
     End {
         pc: u32,
-        args: Vec<EndArgPlan>,
+        args: Box<[EndArgPlan]>,
     },
     /// `WAIT[FRAME|TIME]`:参数先按序求值,再设置任务等待并让出。
     Wait {
         pc: u32,
-        args: Vec<WaitArgPlan>,
+        args: Box<[WaitArgPlan]>,
     },
     /// `CGINFO/FONTINFO/WINDOWINFO/YMVINFO`:参数窗口已预编译,运行时直接
     /// 查询图形宿主并写回 `LET`。
     Info {
         pc: u32,
-        name: String,
-        params: std::rc::Rc<[String]>,
-        args: Vec<InfoArgPlan>,
+        plan: Box<InfoOpPlan>,
     },
     /// `VARACT`:窗口预编译为左值/表达式计划,运行时求值后走共享
     /// `varact_apply` 语义体。
     Varact {
         pc: u32,
-        /// `VaractPlan` 较大且只在 `VARACT` 命中时使用;装箱缩小整张 ops 表。
-        plan: Box<crate::vm::VaractPlan>,
-        args: Vec<VaractArgPlan>,
+        plan: Box<VaractOpPlan>,
     },
     /// `VARINFO`:窗口预编译为左值/表达式计划,运行时求值后走共享
     /// `varinfo_apply` 语义体。
     Varinfo {
         pc: u32,
-        names: std::rc::Rc<[String]>,
-        args: Vec<VarinfoArgPlan>,
+        plan: Box<VarinfoOpPlan>,
     },
     /// 通用 Graphics/Window 域命令(`CG`/`CGACT`/`CGEND`/…):参数窗口已
     /// 预编译为表达式计划,运行时直接求值并同步喂给图形宿主,不再回参考
     /// 解释器的 `dispatch`/`eval_arg_windows` 路径。
     DomainCall {
         pc: u32,
-        domain: crate::event::Domain,
-        name: String,
-        args: Vec<DomainArgPlan>,
+        plan: Box<DomainCallPlan>,
+    },
+    /// `CG[ID,LINT]` 纯整数/字符串拼接常见形态专用快路径;宿主不支持或
+    /// 求值形态不符时回落等价 `DomainCall` 路径。
+    CgLint {
+        pc: u32,
+        plan: Box<CgLintPlan>,
     },
     Loop {
         pc: u32,
@@ -346,28 +546,20 @@ pub enum FastOp {
     },
     DeclareScalar {
         pc: u32,
-        dst: VarSlotRef,
-        /// 1=INT 2=FLT 3=STR(`ElemType` 线码)。
-        ty: u8,
-        init: Option<ExprProgram>,
-        /// v555 引用槽初始化(`INT @p = $array[i]`):按 lvalue 求下标后
-        /// 判断字符串数组→槽号 id,否则回落到 `init` 表达式。
-        init_slotref: Option<Box<LValueRef>>,
+        plan: Box<DeclareScalarPlan>,
     },
     Gosub {
         pc: u32,
-        target: IrTarget,
-        args: ArgsPlan,
+        plan: Box<GosubOpPlan>,
     },
     /// 动态标签 `GOSUB`:运行时求值标签表达式后再解析标签(顺序同参考)。
     GosubDynamic {
         pc: u32,
-        label: ExprProgram,
-        args: ArgsPlan,
+        plan: Box<GosubDynamicOpPlan>,
     },
     Return {
         pc: u32,
-        values: RetPlan,
+        plan: Box<ReturnOpPlan>,
     },
     Go {
         pc: u32,
@@ -380,7 +572,7 @@ pub enum FastOp {
     /// 动态标签 `GO`:运行时求值标签表达式(空标签 = 无操作)。
     GoDynamic {
         pc: u32,
-        label: ExprProgram,
+        plan: Box<GoDynamicOpPlan>,
     },
     Noop {
         pc: u32,
@@ -406,6 +598,7 @@ impl FastOp {
             | Word { pc, .. }
             | ReturnCode { pc, .. }
             | DomainCall { pc, .. }
+            | CgLint { pc, .. }
             | LoopJump { pc, .. }
             | End { pc, .. }
             | Wait { pc, .. }
@@ -455,6 +648,14 @@ pub struct CompiledScript {
     pub ir_to_pc: Vec<u32>,
     pub pc_to_ir: Vec<Option<u32>>,
     pub debug: Vec<DebugSite>,
+    /// 与 `ops` 平行的常量循环紧致执行计划(仅循环头槽位有值)。
+    pub tight_loops: Vec<Option<Box<TightLoop>>>,
+    /// 与 `ops` 平行的简单 IF 紧致执行计划(仅 IF 槽位有值)。
+    pub tight_ifs: Vec<Option<Box<TightIf>>>,
+    /// 与 `ops` 平行的小循环块(非控制 FastOp 循环体)。
+    pub block_loops: Vec<Option<Box<BlockLoop>>>,
+    /// 与 `ops` 平行的小 IF 分支块(非控制 FastOp 分支体)。
+    pub block_ifs: Vec<Option<Box<BlockIf>>>,
 }
 
 impl CompiledScript {
@@ -488,6 +689,10 @@ impl CompiledScript {
             ir_to_pc,
             pc_to_ir,
             debug: Vec::new(),
+            tight_loops: vec![None; pcs.len()],
+            tight_ifs: vec![None; pcs.len()],
+            block_loops: vec![None; pcs.len()],
+            block_ifs: vec![None; pcs.len()],
         }
     }
 
@@ -627,7 +832,7 @@ mod tests {
             );
         }
         assert!(ExprProgram {
-            ops: vec![ExprOp::PushInt(1)],
+            ops: vec![ExprOp::PushInt(1)].into_boxed_slice(),
             supported: true,
             int_flavor: false,
         }

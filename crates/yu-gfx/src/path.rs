@@ -61,7 +61,7 @@ pub fn normalize(id: &[u8], idno: Option<i64>, trailing_slash: bool) -> ParsedPa
         // 高频短 ID(如 SPL701/CG01)直接写入 SmallVec 内联区:旧实现先
         // 分配 `Vec`,再拷进 `LayerId` 的 SmallVec 并释放,每条 CG/CGACT
         // 多一次堆分配。输出字节不变。
-        let mut out: smallvec::SmallVec<[u8; 24]> =
+        let mut out: smallvec::SmallVec<[u8; 36]> =
             smallvec::SmallVec::with_capacity(id.len() + 5);
         out.extend_from_slice(b":/W0/");
         out.extend_from_slice(id);
@@ -71,7 +71,7 @@ pub fn normalize(id: &[u8], idno: Option<i64>, trailing_slash: bool) -> ParsedPa
         };
     }
     if let Some(n) = idno {
-        let mut bytes: smallvec::SmallVec<[u8; 32]> = smallvec::SmallVec::new();
+        let mut bytes: smallvec::SmallVec<[u8; 36]> = smallvec::SmallVec::new();
         bytes.extend_from_slice(id);
         bytes.push(b'.');
         push_decimal(&mut bytes, n);
@@ -80,7 +80,7 @@ pub fn normalize(id: &[u8], idno: Option<i64>, trailing_slash: bool) -> ParsedPa
     normalize_bytes(id, trailing_slash)
 }
 
-fn push_decimal(out: &mut smallvec::SmallVec<[u8; 32]>, n: i64) {
+fn push_decimal(out: &mut smallvec::SmallVec<[u8; 36]>, n: i64) {
     if n == 0 {
         out.push(b'0');
         return;
@@ -132,7 +132,7 @@ pub fn normalize_bytes(bytes: &[u8], trailing_slash: bool) -> ParsedPath {
         segs.push(seg);
     }
 
-    let mut out: smallvec::SmallVec<[u8; 24]> = smallvec::SmallVec::with_capacity(bytes.len() + 2);
+    let mut out: smallvec::SmallVec<[u8; 36]> = smallvec::SmallVec::with_capacity(bytes.len() + 2);
     out.extend_from_slice(b":/");
     for (i, seg) in segs.iter().enumerate() {
         if i > 0 {
@@ -181,7 +181,7 @@ pub fn leaf(path: &LayerId) -> &[u8] {
 /// 子路径。
 pub fn child(parent: &LayerId, name: &[u8]) -> LayerId {
     let pb = parent.as_bytes();
-    let mut b: smallvec::SmallVec<[u8; 24]> =
+    let mut b: smallvec::SmallVec<[u8; 36]> =
         smallvec::SmallVec::with_capacity(pb.len() + 1 + name.len());
     b.extend_from_slice(pb);
     if !b.ends_with(b"/") {

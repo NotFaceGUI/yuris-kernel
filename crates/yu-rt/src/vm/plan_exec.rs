@@ -8,15 +8,30 @@ use super::*;
 use crate::event::JumpKind;
 use crate::vm::handlers::{GOSUB_MAX_CALLS, NEST_LIMIT};
 use crate::plan::{
-    ArgsPlan, AssignOp, CompiledScript, CompileContext, DebugSite, DomainArgPlan, EndArgPlan,
-    ExprOp, ExprProgram, FastOp, InfoArgPlan, IrTarget, LValueRef, PlanArg, RetPlan,
-    ScriptFingerprint, VaractArgPlan, VarinfoArgPlan, VarSlotRef, WaitArgPlan, SCHEMA_VERSION,
+    ArgsPlan, AssignOp, BlockIf, BlockLoop, CgLintPlan, CompiledScript, CompileContext, DebugSite,
+    DeclareScalarPlan, DomainArgPlan, DomainCallPlan, EndArgPlan, ExprOp, ExprProgram, FastOp,
+    GoDynamicOpPlan, GosubDynamicOpPlan, GosubOpPlan, IndexPlan, InfoArgPlan, InfoOpPlan, IrTarget,
+    LValueRef, LetComplexPlan, PlanArg, RetPlan, ReturnOpPlan, ScriptFingerprint, TightIf,
+    TightLoop, TightLoopLimit, TightOp, VarSlotRef, VaractArgPlan, VaractOpPlan, VarinfoArgPlan,
+    VarinfoOpPlan, WaitArgPlan, SCHEMA_VERSION,
 };
 
 /// Plan 表达式求值栈元素(引用用于 `0x29` 数组取值)。
 enum PlanStack {
     Val(Value),
     Ref(VarRef),
+}
+
+#[derive(Clone, Copy)]
+enum PlanStrPart<'a> {
+    Bytes(&'a [u8]),
+    Int(i64),
+}
+
+struct BlockRun {
+    result: Result<StepOutcome, VmError>,
+    consumed: usize,
+    completed: bool,
 }
 
 impl Vm {
@@ -202,10 +217,155 @@ impl Vm {
                 }
                 break;
             }
+            if let FastOp::Loop { .. } = op {
+                if !self.prof_commands {
+                    if let Some(Some(tight)) = plan.tight_loops.get(ir) {
+                        let iterations = match &tight.limit {
+                            TightLoopLimit::Const(v) => Some(*v),
+                            TightLoopLimit::Expr(expr) => self.eval_plan_int_pure(st, expr),
+                        };
+                        if let Some(iterations) = iterations.filter(|v| *v > 0) {
+                            let total = tight.command_count(iterations);
+                            if total <= budget.saturating_sub(executed)
+                                && self.try_exec_tight_loop(st, tight, iterations)
+                            {
+                                if INSTRUMENTED && self.command_counters {
+                                    self.record_tight_loop_hits(plan, ir, tight, iterations);
+                                    fast_steps += total as u64;
+                                }
+                                executed += total;
+                                st.pc = tight.end_pc.wrapping_add(1);
+                                self.cur_pc = tight.end_pc;
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(Some(block)) = plan.block_loops.get(ir) {
+                        let iterations = match &block.limit {
+                            TightLoopLimit::Const(v) => Some(*v),
+                            TightLoopLimit::Expr(expr) => self.eval_plan_int_pure(st, expr),
+                        };
+                        if let Some(iterations) = iterations.filter(|v| *v > 0) {
+                            let total = block.command_count(iterations);
+                            if st.loops.len() < NEST_LIMIT
+                                && total <= budget.saturating_sub(executed)
+                            {
+                                if let Some(run) = self.exec_block_loop::<INSTRUMENTED>(
+                                    st, task, plan, block, iterations,
+                                ) {
+                                    executed += run.consumed;
+                                    if INSTRUMENTED && self.command_counters {
+                                        fast_steps += run.consumed as u64;
+                                    }
+                                    if run.completed {
+                                        continue;
+                                    }
+                                    result = run.result;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let FastOp::If { .. } = op {
+                if !self.prof_commands {
+                    if let Some(Some(tight)) = plan.tight_ifs.get(ir) {
+                        let has_else = tight.else_pc != 0;
+                        let max_total = if has_else {
+                            3 + tight.body.len().max(tight.else_body.len())
+                        } else {
+                            2 + tight.body.len()
+                        };
+                        if max_total <= budget.saturating_sub(executed) {
+                            if let Some(truthy) = self.try_exec_tight_if(st, tight) {
+                                let actual = if has_else {
+                                    3 + if truthy {
+                                        tight.body.len()
+                                    } else {
+                                        tight.else_body.len()
+                                    }
+                                } else if truthy {
+                                    2 + tight.body.len()
+                                } else {
+                                    2
+                                };
+                                if INSTRUMENTED && self.command_counters {
+                                    self.record_tight_if_hits(plan, ir, tight, truthy);
+                                    fast_steps += actual as u64;
+                                }
+                                executed += actual;
+                                st.pc = tight.ifend_pc.wrapping_add(1);
+                                self.cur_pc = tight.ifend_pc;
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(Some(block)) = plan.block_ifs.get(ir) {
+                        let has_else = block.else_pc != 0;
+                        let body_len =
+                            block.body_end.saturating_sub(block.body_start) as usize;
+                        let else_len =
+                            block.else_end.saturating_sub(block.else_start) as usize;
+                        let max_total = if has_else {
+                            3 + body_len.max(else_len)
+                        } else {
+                            2 + body_len
+                        };
+                        if max_total <= budget.saturating_sub(executed)
+                            && st.if_stack.len() < NEST_LIMIT
+                        {
+                            if let Some(run) = self.exec_block_if::<INSTRUMENTED>(
+                                st, task, plan, block,
+                            ) {
+                                executed += run.consumed;
+                                if INSTRUMENTED && self.command_counters {
+                                    fast_steps += run.consumed as u64;
+                                }
+                                if run.completed {
+                                    continue;
+                                }
+                                result = run.result;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             if !INSTRUMENTED {
                 // 常规热路径:无计数/无采样,循环体只剩取指、执行与顺序判定。
+                // LET/控制流直接在此分派,避免经通用 `exec_plan_op` 大 match。
                 st.pc = pc.wrapping_add(1);
-                let out = self.exec_plan_op(st, task, op);
+                let out = match op {
+                    FastOp::LetScalar { dst, op, rhs, .. } => self
+                        .plan_exec_let_scalar(st, dst, *op, rhs)
+                        .map(|()| StepOutcome::Continue),
+                    FastOp::LetArray { dst, op, rhs, .. } => {
+                        if *op == AssignOp::Set
+                            && self.try_let_array_set_fast(st, dst, rhs)
+                        {
+                            Ok(StepOutcome::Continue)
+                        } else {
+                            self.plan_exec_let(st, &dst.var, &dst.indices, *op, rhs)
+                                .map(|()| StepOutcome::Continue)
+                        }
+                    }
+                    FastOp::If {
+                        pc,
+                        cond,
+                        else_pc,
+                        end_pc,
+                    } => self.plan_exec_if(st, *pc, cond, *else_pc, *end_pc),
+                    FastOp::IfEnd { pc } => self.plan_exec_ifend(st, *pc),
+                    FastOp::Loop {
+                        pc,
+                        limit,
+                        end_pc,
+                    } => self.plan_exec_loop(st, *pc, limit.as_ref(), *end_pc),
+                    FastOp::LoopEnd { pc, .. } => self.plan_exec_loopend(st, *pc),
+                    FastOp::CgLint { plan, .. } => self.plan_exec_cg_lint(st, plan),
+                    _ => self.exec_plan_op(st, task, op),
+                };
                 executed += 1;
                 match out {
                     Ok(StepOutcome::Continue) => {}
@@ -288,19 +448,15 @@ impl Vm {
             FastOp::LetArray {
                 dst, op, rhs, ..
             } => {
-                if *op == AssignOp::Set
-                    && self.try_let_array_const_int(st, dst, rhs)
-                {
+                if *op == AssignOp::Set && self.try_let_array_set_fast(st, dst, rhs) {
                     return Ok(StepOutcome::Continue);
                 }
                 self.plan_exec_let(st, &dst.var, &dst.indices, *op, rhs)?;
                 Ok(StepOutcome::Continue)
             }
-            FastOp::LetComplex {
-                lvalue, op, rhs, ..
-            } => {
-                let (var, indices) = self.eval_plan_lvalue_ops(st, lvalue)?;
-                self.plan_exec_let_values(st, var, &indices, *op, rhs)?;
+            FastOp::LetComplex { plan, .. } => {
+                let (var, indices) = self.eval_plan_lvalue_ops(st, &plan.lvalue)?;
+                self.plan_exec_let_values(st, var, &indices, plan.op, &plan.rhs)?;
                 Ok(StepOutcome::Continue)
             }
             FastOp::If {
@@ -351,11 +507,15 @@ impl Vm {
                 }
                 self.finish_wait(task, frames, time)
             }
-            FastOp::Info {
-                name, params, args, ..
-            } => self.plan_exec_info(st, name, params, args),
-            FastOp::Varact { plan, args, .. } => self.plan_exec_varact(st, plan, args),
-            FastOp::Varinfo { names, args, .. } => self.plan_exec_varinfo(st, names, args),
+            FastOp::Info { plan, .. } => {
+                self.plan_exec_info(st, &plan.name, &plan.params, &plan.args)
+            }
+            FastOp::Varact { plan, .. } => {
+                self.plan_exec_varact(st, &plan.plan, &plan.args)
+            }
+            FastOp::Varinfo { plan, .. } => {
+                self.plan_exec_varinfo(st, &plan.names, &plan.args)
+            }
             FastOp::Word { pc, payload } => self.run_word(st, *pc, payload),
             FastOp::ReturnCode {
                 line_id,
@@ -363,41 +523,31 @@ impl Vm {
                 next_voice,
                 ..
             } => self.run_returncode(st, *line_id, *packed_line, *next_voice),
-            FastOp::DomainCall {
-                domain,
-                name,
-                args,
-                ..
-            } => self.plan_exec_domain_call(st, *domain, name, args),
+            FastOp::DomainCall { plan, .. } => {
+                self.plan_exec_domain_call(st, plan.domain, &plan.name, &plan.args)
+            }
+            FastOp::CgLint { plan, .. } => self.plan_exec_cg_lint(st, plan),
             FastOp::Loop {
                 pc,
                 limit,
                 end_pc,
             } => self.plan_exec_loop(st, *pc, limit.as_ref(), *end_pc),
             FastOp::LoopEnd { pc, .. } => self.plan_exec_loopend(st, *pc),
-            FastOp::DeclareScalar {
-                dst,
-                ty,
-                init,
-                init_slotref,
-                ..
-            } => {
+            FastOp::DeclareScalar { plan, .. } => {
                 self.plan_exec_declare_scalar(
                     st,
-                    dst,
-                    *ty,
-                    init.as_ref(),
-                    init_slotref.as_deref(),
+                    &plan.dst,
+                    plan.ty,
+                    plan.init.as_ref(),
+                    plan.init_slotref.as_deref(),
                 )?;
                 Ok(StepOutcome::Continue)
             }
-            FastOp::Gosub { pc, target, args } => {
-                self.plan_exec_gosub(st, *pc, *target, args)
+            FastOp::Gosub { pc, plan } => self.plan_exec_gosub(st, *pc, plan.target, &plan.args),
+            FastOp::GosubDynamic { pc, plan } => {
+                self.plan_exec_gosub_dynamic(st, *pc, &plan.label, &plan.args)
             }
-            FastOp::GosubDynamic { pc, label, args } => {
-                self.plan_exec_gosub_dynamic(st, *pc, label, args)
-            }
-            FastOp::Return { pc, values } => self.plan_exec_return(st, *pc, values),
+            FastOp::Return { pc, plan } => self.plan_exec_return(st, *pc, &plan.values),
             FastOp::Go {
                 pc,
                 target,
@@ -405,8 +555,63 @@ impl Vm {
                 base_b,
                 empty_ok,
             } => self.plan_exec_go(st, *pc, *target, *base_a, *base_b, *empty_ok),
-            FastOp::GoDynamic { pc, label } => self.plan_exec_go_dynamic(st, *pc, label),
+            FastOp::GoDynamic { pc, plan } => {
+                self.plan_exec_go_dynamic(st, *pc, &plan.label)
+            }
         }
+    }
+
+    /// `CG[ID,LINT]` 专用快路径:纯字符串拼接写复用缓冲 + 纯整数 LINT,直通
+    /// 宿主快路径;形态不符或宿主不接管时回落通用 [`Self::plan_exec_domain_call`]。
+    #[inline]
+    fn plan_exec_cg_lint(
+        &mut self,
+        st: &ExecState,
+        plan: &CgLintPlan,
+    ) -> Result<StepOutcome, VmError> {
+        if self.prof_commands || self.graphics_host.is_none() {
+            return self.plan_exec_domain_call(
+                st,
+                crate::event::Domain::Graphics,
+                "CG",
+                &plan.args,
+            );
+        }
+        let mut scratch = std::mem::take(&mut self.cg_id_scratch);
+        let id_ok = self.eval_plan_str_concat_into(
+            st,
+            plan.args[0].expr.ops.as_ref(),
+            &mut scratch,
+        );
+        let lint = if id_ok {
+            self.eval_plan_int_pure(st, &plan.args[1].expr)
+        } else {
+            None
+        };
+        let fast_ok = match (id_ok, lint) {
+            (true, Some(lint)) => {
+                let frame = self.frame();
+                let script = Some(self.cur_script);
+                let pc = Some(self.cur_pc);
+                self.graphics_host
+                    .as_mut()
+                    .is_some_and(|host| {
+                        host.apply_cg_lint_fast(&scratch, lint, frame, script, pc)
+                    })
+            }
+            _ => false,
+        };
+        self.cg_id_scratch = scratch;
+        if fast_ok {
+            return Ok(StepOutcome::Continue);
+        }
+        // 快路径未接管:回落通用域路径(纯表达式无副作用,重新求值结果一致)。
+        self.plan_exec_domain_call(
+            st,
+            crate::event::Domain::Graphics,
+            "CG",
+            &plan.args,
+        )
     }
 
     /// 通用 Graphics/Window 域命令执行:预编译窗口求值 → 复用参数缓冲 →
@@ -504,6 +709,42 @@ impl Vm {
                 None
             }
         }
+    }
+
+    /// 诊断用:返回脚本已编译出的常量循环紧致执行计划数量。
+    pub fn plan_tight_loop_count(&mut self, script_id: u32) -> Option<usize> {
+        if self.plan_failed.contains(&script_id) {
+            return None;
+        }
+        let plan = self.plan_for_script(script_id)?;
+        Some(plan.tight_loops.iter().filter(|slot| slot.is_some()).count())
+    }
+
+    /// 诊断用:返回脚本已编译出的简单 IF 紧致执行计划数量。
+    pub fn plan_tight_if_count(&mut self, script_id: u32) -> Option<usize> {
+        if self.plan_failed.contains(&script_id) {
+            return None;
+        }
+        let plan = self.plan_for_script(script_id)?;
+        Some(plan.tight_ifs.iter().filter(|slot| slot.is_some()).count())
+    }
+
+    /// 诊断用:返回脚本已编译出的小循环块数量。
+    pub fn plan_block_loop_count(&mut self, script_id: u32) -> Option<usize> {
+        if self.plan_failed.contains(&script_id) {
+            return None;
+        }
+        let plan = self.plan_for_script(script_id)?;
+        Some(plan.block_loops.iter().filter(|slot| slot.is_some()).count())
+    }
+
+    /// 诊断用:返回脚本已编译出的小 IF 分支块数量。
+    pub fn plan_block_if_count(&mut self, script_id: u32) -> Option<usize> {
+        if self.plan_failed.contains(&script_id) {
+            return None;
+        }
+        let plan = self.plan_for_script(script_id)?;
+        Some(plan.block_ifs.iter().filter(|slot| slot.is_some()).count())
     }
 
     /// 诊断/差分测试用:惰性编译脚本并返回 `(全部 op 数, 非 Slow op 数)`。
@@ -659,6 +900,10 @@ impl Vm {
             ops.push(op);
             commands.push(cmd_slot);
         }
+        let tight_loops = self.build_tight_loops(&ops, &opcodes);
+        let tight_ifs = self.build_tight_ifs(&ops, &opcodes);
+        let block_loops = self.build_block_loops(&ops);
+        let block_ifs = self.build_block_ifs(&ops, &tight_ifs);
         Ok(CompiledScript {
             schema: SCHEMA_VERSION,
             source_fp: ctx.fingerprint.clone(),
@@ -668,7 +913,314 @@ impl Vm {
             ir_to_pc,
             pc_to_ir,
             debug,
+            tight_loops,
+            tight_ifs,
+            block_loops,
+            block_ifs,
         })
+    }
+
+    /// 收集可整体执行的无 ELSE 简单 `IF ... IFEND`(体仅 LET 赋值)。
+    fn build_tight_ifs(
+        &self,
+        ops: &[FastOp],
+        opcodes: &[u8],
+    ) -> Vec<Option<Box<TightIf>>> {
+        const MAX_BODY_OPS: usize = 16;
+        let mut out: Vec<Option<Box<TightIf>>> = vec![None; ops.len()];
+        for (pc, op) in ops.iter().enumerate() {
+            let FastOp::If {
+                pc: _,
+                cond,
+                else_pc,
+                end_pc,
+            } = op
+            else {
+                continue;
+            };
+            if !cond.supported {
+                continue;
+            }
+            let ifend_pc = *end_pc as usize;
+            if ifend_pc <= pc + 1
+                || !matches!(
+                    ops.get(ifend_pc),
+                    Some(FastOp::IfEnd { pc: p }) if *p as usize == ifend_pc
+                )
+            {
+                continue;
+            }
+            let has_else = !(*else_pc == 0 || *else_pc == *end_pc);
+            let build_body = |start: usize, end: usize| -> Option<Vec<TightOp>> {
+                if end < start || end - start > MAX_BODY_OPS {
+                    return None;
+                }
+                let mut body = Vec::with_capacity(end - start);
+                for idx in start..end {
+                    let opcode = opcodes.get(idx).copied().unwrap_or(u8::MAX);
+                    body.push(tight_op_from_fast(&ops[idx], opcode)?);
+                }
+                Some(body)
+            };
+            let (body, else_body, else_pc_v) = if has_else {
+                let ep = *else_pc as usize;
+                if ep <= pc + 1
+                    || ep >= ifend_pc
+                    || !matches!(ops.get(ep - 1), Some(FastOp::IfBlend { .. }))
+                    || !matches!(
+                        ops.get(ep),
+                        Some(FastOp::Else { cond: None, .. })
+                    )
+                {
+                    continue;
+                }
+                let Some(body) = build_body(pc + 1, ep - 1) else {
+                    continue;
+                };
+                let Some(else_body) = build_body(ep + 1, ifend_pc) else {
+                    continue;
+                };
+                (body, else_body, ep as u32)
+            } else {
+                let Some(body) = build_body(pc + 1, ifend_pc) else {
+                    continue;
+                };
+                (body, Vec::new(), 0)
+            };
+            out[pc] = Some(Box::new(TightIf {
+                pc: pc as u32,
+                ifend_pc: ifend_pc as u32,
+                else_pc: else_pc_v,
+                cond: cond.clone(),
+                body,
+                else_body,
+            }));
+        }
+        out
+    }
+
+    /// 收集可整体执行的纯 LET `LOOP ... LOOPEND`(限额为常量或纯整数表达式)。
+    fn build_tight_loops(
+        &self,
+        ops: &[FastOp],
+        opcodes: &[u8],
+    ) -> Vec<Option<Box<TightLoop>>> {
+        const MAX_BODY_OPS: usize = 16;
+        let mut out: Vec<Option<Box<TightLoop>>> = vec![None; ops.len()];
+        for (pc, op) in ops.iter().enumerate() {
+            let FastOp::Loop {
+                limit: Some(limit),
+                end_pc,
+                ..
+            } = op
+            else {
+                continue;
+            };
+            let Some(loop_limit) = tight_loop_limit_from_expr(limit) else {
+                continue;
+            };
+            let end_pc = *end_pc as usize;
+            if end_pc <= pc || !matches!(ops.get(end_pc), Some(FastOp::LoopEnd { .. })) {
+                continue;
+            }
+            let body_len = end_pc - pc - 1;
+            if body_len == 0 || body_len > MAX_BODY_OPS {
+                continue;
+            }
+            let mut body = Vec::with_capacity(body_len);
+            let mut scalar_writes = 0usize;
+            let mut eligible = true;
+            for offset in 1..=body_len {
+                let idx = pc + offset;
+                let opcode = opcodes.get(idx).copied().unwrap_or(u8::MAX);
+                let item = match &ops[idx] {
+                    FastOp::LetScalar {
+                        dst,
+                        op: AssignOp::Set,
+                        rhs,
+                        ..
+                    } if tight_scalar_rhs(rhs) => {
+                        scalar_writes += 1;
+                        Some(TightOp::LetScalarInt {
+                            dst: *dst,
+                            rhs: rhs.clone(),
+                            opcode,
+                        })
+                    }
+                    FastOp::LetArray {
+                        dst,
+                        op: AssignOp::Set,
+                        rhs,
+                        ..
+                    } if dst.indices.len() <= 8 => {
+                        if let [ExprOp::PushStr(bytes)] = rhs.ops.as_ref() {
+                            Some(TightOp::LetArrayStrConst {
+                                dst: dst.var,
+                                indices: dst.indices.clone(),
+                                bytes: bytes.clone(),
+                                opcode,
+                            })
+                        } else if tight_array_access_shape(rhs) {
+                            Some(TightOp::LetArrayCopy {
+                                dst: dst.var,
+                                indices: dst.indices.clone(),
+                                rhs: rhs.clone(),
+                                opcode,
+                            })
+                        } else if tight_scalar_rhs(rhs) {
+                            Some(TightOp::LetArrayIntValue {
+                                dst: dst.var,
+                                indices: dst.indices.clone(),
+                                rhs: rhs.clone(),
+                                opcode,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                match item {
+                    Some(item) => body.push(item),
+                    None => {
+                        eligible = false;
+                        break;
+                    }
+                }
+            }
+            if !eligible || scalar_writes > 12 {
+                continue;
+            }
+            out[pc] = Some(Box::new(TightLoop {
+                pc: pc as u32,
+                end_pc: end_pc as u32,
+                limit: loop_limit,
+                body,
+            }));
+        }
+        out
+    }
+
+    /// 收集小循环块:循环体只含非控制/非让出 FastOp(与纯 LET 紧致循环并行,
+    /// 批处理优先尝试 `tight_loops`,失败/不适用时再走本块)。
+    fn build_block_loops(&self, ops: &[FastOp]) -> Vec<Option<Box<BlockLoop>>> {
+        const MAX_BODY_OPS: usize = 16;
+        let mut out: Vec<Option<Box<BlockLoop>>> = vec![None; ops.len()];
+        for (pc, op) in ops.iter().enumerate() {
+            let FastOp::Loop {
+                limit: Some(limit),
+                end_pc,
+                ..
+            } = op
+            else {
+                continue;
+            };
+            let Some(limit) = tight_loop_limit_from_expr(limit) else {
+                continue;
+            };
+            let end_pc = *end_pc as usize;
+            if end_pc <= pc || !matches!(ops.get(end_pc), Some(FastOp::LoopEnd { .. })) {
+                continue;
+            }
+            let body_len = end_pc - pc - 1;
+            if body_len == 0 || body_len > MAX_BODY_OPS {
+                continue;
+            }
+            if !(pc + 1..end_pc).all(|idx| block_op_supported(&ops[idx])) {
+                continue;
+            }
+            out[pc] = Some(Box::new(BlockLoop {
+                pc: pc as u32,
+                end_pc: end_pc as u32,
+                limit,
+                body_start: (pc + 1) as u32,
+                body_end: end_pc as u32,
+            }));
+        }
+        out
+    }
+
+    /// 收集简单 IF 分支块:条件纯整数可快求值,分支体只含非控制/非让出
+    /// FastOp;已有纯 LET `tight_ifs` 的站点不重复生成。
+    fn build_block_ifs(
+        &self,
+        ops: &[FastOp],
+        tight_ifs: &[Option<Box<TightIf>>],
+    ) -> Vec<Option<Box<BlockIf>>> {
+        const MAX_BODY_OPS: usize = 16;
+        let mut out: Vec<Option<Box<BlockIf>>> = vec![None; ops.len()];
+        for (pc, op) in ops.iter().enumerate() {
+            if tight_ifs.get(pc).is_some_and(|slot| slot.is_some()) {
+                continue;
+            }
+            let FastOp::If {
+                cond,
+                else_pc,
+                end_pc,
+                ..
+            } = op
+            else {
+                continue;
+            };
+            if !cond.supported || !tight_expr_ops_are_pure_int(&cond.ops) {
+                continue;
+            }
+            let ifend_pc = *end_pc as usize;
+            if ifend_pc <= pc + 1
+                || !matches!(
+                    ops.get(ifend_pc),
+                    Some(FastOp::IfEnd { pc: p }) if *p as usize == ifend_pc
+                )
+            {
+                continue;
+            }
+            let has_else = !(*else_pc == 0 || *else_pc == *end_pc);
+            let (body_start, body_end, else_start, else_end, else_pc_v) = if has_else {
+                let ep = *else_pc as usize;
+                if ep <= pc + 1
+                    || ep >= ifend_pc
+                    || !matches!(ops.get(ep - 1), Some(FastOp::IfBlend { .. }))
+                    || !matches!(ops.get(ep), Some(FastOp::Else { cond: None, .. }))
+                {
+                    continue;
+                }
+                let bstart = pc + 1;
+                let bend = ep - 1;
+                let estart = ep + 1;
+                let eend = ifend_pc;
+                if bend < bstart
+                    || eend < estart
+                    || bend - bstart > MAX_BODY_OPS
+                    || eend - estart > MAX_BODY_OPS
+                    || !(bstart..bend).all(|idx| block_op_supported(&ops[idx]))
+                    || !(estart..eend).all(|idx| block_op_supported(&ops[idx]))
+                {
+                    continue;
+                }
+                (bstart, bend, estart, eend, ep as u32)
+            } else {
+                let bstart = pc + 1;
+                let bend = ifend_pc;
+                if bend < bstart
+                    || bend - bstart > MAX_BODY_OPS
+                    || !(bstart..bend).all(|idx| block_op_supported(&ops[idx]))
+                {
+                    continue;
+                }
+                (bstart, bend, 0, 0, 0)
+            };
+            out[pc] = Some(Box::new(BlockIf {
+                pc: pc as u32,
+                ifend_pc: ifend_pc as u32,
+                else_pc: else_pc_v,
+                cond: cond.clone(),
+                body_start: body_start as u32,
+                body_end: body_end as u32,
+                else_start: else_start as u32,
+                else_end: else_end as u32,
+            }));
+        }
+        out
     }
 
     /// 变量引用 → Plan 槽(目标/左值路径:拒绝系统变量与 legacy/未知空间,
@@ -911,7 +1463,7 @@ impl Vm {
         if let Some(value) = &w.const_value {
             if int_flavor {
                 return value.to_int_param().ok().map(|v| ExprProgram {
-                    ops: vec![ExprOp::PushInt(v)],
+                    ops: vec![ExprOp::PushInt(v)].into_boxed_slice(),
                     supported: true,
                     int_flavor: true,
                 });
@@ -922,7 +1474,7 @@ impl Vm {
                 Value::Str(b) => ExprOp::PushStr(b.clone()),
             };
             return Some(ExprProgram {
-                ops: vec![op],
+                ops: vec![op].into_boxed_slice(),
                 supported: true,
                 int_flavor: false,
             });
@@ -937,7 +1489,7 @@ impl Vm {
                 false
             };
             return Some(ExprProgram {
-                ops,
+                ops: ops.into_boxed_slice(),
                 supported: true,
                 int_flavor,
             });
@@ -945,27 +1497,26 @@ impl Vm {
         let instrs = w.instrs.as_deref()?;
         let ops = self.compile_expr_ops(instrs, int_flavor)?;
         Some(ExprProgram {
-            ops,
+            ops: ops.into_boxed_slice(),
             supported: true,
             int_flavor,
         })
     }
 
-    fn compile_index_expr(&self, expr: &crate::expr::IndexExpr) -> Option<ExprProgram> {
-        let var = |v: VarRef| -> Option<ExprOp> {
-            self.plan_expr_var_ref(v).map(ExprOp::LoadVar)
-        };
-        let ops = match *expr {
-            crate::expr::IndexExpr::Const(v) => vec![ExprOp::PushInt(v)],
-            crate::expr::IndexExpr::Var(v) => vec![var(v)?],
-            crate::expr::IndexExpr::VarOpConst { var: v, op, value } => {
-                vec![var(v)?, ExprOp::PushInt(value), expr_op_for_byte(op)?]
+    fn compile_index_plan(&self, expr: &crate::expr::IndexExpr) -> Option<IndexPlan> {
+        Some(match *expr {
+            crate::expr::IndexExpr::Const(v) => IndexPlan::Const(v),
+            crate::expr::IndexExpr::Var(v) => IndexPlan::Var(self.plan_expr_var_ref(v)?),
+            crate::expr::IndexExpr::VarOpConst { var, op, value } => {
+                if expr_op_for_byte(op).is_none() {
+                    return None;
+                }
+                IndexPlan::VarOpConst {
+                    var: self.plan_expr_var_ref(var)?,
+                    op,
+                    value,
+                }
             }
-        };
-        Some(ExprProgram {
-            ops,
-            supported: true,
-            int_flavor: false,
         })
     }
 
@@ -1056,9 +1607,42 @@ impl Vm {
         let var = self.plan_lvalue_var_ref(plan.var)?;
         let mut indices = Vec::with_capacity(plan.indices.len());
         for index in &plan.indices {
-            indices.push(self.compile_index_expr(index)?);
+            indices.push(self.compile_index_plan(index)?);
         }
         Some(LValueRef { var, indices })
+    }
+
+    /// `CG[ID,LINT]` 双窗口专用形态:参数槽必须依次是 ID/LINT、无复合偏移、
+    /// 窗口可编译;任一条件不满足返回 `None` 走通用 `DomainCall`。
+    fn compile_cg_lint_plan(&self, cmd: &Cmd) -> Option<CgLintPlan> {
+        if cmd.windows.len() != 2 {
+            return None;
+        }
+        let mut args = Vec::with_capacity(2);
+        for (index, w) in cmd.windows.iter().enumerate() {
+            if w.rec.length == 0 || w.eval_fails {
+                return None;
+            }
+            let comp = w.rec.slot >> 8;
+            if comp != 0 {
+                return None;
+            }
+            let name = cmd
+                .param_names
+                .get(usize::from(w.rec.kind))
+                .map(String::as_str)?;
+            if name != if index == 0 { "ID" } else { "LINT" } {
+                return None;
+            }
+            let expr = self.compile_expr_window(w, false)?;
+            args.push(DomainArgPlan {
+                slot: w.rec.kind,
+                comp,
+                expr,
+            });
+        }
+        let args: [DomainArgPlan; 2] = args.try_into().ok()?;
+        Some(CgLintPlan { args })
     }
 
     /// 求值 Plan 预编译左值(与参考 `Evaluator::eval_lvalue_plan` 同口径)。
@@ -1067,20 +1651,7 @@ impl Vm {
         st: &ExecState,
         lvalue: &LValueRef,
     ) -> Result<crate::expr::LValue, Diag> {
-        let mut indices: smallvec::SmallVec<[i64; 4]> = smallvec::SmallVec::new();
-        for expr in &lvalue.indices {
-            let value = self.eval_plan_expr(st, expr)?;
-            match value {
-                Value::Int(v) => indices.push(v),
-                other => {
-                    return Err(diag::fatal(
-                        code::rt::VAR_TYPE,
-                        Boundary::Script,
-                        format!("下标必须是整数,得到 {}", other.type_name()),
-                    ))
-                }
-            }
-        }
+        let indices = self.eval_lvalue_indices(st, &lvalue.indices)?;
         Ok(crate::expr::LValue {
             var: lvalue.var.var_ref(),
             indices,
@@ -1204,7 +1775,10 @@ impl Vm {
                         expr,
                     });
                 }
-                FastOp::End { pc, args }
+                FastOp::End {
+                    pc,
+                    args: args.into_boxed_slice(),
+                }
             }
             K::Wait => {
                 let mut args = Vec::with_capacity(cmd.windows.len());
@@ -1220,7 +1794,10 @@ impl Vm {
                         expr,
                     });
                 }
-                FastOp::Wait { pc, args }
+                FastOp::Wait {
+                    pc,
+                    args: args.into_boxed_slice(),
+                }
             }
             K::Varact => {
                 let plan = match &cmd.varact_plan {
@@ -1257,8 +1834,10 @@ impl Vm {
                 }
                 FastOp::Varact {
                     pc,
-                    plan: Box::new(plan),
-                    args,
+                    plan: Box::new(VaractOpPlan {
+                        plan: Box::new(plan),
+                        args: args.into_boxed_slice(),
+                    }),
                 }
             }
             K::Varinfo => {
@@ -1289,7 +1868,13 @@ impl Vm {
                         }
                     }
                 }
-                FastOp::Varinfo { pc, names, args }
+                FastOp::Varinfo {
+                    pc,
+                    plan: Box::new(VarinfoOpPlan {
+                        names,
+                        args: args.into_boxed_slice(),
+                    }),
+                }
             }
             K::Cginfo | K::Fontinfo | K::Windowinfo | K::Ymvinfo => {
                 let params = std::rc::Rc::clone(&cmd.param_names);
@@ -1319,9 +1904,11 @@ impl Vm {
                 }
                 FastOp::Info {
                     pc,
-                    name: cmd.name.clone(),
-                    params,
-                    args,
+                    plan: Box::new(InfoOpPlan {
+                        name: cmd.name.clone(),
+                        params,
+                        args,
+                    }),
                 }
             }
             K::Word => {
@@ -1330,7 +1917,7 @@ impl Vm {
                 };
                 FastOp::Word {
                     pc,
-                    payload: w.payload.clone(),
+                    payload: w.payload.clone().into_boxed_slice(),
                 }
             }
             K::ReturnCode => {
@@ -1355,6 +1942,14 @@ impl Vm {
                 ) && cmd.name != "FONT"
                     && self.graphics_host.is_some() =>
             {
+                if domain == crate::event::Domain::Graphics && cmd.name == "CG" {
+                    if let Some(plan) = self.compile_cg_lint_plan(cmd) {
+                        return FastOp::CgLint {
+                            pc,
+                            plan: Box::new(plan),
+                        };
+                    }
+                }
                 // 仅编译图形/窗口域的通用参数路径;FONT 还做文本状态同步,
                 // 无宿主/测试路径也不走快路径(保持事件/诊断完全一致)。
                 let mut args = Vec::with_capacity(cmd.windows.len());
@@ -1373,9 +1968,11 @@ impl Vm {
                 }
                 FastOp::DomainCall {
                     pc,
-                    domain,
-                    name: cmd.name.clone(),
-                    args,
+                    plan: Box::new(DomainCallPlan {
+                        domain,
+                        name: cmd.name.clone(),
+                        args: args.into_boxed_slice(),
+                    }),
                 }
             }
             K::Loop => {
@@ -1422,9 +2019,11 @@ impl Vm {
                     };
                     return FastOp::LetComplex {
                         pc,
-                        lvalue,
-                        op,
-                        rhs,
+                        plan: Box::new(LetComplexPlan {
+                            lvalue: lvalue.into_boxed_slice(),
+                            op,
+                            rhs,
+                        }),
                     };
                 };
                 let Some(var) = self.plan_var_ref(plan.var) else {
@@ -1440,14 +2039,14 @@ impl Vm {
                 } else {
                     let mut indices = Vec::with_capacity(plan.indices.len());
                     for index in &plan.indices {
-                        match self.compile_index_expr(index) {
+                        match self.compile_index_plan(index) {
                             Some(e) => indices.push(e),
                             None => return slow("let.index"),
                         }
                     }
                     FastOp::LetArray {
                         pc,
-                        dst: LValueRef { var, indices },
+                        dst: Box::new(LValueRef { var, indices }),
                         op,
                         rhs,
                     }
@@ -1490,7 +2089,7 @@ impl Vm {
                     };
                     let mut indices = Vec::with_capacity(plan_lv.indices.len());
                     for index in &plan_lv.indices {
-                        match self.compile_index_expr(index) {
+                        match self.compile_index_plan(index) {
                             Some(e) => indices.push(e),
                             None => return slow("declare.slotref.index"),
                         }
@@ -1508,10 +2107,12 @@ impl Vm {
                 };
                 FastOp::DeclareScalar {
                     pc,
-                    dst,
-                    ty,
-                    init,
-                    init_slotref,
+                    plan: Box::new(DeclareScalarPlan {
+                        dst,
+                        ty,
+                        init,
+                        init_slotref,
+                    }),
                 }
             }
             K::Gosub => {
@@ -1522,7 +2123,10 @@ impl Vm {
                     return slow("gosub.args");
                 };
                 if let Some(target) = self.compile_gosub_label(&cmd.windows[0]) {
-                    FastOp::Gosub { pc, target, args }
+                    FastOp::Gosub {
+                        pc,
+                        plan: Box::new(GosubOpPlan { target, args }),
+                    }
                 } else {
                     // 动态标签:运行时求值标签表达式再解析(常量缺失标签
                     // 仍回退参考路径保持原诊断顺序)。
@@ -1532,7 +2136,10 @@ impl Vm {
                     let Some(label) = self.compile_expr_window(&cmd.windows[0], false) else {
                         return slow("gosub.label");
                     };
-                    FastOp::GosubDynamic { pc, label, args }
+                    FastOp::GosubDynamic {
+                        pc,
+                        plan: Box::new(GosubDynamicOpPlan { label, args }),
+                    }
                 }
             }
             K::Return => {
@@ -1542,10 +2149,12 @@ impl Vm {
                 let count = values.args.len() as u8;
                 FastOp::Return {
                     pc,
-                    values: RetPlan {
-                        count,
-                        args: values.args,
-                    },
+                    plan: Box::new(ReturnOpPlan {
+                        values: RetPlan {
+                            count,
+                            args: values.args,
+                        },
+                    }),
                 }
             }
             K::Go => {
@@ -1556,7 +2165,10 @@ impl Vm {
                     let Some(label) = self.compile_expr_window(&cmd.windows[0], false) else {
                         return slow("go.dynamic");
                     };
-                    return FastOp::GoDynamic { pc, label };
+                    return FastOp::GoDynamic {
+                        pc,
+                        plan: Box::new(GoDynamicOpPlan { label }),
+                    };
                 };
                 if name.is_empty() {
                     return FastOp::Go {
@@ -1635,7 +2247,7 @@ impl Vm {
                 let var = self.plan_lvalue_var_ref(plan_lv.var)?;
                 let mut indices = Vec::with_capacity(plan_lv.indices.len());
                 for index in &plan_lv.indices {
-                    indices.push(self.compile_index_expr(index)?);
+                    indices.push(self.compile_index_plan(index)?);
                 }
                 ref_slot = Some(LValueRef { var, indices });
             }
@@ -1680,12 +2292,542 @@ impl Vm {
         self.store.read(var, &[])
     }
 
+    /// 简单下标表达式的纯整数快求值:只读取普通用户 INT 标量或 `_LC`,
+    /// 任何可能触发诊断/副作用/非 INT 的情形返回 `None`,调用方回落完整路径。
+    #[inline]
+    fn eval_index_plan_pure(&self, st: &ExecState, index: &IndexPlan) -> Option<i64> {
+        self.eval_index_plan_pure_mode(st, index, None)
+    }
+
+    fn eval_index_plan_pure_mode(
+        &self,
+        st: &ExecState,
+        index: &IndexPlan,
+        overlay: Option<&TightScalarOverlay>,
+    ) -> Option<i64> {
+        match index {
+            IndexPlan::Const(v) => Some(*v),
+            IndexPlan::Var(slot) => self.plan_read_scalar_int_mode(st, slot, overlay),
+            IndexPlan::VarOpConst { var, op, value } => {
+                if !matches!(*op, 0x2b | 0x2d | 0x2a | 0x41 | 0x4f | 0x5e) {
+                    return None;
+                }
+                let v = self.plan_read_scalar_int_mode(st, var, overlay)?;
+                crate::expr::binary_int_i64(*op, v, *value).as_int()
+            }
+        }
+    }
+
+    /// 简单下标表达式的完整求值(与旧 `eval_plan_expr` 对这三种形态逐分支一致)。
+    fn eval_index_plan_value(
+        &mut self,
+        st: &ExecState,
+        index: &IndexPlan,
+    ) -> Result<Value, Diag> {
+        match index {
+            IndexPlan::Const(v) => Ok(Value::Int(*v)),
+            IndexPlan::Var(slot) => self.plan_read_operand(st, slot),
+            IndexPlan::VarOpConst { var, op, value } => {
+                if !matches!(*op, 0x2b | 0x2d | 0x2a | 0x41 | 0x4f | 0x5e) {
+                    return Err(diag::fatal(
+                        code::rt::EXPR_UNSUPPORTED,
+                        Boundary::Script,
+                        "Plan ExprOp 非二元运算",
+                    ));
+                }
+                let var_ref = var.var_ref();
+                if var_ref.id >= self.sys_count {
+                    if let Some(v) = self.store.scalar_int(var_ref) {
+                        return Ok(crate::expr::binary_int_i64(*op, v, *value));
+                    }
+                }
+                let v = self.plan_read_operand(st, var)?;
+                crate::expr::binary(*op, &v, &Value::Int(*value))
+            }
+        }
+    }
+
+    fn eval_lvalue_indices(
+        &mut self,
+        st: &ExecState,
+        indices: &[IndexPlan],
+    ) -> Result<smallvec::SmallVec<[i64; 4]>, Diag> {
+        let mut out: smallvec::SmallVec<[i64; 4]> = smallvec::SmallVec::new();
+        for index in indices {
+            let value = if let Some(v) = self.eval_index_plan_pure(st, index) {
+                v
+            } else {
+                match self.eval_index_plan_value(st, index)? {
+                    Value::Int(v) => v,
+                    other => {
+                        return Err(diag::fatal(
+                            code::rt::VAR_TYPE,
+                            Boundary::Script,
+                            format!("下标必须是整数,得到 {}", other.type_name()),
+                        ))
+                    }
+                }
+            };
+            out.push(value);
+        }
+        Ok(out)
+    }
+
+    /// 纯整数表达式快求值(不含诊断/副作用/浮点/字符串):支持常量、用户 INT
+    /// 标量/`_LC`、整数二元/一元运算与合法用户 INT 数组读取;任一不满足返回
+    /// `None` 并回落通用路径。
+    #[inline]
+    fn eval_plan_int_pure(&self, st: &ExecState, expr: &ExprProgram) -> Option<i64> {
+        self.eval_plan_int_pure_mode(st, expr, None)
+    }
+
+    fn eval_plan_int_pure_mode(
+        &self,
+        st: &ExecState,
+        expr: &ExprProgram,
+        overlay: Option<&TightScalarOverlay>,
+    ) -> Option<i64> {
+        if !expr.supported {
+            return None;
+        }
+        match expr.ops.as_ref() {
+            [ExprOp::PushInt(v)] => return Some(*v),
+            [ExprOp::PushInt(v), ExprOp::ToIntParam | ExprOp::ToInt] => return Some(*v),
+            [ExprOp::LoadVar(slot)] => {
+                return self.plan_read_scalar_int_mode(st, slot, overlay)
+            }
+            [ExprOp::LoadVar(slot), ExprOp::ToIntParam | ExprOp::ToInt] => {
+                return self.plan_read_scalar_int_mode(st, slot, overlay)
+            }
+            [ExprOp::LoadVar(slot), ExprOp::PushInt(k), op] => {
+                let v = self.plan_read_scalar_int_mode(st, slot, overlay)?;
+                return pure_int_binop(op, v, *k);
+            }
+            [ExprOp::PushInt(k), ExprOp::LoadVar(slot), op] => {
+                let v = self.plan_read_scalar_int_mode(st, slot, overlay)?;
+                return pure_int_binop(op, *k, v);
+            }
+            [ExprOp::LoadVar(a), ExprOp::LoadVar(b), op] => {
+                let x = self.plan_read_scalar_int_mode(st, a, overlay)?;
+                let y = self.plan_read_scalar_int_mode(st, b, overlay)?;
+                return pure_int_binop(op, x, y);
+            }
+            [ExprOp::PushRef(slot), ExprOp::PushInt(i), ExprOp::ArrayLoad] => {
+                let var = slot.var_ref();
+                if var.id < self.sys_count {
+                    return None;
+                }
+                return self.store.read_indexed_int(var, &[*i]);
+            }
+            [ExprOp::PushRef(slot), ExprOp::LoadVar(idx), ExprOp::ArrayLoad] => {
+                let var = slot.var_ref();
+                if var.id < self.sys_count {
+                    return None;
+                }
+                let i = self.plan_read_scalar_int_mode(st, idx, overlay)?;
+                return self.store.read_indexed_int(var, &[i]);
+            }
+            _ => {}
+        }
+        let mut stack = [PureIntSlot::Int(0); 16];
+        let mut len = 0usize;
+        for op in &expr.ops {
+            match op {
+                ExprOp::PushInt(v) => {
+                    if len >= stack.len() {
+                        return None;
+                    }
+                    stack[len] = PureIntSlot::Int(*v);
+                    len += 1;
+                }
+                ExprOp::LoadVar(slot) => {
+                    let v = self.plan_read_scalar_int_mode(st, slot, overlay)?;
+                    if len >= stack.len() {
+                        return None;
+                    }
+                    stack[len] = PureIntSlot::Int(v);
+                    len += 1;
+                }
+                ExprOp::PushRef(slot) => {
+                    let var = slot.var_ref();
+                    if var.id < self.sys_count || len >= stack.len() {
+                        return None;
+                    }
+                    stack[len] = PureIntSlot::Ref(var);
+                    len += 1;
+                }
+                ExprOp::ArrayLoad => {
+                    let at = (0..len)
+                        .rev()
+                        .find(|&i| matches!(stack[i], PureIntSlot::Ref(_)))?;
+                    let var = match stack[at] {
+                        PureIntSlot::Ref(r) => r,
+                        PureIntSlot::Int(_) => return None,
+                    };
+                    let count = len - at - 1;
+                    if count == 0 || count > 8 {
+                        return None;
+                    }
+                    let mut indices = [0i64; 8];
+                    for (j, slot) in stack[at + 1..len].iter().enumerate() {
+                        match slot {
+                            PureIntSlot::Int(v) => indices[j] = *v,
+                            PureIntSlot::Ref(_) => return None,
+                        }
+                    }
+                    let v = self.store.read_indexed_int(var, &indices[..count])?;
+                    len = at;
+                    stack[len] = PureIntSlot::Int(v);
+                    len += 1;
+                }
+                ExprOp::Neg => {
+                    let top = len.checked_sub(1)?;
+                    let PureIntSlot::Int(v) = stack[top] else {
+                        return None;
+                    };
+                    stack[top] = PureIntSlot::Int(v.wrapping_neg());
+                }
+                ExprOp::ToInt | ExprOp::ToIntParam => {
+                    if len == 0 || !matches!(stack[len - 1], PureIntSlot::Int(_)) {
+                        return None;
+                    }
+                }
+                other => {
+                    let byte = expr_op_to_byte(other)?;
+                    if len < 2 {
+                        return None;
+                    }
+                    let PureIntSlot::Int(rhs) = stack[len - 1] else {
+                        return None;
+                    };
+                    let PureIntSlot::Int(lhs) = stack[len - 2] else {
+                        return None;
+                    };
+                    len -= 1;
+                    stack[len - 1] = PureIntSlot::Int(
+                        crate::expr::binary_int_i64(byte, lhs, rhs).as_int()?,
+                    );
+                }
+            }
+        }
+        if len == 1 {
+            if let PureIntSlot::Int(v) = stack[0] {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn collect_plan_str_parts<'a>(
+        &'a self,
+        st: &ExecState,
+        ops: &'a [ExprOp],
+    ) -> Option<smallvec::SmallVec<[PlanStrPart<'a>; 8]>> {
+        struct StrVal<'a> {
+            parts: smallvec::SmallVec<[PlanStrPart<'a>; 8]>,
+        }
+        enum Piece<'a> {
+            Str(StrVal<'a>),
+            Int(i64),
+            Ref(VarRef),
+        }
+        let str_piece = |bytes: &'a [u8]| {
+            Piece::Str(StrVal {
+                parts: smallvec::smallvec![PlanStrPart::Bytes(bytes)],
+            })
+        };
+        let mut stack: smallvec::SmallVec<[Piece<'a>; 8]> = smallvec::SmallVec::new();
+        for op in ops {
+            match op {
+                ExprOp::PushStr(bytes) => stack.push(str_piece(bytes.as_slice())),
+                ExprOp::PushInt(v) => stack.push(Piece::Int(*v)),
+                ExprOp::PushRef(slot) => {
+                    let var = slot.var_ref();
+                    if var.id < self.sys_count {
+                        return None;
+                    }
+                    stack.push(Piece::Ref(var));
+                }
+                ExprOp::LoadVar(slot) => {
+                    let var = slot.var_ref();
+                    if var.id < self.sys_count {
+                        match self.sysvar_kind(var.id) {
+                            crate::sysvar::SysvarKind::Lc => {
+                                stack.push(Piece::Int(
+                                    st.loops.last().map_or(0, |f| f.counter),
+                                ));
+                                continue;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    if let Some(v) = self.store.scalar_int(var) {
+                        stack.push(Piece::Int(v));
+                    } else if let Some(bytes) = self.store.scalar_str(var) {
+                        stack.push(str_piece(bytes));
+                    } else {
+                        return None;
+                    }
+                }
+                ExprOp::ArrayLoad => {
+                    let at = stack
+                        .iter()
+                        .rposition(|p| matches!(p, Piece::Ref(_)))?;
+                    let var = match stack[at] {
+                        Piece::Ref(r) => r,
+                        _ => return None,
+                    };
+                    let mut indices = [0i64; 8];
+                    let mut n = 0usize;
+                    for p in &stack[at + 1..] {
+                        match p {
+                            Piece::Int(v) => {
+                                if n >= indices.len() {
+                                    return None;
+                                }
+                                indices[n] = *v;
+                                n += 1;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    if n == 0 {
+                        return None;
+                    }
+                    let piece = if let Some(bytes) =
+                        self.store.read_indexed_str_ref(var, &indices[..n])
+                    {
+                        str_piece(bytes)
+                    } else if let Some(v) = self.store.read_indexed_int(var, &indices[..n]) {
+                        Piece::Int(v)
+                    } else {
+                        return None;
+                    };
+                    stack.truncate(at);
+                    stack.push(piece);
+                }
+                ExprOp::ToStr => {
+                    let top = stack.pop()?;
+                    match top {
+                        Piece::Int(v) => stack.push(Piece::Str(StrVal {
+                            parts: smallvec::smallvec![PlanStrPart::Int(v)],
+                        })),
+                        Piece::Str(s) => stack.push(Piece::Str(s)),
+                        Piece::Ref(_) => return None,
+                    }
+                }
+                ExprOp::Neg => {
+                    let top = stack.pop()?;
+                    match top {
+                        Piece::Int(v) => stack.push(Piece::Int(v.wrapping_neg())),
+                        _ => return None,
+                    }
+                }
+                ExprOp::ToInt | ExprOp::ToIntParam => {
+                    let top = stack.pop()?;
+                    match top {
+                        Piece::Int(v) => stack.push(Piece::Int(v)),
+                        _ => return None,
+                    }
+                }
+                ExprOp::Add => {
+                    let rhs = stack.pop()?;
+                    let lhs = stack.pop()?;
+                    match (lhs, rhs) {
+                        (Piece::Str(mut a), Piece::Str(b)) => {
+                            a.parts.extend(b.parts);
+                            stack.push(Piece::Str(a));
+                        }
+                        (Piece::Int(a), Piece::Int(b)) => {
+                            stack.push(Piece::Int(a.wrapping_add(b)));
+                        }
+                        _ => return None,
+                    }
+                }
+                other => {
+                    let rhs = stack.pop()?;
+                    let lhs = stack.pop()?;
+                    match (lhs, rhs) {
+                        (Piece::Int(a), Piece::Int(b)) => {
+                            stack.push(Piece::Int(pure_int_binop(other, a, b)?));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        if stack.len() != 1 {
+            return None;
+        }
+        let Piece::Str(value) = stack.pop()? else {
+            return None;
+        };
+        Some(value.parts)
+    }
+
+    fn str_parts_total(parts: &[PlanStrPart<'_>]) -> usize {
+        let mut total = 0usize;
+        for part in parts {
+            total += match *part {
+                PlanStrPart::Bytes(b) => b.len(),
+                PlanStrPart::Int(v) => i64_decimal_len(v),
+            };
+        }
+        total
+    }
+
+    fn append_plan_str_parts(out: &mut Vec<u8>, parts: &[PlanStrPart<'_>]) {
+        for part in parts {
+            match *part {
+                PlanStrPart::Bytes(b) => out.extend_from_slice(b),
+                PlanStrPart::Int(v) => push_i64_decimal(out, v),
+            }
+        }
+    }
+
+    /// 纯字符串拼接快求值(`"前缀" + $数组[@_LC] + $(n)` 等):直接累积片段,
+    /// 最终只分配一次结果缓冲。只接受不产生诊断/副作用的纯字符串/整数片元;
+    /// 任一不满足返回 `None` 回落通用栈机保持错误与求值顺序。
+    fn eval_plan_str_concat<'a>(
+        &'a self,
+        st: &ExecState,
+        ops: &'a [ExprOp],
+    ) -> Option<Value> {
+        let parts = self.collect_plan_str_parts(st, ops)?;
+        let total = Self::str_parts_total(&parts);
+        let mut out = Vec::with_capacity(total);
+        Self::append_plan_str_parts(&mut out, &parts);
+        Some(Value::Str(out))
+    }
+
+    /// 与 [`Self::eval_plan_str_concat`] 同语义,但直接写入调用方复用缓冲;
+    /// 成功时不产生 `Value::Str` 堆分配。
+    fn eval_plan_str_concat_into(
+        &self,
+        st: &ExecState,
+        ops: &[ExprOp],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let Some(parts) = self.collect_plan_str_parts(st, ops) else {
+            return false;
+        };
+        out.clear();
+        let total = Self::str_parts_total(&parts);
+        if out.capacity() < total {
+            out.reserve(total);
+        }
+        Self::append_plan_str_parts(out, &parts);
+        true
+    }
+
+    /// 纯表达式快求值(用于 Plan LET 右值):整数表达式复用纯整数路径;
+    /// 另支持字符串/浮点常量与单条合法用户数组读取(可产出 STR/FLT)。
+    fn eval_plan_pure_value(&self, st: &ExecState, expr: &ExprProgram) -> Option<Value> {
+        if let Some(v) = self.eval_plan_int_pure_mode(st, expr, None) {
+            return Some(Value::Int(v));
+        }
+        if !expr.supported {
+            return None;
+        }
+        match expr.ops.as_ref() {
+            [ExprOp::PushStr(bytes)] => return Some(Value::Str(bytes.clone())),
+            [ExprOp::PushFloat(v)] => return Some(Value::Float(*v)),
+            _ => {}
+        }
+        let (var, indices, count) =
+            self.parse_pure_array_access_ops(st, &expr.ops, None)?;
+        self.store.read(var, &indices[..count]).ok()
+    }
+
+    /// 解析并求值「单条合法用户数组读取」:`PushRef + 纯整数下标表达式... + ArrayLoad`。
+    fn parse_pure_array_access_ops(
+        &self,
+        st: &ExecState,
+        ops: &[ExprOp],
+        overlay: Option<&TightScalarOverlay>,
+    ) -> Option<(VarRef, [i64; 8], usize)> {
+        if ops.len() < 3 {
+            return None;
+        }
+        let ExprOp::PushRef(slot) = &ops[0] else {
+            return None;
+        };
+        if !matches!(ops[ops.len() - 1], ExprOp::ArrayLoad) {
+            return None;
+        }
+        let var = slot.var_ref();
+        if var.id < self.sys_count {
+            return None;
+        }
+        let (indices, count) =
+            self.eval_pure_int_sequence_mode(st, &ops[1..ops.len() - 1], overlay)?;
+        Some((var, indices, count))
+    }
+
+    /// 只含纯整数操作的表达式序列求值(用于数组读的连续下标表达式);
+    /// 返回栈内全部整数(按压栈顺序)与个数。超出固定容量或含引用/副作用回落。
+    fn eval_pure_int_sequence_mode(
+        &self,
+        st: &ExecState,
+        ops: &[ExprOp],
+        overlay: Option<&TightScalarOverlay>,
+    ) -> Option<([i64; 8], usize)> {
+        let mut stack = [0i64; 8];
+        let mut len = 0usize;
+        for op in ops {
+            match op {
+                ExprOp::PushInt(v) => {
+                    if len >= stack.len() {
+                        return None;
+                    }
+                    stack[len] = *v;
+                    len += 1;
+                }
+                ExprOp::LoadVar(slot) => {
+                    let v = self.plan_read_scalar_int_mode(st, slot, overlay)?;
+                    if len >= stack.len() {
+                        return None;
+                    }
+                    stack[len] = v;
+                    len += 1;
+                }
+                ExprOp::Neg => {
+                    let top = len.checked_sub(1)?;
+                    stack[top] = stack[top].wrapping_neg();
+                }
+                ExprOp::ToInt | ExprOp::ToIntParam => {
+                    if len == 0 {
+                        return None;
+                    }
+                }
+                other => {
+                    let byte = expr_op_to_byte(other)?;
+                    if len < 2 {
+                        return None;
+                    }
+                    let rhs = stack[len - 1];
+                    let lhs = stack[len - 2];
+                    len -= 1;
+                    stack[len - 1] = crate::expr::binary_int_i64(byte, lhs, rhs).as_int()?;
+                }
+            }
+        }
+        if len == 0 {
+            return None;
+        }
+        Some((stack, len))
+    }
+
     #[inline]
     fn plan_binary_values(&self, op: u8, lhs: Value, rhs: Value) -> Result<Value, Diag> {
-        if let (Value::Int(a), Value::Int(b)) = (&lhs, &rhs) {
-            return Ok(crate::expr::binary_int_i64(op, *a, *b));
+        match (lhs, rhs) {
+            (Value::Int(a), Value::Int(b)) => Ok(crate::expr::binary_int_i64(op, a, b)),
+            (Value::Str(mut a), Value::Str(b)) if op == 0x2b => {
+                a.extend_from_slice(&b);
+                Ok(Value::Str(a))
+            }
+            (lhs, rhs) => crate::expr::binary(op, &lhs, &rhs),
         }
-        crate::expr::binary(op, &lhs, &rhs)
     }
 
     #[inline]
@@ -1890,10 +3032,13 @@ impl Vm {
                 "Plan ExprProgram 不支持(应回退 Slow)",
             ));
         }
+        if let Some(v) = self.eval_plan_int_pure(st, expr) {
+            return Ok(Value::Int(v));
+        }
         // 常见形态:简单表达式直接分派,避免 SmallVec 栈与逐 op 循环。
         // `int_flavor` 的通用表达式走下面的整数路径栈机。
         if let [ExprOp::PushRef(slot), ExprOp::PushInt(i), ExprOp::ArrayLoad] =
-            expr.ops.as_slice()
+            expr.ops.as_ref()
         {
             let var = slot.var_ref();
             let v = self.read_var(st, var, &[*i])?;
@@ -1905,7 +3050,7 @@ impl Vm {
         // 变量下标数组读取(555 热循环常见):仅普通用户 INT 标量/`_LC`
         // 下标且数组为普通用户变量时直读;失败回落通用栈求值保持诊断。
         if let [ExprOp::PushRef(slot), ExprOp::LoadVar(idx), ExprOp::ArrayLoad] =
-            expr.ops.as_slice()
+            expr.ops.as_ref()
         {
             let var = slot.var_ref();
             if var.id >= self.sys_count {
@@ -1917,7 +3062,7 @@ impl Vm {
             }
         }
         if !expr.int_flavor {
-            match expr.ops.as_slice() {
+            match expr.ops.as_ref() {
                 [ExprOp::PushInt(v)] => return Ok(Value::Int(*v)),
                 [ExprOp::PushFloat(v)] => return Ok(Value::Float(*v)),
                 [ExprOp::PushStr(b)] => return Ok(Value::Str(b.clone())),
@@ -1975,6 +3120,19 @@ impl Vm {
                 _ => {}
             }
         }
+        if let Some(v) = self.eval_plan_pure_value(st, expr) {
+            return Ok(v);
+        }
+        if !expr.int_flavor
+            && expr
+                .ops
+                .iter()
+                .any(|op| matches!(op, ExprOp::PushStr(_)))
+        {
+            if let Some(v) = self.eval_plan_str_concat(st, &expr.ops) {
+                return Ok(v);
+            }
+        }
         let mut stack = self.eval_plan_ops_stack(st, &expr.ops, expr.int_flavor)?;
         if stack.len() != 1 {
             return Err(diag::fatal(
@@ -2001,6 +3159,16 @@ impl Vm {
         st: &ExecState,
         slot: &VarSlotRef,
     ) -> Option<i64> {
+        self.plan_read_scalar_int_mode(st, slot, None)
+    }
+
+    #[inline]
+    fn plan_read_scalar_int_mode(
+        &self,
+        st: &ExecState,
+        slot: &VarSlotRef,
+        overlay: Option<&TightScalarOverlay>,
+    ) -> Option<i64> {
         let var = slot.var_ref();
         if var.id < self.sys_count {
             match self.sysvar_kind(var.id) {
@@ -2011,61 +3179,1351 @@ impl Vm {
                 _ => None,
             }
         } else {
+            if let Some(overlay) = overlay {
+                if let Some(v) = overlay.get(var) {
+                    return Some(v);
+                }
+            }
             self.store.scalar_int(var)
         }
     }
 
-    /// `LET array[常量/纯标量下标] = 常量/纯标量 INT` 的直写快路径(文本快进
-    /// 与 555 热循环)。仅在目标为普通用户 INT 数组且下标合法时成功;任何
-    /// 不满足/越界/非 INT 都返回 false 回落 [`Self::plan_exec_let`],诊断与
-    /// 求值顺序不变。
     #[inline]
-    fn try_let_array_const_int(
+    fn eval_affine_var(
+        &self,
+        slot: &VarSlotRef,
+        overlay: &TightAffineOverlay,
+    ) -> Option<TightAffine> {
+        let var = slot.var_ref();
+        if var.id < self.sys_count {
+            match self.sysvar_kind(var.id) {
+                crate::sysvar::SysvarKind::Lc => Some(TightAffine {
+                    slope: 1,
+                    offset: 0,
+                }),
+                _ => None,
+            }
+        } else if let Some(v) = overlay.get(var) {
+            Some(v)
+        } else if overlay.is_written(var) {
+            // 循环携带标量(本轮读上轮写):符号单遍无法精确表达,回落通用紧致路径。
+            None
+        } else {
+            Some(TightAffine::constant(self.store.scalar_int(var)?))
+        }
+    }
+
+    fn eval_affine_ops(
+        &self,
+        ops: &[ExprOp],
+        overlay: &TightAffineOverlay,
+    ) -> Option<TightAffine> {
+        let mut stack = [TightAffine::constant(0); 16];
+        let mut len = 0usize;
+        for op in ops {
+            match op {
+                ExprOp::PushInt(v) => {
+                    if len >= stack.len() {
+                        return None;
+                    }
+                    stack[len] = TightAffine::constant(*v);
+                    len += 1;
+                }
+                ExprOp::LoadVar(slot) => {
+                    let v = self.eval_affine_var(slot, overlay)?;
+                    if len >= stack.len() {
+                        return None;
+                    }
+                    stack[len] = v;
+                    len += 1;
+                }
+                ExprOp::Neg => {
+                    let top = len.checked_sub(1)?;
+                    let a = stack[top];
+                    stack[top] = TightAffine {
+                        slope: a.slope.wrapping_neg(),
+                        offset: a.offset.wrapping_neg(),
+                    };
+                }
+                ExprOp::ToInt | ExprOp::ToIntParam => {
+                    if len == 0 {
+                        return None;
+                    }
+                }
+                other => {
+                    let byte = expr_op_to_byte(other)?;
+                    if len < 2 {
+                        return None;
+                    }
+                    let rhs = stack[len - 1];
+                    let lhs = stack[len - 2];
+                    len -= 1;
+                    let res = if lhs.slope == 0 && rhs.slope == 0 {
+                        TightAffine::constant(
+                            crate::expr::binary_int_i64(byte, lhs.offset, rhs.offset).as_int()?,
+                        )
+                    } else {
+                        match byte {
+                            0x2b => TightAffine {
+                                slope: lhs.slope.wrapping_add(rhs.slope),
+                                offset: lhs.offset.wrapping_add(rhs.offset),
+                            },
+                            0x2d => TightAffine {
+                                slope: lhs.slope.wrapping_sub(rhs.slope),
+                                offset: lhs.offset.wrapping_sub(rhs.offset),
+                            },
+                            0x2a => {
+                                if lhs.slope == 0 {
+                                    TightAffine {
+                                        slope: rhs.slope.wrapping_mul(lhs.offset),
+                                        offset: rhs.offset.wrapping_mul(lhs.offset),
+                                    }
+                                } else if rhs.slope == 0 {
+                                    TightAffine {
+                                        slope: lhs.slope.wrapping_mul(rhs.offset),
+                                        offset: lhs.offset.wrapping_mul(rhs.offset),
+                                    }
+                                } else {
+                                    return None;
+                                }
+                            }
+                            _ => return None,
+                        }
+                    };
+                    stack[len - 1] = res;
+                }
+            }
+        }
+        if len == 1 {
+            Some(stack[0])
+        } else {
+            None
+        }
+    }
+
+    fn eval_affine_sequence(
+        &self,
+        ops: &[ExprOp],
+        overlay: &TightAffineOverlay,
+    ) -> Option<([TightAffine; 8], usize)> {
+        let mut stack = [TightAffine::constant(0); 8];
+        let mut len = 0usize;
+        for op in ops {
+            match op {
+                ExprOp::PushInt(v) => {
+                    if len >= stack.len() {
+                        return None;
+                    }
+                    stack[len] = TightAffine::constant(*v);
+                    len += 1;
+                }
+                ExprOp::LoadVar(slot) => {
+                    let v = self.eval_affine_var(slot, overlay)?;
+                    if len >= stack.len() {
+                        return None;
+                    }
+                    stack[len] = v;
+                    len += 1;
+                }
+                ExprOp::Neg => {
+                    let top = len.checked_sub(1)?;
+                    let a = stack[top];
+                    stack[top] = TightAffine {
+                        slope: a.slope.wrapping_neg(),
+                        offset: a.offset.wrapping_neg(),
+                    };
+                }
+                ExprOp::ToInt | ExprOp::ToIntParam => {
+                    if len == 0 {
+                        return None;
+                    }
+                }
+                other => {
+                    let byte = expr_op_to_byte(other)?;
+                    if len < 2 {
+                        return None;
+                    }
+                    let rhs = stack[len - 1];
+                    let lhs = stack[len - 2];
+                    len -= 1;
+                    let res = if lhs.slope == 0 && rhs.slope == 0 {
+                        TightAffine::constant(
+                            crate::expr::binary_int_i64(byte, lhs.offset, rhs.offset).as_int()?,
+                        )
+                    } else {
+                        match byte {
+                            0x2b => TightAffine {
+                                slope: lhs.slope.wrapping_add(rhs.slope),
+                                offset: lhs.offset.wrapping_add(rhs.offset),
+                            },
+                            0x2d => TightAffine {
+                                slope: lhs.slope.wrapping_sub(rhs.slope),
+                                offset: lhs.offset.wrapping_sub(rhs.offset),
+                            },
+                            0x2a => {
+                                if lhs.slope == 0 {
+                                    TightAffine {
+                                        slope: rhs.slope.wrapping_mul(lhs.offset),
+                                        offset: rhs.offset.wrapping_mul(lhs.offset),
+                                    }
+                                } else if rhs.slope == 0 {
+                                    TightAffine {
+                                        slope: lhs.slope.wrapping_mul(rhs.offset),
+                                        offset: lhs.offset.wrapping_mul(rhs.offset),
+                                    }
+                                } else {
+                                    return None;
+                                }
+                            }
+                            _ => return None,
+                        }
+                    };
+                    stack[len - 1] = res;
+                }
+            }
+        }
+        if len == 0 {
+            return None;
+        }
+        Some((stack, len))
+    }
+
+    fn eval_index_affine(
+        &self,
+        index: &IndexPlan,
+        overlay: &TightAffineOverlay,
+    ) -> Option<TightAffine> {
+        match index {
+            IndexPlan::Const(v) => Some(TightAffine::constant(*v)),
+            IndexPlan::Var(slot) => self.eval_affine_var(slot, overlay),
+            IndexPlan::VarOpConst { var, op, value } => {
+                let a = self.eval_affine_var(var, overlay)?;
+                if a.slope == 0 {
+                    let byte = match *op {
+                        0x2b | 0x2d | 0x2a | 0x41 | 0x4f | 0x5e => *op,
+                        _ => return None,
+                    };
+                    return Some(TightAffine::constant(
+                        crate::expr::binary_int_i64(byte, a.offset, *value).as_int()?,
+                    ));
+                }
+                match *op {
+                    0x2b => Some(TightAffine {
+                        slope: a.slope,
+                        offset: a.offset.wrapping_add(*value),
+                    }),
+                    0x2d => Some(TightAffine {
+                        slope: a.slope,
+                        offset: a.offset.wrapping_sub(*value),
+                    }),
+                    0x2a => Some(TightAffine {
+                        slope: a.slope.wrapping_mul(*value),
+                        offset: a.offset.wrapping_mul(*value),
+                    }),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn eval_index_affines(
+        &self,
+        indices: &[IndexPlan],
+        overlay: &TightAffineOverlay,
+    ) -> Option<([TightAffine; 8], usize)> {
+        let n = indices.len();
+        if n > 8 {
+            return None;
+        }
+        let mut out = [TightAffine::constant(0); 8];
+        for (i, index) in indices.iter().enumerate() {
+            out[i] = self.eval_index_affine(index, overlay)?;
+        }
+        Some((out, n))
+    }
+
+    fn affine_flat_range(
+        &self,
+        var: VarRef,
+        affs: &[TightAffine],
+        iterations: i64,
+        ty: crate::value::ElemType,
+    ) -> Option<(usize, isize)> {
+        let slot = self.store.slot(var)?;
+        if slot.ty != ty || iterations <= 0 {
+            return None;
+        }
+        let m = affs.len();
+        let partial = self.store.partial_index && m < slot.dims.len();
+        if m == 0 || (!partial && m != slot.dims.len()) || m > slot.dims.len() || m > 8 {
+            return None;
+        }
+        let n = iterations as i128;
+        let mut coeff: i128 = 1;
+        let mut flat_start: i128 = 0;
+        let mut flat_step: i128 = 0;
+        // 按前缀/完整下标同一递推式求 flat 关于 `_LC` 的仿射系数;同时校验
+        // 每个下标分量在 1..=n 内不溢出 i64 且始终落在维度内(起点/终点即可
+        // 覆盖整个线性区间),避免大步数下只检查端点漏掉中途回绕/越界。
+        for k in (0..m).rev() {
+            let a = affs[k];
+            let dim = slot.dims[k] as i128;
+            let v1 = a.slope as i128 + a.offset as i128;
+            let vn = (a.slope as i128).checked_mul(n)?.checked_add(a.offset as i128)?;
+            if v1 < i64::MIN as i128
+                || v1 > i64::MAX as i128
+                || vn < i64::MIN as i128
+                || vn > i64::MAX as i128
+            {
+                return None;
+            }
+            let (lo, hi) = if v1 <= vn { (v1, vn) } else { (vn, v1) };
+            if lo < 0 || hi >= dim {
+                return None;
+            }
+            flat_start = flat_start.checked_add(coeff.checked_mul(v1)?)?;
+            flat_step = flat_step
+                .checked_add(coeff.checked_mul(a.slope as i128)?)?;
+            if k > 0 {
+                coeff = coeff.checked_mul(dim)?;
+            }
+        }
+        let len = slot.data.len() as i128;
+        let flat_end = flat_start
+            .checked_add(flat_step.checked_mul(n - 1)?)?;
+        let (lo, hi) = if flat_start <= flat_end {
+            (flat_start, flat_end)
+        } else {
+            (flat_end, flat_start)
+        };
+        if lo < 0 || hi >= len {
+            return None;
+        }
+        if flat_step < isize::MIN as i128 || flat_step > isize::MAX as i128 {
+            return None;
+        }
+        Some((flat_start as usize, flat_step as isize))
+    }
+
+    /// 循环体若全部可表示成关于 `_LC` 的仿射下标/值,直接按迭代序执行
+    /// (跳过逐元素下标表达式求值与偏移检查);任一条不满足返回 `None`,
+    /// 不写 store/不改 generation,由调用方回落通用紧致或普通循环路径。
+    fn prepare_bulk_tight_loop(
+        &self,
+        _tight: &TightLoop,
+        body: &[TightOp],
+        n: i64,
+    ) -> Option<smallvec::SmallVec<[BulkTightOp; 16]>> {
+        if n <= 0 {
+            return None;
+        }
+        let mut overlay = TightAffineOverlay::new();
+        for op in body {
+            if let TightOp::LetScalarInt { dst, .. } = op {
+                overlay.mark_written(dst.var_ref());
+            }
+        }
+        let mut out: smallvec::SmallVec<[BulkTightOp; 16]> = smallvec::SmallVec::new();
+        for (op_index, op) in body.iter().enumerate() {
+            match op {
+                TightOp::LetScalarInt { dst, rhs, .. } => {
+                    let var = dst.var_ref();
+                    if var.id < self.sys_count {
+                        return None;
+                    }
+                    let slot = self.store.slot(var)?;
+                    if slot.ty != crate::value::ElemType::Int || !slot.is_scalar() {
+                        return None;
+                    }
+                    let value = self.eval_affine_ops(&rhs.ops, &overlay)?;
+                    if !overlay.set(var, value) {
+                        return None;
+                    }
+                    out.push(BulkTightOp::ScalarInt { var, value });
+                }
+                TightOp::LetArrayIntValue {
+                    dst, indices, rhs, ..
+                } => {
+                    let var = dst.var_ref();
+                    if var.id < self.sys_count {
+                        return None;
+                    }
+                    let (affs, count) = self.eval_index_affines(indices, &overlay)?;
+                    let (start_flat, step) = self.affine_flat_range(
+                        var,
+                        &affs[..count],
+                        n,
+                        crate::value::ElemType::Int,
+                    )?;
+                    let value = self.eval_affine_ops(&rhs.ops, &overlay)?;
+                    out.push(BulkTightOp::ArrayInt {
+                        var,
+                        start_flat,
+                        step,
+                        value,
+                    });
+                }
+                TightOp::LetArrayStrConst { dst, indices, .. } => {
+                    let var = dst.var_ref();
+                    if var.id < self.sys_count {
+                        return None;
+                    }
+                    let (affs, count) = self.eval_index_affines(indices, &overlay)?;
+                    let (start_flat, step) = self.affine_flat_range(
+                        var,
+                        &affs[..count],
+                        n,
+                        crate::value::ElemType::Str,
+                    )?;
+                    out.push(BulkTightOp::StrConst {
+                        var,
+                        start_flat,
+                        step,
+                        op_index: op_index as u16,
+                    });
+                }
+                TightOp::LetArrayCopy {
+                    dst, indices, rhs, ..
+                } => {
+                    let dvar = dst.var_ref();
+                    if dvar.id < self.sys_count {
+                        return None;
+                    }
+                    let (daffs, dcount) = self.eval_index_affines(indices, &overlay)?;
+                    let ops = rhs.ops.as_ref();
+                    if ops.len() < 3 {
+                        return None;
+                    }
+                    let ExprOp::PushRef(slot) = &ops[0] else {
+                        return None;
+                    };
+                    if !matches!(ops[ops.len() - 1], ExprOp::ArrayLoad) {
+                        return None;
+                    }
+                    let svar = slot.var_ref();
+                    if svar.id < self.sys_count {
+                        return None;
+                    }
+                    let (saffs, scount) =
+                        self.eval_affine_sequence(&ops[1..ops.len() - 1], &overlay)?;
+                    let ty = self.store.slot(svar)?.ty;
+                    match ty {
+                        crate::value::ElemType::Int => {
+                            let (src_start, src_step) = self.affine_flat_range(
+                                svar,
+                                &saffs[..scount],
+                                n,
+                                ty,
+                            )?;
+                            let (dst_start, dst_step) =
+                                self.affine_flat_range(dvar, &daffs[..dcount], n, ty)?;
+                            out.push(BulkTightOp::CopyInt {
+                                src: svar,
+                                src_start,
+                                src_step,
+                                dst: dvar,
+                                dst_start,
+                                dst_step,
+                            });
+                        }
+                        crate::value::ElemType::Str => {
+                            let (src_start, src_step) = self.affine_flat_range(
+                                svar,
+                                &saffs[..scount],
+                                n,
+                                ty,
+                            )?;
+                            let (dst_start, dst_step) =
+                                self.affine_flat_range(dvar, &daffs[..dcount], n, ty)?;
+                            out.push(BulkTightOp::CopyStr {
+                                src: svar,
+                                src_start,
+                                src_step,
+                                dst: dvar,
+                                dst_start,
+                                dst_step,
+                            });
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    fn execute_bulk_tight_loop(
+        &mut self,
+        _tight: &TightLoop,
+        body: &[TightOp],
+        bulk: &[BulkTightOp],
+        n: i64,
+    ) {
+        if bulk_op_major_ok(bulk) {
+            let count = n as usize;
+            for item in bulk {
+                match *item {
+                    BulkTightOp::ScalarInt { var, value } => {
+                        self.store.write_scalar_int_n(var, value.at(n), count);
+                    }
+                    BulkTightOp::ArrayInt {
+                        var,
+                        start_flat,
+                        step,
+                        value,
+                    } => {
+                        self.store.fill_flat_int_step_with(
+                            var,
+                            start_flat,
+                            step,
+                            count,
+                            |iter| value.at(iter),
+                        );
+                    }
+                    BulkTightOp::StrConst {
+                        var,
+                        start_flat,
+                        step,
+                        op_index,
+                    } => {
+                        let TightOp::LetArrayStrConst { bytes, .. } = &body[op_index as usize]
+                        else {
+                            unreachable!("bulk str const index");
+                        };
+                        self.store
+                            .fill_flat_str_step(var, start_flat, step, count, bytes);
+                    }
+                    BulkTightOp::CopyInt {
+                        src,
+                        src_start,
+                        src_step,
+                        dst,
+                        dst_start,
+                        dst_step,
+                    } => {
+                        self.store.copy_flat_int_step(
+                            src, src_start, src_step, dst, dst_start, dst_step, count,
+                        );
+                    }
+                    BulkTightOp::CopyStr {
+                        src,
+                        src_start,
+                        src_step,
+                        dst,
+                        dst_start,
+                        dst_step,
+                    } => {
+                        self.store.copy_flat_str_step(
+                            src, src_start, src_step, dst, dst_start, dst_step, count,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        for iter in 1..=n {
+            let pos = iter as isize - 1;
+            for item in bulk {
+                match *item {
+                    BulkTightOp::ScalarInt { var, value } => {
+                        let v = value.at(iter);
+                        let ok = self.store.write_scalar_int(var, v);
+                        debug_assert!(ok, "bulk scalar write prevalidated");
+                        let _ = ok;
+                    }
+                    BulkTightOp::ArrayInt {
+                        var,
+                        start_flat,
+                        step,
+                        value,
+                    } => {
+                        let flat = (start_flat as isize + step * pos) as usize;
+                        self.store.write_flat_int(var, flat, value.at(iter));
+                    }
+                    BulkTightOp::StrConst {
+                        var,
+                        start_flat,
+                        step,
+                        op_index,
+                    } => {
+                        let TightOp::LetArrayStrConst { bytes, .. } = &body[op_index as usize]
+                        else {
+                            unreachable!("bulk str const index");
+                        };
+                        let flat = (start_flat as isize + step * pos) as usize;
+                        self.store.write_flat_str_copy(var, flat, bytes);
+                    }
+                    BulkTightOp::CopyInt {
+                        src,
+                        src_start,
+                        src_step,
+                        dst,
+                        dst_start,
+                        dst_step,
+                    } => {
+                        let sflat = (src_start as isize + src_step * pos) as usize;
+                        let dflat = (dst_start as isize + dst_step * pos) as usize;
+                        let v = self
+                            .store
+                            .read_flat_int(src, sflat)
+                            .expect("bulk int copy source prevalidated");
+                        self.store.write_flat_int(dst, dflat, v);
+                    }
+                    BulkTightOp::CopyStr {
+                        src,
+                        src_start,
+                        src_step,
+                        dst,
+                        dst_start,
+                        dst_step,
+                    } => {
+                        let sflat = (src_start as isize + src_step * pos) as usize;
+                        let dflat = (dst_start as isize + dst_step * pos) as usize;
+                        let bytes = self
+                            .store
+                            .read_flat_str_owned(src, sflat)
+                            .expect("bulk str copy source prevalidated");
+                        self.store.write_flat_str_owned(dst, dflat, bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 常量循环:前置校验目标/源槽形状与下标,全部通过后直接执行 `n` 轮循环体;
+    /// 任一条不满足即返回 `false` 且不写 store/不改 generation,调用方回落普通
+    /// `LOOP` 路径保持诊断与错误顺序。
+    fn try_exec_tight_loop(&mut self, st: &mut ExecState, tight: &TightLoop, n: i64) -> bool {
+        if n <= 0 || st.loops.len() >= NEST_LIMIT {
+            return false;
+        }
+        st.loops.push(LoopFrame {
+            body_pc: tight.pc.wrapping_add(1),
+            end_pc: tight.end_pc,
+            limit: n,
+            counter: 1,
+            if_depth: st.if_stack.len(),
+            base_a: st.base_a,
+        });
+        if let Some(bulk) = self.prepare_bulk_tight_loop(tight, &tight.body, n) {
+            self.execute_bulk_tight_loop(tight, &tight.body, &bulk, n);
+            st.loops.pop();
+            return true;
+        }
+        // 通用紧致路径展开成逐条 prevalidated 操作;超大循环只走批量仿射
+        // 路径(常数空间),避免为逐轮预校验分配巨量临时表,交给普通循环执行。
+        let prepared_count = (n as usize).checked_mul(tight.body.len());
+        if !matches!(prepared_count, Some(count) if count <= 4096) {
+            st.loops.pop();
+            return false;
+        }
+        let Some(prepared) = self.prepare_tight_loop(st, tight, n) else {
+            st.loops.pop();
+            return false;
+        };
+        self.execute_prepared_tight(&tight.body, &prepared);
+        st.loops.pop();
+        true
+    }
+
+    /// 无 ELSE 简单 `IF ... IFEND` 紧致执行:条件为纯整数时直接判真/假,
+    /// 假跳过体与 IFEND,真则预校验并直接执行体;任一不满足返回 `None`
+    /// 回落普通 `IF` 路径(条件纯读无副作用,回退安全)。
+    fn try_exec_tight_if(&mut self, st: &mut ExecState, tight: &TightIf) -> Option<bool> {
+        if st.if_stack.len() >= NEST_LIMIT {
+            return None;
+        }
+        let value = self.eval_plan_int_pure(st, &tight.cond)?;
+        let truthy = value != 0;
+        let selected = if truthy {
+            Some(&tight.body)
+        } else if tight.else_pc != 0 {
+            Some(&tight.else_body)
+        } else {
+            None
+        };
+        if let Some(branch) = selected {
+            let mut overlay = TightScalarOverlay::new();
+            let mut prepared: smallvec::SmallVec<[PreparedTightOp; 64]> =
+                smallvec::SmallVec::new();
+            self.prepare_tight_ops(st, branch, &mut overlay, &mut prepared, None)?;
+            self.execute_prepared_tight(branch, &prepared);
+        }
+        st.base_a = st.if_stack.len() as u8;
+        Some(truthy)
+    }
+
+    #[inline]
+    fn record_block_pc_hit(&mut self, plan: &CompiledScript, pc: u32) {
+        if let Some(&opcode) = plan.opcodes.get(pc as usize) {
+            if let Some(hit) = self.command_hits.get_mut(usize::from(opcode)) {
+                *hit = hit.saturating_add(1);
+            }
+        }
+    }
+
+    /// 小循环块执行:白名单 FastOp 循环体按迭代紧凑执行,跳过逐轮 LOOPEND
+    /// 派发;保持循环帧/counter/base_a、错误恢复点、命令命中计数与预算计账。
+    fn exec_block_loop<const INSTRUMENTED: bool>(
+        &mut self,
+        st: &mut ExecState,
+        task: &mut crate::task::TaskNode,
+        plan: &CompiledScript,
+        block: &BlockLoop,
+        iterations: i64,
+    ) -> Option<BlockRun> {
+        if st.loops.len() >= NEST_LIMIT || iterations <= 0 {
+            return None;
+        }
+        let frame_base_a = st.base_a;
+        st.loops.push(LoopFrame {
+            body_pc: block.pc.wrapping_add(1),
+            end_pc: block.end_pc,
+            limit: iterations,
+            counter: 1,
+            if_depth: st.if_stack.len(),
+            base_a: frame_base_a,
+        });
+        if INSTRUMENTED && self.command_counters {
+            self.record_block_pc_hit(plan, block.pc);
+        }
+        let mut consumed = 1usize;
+        for iter in 1..=iterations {
+            if let Some(frame) = st.loops.last_mut() {
+                frame.counter = iter;
+            }
+            st.base_a = frame_base_a;
+            for pc in block.body_start..block.body_end {
+                self.cur_pc = pc;
+                st.pc = pc;
+                if INSTRUMENTED && self.command_counters {
+                    self.record_block_pc_hit(plan, pc);
+                }
+                st.pc = pc.wrapping_add(1);
+                let out = self.exec_plan_op(st, task, &plan.ops[pc as usize]);
+                consumed += 1;
+                match out {
+                    Ok(StepOutcome::Continue) => {}
+                    other => {
+                        return Some(BlockRun {
+                            result: other,
+                            consumed,
+                            completed: false,
+                        })
+                    }
+                }
+            }
+            self.cur_pc = block.end_pc;
+            if INSTRUMENTED && self.command_counters {
+                self.record_block_pc_hit(plan, block.end_pc);
+            }
+            consumed += 1;
+            if iter < iterations {
+                if let Some(frame) = st.loops.last_mut() {
+                    frame.counter = iter + 1;
+                }
+                st.base_a = frame_base_a;
+                st.pc = block.body_start;
+            }
+        }
+        st.loops.pop();
+        st.pc = block.end_pc.wrapping_add(1);
+        self.cur_pc = block.end_pc;
+        Some(BlockRun {
+            result: Ok(StepOutcome::Continue),
+            consumed,
+            completed: true,
+        })
+    }
+
+    /// 小 IF 分支块执行:条件纯整数快求值,执行选中分支并跳过 IF/ELSE/IFBLEND/
+    /// IFEND 派发;保持 IfFrame/base_a、错误恢复点、命中计数与预算计账。
+    fn exec_block_if<const INSTRUMENTED: bool>(
+        &mut self,
+        st: &mut ExecState,
+        task: &mut crate::task::TaskNode,
+        plan: &CompiledScript,
+        block: &BlockIf,
+    ) -> Option<BlockRun> {
+        if st.if_stack.len() >= NEST_LIMIT {
+            return None;
+        }
+        let truthy = self.eval_plan_int_pure(st, &block.cond)? != 0;
+        let base_a = st.base_a;
+        let loop_depth = st.loops.len();
+        st.if_stack.push(IfFrame {
+            entry_pc: block.pc,
+            end_pc: block.ifend_pc,
+            base_a,
+            loop_depth,
+        });
+        st.base_a = st.if_stack.len() as u8;
+        if INSTRUMENTED && self.command_counters {
+            self.record_block_pc_hit(plan, block.pc);
+        }
+        let mut consumed = 1usize;
+        let (start, end) = if truthy {
+            (block.body_start, block.body_end)
+        } else if block.else_pc != 0 {
+            self.cur_pc = block.else_pc;
+            if INSTRUMENTED && self.command_counters {
+                self.record_block_pc_hit(plan, block.else_pc);
+            }
+            st.pc = block.else_pc.wrapping_add(1);
+            consumed += 1;
+            (block.else_start, block.else_end)
+        } else {
+            (0, 0)
+        };
+        for pc in start..end {
+            self.cur_pc = pc;
+            st.pc = pc;
+            if INSTRUMENTED && self.command_counters {
+                self.record_block_pc_hit(plan, pc);
+            }
+            st.pc = pc.wrapping_add(1);
+            let out = self.exec_plan_op(st, task, &plan.ops[pc as usize]);
+            consumed += 1;
+            match out {
+                Ok(StepOutcome::Continue) => {}
+                other => {
+                    return Some(BlockRun {
+                        result: other,
+                        consumed,
+                        completed: false,
+                    })
+                }
+            }
+        }
+        if truthy && block.else_pc != 0 {
+            let blend_pc = block.else_pc - 1;
+            self.cur_pc = blend_pc;
+            if INSTRUMENTED && self.command_counters {
+                self.record_block_pc_hit(plan, blend_pc);
+            }
+            st.pc = block.ifend_pc;
+            consumed += 1;
+        }
+        self.cur_pc = block.ifend_pc;
+        if INSTRUMENTED && self.command_counters {
+            self.record_block_pc_hit(plan, block.ifend_pc);
+        }
+        consumed += 1;
+        st.if_stack.pop();
+        st.base_a = st.if_stack.len() as u8;
+        st.pc = block.ifend_pc.wrapping_add(1);
+        Some(BlockRun {
+            result: Ok(StepOutcome::Continue),
+            consumed,
+            completed: true,
+        })
+    }
+
+    fn prepare_tight_loop(
+        &self,
+        st: &mut ExecState,
+        tight: &TightLoop,
+        iterations: i64,
+    ) -> Option<smallvec::SmallVec<[PreparedTightOp; 64]>> {
+        let caches = self.build_tight_op_caches(&*st, &tight.body)?;
+        let mut overlay = TightScalarOverlay::new();
+        let mut prepared: smallvec::SmallVec<[PreparedTightOp; 64]> =
+            smallvec::SmallVec::new();
+        for iter in 1..=iterations {
+            st.loops.last_mut()?.counter = iter;
+            self.prepare_tight_ops(
+                st,
+                &tight.body,
+                &mut overlay,
+                &mut prepared,
+                Some(&caches),
+            )?;
+        }
+        Some(prepared)
+    }
+
+    /// 循环体里与 `_LC`/循环内写入标量无关的下标(常量/不变标量)只求值并
+    /// 校验一次 flat 偏移,后续轮次直接复用;任一下标不是不变形态则留待
+    /// 逐轮求值(仍走同一预校验流程)。
+    fn build_tight_op_caches(
+        &self,
+        st: &ExecState,
+        body: &[TightOp],
+    ) -> Option<smallvec::SmallVec<[TightOpCache; 16]>> {
+        let mut written: smallvec::SmallVec<[VarRef; 16]> = smallvec::SmallVec::new();
+        for op in body {
+            if let TightOp::LetScalarInt { dst, .. } = op {
+                let var = dst.var_ref();
+                if var.id < self.sys_count {
+                    return None;
+                }
+                written.push(var);
+            }
+        }
+        let slot_invariant = |slot: &VarSlotRef| {
+            let var = slot.var_ref();
+            var.id >= self.sys_count && !written.contains(&var)
+        };
+        let index_invariant = |index: &IndexPlan| match index {
+            IndexPlan::Const(_) => true,
+            IndexPlan::Var(slot) | IndexPlan::VarOpConst { var: slot, .. } => {
+                slot_invariant(slot)
+            }
+        };
+        let mut out: smallvec::SmallVec<[TightOpCache; 16]> =
+            smallvec::SmallVec::with_capacity(body.len());
+        for op in body {
+            let (dst, src) = match op {
+                TightOp::LetScalarInt { .. } => {
+                    (TightIndexCache::Varying, TightCopySourceCache::NotCopy)
+                }
+                TightOp::LetArrayIntValue {
+                    dst: var, indices, ..
+                } => {
+                    let dst = if indices.iter().all(&index_invariant) {
+                        let (idx, n) = self.eval_tight_indices(st, indices, None)?;
+                        let flat = self.checked_indexed_offset(
+                            var.var_ref(),
+                            &idx[..n],
+                            crate::value::ElemType::Int,
+                        )?;
+                        TightIndexCache::Flat(flat)
+                    } else {
+                        TightIndexCache::Varying
+                    };
+                    (dst, TightCopySourceCache::NotCopy)
+                }
+                TightOp::LetArrayStrConst {
+                    dst: var, indices, ..
+                } => {
+                    let dst = if indices.iter().all(&index_invariant) {
+                        let (idx, n) = self.eval_tight_indices(st, indices, None)?;
+                        let flat = self.checked_indexed_offset(
+                            var.var_ref(),
+                            &idx[..n],
+                            crate::value::ElemType::Str,
+                        )?;
+                        TightIndexCache::Flat(flat)
+                    } else {
+                        TightIndexCache::Varying
+                    };
+                    (dst, TightCopySourceCache::NotCopy)
+                }
+                TightOp::LetArrayCopy {
+                    dst: dvar,
+                    indices,
+                    rhs,
+                    ..
+                } => {
+                    let ops = rhs.ops.as_ref();
+                    if ops.len() < 3 {
+                        return None;
+                    }
+                    let ExprOp::PushRef(slot) = &ops[0] else {
+                        return None;
+                    };
+                    if !matches!(ops[ops.len() - 1], ExprOp::ArrayLoad) {
+                        return None;
+                    }
+                    let svar = slot.var_ref();
+                    if svar.id < self.sys_count {
+                        return None;
+                    }
+                    let ty = self.store.slot(svar)?.ty;
+                    if !matches!(
+                        ty,
+                        crate::value::ElemType::Int | crate::value::ElemType::Str
+                    ) {
+                        return None;
+                    }
+                    let src_ops = &ops[1..ops.len() - 1];
+                    let src = if tight_expr_ops_are_pure_int(src_ops)
+                        && src_ops.iter().all(|op| match op {
+                            ExprOp::LoadVar(slot) => slot_invariant(slot),
+                            _ => true,
+                        })
+                    {
+                        let (_, sidx, sn) =
+                            self.parse_pure_array_access_ops(st, ops, None)?;
+                        let flat =
+                            self.checked_indexed_offset(svar, &sidx[..sn], ty)?;
+                        TightCopySourceCache::Flat {
+                            var: svar,
+                            ty,
+                            flat,
+                        }
+                    } else {
+                        TightCopySourceCache::Varying { var: svar, ty }
+                    };
+                    let dst = if indices.iter().all(&index_invariant) {
+                        let (idx, n) = self.eval_tight_indices(st, indices, None)?;
+                        let flat =
+                            self.checked_indexed_offset(dvar.var_ref(), &idx[..n], ty)?;
+                        TightIndexCache::Flat(flat)
+                    } else {
+                        TightIndexCache::Varying
+                    };
+                    (dst, src)
+                }
+            };
+            out.push(TightOpCache { dst, src });
+        }
+        Some(out)
+    }
+
+    fn prepare_tight_ops(
+        &self,
+        st: &ExecState,
+        body: &[TightOp],
+        overlay: &mut TightScalarOverlay,
+        prepared: &mut smallvec::SmallVec<[PreparedTightOp; 64]>,
+        caches: Option<&[TightOpCache]>,
+    ) -> Option<()> {
+        for (op_index, op) in body.iter().enumerate() {
+            let cache = caches.and_then(|list| list.get(op_index)).copied();
+            match op {
+                    TightOp::LetScalarInt { dst, rhs, .. } => {
+                        let var = dst.var_ref();
+                        if var.id < self.sys_count {
+                            return None;
+                        }
+                        let slot = self.store.slot(var)?;
+                        if slot.ty != crate::value::ElemType::Int || !slot.is_scalar() {
+                            return None;
+                        }
+                        let value = self.eval_plan_int_pure_mode(st, rhs, Some(&*overlay))?;
+                        if !overlay.set(var, value) {
+                            return None;
+                        }
+                        prepared.push(PreparedTightOp::ScalarInt { var, value });
+                    }
+                    TightOp::LetArrayIntValue {
+                        dst, indices, rhs, ..
+                    } => {
+                        let var = dst.var_ref();
+                        if var.id < self.sys_count {
+                            return None;
+                        }
+                        let flat = match cache.map(|c| c.dst) {
+                            Some(TightIndexCache::Flat(flat)) => flat,
+                            _ => {
+                                let (idx, n) = self.eval_tight_indices(
+                                    st,
+                                    indices,
+                                    Some(&*overlay),
+                                )?;
+                                self.checked_indexed_offset(
+                                    var,
+                                    &idx[..n],
+                                    crate::value::ElemType::Int,
+                                )?
+                            }
+                        };
+                        let value = self.eval_plan_int_pure_mode(st, rhs, Some(&*overlay))?;
+                        prepared.push(PreparedTightOp::ArrayInt { var, flat, value });
+                    }
+                    TightOp::LetArrayStrConst { dst, indices, .. } => {
+                        let var = dst.var_ref();
+                        if var.id < self.sys_count {
+                            return None;
+                        }
+                        let flat = match cache.map(|c| c.dst) {
+                            Some(TightIndexCache::Flat(flat)) => flat,
+                            _ => {
+                                let (idx, n) = self.eval_tight_indices(
+                                    st,
+                                    indices,
+                                    Some(&*overlay),
+                                )?;
+                                self.checked_indexed_offset(
+                                    var,
+                                    &idx[..n],
+                                    crate::value::ElemType::Str,
+                                )?
+                            }
+                        };
+                        prepared.push(PreparedTightOp::StrConst {
+                            var,
+                            flat,
+                            op_index: op_index as u16,
+                        });
+                    }
+                    TightOp::LetArrayCopy {
+                        dst, indices, rhs, ..
+                    } => {
+                        let dvar = dst.var_ref();
+                        if dvar.id < self.sys_count {
+                            return None;
+                        }
+                        let (svar, ty, src_flat) = match cache.map(|c| c.src) {
+                            Some(TightCopySourceCache::Flat { var, ty, flat }) => {
+                                (var, ty, flat)
+                            }
+                            Some(TightCopySourceCache::Varying { var, ty }) => {
+                                let (_, sidx, sn) = self.parse_pure_array_access_ops(
+                                    st,
+                                    &rhs.ops,
+                                    Some(&*overlay),
+                                )?;
+                                let flat =
+                                    self.checked_indexed_offset(var, &sidx[..sn], ty)?;
+                                (var, ty, flat)
+                            }
+                            Some(TightCopySourceCache::NotCopy) => return None,
+                            None => {
+                                let (svar, sidx, sn) = self.parse_pure_array_access_ops(
+                                    st,
+                                    &rhs.ops,
+                                    Some(&*overlay),
+                                )?;
+                                let ty = self.store.slot(svar)?.ty;
+                                if !matches!(
+                                    ty,
+                                    crate::value::ElemType::Int | crate::value::ElemType::Str
+                                ) {
+                                    return None;
+                                }
+                                let flat =
+                                    self.checked_indexed_offset(svar, &sidx[..sn], ty)?;
+                                (svar, ty, flat)
+                            }
+                        };
+                        let dst_flat = match cache.map(|c| c.dst) {
+                            Some(TightIndexCache::Flat(flat)) => flat,
+                            _ => {
+                                let (didx, dn) = self.eval_tight_indices(
+                                    st,
+                                    indices,
+                                    Some(&*overlay),
+                                )?;
+                                self.checked_indexed_offset(dvar, &didx[..dn], ty)?
+                            }
+                        };
+                        match ty {
+                            crate::value::ElemType::Int => {
+                                prepared.push(PreparedTightOp::CopyInt {
+                                    src: svar,
+                                    src_flat,
+                                    dst: dvar,
+                                    dst_flat,
+                                });
+                            }
+                            crate::value::ElemType::Str => {
+                                prepared.push(PreparedTightOp::CopyStr {
+                                    src: svar,
+                                    src_flat,
+                                    dst: dvar,
+                                    dst_flat,
+                                });
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+        Some(())
+    }
+
+    fn execute_prepared_tight(&mut self, body: &[TightOp], prepared: &[PreparedTightOp]) {
+        for item in prepared {
+            match *item {
+                PreparedTightOp::ScalarInt { var, value } => {
+                    let ok = self.store.write_scalar_int(var, value);
+                    debug_assert!(ok, "tight scalar write prevalidated");
+                    let _ = ok;
+                }
+                PreparedTightOp::ArrayInt { var, flat, value } => {
+                    self.store.write_flat_int(var, flat, value);
+                }
+                PreparedTightOp::StrConst {
+                    var,
+                    flat,
+                    op_index,
+                } => {
+                    let TightOp::LetArrayStrConst { bytes, .. } = &body[op_index as usize] else {
+                        unreachable!("prepared str const index");
+                    };
+                    self.store.write_flat_str_copy(var, flat, bytes);
+                }
+                PreparedTightOp::CopyInt {
+                    src,
+                    src_flat,
+                    dst,
+                    dst_flat,
+                } => {
+                    let value = self
+                        .store
+                        .read_flat_int(src, src_flat)
+                        .expect("tight int copy source prevalidated");
+                    self.store.write_flat_int(dst, dst_flat, value);
+                }
+                PreparedTightOp::CopyStr {
+                    src,
+                    src_flat,
+                    dst,
+                    dst_flat,
+                } => {
+                    let bytes = self
+                        .store
+                        .read_flat_str_owned(src, src_flat)
+                        .expect("tight str copy source prevalidated");
+                    self.store.write_flat_str_owned(dst, dst_flat, bytes);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_tight_indices(
+        &self,
+        st: &ExecState,
+        indices: &[IndexPlan],
+        overlay: Option<&TightScalarOverlay>,
+    ) -> Option<([i64; 8], usize)> {
+        let n = indices.len();
+        if n > 8 {
+            return None;
+        }
+        let mut out = [0i64; 8];
+        for (j, index) in indices.iter().enumerate() {
+            out[j] = self.eval_index_plan_pure_mode(st, index, overlay)?;
+        }
+        Some((out, n))
+    }
+
+    /// 校验用户数组槽类型与下标并返回 flat 偏移;与读写快路径同口径。
+    #[inline]
+    fn checked_indexed_offset(
+        &self,
+        var: VarRef,
+        indices: &[i64],
+        want_ty: crate::value::ElemType,
+    ) -> Option<usize> {
+        let slot = self.store.slot(var)?;
+        if slot.ty != want_ty {
+            return None;
+        }
+        let flat = if indices.is_empty() {
+            if slot.is_scalar() {
+                0
+            } else {
+                return None;
+            }
+        } else if self.store.partial_index && indices.len() < slot.dims.len() {
+            crate::value::linear_offset_prefix_for(Some(var), &slot.dims, indices).ok()?
+        } else {
+            crate::value::linear_offset_for(Some(var), &slot.dims, indices).ok()?
+        };
+        (flat < slot.data.len()).then_some(flat)
+    }
+
+    fn record_tight_if_hits(
+        &mut self,
+        plan: &CompiledScript,
+        ir: usize,
+        tight: &TightIf,
+        truthy: bool,
+    ) {
+        if let Some(&opcode) = plan.opcodes.get(ir) {
+            if let Some(hit) = self.command_hits.get_mut(usize::from(opcode)) {
+                *hit = hit.saturating_add(1);
+            }
+        }
+        if let Some(&opcode) = plan.opcodes.get(tight.ifend_pc as usize) {
+            if let Some(hit) = self.command_hits.get_mut(usize::from(opcode)) {
+                *hit = hit.saturating_add(1);
+            }
+        }
+        if truthy {
+            for op in &tight.body {
+                if let Some(hit) = self.command_hits.get_mut(usize::from(op.opcode())) {
+                    *hit = hit.saturating_add(1);
+                }
+            }
+            if tight.else_pc != 0 {
+                if let Some(&opcode) = plan.opcodes.get(tight.else_pc as usize - 1) {
+                    if let Some(hit) = self.command_hits.get_mut(usize::from(opcode)) {
+                        *hit = hit.saturating_add(1);
+                    }
+                }
+            }
+        } else if tight.else_pc != 0 {
+            if let Some(&opcode) = plan.opcodes.get(tight.else_pc as usize) {
+                if let Some(hit) = self.command_hits.get_mut(usize::from(opcode)) {
+                    *hit = hit.saturating_add(1);
+                }
+            }
+            for op in &tight.else_body {
+                if let Some(hit) = self.command_hits.get_mut(usize::from(op.opcode())) {
+                    *hit = hit.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn record_tight_loop_hits(
+        &mut self,
+        plan: &CompiledScript,
+        ir: usize,
+        tight: &TightLoop,
+        iterations: i64,
+    ) {
+        if let Some(&opcode) = plan.opcodes.get(ir) {
+            if let Some(hit) = self.command_hits.get_mut(usize::from(opcode)) {
+                *hit = hit.saturating_add(1);
+            }
+        }
+        let iters = iterations.max(0) as u64;
+        for op in &tight.body {
+            if let Some(hit) = self.command_hits.get_mut(usize::from(op.opcode())) {
+                *hit = hit.saturating_add(iters);
+            }
+        }
+        if let Some(&opcode) = plan.opcodes.get(tight.end_pc as usize) {
+            if let Some(hit) = self.command_hits.get_mut(usize::from(opcode)) {
+                *hit = hit.saturating_add(iters);
+            }
+        }
+    }
+
+    /// `LET array[纯下标] = 常量/纯表达式` 的直写快路径(文本快进与热循环)。
+    /// 仅在目标为普通用户数组且类型/下标匹配时成功;任何不满足/越界/非匹配
+    /// 类型都返回 false 回落 [`Self::plan_exec_let`],诊断与求值顺序不变。
+    #[inline]
+    fn try_let_array_set_fast(
         &mut self,
         st: &ExecState,
         dst: &LValueRef,
         rhs: &ExprProgram,
     ) -> bool {
-        if !rhs.supported || dst.indices.len() != 1 || !dst.indices[0].supported {
+        if !rhs.supported {
             return false;
         }
-        let value = match rhs.ops.as_slice() {
-            [ExprOp::PushInt(value)] => *value,
-            [ExprOp::LoadVar(src)] => {
-                let Some(value) = self.plan_read_scalar_int_opt(st, src) else {
-                    return false;
-                };
-                value
-            }
-            _ => return false,
-        };
-        let index = match dst.indices[0].ops.as_slice() {
-            [ExprOp::PushInt(k)] => *k,
-            [ExprOp::LoadVar(src)] => {
-                let Some(base) = self.plan_read_scalar_int_opt(st, src) else {
-                    return false;
-                };
-                base
-            }
-            [ExprOp::LoadVar(src), ExprOp::PushInt(k), ExprOp::Sub] => {
-                let Some(base) = self.plan_read_scalar_int_opt(st, src) else {
-                    return false;
-                };
-                base.wrapping_sub(*k)
-            }
-            [ExprOp::LoadVar(src), ExprOp::PushInt(k), ExprOp::Add] => {
-                let Some(base) = self.plan_read_scalar_int_opt(st, src) else {
-                    return false;
-                };
-                base.wrapping_add(*k)
-            }
-            _ => return false,
-        };
         let var = self.canonical_var(dst.var.var_ref());
         if var.id < self.sys_count {
             return false;
         }
-        self.store.write_indexed_int(var, &[index], value)
+        let mut indices: smallvec::SmallVec<[i64; 4]> = smallvec::SmallVec::new();
+        for index in &dst.indices {
+            let Some(v) = self.eval_index_plan_pure(st, index) else {
+                return false;
+            };
+            indices.push(v);
+        }
+        if let Some(v) = self.eval_plan_int_pure(st, rhs) {
+            return self.store.write_indexed_int(var, &indices, v);
+        }
+        if let [ExprOp::PushStr(bytes)] = rhs.ops.as_ref() {
+            return self.store.write_indexed_str(var, &indices, bytes);
+        }
+        let Some(value) = self.eval_plan_pure_value(st, rhs) else {
+            return false;
+        };
+        match value {
+            Value::Int(v) => self.store.write_indexed_int(var, &indices, v),
+            Value::Str(bytes) => self.store.write_indexed_str_owned(var, &indices, bytes),
+            _ => false,
+        }
     }
 
     /// 标量 `LET`:不构造下标容器,直接求值/写槽(热路径大头);常量或纯 INT
@@ -2080,7 +4538,7 @@ impl Vm {
     ) -> Result<(), VmError> {
         let var = self.canonical_var(dst.var_ref());
         if op == AssignOp::Set && rhs.supported {
-            let direct = match rhs.ops.as_slice() {
+            let direct = match rhs.ops.as_ref() {
                 [ExprOp::PushInt(v)] => Some(*v),
                 [ExprOp::LoadVar(src)] => self.plan_read_scalar_int_opt(st, src),
                 _ => None,
@@ -2268,24 +4726,28 @@ impl Vm {
         &mut self,
         st: &mut ExecState,
         var: &VarSlotRef,
-        index_exprs: &[ExprProgram],
+        index_exprs: &[IndexPlan],
         op: AssignOp,
         rhs: &ExprProgram,
     ) -> Result<(), VmError> {
         let mut indices: smallvec::SmallVec<[i64; 4]> = smallvec::SmallVec::new();
         for expr in index_exprs {
-            let value = self.eval_plan_expr(st, expr)?;
-            match value {
-                Value::Int(v) => indices.push(v),
-                other => {
-                    return Err(diag::fatal(
-                        code::rt::VAR_TYPE,
-                        Boundary::Script,
-                        format!("下标必须是整数,得到 {}", other.type_name()),
-                    )
-                    .into())
+            let value = if let Some(v) = self.eval_index_plan_pure(st, expr) {
+                v
+            } else {
+                match self.eval_index_plan_value(st, expr)? {
+                    Value::Int(v) => v,
+                    other => {
+                        return Err(diag::fatal(
+                            code::rt::VAR_TYPE,
+                            Boundary::Script,
+                            format!("下标必须是整数,得到 {}", other.type_name()),
+                        )
+                        .into())
+                    }
                 }
-            }
+            };
+            indices.push(value);
         }
         self.plan_exec_let_values(st, var.var_ref(), &indices, op, rhs)
     }
@@ -2306,21 +4768,7 @@ impl Vm {
             )
         })?;
         let init = if let Some(slotref) = init_slotref {
-            let mut indices: smallvec::SmallVec<[i64; 4]> = smallvec::SmallVec::new();
-            for expr in &slotref.indices {
-                let value = self.eval_plan_expr(st, expr)?;
-                match value {
-                    Value::Int(v) => indices.push(v),
-                    other => {
-                        return Err(diag::fatal(
-                            code::rt::VAR_TYPE,
-                            Boundary::Script,
-                            format!("下标必须是整数,得到 {}", other.type_name()),
-                        )
-                        .into())
-                    }
-                }
-            }
+            let indices = self.eval_lvalue_indices(st, &slotref.indices)?;
             let var = slotref.var.var_ref();
             let is_str_array = self
                 .store
@@ -2357,8 +4805,11 @@ impl Vm {
 
     #[inline]
     fn plan_condition(&mut self, st: &ExecState, cond: &ExprProgram) -> Result<bool, VmError> {
+        if let Some(v) = self.eval_plan_int_pure(st, cond) {
+            return Ok(v != 0);
+        }
         if !cond.int_flavor {
-            match cond.ops.as_slice() {
+            match cond.ops.as_ref() {
                 [ExprOp::PushInt(k)] => return Ok(*k != 0),
                 [ExprOp::PushFloat(f)] => return Ok(*f != 0.0),
                 [ExprOp::LoadVar(slot)] => {
@@ -2596,10 +5047,13 @@ impl Vm {
             return Err(crate::task::nesting_error("LOOP", st.loops.len(), NEST_LIMIT).into());
         }
         let limit = match limit {
-            Some(expr) => {
-                let v = self.eval_plan_expr(st, expr)?;
-                v.to_int_param()?
-            }
+            Some(expr) => match self.eval_plan_int_pure(st, expr) {
+                Some(v) => v,
+                None => {
+                    let v = self.eval_plan_expr(st, expr)?;
+                    v.to_int_param()?
+                }
+            },
             None => -1,
         };
         st.loops.push(LoopFrame {
@@ -2659,21 +5113,7 @@ impl Vm {
             let mut arg_ord = 0u32;
             for arg in &args.args {
                 let value = if let Some(slotref) = &arg.ref_slot {
-                    let mut indices: smallvec::SmallVec<[i64; 4]> = smallvec::SmallVec::new();
-                    for expr in &slotref.indices {
-                        let value = self.eval_plan_expr(st, expr)?;
-                        match value {
-                            Value::Int(v) => indices.push(v),
-                            other => {
-                                return Err(diag::fatal(
-                                    code::rt::VAR_TYPE,
-                                    Boundary::Script,
-                                    format!("下标必须是整数,得到 {}", other.type_name()),
-                                )
-                                .into())
-                            }
-                        }
-                    }
+                    let indices = self.eval_lvalue_indices(st, &slotref.indices)?;
                     let var = slotref.var.var_ref();
                     let is_str_array = self
                         .store
@@ -3009,6 +5449,413 @@ impl Vm {
         )?;
         Ok(StepOutcome::Continue)
     }
+}
+
+fn i64_decimal_len(v: i64) -> usize {
+    let mut n = v.unsigned_abs();
+    let mut len = usize::from(v < 0);
+    if n == 0 {
+        return 1;
+    }
+    while n > 0 {
+        len += 1;
+        n /= 10;
+    }
+    len
+}
+
+fn push_i64_decimal(out: &mut Vec<u8>, v: i64) {
+    if v == 0 {
+        out.push(b'0');
+        return;
+    }
+    if v < 0 {
+        out.push(b'-');
+    }
+    let mut n = v.unsigned_abs();
+    let mut digits = [0u8; 20];
+    let mut pos = digits.len();
+    while n > 0 {
+        pos -= 1;
+        digits[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    out.extend_from_slice(&digits[pos..]);
+}
+
+fn tight_loop_limit_from_expr(limit: &ExprProgram) -> Option<TightLoopLimit> {
+    if !limit.supported || !tight_expr_ops_are_pure_int(&limit.ops) {
+        return None;
+    }
+    match limit.ops.as_ref() {
+        [ExprOp::PushInt(v)] | [ExprOp::PushInt(v), ExprOp::ToIntParam | ExprOp::ToInt] => {
+            if *v <= 0 {
+                None
+            } else {
+                Some(TightLoopLimit::Const(*v))
+            }
+        }
+        _ => Some(TightLoopLimit::Expr(limit.clone())),
+    }
+}
+
+/// 小循环/分支块可容纳命令:全部为不改变控制流、不让出、不产生任务效果
+/// 的 FastOp。其余命令站点不融合,走普通逐条路径。
+fn block_op_supported(op: &FastOp) -> bool {
+    matches!(
+        op,
+        FastOp::Noop { .. }
+            | FastOp::LetScalar { .. }
+            | FastOp::LetArray { .. }
+            | FastOp::LetComplex { .. }
+            | FastOp::Info { .. }
+            | FastOp::Varact { .. }
+            | FastOp::DomainCall { .. }
+            | FastOp::CgLint { .. }
+    )
+}
+
+fn tight_expr_ops_are_pure_int(ops: &[ExprOp]) -> bool {
+    ops.iter().all(|op| {
+        matches!(
+            op,
+            ExprOp::PushInt(_)
+                | ExprOp::LoadVar(_)
+                | ExprOp::Neg
+                | ExprOp::ToInt
+                | ExprOp::ToIntParam
+                | ExprOp::Add
+                | ExprOp::Sub
+                | ExprOp::Mul
+                | ExprOp::Div
+                | ExprOp::Mod
+                | ExprOp::BitAnd
+                | ExprOp::BitOr
+                | ExprOp::BitXor
+                | ExprOp::Eq
+                | ExprOp::Ne
+                | ExprOp::Lt
+                | ExprOp::Le
+                | ExprOp::Gt
+                | ExprOp::Ge
+                | ExprOp::LogAnd
+                | ExprOp::LogOr
+        )
+    })
+}
+
+fn tight_scalar_rhs(rhs: &ExprProgram) -> bool {
+    rhs.supported && tight_expr_ops_are_pure_int(&rhs.ops)
+}
+
+fn tight_array_access_shape(rhs: &ExprProgram) -> bool {
+    rhs.supported
+        && rhs.ops.len() >= 3
+        && matches!(rhs.ops.first(), Some(ExprOp::PushRef(_)))
+        && matches!(rhs.ops.last(), Some(ExprOp::ArrayLoad))
+        && tight_expr_ops_are_pure_int(&rhs.ops[1..rhs.ops.len() - 1])
+}
+
+fn tight_op_from_fast(op: &FastOp, opcode: u8) -> Option<TightOp> {
+    match op {
+        FastOp::LetScalar {
+            dst,
+            op: AssignOp::Set,
+            rhs,
+            ..
+        } if tight_scalar_rhs(rhs) => Some(TightOp::LetScalarInt {
+            dst: *dst,
+            rhs: rhs.clone(),
+            opcode,
+        }),
+        FastOp::LetArray {
+            dst,
+            op: AssignOp::Set,
+            rhs,
+            ..
+        } if dst.indices.len() <= 8 => {
+            if let [ExprOp::PushStr(bytes)] = rhs.ops.as_ref() {
+                Some(TightOp::LetArrayStrConst {
+                    dst: dst.var,
+                    indices: dst.indices.clone(),
+                    bytes: bytes.clone(),
+                    opcode,
+                })
+            } else if tight_array_access_shape(rhs) {
+                Some(TightOp::LetArrayCopy {
+                    dst: dst.var,
+                    indices: dst.indices.clone(),
+                    rhs: rhs.clone(),
+                    opcode,
+                })
+            } else if tight_scalar_rhs(rhs) {
+                Some(TightOp::LetArrayIntValue {
+                    dst: dst.var,
+                    indices: dst.indices.clone(),
+                    rhs: rhs.clone(),
+                    opcode,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TightAffine {
+    slope: i64,
+    offset: i64,
+}
+
+impl TightAffine {
+    #[inline]
+    fn constant(v: i64) -> Self {
+        Self { slope: 0, offset: v }
+    }
+    #[inline]
+    fn at(&self, iter: i64) -> i64 {
+        self.slope
+            .wrapping_mul(iter)
+            .wrapping_add(self.offset)
+    }
+}
+
+struct TightAffineOverlay {
+    vars: [VarRef; 16],
+    vals: [TightAffine; 16],
+    len: usize,
+    written: [VarRef; 16],
+    written_len: usize,
+}
+
+impl TightAffineOverlay {
+    fn new() -> Self {
+        Self {
+            vars: [VarRef::new(VarSpace::At, 0); 16],
+            vals: [TightAffine::constant(0); 16],
+            len: 0,
+            written: [VarRef::new(VarSpace::At, 0); 16],
+            written_len: 0,
+        }
+    }
+    fn mark_written(&mut self, var: VarRef) {
+        if self.written_len < self.written.len() {
+            self.written[self.written_len] = var;
+            self.written_len += 1;
+        }
+    }
+    fn is_written(&self, var: VarRef) -> bool {
+        for i in 0..self.written_len {
+            if self.written[i] == var {
+                return true;
+            }
+        }
+        false
+    }
+    #[inline]
+    fn get(&self, var: VarRef) -> Option<TightAffine> {
+        for i in 0..self.len {
+            if self.vars[i] == var {
+                return Some(self.vals[i]);
+            }
+        }
+        None
+    }
+    #[inline]
+    fn set(&mut self, var: VarRef, val: TightAffine) -> bool {
+        for i in 0..self.len {
+            if self.vars[i] == var {
+                self.vals[i] = val;
+                return true;
+            }
+        }
+        if self.len >= self.vars.len() {
+            return false;
+        }
+        self.vars[self.len] = var;
+        self.vals[self.len] = val;
+        self.len += 1;
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BulkTightOp {
+    ScalarInt {
+        var: VarRef,
+        value: TightAffine,
+    },
+    ArrayInt {
+        var: VarRef,
+        start_flat: usize,
+        step: isize,
+        value: TightAffine,
+    },
+    StrConst {
+        var: VarRef,
+        start_flat: usize,
+        step: isize,
+        op_index: u16,
+    },
+    CopyInt {
+        src: VarRef,
+        src_start: usize,
+        src_step: isize,
+        dst: VarRef,
+        dst_start: usize,
+        dst_step: isize,
+    },
+    CopyStr {
+        src: VarRef,
+        src_start: usize,
+        src_step: isize,
+        dst: VarRef,
+        dst_start: usize,
+        dst_step: isize,
+    },
+}
+
+fn bulk_op_vars(op: &BulkTightOp) -> ([Option<VarRef>; 2], [Option<VarRef>; 2]) {
+    match *op {
+        BulkTightOp::ScalarInt { var, .. }
+        | BulkTightOp::ArrayInt { var, .. }
+        | BulkTightOp::StrConst { var, .. } => ([Some(var), None], [None, None]),
+        BulkTightOp::CopyInt { src, dst, .. } | BulkTightOp::CopyStr { src, dst, .. } => {
+            ([Some(dst), None], [Some(src), None])
+        }
+    }
+}
+
+fn bulk_vars_overlap(a: &[Option<VarRef>; 2], b: &[Option<VarRef>; 2]) -> bool {
+    a.iter().flatten().any(|x| b.iter().flatten().any(|y| x == y))
+}
+
+fn bulk_op_major_ok(bulk: &[BulkTightOp]) -> bool {
+    for i in 0..bulk.len() {
+        let (wi, ri) = bulk_op_vars(&bulk[i]);
+        for j in i + 1..bulk.len() {
+            let (wj, rj) = bulk_op_vars(&bulk[j]);
+            if bulk_vars_overlap(&wi, &wj)
+                || bulk_vars_overlap(&wi, &rj)
+                || bulk_vars_overlap(&wj, &ri)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+enum PreparedTightOp {
+    ScalarInt {
+        var: VarRef,
+        value: i64,
+    },
+    ArrayInt {
+        var: VarRef,
+        flat: usize,
+        value: i64,
+    },
+    StrConst {
+        var: VarRef,
+        flat: usize,
+        op_index: u16,
+    },
+    CopyInt {
+        src: VarRef,
+        src_flat: usize,
+        dst: VarRef,
+        dst_flat: usize,
+    },
+    CopyStr {
+        src: VarRef,
+        src_flat: usize,
+        dst: VarRef,
+        dst_flat: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum TightIndexCache {
+    Varying,
+    Flat(usize),
+}
+
+#[derive(Clone, Copy)]
+enum TightCopySourceCache {
+    NotCopy,
+    Varying {
+        var: VarRef,
+        ty: crate::value::ElemType,
+    },
+    Flat {
+        var: VarRef,
+        ty: crate::value::ElemType,
+        flat: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct TightOpCache {
+    dst: TightIndexCache,
+    src: TightCopySourceCache,
+}
+
+struct TightScalarOverlay {
+    vars: [VarRef; 16],
+    vals: [i64; 16],
+    len: usize,
+}
+
+impl TightScalarOverlay {
+    fn new() -> Self {
+        Self {
+            vars: [VarRef::new(VarSpace::At, 0); 16],
+            vals: [0; 16],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn get(&self, var: VarRef) -> Option<i64> {
+        for i in 0..self.len {
+            if self.vars[i] == var {
+                return Some(self.vals[i]);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn set(&mut self, var: VarRef, value: i64) -> bool {
+        for i in 0..self.len {
+            if self.vars[i] == var {
+                self.vals[i] = value;
+                return true;
+            }
+        }
+        if self.len >= self.vars.len() {
+            return false;
+        }
+        self.vars[self.len] = var;
+        self.vals[self.len] = value;
+        self.len += 1;
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PureIntSlot {
+    Int(i64),
+    Ref(VarRef),
+}
+
+#[inline]
+fn pure_int_binop(op: &ExprOp, lhs: i64, rhs: i64) -> Option<i64> {
+    let byte = expr_op_to_byte(op)?;
+    crate::expr::binary_int_i64(byte, lhs, rhs).as_int()
 }
 
 fn assign_op_code(op: AssignOp) -> u8 {

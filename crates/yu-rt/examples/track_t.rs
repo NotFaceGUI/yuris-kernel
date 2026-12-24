@@ -29,8 +29,11 @@ fn main() {
     let r = VarRef::new(VarSpace::Dollar, t_id);
     match vm.store().slot(r) {
         Some(s) => {
-            let nz: Vec<(usize, String)> = s
-                .data
+            let Some(values) = s.data.as_generic() else {
+                println!("no string data");
+                return;
+            };
+            let nz: Vec<(usize, String)> = values
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| matches!(v, yu_rt::value::Value::Str(b) if !b.is_empty()))
@@ -38,7 +41,9 @@ fn main() {
                     (
                         i,
                         match v {
-                            yu_rt::value::Value::Str(b) => String::from_utf8_lossy(b).into_owned(),
+                            yu_rt::value::Value::Str(b) => {
+                                String::from_utf8_lossy(b).into_owned()
+                            }
                             _ => String::new(),
                         },
                     )
@@ -48,7 +53,7 @@ fn main() {
             println!(
                 "after dims={:?} nonempty={} first: {:?}",
                 s.dims,
-                s.data
+                values
                     .iter()
                     .filter(|v| matches!(v, yu_rt::value::Value::Str(b) if !b.is_empty()))
                     .count(),

@@ -313,6 +313,8 @@ pub struct GfxState {
     /// `CG` 参数槽 → 参数名(启动期一次投影;`CG` 单帧数万次,旧路径每个
     /// 参数都做一次 `yscm.index_of` 哈希查找)。
     cg_names: Vec<Option<std::rc::Rc<str>>>,
+    /// `CG[LINT=...]` 快路径缓存的名字(与 `cg_names` 同源)。
+    cg_lint_name: Option<std::rc::Rc<str>>,
     /// `CGACT`/`CGEND` 的参数名表(同 `cg_names`:启动期投影,#7)。
     cgact_names: Vec<Option<std::rc::Rc<str>>>,
     cgend_names: Vec<Option<std::rc::Rc<str>>>,
@@ -591,6 +593,11 @@ impl GfxState {
             Some(names) => names.to_vec(),
             None => Vec::new(),
         });
+        let cg_lint_name = cg_names
+            .iter()
+            .flatten()
+            .find(|name| name.as_ref() == "LINT")
+            .cloned();
         let cgact_names = alias_legacy_layer_names(match params.names_for("CGACT") {
             Some(names) => names.to_vec(),
             None => Vec::new(),
@@ -633,6 +640,7 @@ impl GfxState {
             cur_call: None,
             cur_call_cmd: String::new(),
             cg_names,
+            cg_lint_name,
             cgact_names,
             cgend_names,
             menu_names,
@@ -1410,7 +1418,34 @@ impl GfxState {
     }
 
     fn prune_snapshot_meta(&mut self) {
-        let live = self.live_snapshot_ids();
+        if self.snapshot_meta.is_empty() {
+            return;
+        }
+        let mut live: rustc_hash::FxHashSet<CopyId> = rustc_hash::FxHashSet::default();
+        live.reserve(self.snapshot_meta.len().saturating_mul(2));
+        for node in self.nodes.values() {
+            if let TextureRef::Snapshot(id) = &node.layer.texture {
+                live.insert(*id);
+            }
+            if let Some(id) = node.layer.display_rect {
+                live.insert(id);
+            }
+        }
+        loop {
+            let before = live.len();
+            for (from, meta) in &self.snapshot_meta {
+                if live.contains(from) {
+                    if let Some(src) = meta.source {
+                        if !live.contains(&src) {
+                            live.insert(src);
+                        }
+                    }
+                }
+            }
+            if live.len() == before {
+                break;
+            }
+        }
         self.snapshot_meta.retain(|id, _| live.contains(id));
     }
 
@@ -3393,7 +3428,135 @@ impl GfxState {
         self.apply_cg_inner(args);
     }
 
+    /// `CG[ID,LINT]` 常见更新形态的宿主快路径(Plan IR 特化 `CG` 调用)。
+    ///
+    /// 与通用路径逐项同语义:先执行 `on_domain` 的帧/定位上下文设置,再走
+    /// `try_apply_cg_lint_parts`;任何不满足(组层/转场层/层不存在/trace
+    /// 开启)都返回 `false`,由 VM 回退通用 `apply_domain` 路径处理。
+    pub fn apply_cg_lint_fast_int(
+        &mut self,
+        id: &[u8],
+        lint: i64,
+        frame: u64,
+        script: Option<u32>,
+        pc: Option<u32>,
+    ) -> bool {
+        if gfx_cmd_trace() {
+            return false;
+        }
+        let Some(lint_name) = self.cg_lint_name.clone() else {
+            return false;
+        };
+        self.invalidate_frame();
+        self.frame = frame;
+        self.cur_call = script.zip(pc);
+        self.cur_call_cmd.clear();
+        self.cur_call_cmd.push_str("CG");
+        let applied =
+            self.try_apply_cg_lint_parts(id, EngineValue::Int(lint), lint_name);
+        self.cur_call = None;
+        applied
+    }
+
+    /// `CG[ID=..., LINT=<整数>]` 更新已存在图像层的热路径。
+    ///
+    /// 只跳过通用参数解析/SmallVec/`apply_layer_params` 扫描;语义与通用路径
+    /// 相同(状态重置、LINT 留档、emote 探测)。任一条件不满足返回 `false`,
+    /// 调用方走完整通用路径且此函数未写状态。
+    fn try_apply_cg_lint_fast(&mut self, args: &[ArgValue]) -> bool {
+        if args.len() != 2 {
+            return false;
+        }
+        let mut id: Option<&[u8]> = None;
+        let mut lint: Option<EngineValue> = None;
+        let mut lint_name: Option<std::rc::Rc<str>> = None;
+        for a in args {
+            let Some(name) = self
+                .cg_names
+                .get(usize::from(a.slot))
+                .and_then(|x| x.as_deref())
+            else {
+                return false;
+            };
+            match name {
+                "ID" => match &a.value {
+                    Value::Str(b) => {
+                        if b.ends_with(b"/") {
+                            return false;
+                        }
+                        id = Some(b.as_slice());
+                    }
+                    _ => return false,
+                },
+                "LINT" => {
+                    let v = EngineValue::from_value(&a.value);
+                    if v.as_int().is_none() {
+                        return false;
+                    }
+                    lint = Some(v);
+                    lint_name = self.cg_names.get(usize::from(a.slot)).cloned().flatten();
+                }
+                _ => return false,
+            }
+        }
+        let (Some(id), Some(lint), Some(lint_name)) = (id, lint, lint_name) else {
+            return false;
+        };
+        self.try_apply_cg_lint_parts(id, lint, lint_name)
+    }
+
+    fn try_apply_cg_lint_parts(
+        &mut self,
+        id: &[u8],
+        lint: EngineValue,
+        lint_name: std::rc::Rc<str>,
+    ) -> bool {
+        if id.ends_with(b"/") {
+            return false;
+        }
+        let parsed = path::normalize(id, None, false);
+        let Some(node) = self.nodes.get_mut(&parsed.path) else {
+            return false;
+        };
+        if node.layer.is_group()
+            || node
+                .layer
+                .transition
+                .as_ref()
+                .is_some_and(|t| t.tid_raw.is_some())
+        {
+            return false;
+        }
+        let layer = Arc::make_mut(&mut node.layer);
+        layer.param_status = LayerStatus::Executable;
+        if layer.extra.get(&*lint_name) != Some(&lint) {
+            layer.extra.insert(lint_name, lint);
+        }
+        if layer.extra.contains_key("MODE") {
+            mark_param_unimplemented(layer, "gfx.blend.unsupported");
+        } else {
+            match layer.blend.confidence() {
+                BlendConfidence::Unverified => {
+                    mark_param_unimplemented(layer, "gfx.blend.unverified")
+                }
+                BlendConfidence::Unimplemented => {
+                    mark_param_unimplemented(layer, "gfx.blend.unsupported")
+                }
+                _ => {}
+            }
+        }
+        let need_emote = matches!(layer.texture, TextureRef::Asset(_));
+        layer.refresh_status();
+        if need_emote {
+            self.note_emote_layer(&parsed.path);
+        }
+        true
+    }
+
     fn apply_cg_inner(&mut self, args: &[ArgValue]) {
+        if self.try_apply_cg_lint_fast(args) {
+            return;
+        }
         // 直接消费事件参数,不经 `resolved_owned` 中间层:那里会先 clone 一份
         // `Value`(字符串 = 一次堆复制),`EngineValue::from_value` 再 clone
         // 一次。`CG` 单帧 4 万次 × 12 参数,双重克隆是它单价的主成分。
@@ -3545,7 +3708,9 @@ impl GfxState {
             self.push_diag("CG", d);
         }
 
-        let existing = self.nodes.get(&parsed.path).map(|n| n.layer.is_group());
+        let existing_node = self.nodes.get(&parsed.path);
+        let existing = existing_node.map(|n| n.layer.is_group());
+        let existing_rect = existing_node.and_then(|n| n.layer.display_rect);
         if is_dir {
             if existing == Some(false) {
                 self.push_diag(
@@ -3719,11 +3884,11 @@ impl GfxState {
         // 单轴 `SX/SY` 的缺省轴要取 COPY 区域矩形(官方读 `+0x78/+0x7c`
         // 的当前值),不能取 COPY 前遗留的 `Image.size`。`Some(None)` 保留
         // “有矩形但当前不可解析”的权威性,避免回落到旧尺寸。
-        let copy_rect = self.nodes.get(&parsed.path).and_then(|n| {
-            n.layer
-                .display_rect
-                .map(|id| self.snapshot_display_size(id))
-        });
+        let copy_rect = if had_file {
+            None
+        } else {
+            existing_rect.map(|id| self.snapshot_display_size(id))
+        };
         let diags = {
             let node = self
                 .nodes
@@ -7259,7 +7424,9 @@ fn apply_layer_params(
             // - `REMALLOC`:引擎写字节字段 `+0x99`(`0x42b6a4`),消费方未定位;
             //   `es_Sprite.yst:8652` 的注释是「//メモリ再確保しない」。
             "LINT" | "LINT2" | "REMALLOC" => {
-                layer.extra.insert(std::rc::Rc::clone(name), value.clone());
+                if layer.extra.get(&**name) != Some(value) {
+                    layer.extra.insert(std::rc::Rc::clone(name), value.clone());
+                }
             }
             // `TSX`/`TSY`/`MFILE`/`CASH`:引擎 CG 处理体(入口 `0x42a514`,
             // `mov eax,1; call 0x429fd1`)**从不读取**这四个槽位 —— 全量扫描

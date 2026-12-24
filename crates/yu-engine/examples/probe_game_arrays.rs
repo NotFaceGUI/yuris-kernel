@@ -42,6 +42,8 @@ fn main() {
         }
         let items: Vec<(usize, String)> = slot
             .data
+            .as_generic()
+            .unwrap_or(&[])
             .iter()
             .enumerate()
             .filter_map(|(i, v)| match v {

@@ -2329,6 +2329,39 @@ fn nonvisual_cg_params_are_archived_without_unimplemented() {
     );
 }
 
+/// `CG[ID,LINT]` 宿主快路径与通用路径同语义:已有图像层写入 LINT;
+/// 层不存在/组层时返回 false 交由 VM 回落通用路径。
+#[test]
+fn cg_lint_fast_host_path_updates_existing_image_layer() {
+    let table = table();
+    let mut gfx = state();
+    gfx.consume_events(&[
+        frame_start(1),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("L")),
+                arg(&table, "CG", "FILE", s("cg/x")),
+            ],
+        ),
+        frame_end(1),
+    ]);
+    assert!(gfx.apply_cg_lint_fast_int(b"L", 7, 2, Some(5), Some(9)));
+    let f = gfx.frame();
+    let l = layer(&f, ":/W0/L");
+    assert_eq!(l.extra.get("LINT"), Some(&yu_gfx::EngineValue::Int(7)));
+    // 层不存在 → 不接管,回落通用 CG 处理(通用路径负责缺失层诊断)。
+    assert!(!gfx.apply_cg_lint_fast_int(b"NO.SUCH", 7, 2, Some(5), Some(9)));
+    // 组层(目录形 ID)→ 不接管。
+    gfx.consume_events(&[
+        frame_start(3),
+        call(3, "CG", vec![arg(&table, "CG", "ID", s("G/"))]),
+        frame_end(3),
+    ]);
+    assert!(!gfx.apply_cg_lint_fast_int(b"G/", 3, 4, Some(5), Some(10)));
+}
+
 /// `CG[… X+=v]`(参数种类 2)是**增量**,不是赋值。
 ///
 /// 证据:0.495 窗口 `+2` 的 u16 高字节 = 官方参数类型字节 ——

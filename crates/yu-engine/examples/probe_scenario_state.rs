@@ -3,7 +3,7 @@
 use std::path::Path;
 use yu_engine::project::Project;
 use yu_rt::input::InputTimeline;
-use yu_rt::value::{Value, VarRef, VarSpace};
+use yu_rt::value::{VarRef, VarSpace};
 use yu_rt::{BootConfig, Vm};
 
 fn main() {
@@ -40,10 +40,10 @@ fn main() {
     if let Some((_, arr)) = store.iter().find(|(r, slot)| {
         r.space == VarSpace::At && r.id == 1177 && !slot.dims.is_empty()
     }) {
-        let mut shown = 0usize;
-        for (i, v) in arr.data.iter().enumerate() {
-            if let Value::Int(n) = v {
-                if n != &0 {
+        if let Some(values) = arr.data.as_int() {
+            let mut shown = 0usize;
+            for (i, n) in values.iter().enumerate() {
+                if *n != 0 {
                     println!("@1177[{i}] = {n}");
                     shown += 1;
                     if shown >= 40 {
@@ -51,10 +51,10 @@ fn main() {
                     }
                 }
             }
+            println!("@1177 nonzero shown={shown}");
         }
-        println!("@1177 nonzero shown={shown}");
         for idx in [141usize * 256 + 44, 44 * 256 + 141, 141 * 256 + 45, 142 * 256 + 44, 141 * 256 + 0, 0] {
-            let v = arr.data.get(idx).map(|v| format!("{v:?}")).unwrap_or_default();
+            let v = arr.data.get_value(idx).map(|v| format!("{v:?}")).unwrap_or_default();
             println!("@1177[{idx}] = {v}");
         }
     }

@@ -16,15 +16,18 @@ fn main() {
     vm.tick_at(0, &InputTimeline::new());
     let r = VarRef::new(VarSpace::Dollar, 1111);
     if let Some(s) = vm.store().slot(r) {
-        let rows: BTreeSet<usize> = s
-            .data
+        let Some(values) = s.data.as_generic() else {
+            println!("no string data");
+            return;
+        };
+        let rows: BTreeSet<usize> = values
             .iter()
             .enumerate()
             .filter(|(_, v)| matches!(v, yu_rt::value::Value::Str(b) if !b.is_empty()))
             .map(|(i, _)| i / 128)
             .collect();
         println!("$T nonempty rows: {rows:?}");
-        println!("$T(18,1) = {:?}", s.data.get(18 * 128 + 1));
+        println!("$T(18,1) = {:?}", s.data.get_value(18 * 128 + 1));
     }
     let gosubs: Vec<String> = vm
         .events()

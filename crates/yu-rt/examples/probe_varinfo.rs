@@ -49,7 +49,7 @@ fn main() {
                     space,
                     id,
                     slot.dims,
-                    &slot.data[..slot.data.len().min(4)]
+                    slot.data.to_values().iter().take(4).collect::<Vec<_>>()
                 );
             }
         }

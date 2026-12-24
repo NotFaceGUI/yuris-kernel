@@ -489,26 +489,134 @@ fn type_mix(op: &str, a: &Value, b: &Value) -> yu_log::Diag {
     )
 }
 
+/// 变量槽底层元素存储。
+///
+/// INT 槽用紧凑 `Vec<i64>`(8B/元素)而不是 `Vec<Value>`(32B/元素),
+/// 热路径读写直接命中整数数组、免 `Value` 枚举判别;其它类型沿用
+/// `Vec<Value>` 保持既有转换语义。
+#[derive(Clone, PartialEq)]
+pub enum SlotData {
+    IntScalar(i64),
+    Int(Vec<i64>),
+    Generic(Vec<Value>),
+}
+
+impl std::fmt::Debug for SlotData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SlotData::IntScalar(v) => write!(f, "[Int({v})]"),
+            SlotData::Int(values) => {
+                write!(f, "[")?;
+                for (i, v) in values.iter().enumerate() {
+                    if i != 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "Int({v})")?;
+                }
+                write!(f, "]")
+            }
+            SlotData::Generic(values) => std::fmt::Debug::fmt(values, f),
+        }
+    }
+}
+
+impl SlotData {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            SlotData::IntScalar(_) => 1,
+            SlotData::Int(v) => v.len(),
+            SlotData::Generic(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 存档/诊断视图(按 `Value` 列表导出;INT 槽复制成 `Value::Int`)。
+    pub fn to_values(&self) -> Vec<Value> {
+        match self {
+            SlotData::IntScalar(v) => vec![Value::Int(*v)],
+            SlotData::Int(values) => values.iter().map(|v| Value::Int(*v)).collect(),
+            SlotData::Generic(values) => values.clone(),
+        }
+    }
+
+    #[inline]
+    pub fn as_generic(&self) -> Option<&[Value]> {
+        match self {
+            SlotData::IntScalar(_) | SlotData::Int(_) => None,
+            SlotData::Generic(values) => Some(values),
+        }
+    }
+
+    #[inline]
+    pub fn as_int(&self) -> Option<&[i64]> {
+        match self {
+            SlotData::Int(values) => Some(values),
+            SlotData::IntScalar(_) | SlotData::Generic(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn first_value(&self) -> Option<Value> {
+        match self {
+            SlotData::IntScalar(v) => Some(Value::Int(*v)),
+            SlotData::Int(values) => values.first().copied().map(Value::Int),
+            SlotData::Generic(values) => values.first().cloned(),
+        }
+    }
+
+    #[inline]
+    pub fn get_value(&self, index: usize) -> Option<Value> {
+        match self {
+            SlotData::IntScalar(v) => (index == 0).then_some(Value::Int(*v)),
+            SlotData::Int(values) => values.get(index).copied().map(Value::Int),
+            SlotData::Generic(values) => values.get(index).cloned(),
+        }
+    }
+
+    #[inline]
+    fn parse_coerced(
+        ty: ElemType,
+        dims: &[usize],
+        init: &Value,
+    ) -> Self {
+        let n = element_count(dims);
+        match ty {
+            ElemType::Int => {
+                let v = coerce_to_i64(init);
+                if dims.is_empty() {
+                    SlotData::IntScalar(v)
+                } else {
+                    SlotData::Int(vec![v; n])
+                }
+            }
+            _ => {
+                let v = coerce_to(ty, init);
+                SlotData::Generic(vec![v; n])
+            }
+        }
+    }
+}
+
 /// 一个已声明变量槽:元素类型 + 各维长度 + 行主序数据。
 #[derive(Clone, Debug, PartialEq)]
 pub struct VarSlot {
     pub ty: ElemType,
     pub dims: Vec<usize>,
-    pub data: Vec<Value>,
+    pub data: SlotData,
 }
 
 impl VarSlot {
     pub fn new(ty: ElemType, dims: &[usize], init: &Value) -> Self {
-        let n = element_count(dims);
         // 引擎写路径:标量值填满整个数组(§3.10 结论一)。
-        let mut data = Vec::with_capacity(n);
-        for _ in 0..n {
-            data.push(coerce_to(ty, init));
-        }
         Self {
             ty,
             dims: dims.to_vec(),
-            data,
+            data: SlotData::parse_coerced(ty, dims, init),
         }
     }
 
@@ -532,14 +640,33 @@ fn trunc_f64_to_i64(f: f64) -> i64 {
     }
 }
 
+#[inline]
+fn coerce_to_i64(v: &Value) -> i64 {
+    match v {
+        Value::Int(i) => *i,
+        Value::Float(f) => trunc_f64_to_i64(*f),
+        Value::Str(s) => {
+            let t = String::from_utf8_lossy(s);
+            t.trim().parse::<i64>().unwrap_or(0)
+        }
+    }
+}
+
+#[inline]
+fn coerce_to_i64_owned(v: Value) -> i64 {
+    match v {
+        Value::Int(i) => i,
+        Value::Float(f) => trunc_f64_to_i64(f),
+        Value::Str(s) => {
+            let t = String::from_utf8_lossy(&s);
+            t.trim().parse::<i64>().unwrap_or(0)
+        }
+    }
+}
+
 fn coerce_to(ty: ElemType, v: &Value) -> Value {
     match (ty, v) {
-        (ElemType::Int, Value::Int(i)) => Value::Int(*i),
-        (ElemType::Int, Value::Float(f)) => Value::Int(trunc_f64_to_i64(*f)),
-        (ElemType::Int, Value::Str(s)) => {
-            let t = String::from_utf8_lossy(s);
-            Value::Int(t.trim().parse::<i64>().unwrap_or(0))
-        }
+        (ElemType::Int, _) => Value::Int(coerce_to_i64(v)),
         (ElemType::Float, Value::Int(i)) => Value::Float(*i as f64),
         (ElemType::Float, Value::Float(f)) => Value::Float(*f),
         (ElemType::Float, Value::Str(s)) => {
@@ -555,24 +682,22 @@ fn coerce_to(ty: ElemType, v: &Value) -> Value {
 /// [`coerce_to`] 的所有权版:与它逐分支同语义,串槽且值已是 `Str` 时
 /// 直接搬走字节(不复制)。`write_owned` 专用。
 fn coerce_to_owned(ty: ElemType, v: Value) -> Value {
-    match (ty, v) {
-        (ElemType::Int, Value::Int(i)) => Value::Int(i),
-        (ElemType::Int, Value::Float(f)) => Value::Int(trunc_f64_to_i64(f)),
-        (ElemType::Int, Value::Str(s)) => {
-            let t = String::from_utf8_lossy(&s);
-            // 缺省: 不可解析的数字串按 0(与 coerce_to 同语义)。
-            Value::Int(t.trim().parse::<i64>().unwrap_or(0))
-        }
-        (ElemType::Float, Value::Int(i)) => Value::Float(i as f64),
-        (ElemType::Float, Value::Float(f)) => Value::Float(f),
-        (ElemType::Float, Value::Str(s)) => {
-            let t = String::from_utf8_lossy(&s);
-            // 缺省: 不可解析的数字串按 0.0(与 coerce_to 同语义)。
-            Value::Float(t.trim().parse::<f64>().unwrap_or(0.0))
-        }
-        (ElemType::Str, Value::Str(s)) => Value::Str(s),
-        (ElemType::Str, Value::Int(i)) => Value::Str(i.to_string().into_bytes()),
-        (ElemType::Str, Value::Float(f)) => Value::Str(format!("{f:.6}").into_bytes()),
+    match ty {
+        ElemType::Int => Value::Int(coerce_to_i64_owned(v)),
+        ElemType::Float => match v {
+            Value::Int(i) => Value::Float(i as f64),
+            Value::Float(f) => Value::Float(f),
+            Value::Str(s) => {
+                let t = String::from_utf8_lossy(&s);
+                // 缺省: 不可解析的数字串按 0.0(与 coerce_to 同语义)。
+                Value::Float(t.trim().parse::<f64>().unwrap_or(0.0))
+            }
+        },
+        ElemType::Str => match v {
+            Value::Str(s) => Value::Str(s),
+            Value::Int(i) => Value::Str(i.to_string().into_bytes()),
+            Value::Float(f) => Value::Str(format!("{f:.6}").into_bytes()),
+        },
     }
 }
 
@@ -790,6 +915,43 @@ impl VariableStore {
             .and_then(Option::as_deref_mut)
     }
 
+    /// 同时借出两个不同槽的可变引用(批量拷贝源/目标;不同空间或同表
+    /// 按索引切分,避免 unsafe 与逐元素重复查表)。`a == b` 由调用方另行处理。
+    #[inline]
+    fn two_cells_mut(
+        &mut self,
+        a: VarRef,
+        b: VarRef,
+    ) -> Option<(&mut VarSlot, &mut VarSlot)> {
+        if a == b {
+            return None;
+        }
+        let ia = usize::from(a.id);
+        let ib = usize::from(b.id);
+        let ta = dense_index(a.space);
+        let tb = dense_index(b.space);
+        if ta == tb {
+            let table = self.dense.get_mut(ta)?;
+            if ia < ib {
+                let (left, right) = table.split_at_mut(ib);
+                let sa = left.get_mut(ia)?.as_deref_mut()?;
+                let sb = right.get_mut(0)?.as_deref_mut()?;
+                Some((sa, sb))
+            } else {
+                let (left, right) = table.split_at_mut(ia);
+                let sb = left.get_mut(ib)?.as_deref_mut()?;
+                let sa = right.get_mut(0)?.as_deref_mut()?;
+                Some((sa, sb))
+            }
+        } else {
+            let [d0, d1] = &mut self.dense;
+            let (ta_ref, tb_ref) = if ta == 0 { (d0, d1) } else { (d1, d0) };
+            let sa = ta_ref.get_mut(ia)?.as_deref_mut()?;
+            let sb = tb_ref.get_mut(ib)?.as_deref_mut()?;
+            Some((sa, sb))
+        }
+    }
+
     pub fn is_declared(&self, r: VarRef) -> bool {
         self.cell(r).is_some()
     }
@@ -802,9 +964,10 @@ impl VariableStore {
         if !slot.is_scalar() {
             return None;
         }
-        match slot.data.first() {
-            Some(Value::Int(v)) => Some(*v),
-            _ => None,
+        match &slot.data {
+            SlotData::IntScalar(v) => Some(*v),
+            SlotData::Int(values) => values.first().copied(),
+            SlotData::Generic(_) => None,
         }
     }
 
@@ -875,8 +1038,15 @@ impl VariableStore {
     pub fn reset_declared(&mut self, r: VarRef, ty: ElemType, dims: &[usize], init: &Value) {
         if let Some(slot) = self.cell_mut(r) {
             if slot.ty == ty && slot.dims.as_slice() == dims {
-                for value in &mut slot.data {
-                    *value = coerce_to(ty, init);
+                match &mut slot.data {
+                    SlotData::IntScalar(value) => *value = coerce_to_i64(init),
+                    SlotData::Int(values) => values.fill(coerce_to_i64(init)),
+                    SlotData::Generic(values) => {
+                        let init = coerce_to(ty, init);
+                        for value in values {
+                            *value = init.clone();
+                        }
+                    }
                 }
                 self.bump();
                 return;
@@ -929,7 +1099,11 @@ impl VariableStore {
             return Ok(());
         }
         let ty = slot.ty;
-        slot.data.resize(new_len, ty.default_value());
+        match &mut slot.data {
+            SlotData::Int(values) => values.resize(new_len, 0),
+            SlotData::IntScalar(_) => unreachable!("一维数组块不会标量整形"),
+            SlotData::Generic(values) => values.resize(new_len, ty.default_value()),
+        }
         slot.dims[0] = new_len;
         self.bump();
         Ok(())
@@ -959,12 +1133,26 @@ impl VariableStore {
         let n = slot.dims[0];
         if n > 0 {
             let p = pos.min(n - 1);
-            if push {
-                slot.data[p..n].rotate_right(1);
-                slot.data[p] = slot.ty.default_value();
-            } else {
-                slot.data[p..n].rotate_left(1);
-                slot.data[n - 1] = slot.ty.default_value();
+            match &mut slot.data {
+                SlotData::Int(values) => {
+                    if push {
+                        values[p..n].rotate_right(1);
+                        values[p] = 0;
+                    } else {
+                        values[p..n].rotate_left(1);
+                        values[n - 1] = 0;
+                    }
+                }
+                SlotData::IntScalar(_) => unreachable!("一维数组块不会标量整形"),
+                SlotData::Generic(values) => {
+                    if push {
+                        values[p..n].rotate_right(1);
+                        values[p] = slot.ty.default_value();
+                    } else {
+                        values[p..n].rotate_left(1);
+                        values[n - 1] = slot.ty.default_value();
+                    }
+                }
             }
         }
         self.bump();
@@ -1010,6 +1198,53 @@ impl VariableStore {
         }
     }
 
+    /// 一维/二维常用下标线性化快路径(合法时返回 flat;其余回落通用路径
+    /// 以保持形状诊断逐字一致)。
+    #[inline]
+    fn try_fast_flat(partial_index: bool, dims: &[usize], indices: &[i64]) -> Option<usize> {
+        match (dims.len(), indices.len()) {
+            (1, 1) => {
+                let idx = indices[0];
+                if idx < 0 {
+                    return None;
+                }
+                let idx = idx as usize;
+                (idx < dims[0]).then_some(idx)
+            }
+            (2, 1) if partial_index => {
+                let idx = indices[0];
+                if idx < 0 {
+                    return None;
+                }
+                let idx = idx as usize;
+                (idx < dims[0]).then_some(idx)
+            }
+            (2, 2) => {
+                let a = indices[0];
+                let b = indices[1];
+                if a < 0 || b < 0 {
+                    return None;
+                }
+                let a = a as usize;
+                let b = b as usize;
+                if a >= dims[0] || b >= dims[1] {
+                    return None;
+                }
+                a.checked_mul(dims[1]).and_then(|v| v.checked_add(b))
+            }
+            _ => None,
+        }
+    }
+
+    /// 校验后的 flat 下标(Plan IR 快路径共享口径)。
+    #[inline]
+    pub fn indexed_offset(&self, r: VarRef, indices: &[i64]) -> Option<usize> {
+        let slot = self.cell(r)?;
+        let flat = Self::try_fast_flat(self.partial_index, &slot.dims, indices)
+            .or_else(|| Self::flat_offset(self.partial_index, r, &slot.dims, indices).ok())?;
+        (flat < slot.data.len()).then_some(flat)
+    }
+
     /// 读取(标量或数组元素)。未声明 → `rt.var.undeclared`。
     ///
     pub fn read(&self, r: VarRef, indices: &[i64]) -> Result<Value, yu_log::Diag> {
@@ -1026,12 +1261,21 @@ impl VariableStore {
                 ),
             )
         })?;
-        if slot.is_scalar() && indices.is_empty() {
-            return Ok(slot.data[0].clone());
-        }
-        // 引擎 opcode 0x48:数组变量不带下标时读 0 号元素(§3.10)。
-        let flat = Self::flat_offset(self.partial_index, r, &slot.dims, indices)?;
-        Ok(slot.data[flat].clone())
+        let flat = if slot.is_scalar() && indices.is_empty() {
+            0
+        } else if let Some(flat) =
+            Self::try_fast_flat(self.partial_index, &slot.dims, indices)
+        {
+            flat
+        } else {
+            // 引擎 opcode 0x48:数组变量不带下标时读 0 号元素(§3.10)。
+            Self::flat_offset(self.partial_index, r, &slot.dims, indices)?
+        };
+        Ok(match &slot.data {
+            SlotData::IntScalar(v) => Value::Int(*v),
+            SlotData::Int(values) => Value::Int(values[flat]),
+            SlotData::Generic(values) => values[flat].clone(),
+        })
     }
 
     /// 写入:`indices` 空 = 标量;数组元素写入,类型按**槽位当前类型**转换。
@@ -1052,13 +1296,24 @@ impl VariableStore {
         })?;
         let ty = slot.ty;
         if slot.is_scalar() && indices.is_empty() {
-            slot.data[0] = coerce_to(ty, value);
+            match &mut slot.data {
+                SlotData::IntScalar(v) => *v = coerce_to_i64(value),
+                SlotData::Int(values) => values[0] = coerce_to_i64(value),
+                SlotData::Generic(values) => values[0] = coerce_to(ty, value),
+            }
             self.bump();
             return Ok(());
         }
-        let stored = coerce_to(ty, value);
-        let flat = Self::flat_offset(partial, r, &slot.dims, indices)?;
-        slot.data[flat] = stored;
+        let flat = if let Some(flat) = Self::try_fast_flat(partial, &slot.dims, indices) {
+            flat
+        } else {
+            Self::flat_offset(partial, r, &slot.dims, indices)?
+        };
+        match &mut slot.data {
+            SlotData::IntScalar(v) => *v = coerce_to_i64(value),
+            SlotData::Int(values) => values[flat] = coerce_to_i64(value),
+            SlotData::Generic(values) => values[flat] = coerce_to(ty, value),
+        }
         self.bump();
         Ok(())
     }
@@ -1082,9 +1337,79 @@ impl VariableStore {
         if slot.ty != ElemType::Int || !slot.is_scalar() {
             return false;
         }
-        slot.data[0] = Value::Int(value);
+        match &mut slot.data {
+            SlotData::IntScalar(v) => *v = value,
+            SlotData::Int(values) => values[0] = value,
+            SlotData::Generic(_) => return false,
+        }
         self.bump();
         true
+    }
+
+    /// 数组元素读 i64 的 Plan IR 快路径(仅 `ElemType::Int` 目标且下标合法)。
+    ///
+    /// 与 [`Self::read`] 的 Int 分支同口径;未声明/非 INT/下标非法时返回
+    /// `None`,由调用方回退完整路径保持诊断。
+    #[inline]
+    pub fn read_indexed_int(&self, r: VarRef, indices: &[i64]) -> Option<i64> {
+        let slot = self.cell(r)?;
+        if slot.ty != ElemType::Int {
+            return None;
+        }
+        let flat = if slot.is_scalar() && indices.is_empty() {
+            0
+        } else {
+            if indices.is_empty() {
+                return None;
+            }
+            let flat = Self::try_fast_flat(self.partial_index, &slot.dims, indices).or_else(|| {
+                let offset = if self.partial_index && indices.len() < slot.dims.len() {
+                    linear_offset_prefix_for(Some(r), &slot.dims, indices).ok()?
+                } else {
+                    linear_offset_for(Some(r), &slot.dims, indices).ok()?
+                };
+                (offset < slot.data.len()).then_some(offset)
+            })?;
+            flat
+        };
+        match &slot.data {
+            SlotData::IntScalar(v) if flat == 0 => Some(*v),
+            SlotData::Int(values) => values.get(flat).copied(),
+            SlotData::IntScalar(_) | SlotData::Generic(_) => None,
+        }
+    }
+
+    /// 数组元素读 STR 字节的 Plan IR 快路径(仅 `ElemType::Str` 且下标合法;
+    /// 返回 owned 字节,供紧致循环的 STR 数组拷贝直接搬运)。
+    #[inline]
+    pub fn read_indexed_str_owned(&self, r: VarRef, indices: &[i64]) -> Option<Vec<u8>> {
+        let slot = self.cell(r)?;
+        if slot.ty != ElemType::Str {
+            return None;
+        }
+        let flat = if slot.is_scalar() && indices.is_empty() {
+            0
+        } else {
+            if indices.is_empty() {
+                return None;
+            }
+            let flat = Self::try_fast_flat(self.partial_index, &slot.dims, indices).or_else(|| {
+                let offset = if self.partial_index && indices.len() < slot.dims.len() {
+                    linear_offset_prefix_for(Some(r), &slot.dims, indices).ok()?
+                } else {
+                    linear_offset_for(Some(r), &slot.dims, indices).ok()?
+                };
+                (offset < slot.data.len()).then_some(offset)
+            })?;
+            flat
+        };
+        match &slot.data {
+            SlotData::Generic(values) => match values.get(flat) {
+                Some(Value::Str(bytes)) => Some(bytes.clone()),
+                _ => None,
+            },
+            SlotData::IntScalar(_) | SlotData::Int(_) => None,
+        }
     }
 
     /// 数组元素写 i64 的 Plan IR 快路径(仅 `ElemType::Int` 目标且下标合法)。
@@ -1107,20 +1432,418 @@ impl VariableStore {
             } else {
                 None
             }
-        } else if partial && indices.len() < slot.dims.len() {
-            linear_offset_prefix_for(Some(r), &slot.dims, indices).ok()
         } else {
-            linear_offset_for(Some(r), &slot.dims, indices).ok()
+            Self::try_fast_flat(partial, &slot.dims, indices).or_else(|| {
+                if partial && indices.len() < slot.dims.len() {
+                    linear_offset_prefix_for(Some(r), &slot.dims, indices).ok()
+                } else {
+                    linear_offset_for(Some(r), &slot.dims, indices).ok()
+                }
+            })
         };
         let Some(flat) = flat else {
             return false;
         };
-        let Some(cell) = slot.data.get_mut(flat) else {
-            return false;
-        };
-        *cell = Value::Int(value);
+        match &mut slot.data {
+            SlotData::IntScalar(cell) if flat == 0 => *cell = value,
+            SlotData::Int(values) => {
+                let Some(cell) = values.get_mut(flat) else {
+                    return false;
+                };
+                *cell = value;
+            }
+            SlotData::IntScalar(_) | SlotData::Generic(_) => return false,
+        }
         self.bump();
         true
+    }
+
+    /// 数组元素写 STR 的 Plan IR 快路径(仅 `ElemType::Str` 目标且下标合法)。
+    ///
+    /// 与 [`Self::write_owned`] 的 Str/Str 分支同语义(字节原样搬入,不做
+    /// 类型转换);不符合时返回 `false`,调用方回落完整路径。
+    #[inline]
+    pub fn write_indexed_str(&mut self, r: VarRef, indices: &[i64], bytes: &[u8]) -> bool {
+        let partial = self.partial_index;
+        let Some(slot) = self.cell_mut(r) else {
+            return false;
+        };
+        if slot.ty != ElemType::Str {
+            return false;
+        }
+        let flat = if indices.is_empty() {
+            if slot.is_scalar() {
+                Some(0usize)
+            } else {
+                None
+            }
+        } else {
+            Self::try_fast_flat(partial, &slot.dims, indices).or_else(|| {
+                if partial && indices.len() < slot.dims.len() {
+                    linear_offset_prefix_for(Some(r), &slot.dims, indices).ok()
+                } else {
+                    linear_offset_for(Some(r), &slot.dims, indices).ok()
+                }
+            })
+        };
+        let Some(flat) = flat else {
+            return false;
+        };
+        let SlotData::Generic(values) = &mut slot.data else {
+            return false;
+        };
+        let Some(cell) = values.get_mut(flat) else {
+            return false;
+        };
+        *cell = Value::Str(bytes.to_vec());
+        self.bump();
+        true
+    }
+
+    /// [`Self::write_indexed_str`] 的所有权版(字节已 owned,免复制)。
+    #[inline]
+    pub fn write_indexed_str_owned(
+        &mut self,
+        r: VarRef,
+        indices: &[i64],
+        bytes: Vec<u8>,
+    ) -> bool {
+        let partial = self.partial_index;
+        let Some(slot) = self.cell_mut(r) else {
+            return false;
+        };
+        if slot.ty != ElemType::Str {
+            return false;
+        }
+        let flat = if indices.is_empty() {
+            if slot.is_scalar() {
+                Some(0usize)
+            } else {
+                None
+            }
+        } else {
+            Self::try_fast_flat(partial, &slot.dims, indices).or_else(|| {
+                if partial && indices.len() < slot.dims.len() {
+                    linear_offset_prefix_for(Some(r), &slot.dims, indices).ok()
+                } else {
+                    linear_offset_for(Some(r), &slot.dims, indices).ok()
+                }
+            })
+        };
+        let Some(flat) = flat else {
+            return false;
+        };
+        let SlotData::Generic(values) = &mut slot.data else {
+            return false;
+        };
+        let Some(cell) = values.get_mut(flat) else {
+            return false;
+        };
+        *cell = Value::Str(bytes);
+        self.bump();
+        true
+    }
+
+    /// 已校验 flat 下标的 INT 元素直写(紧致循环用;调用方已校验槽/下标)。
+    #[inline]
+    pub fn write_flat_int(&mut self, r: VarRef, flat: usize, value: i64) {
+        if let Some(slot) = self.cell_mut(r) {
+            match &mut slot.data {
+                SlotData::IntScalar(cell) => {
+                    if flat == 0 {
+                        *cell = value;
+                        self.bump();
+                    }
+                }
+                SlotData::Int(values) => {
+                    if let Some(cell) = values.get_mut(flat) {
+                        *cell = value;
+                        self.bump();
+                    }
+                }
+                SlotData::Generic(_) => {}
+            }
+        }
+    }
+
+    /// 已校验 flat 下标的 STR 常量复制写(紧致循环用)。
+    #[inline]
+    pub fn write_flat_str_copy(&mut self, r: VarRef, flat: usize, bytes: &[u8]) {
+        if let Some(slot) = self.cell_mut(r) {
+            if let SlotData::Generic(values) = &mut slot.data {
+                if let Some(cell) = values.get_mut(flat) {
+                    *cell = Value::Str(bytes.to_vec());
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    /// 已校验 flat 下标的 STR 所有权写(紧致循环拷贝用)。
+    #[inline]
+    pub fn write_flat_str_owned(&mut self, r: VarRef, flat: usize, bytes: Vec<u8>) {
+        if let Some(slot) = self.cell_mut(r) {
+            if let SlotData::Generic(values) = &mut slot.data {
+                if let Some(cell) = values.get_mut(flat) {
+                    *cell = Value::Str(bytes);
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    /// 已校验下标的 STR 只读借用(字符串拼接/手工加工热路径)。
+    #[inline]
+    pub fn read_indexed_str_ref(&self, r: VarRef, indices: &[i64]) -> Option<&[u8]> {
+        let slot = self.cell(r)?;
+        if slot.ty != ElemType::Str {
+            return None;
+        }
+        let flat = if slot.is_scalar() && indices.is_empty() {
+            0
+        } else if indices.is_empty() {
+            return None;
+        } else {
+            let flat = Self::try_fast_flat(self.partial_index, &slot.dims, indices).or_else(|| {
+                let offset = if self.partial_index && indices.len() < slot.dims.len() {
+                    linear_offset_prefix_for(Some(r), &slot.dims, indices).ok()?
+                } else {
+                    linear_offset_for(Some(r), &slot.dims, indices).ok()?
+                };
+                (offset < slot.data.len()).then_some(offset)
+            })?;
+            (flat < slot.data.len()).then_some(flat)?
+        };
+        match &slot.data {
+            SlotData::Generic(values) => match values.get(flat) {
+                Some(Value::Str(bytes)) => Some(bytes.as_slice()),
+                _ => None,
+            },
+            SlotData::IntScalar(_) | SlotData::Int(_) => None,
+        }
+    }
+
+    /// 标量 STR 只读借用(字符串表达式拼接用;非标量/非 STR 返回 `None`)。
+    #[inline]
+    pub fn scalar_str(&self, r: VarRef) -> Option<&[u8]> {
+        let slot = self.cell(r)?;
+        if !slot.is_scalar() {
+            return None;
+        }
+        match &slot.data {
+            SlotData::Generic(values) => match values.first() {
+                Some(Value::Str(bytes)) => Some(bytes.as_slice()),
+                _ => None,
+            },
+            SlotData::IntScalar(_) | SlotData::Int(_) => None,
+        }
+    }
+
+    /// 已校验 flat 下标的 INT 读取(紧致循环拷贝源用)。
+    #[inline]
+    pub fn read_flat_int(&self, r: VarRef, flat: usize) -> Option<i64> {
+        match &self.cell(r)?.data {
+            SlotData::IntScalar(v) => (flat == 0).then_some(*v),
+            SlotData::Int(values) => values.get(flat).copied(),
+            SlotData::Generic(_) => None,
+        }
+    }
+
+    /// 已校验 flat 下标的 STR 读取(紧致循环拷贝源用)。
+    #[inline]
+    pub fn read_flat_str_owned(&self, r: VarRef, flat: usize) -> Option<Vec<u8>> {
+        match &self.cell(r)?.data {
+            SlotData::Generic(values) => match values.get(flat)? {
+                Value::Str(bytes) => Some(bytes.clone()),
+                _ => None,
+            },
+            SlotData::IntScalar(_) | SlotData::Int(_) => None,
+        }
+    }
+
+    fn bump_by(&mut self, count: usize) {
+        self.generation = self.generation.wrapping_add(count as u64);
+    }
+
+    /// 标量 INT 连续写压缩为一次(紧致循环标量仿射值末值;generation 增量对齐
+    /// 逐轮写入次数,可观察状态不变)。
+    #[inline]
+    pub fn write_scalar_int_n(&mut self, r: VarRef, value: i64, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let Some(slot) = self.cell_mut(r) else {
+            return;
+        };
+        if slot.ty != ElemType::Int || !slot.is_scalar() {
+            return;
+        }
+        match &mut slot.data {
+            SlotData::IntScalar(v) => *v = value,
+            SlotData::Int(values) => values[0] = value,
+            SlotData::Generic(_) => return,
+        }
+        self.bump_by(count);
+    }
+
+    /// 按等差 flat 偏移批量写 INT 元素(闭包按轮次 1..=count 给值)。
+    #[inline]
+    pub fn fill_flat_int_step_with<F: FnMut(i64) -> i64>(
+        &mut self,
+        r: VarRef,
+        start: usize,
+        step: isize,
+        count: usize,
+        mut value_at: F,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let Some(slot) = self.cell_mut(r) else {
+            return;
+        };
+        if let SlotData::Int(values) = &mut slot.data {
+            for i in 0..count {
+                let off = (start as isize + step * i as isize) as usize;
+                if let Some(cell) = values.get_mut(off) {
+                    *cell = value_at(i as i64 + 1);
+                }
+            }
+        }
+        self.bump_by(count);
+    }
+
+    /// 按等差 flat 偏移批量写 STR 常量元素。
+    #[inline]
+    pub fn fill_flat_str_step(
+        &mut self,
+        r: VarRef,
+        start: usize,
+        step: isize,
+        count: usize,
+        bytes: &[u8],
+    ) {
+        if count == 0 {
+            return;
+        }
+        let Some(slot) = self.cell_mut(r) else {
+            return;
+        };
+        if let SlotData::Generic(values) = &mut slot.data {
+            for i in 0..count {
+                let off = (start as isize + step * i as isize) as usize;
+                if let Some(cell) = values.get_mut(off) {
+                    *cell = Value::Str(bytes.to_vec());
+                }
+            }
+        }
+        self.bump_by(count);
+    }
+
+    /// 按等差 flat 偏移批量拷贝 INT 元素(同槽按迭代序读后写,非同槽先拷源值)。
+    #[inline]
+    pub fn copy_flat_int_step(
+        &mut self,
+        src: VarRef,
+        src_start: usize,
+        src_step: isize,
+        dst: VarRef,
+        dst_start: usize,
+        dst_step: isize,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        if src == dst {
+            let Some(slot) = self.cell_mut(src) else {
+                return;
+            };
+            if let SlotData::Int(values) = &mut slot.data {
+                for i in 0..count {
+                    let soff = (src_start as isize + src_step * i as isize) as usize;
+                    let doff = (dst_start as isize + dst_step * i as isize) as usize;
+                    let Some(v) = values.get(soff).copied() else {
+                        continue;
+                    };
+                    if let Some(cell) = values.get_mut(doff) {
+                        *cell = v;
+                    }
+                }
+            }
+            self.bump_by(count);
+            return;
+        }
+        let Some((sslot, dslot)) = self.two_cells_mut(src, dst) else {
+            return;
+        };
+        if let (SlotData::Int(svals), SlotData::Int(dvals)) =
+            (&sslot.data, &mut dslot.data)
+        {
+            for i in 0..count {
+                let soff = (src_start as isize + src_step * i as isize) as usize;
+                let doff = (dst_start as isize + dst_step * i as isize) as usize;
+                if let (Some(&v), Some(cell)) = (svals.get(soff), dvals.get_mut(doff)) {
+                    *cell = v;
+                }
+            }
+        }
+        self.bump_by(count);
+    }
+
+    /// 按等差 flat 偏移批量拷贝 STR 元素。
+    #[inline]
+    pub fn copy_flat_str_step(
+        &mut self,
+        src: VarRef,
+        src_start: usize,
+        src_step: isize,
+        dst: VarRef,
+        dst_start: usize,
+        dst_step: isize,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        if src == dst {
+            let Some(slot) = self.cell_mut(src) else {
+                return;
+            };
+            let SlotData::Generic(values) = &mut slot.data else {
+                return;
+            };
+            for i in 0..count {
+                let soff = (src_start as isize + src_step * i as isize) as usize;
+                let doff = (dst_start as isize + dst_step * i as isize) as usize;
+                let Some(Value::Str(bytes)) = values.get(soff).cloned() else {
+                    continue;
+                };
+                if let Some(cell) = values.get_mut(doff) {
+                    *cell = Value::Str(bytes);
+                }
+            }
+            self.bump_by(count);
+            return;
+        }
+        let Some((sslot, dslot)) = self.two_cells_mut(src, dst) else {
+            return;
+        };
+        if let (SlotData::Generic(svals), SlotData::Generic(dvals)) =
+            (&sslot.data, &mut dslot.data)
+        {
+            for i in 0..count {
+                let soff = (src_start as isize + src_step * i as isize) as usize;
+                let doff = (dst_start as isize + dst_step * i as isize) as usize;
+                let Some(Value::Str(bytes)) = svals.get(soff) else {
+                    continue;
+                };
+                if let Some(cell) = dvals.get_mut(doff) {
+                    *cell = Value::Str(bytes.clone());
+                }
+            }
+        }
+        self.bump_by(count);
     }
 
     /// `coerce_to` 逐分支同语义)。
@@ -1143,13 +1866,24 @@ impl VariableStore {
         })?;
         let ty = slot.ty;
         if slot.is_scalar() && indices.is_empty() {
-            slot.data[0] = coerce_to_owned(ty, value);
+            match &mut slot.data {
+                SlotData::IntScalar(v) => *v = coerce_to_i64_owned(value),
+                SlotData::Int(values) => values[0] = coerce_to_i64_owned(value),
+                SlotData::Generic(values) => values[0] = coerce_to_owned(ty, value),
+            }
             self.bump();
             return Ok(());
         }
-        let stored = coerce_to_owned(ty, value);
-        let flat = Self::flat_offset(partial, r, &slot.dims, indices)?;
-        slot.data[flat] = stored;
+        let flat = if let Some(flat) = Self::try_fast_flat(partial, &slot.dims, indices) {
+            flat
+        } else {
+            Self::flat_offset(partial, r, &slot.dims, indices)?
+        };
+        match &mut slot.data {
+            SlotData::IntScalar(v) => *v = coerce_to_i64_owned(value),
+            SlotData::Int(values) => values[flat] = coerce_to_i64_owned(value),
+            SlotData::Generic(values) => values[flat] = coerce_to_owned(ty, value),
+        }
         self.bump();
         Ok(())
     }
@@ -1180,7 +1914,23 @@ impl VariableStore {
                 ),
             ));
         }
-        slot.data = data;
+        let len = data.len();
+        match slot.ty {
+            ElemType::Int => {
+                if slot.dims.is_empty() {
+                    slot.data = SlotData::IntScalar(
+                        data.into_iter().next().map(coerce_to_i64_owned).unwrap_or(0),
+                    );
+                } else {
+                    let mut values = Vec::with_capacity(len);
+                    for value in data {
+                        values.push(coerce_to_i64_owned(value));
+                    }
+                    slot.data = SlotData::Int(values);
+                }
+            }
+            _ => slot.data = SlotData::Generic(data),
+        }
         self.bump();
         Ok(())
     }
@@ -1198,18 +1948,40 @@ impl VariableStore {
         ty: ElemType,
     ) -> Option<usize> {
         let slot = self.cell(r)?;
-        for (index, value) in slot.data.iter().enumerate().skip(start) {
-            let hit = match ty {
-                ElemType::Str => {
-                    matches!((needle, value), (Value::Str(a), Value::Str(b)) if a == b)
+        match &slot.data {
+            SlotData::IntScalar(v) => {
+                if start == 0 && ty != ElemType::Str && needle.as_f64() == Some(*v as f64) {
+                    Some(0)
+                } else {
+                    None
                 }
-                _ => needle.as_f64() == value.as_f64(),
-            };
-            if hit {
-                return Some(index);
+            }
+            SlotData::Int(values) => {
+                for (index, v) in values.iter().enumerate().skip(start) {
+                    if ty == ElemType::Str {
+                        continue;
+                    }
+                    if needle.as_f64() == Some(*v as f64) {
+                        return Some(index);
+                    }
+                }
+                None
+            }
+            SlotData::Generic(values) => {
+                for (index, value) in values.iter().enumerate().skip(start) {
+                    let hit = match ty {
+                        ElemType::Str => {
+                            matches!((needle, value), (Value::Str(a), Value::Str(b)) if a == b)
+                        }
+                        _ => needle.as_f64() == value.as_f64(),
+                    };
+                    if hit {
+                        return Some(index);
+                    }
+                }
+                None
             }
         }
-        None
     }
 
     /// 键的**确定顺序**遍历(存档/事件用)。

@@ -27,8 +27,10 @@ fn main() {
     for (id, dims) in cands.iter().take(6) {
         let r = VarRef::new(VarSpace::Dollar, *id);
         if let Some(slot) = vm.store().slot(r) {
-            let nz = slot
-                .data
+            let Some(values) = slot.data.as_generic() else {
+                continue;
+            };
+            let nz = values
                 .iter()
                 .filter(|v| matches!(v, yu_rt::value::Value::Str(b) if !b.is_empty()))
                 .count();

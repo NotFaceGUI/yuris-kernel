@@ -16,11 +16,11 @@ use yu_rt::value::Value;
 
 /// 图层 ID / 规范化后的路径(CP932 原始字节;引擎按字节比较,大小写敏感)。
 ///
-/// 内联 `SmallVec<[u8; 24]>`(#23):绝大多数层路径(如 `:/W0/SP/00`)不超过
-/// 24 字节,克隆/建键不再各来一次堆分配;超过 24 字节自动溢出到堆,
+/// 内联 `SmallVec<[u8; 36]>`:常见路径与动态按钮层名(`:/W0/BT.OFF…`)内联,
+/// 克隆/建键不再为每个 CG/CGACT 命令堆分配;超过 36 字节自动溢出到堆,
 /// 相等/排序/哈希语义与 `Vec<u8>` 逐字节一致。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LayerId(pub smallvec::SmallVec<[u8; 24]>);
+pub struct LayerId(pub smallvec::SmallVec<[u8; 36]>);
 
 impl LayerId {
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {

@@ -132,6 +132,19 @@ impl GraphicsHost for GfxHost {
             .on_domain(domain, name, args, frame, script, pc);
     }
 
+    fn apply_cg_lint_fast(
+        &mut self,
+        id: &[u8],
+        lint: i64,
+        frame: u64,
+        script: Option<u32>,
+        pc: Option<u32>,
+    ) -> bool {
+        self.state
+            .borrow_mut()
+            .apply_cg_lint_fast_int(id, lint, frame, script, pc)
+    }
+
     fn query(&mut self, command: &str, args: &[ArgValue]) -> Result<Value, Diag> {
         let GfxHost { state, sampler, .. } = self;
         let sampler = sampler

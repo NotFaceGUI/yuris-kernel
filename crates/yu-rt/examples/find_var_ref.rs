@@ -64,8 +64,10 @@ fn main() {
     let var = VarRef::new(VarSpace::At, id);
     if let Some(slot) = vm.store().slot(var) {
         println!("# var @{id} ty={:?} dims={:?}", slot.ty, slot.dims);
-        for (index, value) in slot.data.iter().enumerate().take(8) {
-            println!("#   [{index}] = {}", value.to_event_repr());
+        if let Some(values) = slot.data.as_generic() {
+            for (index, value) in values.iter().enumerate().take(8) {
+                println!("#   [{index}] = {}", value.to_event_repr());
+            }
         }
     } else {
         println!("# var @{id} 未声明");

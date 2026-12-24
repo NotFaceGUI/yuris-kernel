@@ -189,6 +189,724 @@ fn plan_ir_matches_reference_on_if_else_and_loop() {
     assert!(matches!(reference.1, yu_rt::value::Value::Int(1)));
 }
 
+/// 二维数组下标/纯整数求值/字符串数组直写快路径:Plan 与参考逐值、逐诊断一致。
+#[test]
+fn plan_ir_matches_reference_on_2d_arrays_and_pure_exprs() {
+    use yu_rt::value::{Value, VarRef, VarSpace};
+    let make = |plan_ir: bool| {
+        let mut b = ProjectBuilder::new();
+        let sys = b.sysvars.len() as u16;
+        let idx = VarRef::new(VarSpace::At, sys);
+        let arr = VarRef::new(VarSpace::At, sys + 1);
+        let dst = VarRef::new(VarSpace::At, sys + 2);
+        let sarr = VarRef::new(VarSpace::Dollar, sys + 3);
+        let sdst = VarRef::new(VarSpace::Dollar, sys + 4);
+        b.vars = vec![
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys, value_type: 1, dims: vec![], init: Init::Int(2) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 1, value_type: 1, dims: vec![3, 4], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 2, value_type: 1, dims: vec![3, 4], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 3, value_type: 3, dims: vec![2, 3], init: Init::Str(b"x") },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 4, value_type: 3, dims: vec![2, 3], init: Init::Str(b"") },
+        ];
+        let lv = |var: VarRef, idxs: &[Vec<u8>]| {
+            let mut v = ex::r#ref(var.space.prefix(), var.id);
+            for i in idxs {
+                v.extend_from_slice(i);
+            }
+            v.extend_from_slice(&ex::aload());
+            v
+        };
+        let let_cmd = |a: Vec<u8>, b: Vec<u8>| GroupSpec::new(OP_LET).window(0, a).window(0, b);
+        b.scripts = vec![vec![
+            // 0: LET @arr[1,2] = 7
+            let_cmd(lv(arr, &[ex::i8_(1), ex::i8_(2)]), ex::i8_(7)),
+            // 1: LET @dst[2,1] = @arr[1,2] + 5  (12)
+            let_cmd(
+                lv(dst, &[ex::i8_(2), ex::i8_(1)]),
+                ex::cat(&[lv(arr, &[ex::i8_(1), ex::i8_(2)]), ex::i8_(5), ex::op(0x2b)]),
+            ),
+            // 2: LET $sdst[1,0] = "hello"
+            let_cmd(lv(sdst, &[ex::i8_(1), ex::i8_(0)]), ex::s("hello")),
+            // 3: LET $sdst[0,2] = $sarr[1,1]
+            let_cmd(lv(sdst, &[ex::i8_(0), ex::i8_(2)]), lv(sarr, &[ex::i8_(1), ex::i8_(1)])),
+            // 4: LET @dst[@idx-1, @idx+1] = @arr[1,2]  (@dst[1,3] = 7)
+            let_cmd(
+                lv(dst, &[
+                    ex::cat(&[ex::get(0x40, idx.id), ex::i8_(1), ex::op(0x2d)]),
+                    ex::cat(&[ex::get(0x40, idx.id), ex::i8_(1), ex::op(0x2b)]),
+                ]),
+                lv(arr, &[ex::i8_(1), ex::i8_(2)]),
+            ),
+            // 5: OOB 写 @dst[0,9]: recoverable 诊断,访问作废
+            let_cmd(lv(dst, &[ex::i8_(0), ex::i8_(9)]), ex::i8_(3)),
+            // 6: $sdst[1,1] = "N" + $(12) + $sarr[1,1]
+            let_cmd(
+                lv(sdst, &[ex::i8_(1), ex::i8_(1)]),
+                ex::cat(&[
+                    ex::s("N"),
+                    ex::i8_(12),
+                    ex::op(0x73),
+                    ex::op(0x2b),
+                    lv(sarr, &[ex::i8_(1), ex::i8_(1)]),
+                    ex::op(0x2b),
+                ]),
+            ),
+            GroupSpec::new(OP_END),
+        ]];
+        b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+        b.entry(0, 0);
+        let cfg = yu_rt::BootConfig {
+            plan_ir,
+            record_events: false,
+            ..yu_rt::BootConfig::default()
+        };
+        let mut vm = yu_rt::Vm::boot(Box::new(b.build()), cfg).expect("boot");
+        vm.set_command_hit_counters(true);
+        let timeline = yu_rt::input::InputTimeline::new();
+        let report = vm.tick_at(0, &timeline);
+        let read = |v: VarRef, i: &[i64]| vm.store().read(v, i).unwrap();
+        let diags = vm
+            .diags()
+            .iter()
+            .map(|d| (d.code.to_string(), d.detail.clone()))
+            .collect::<Vec<_>>();
+        (
+            vec![
+                read(arr, &[1, 2]),
+                read(dst, &[2, 1]),
+                read(dst, &[1, 3]),
+                read(dst, &[0, 0]),
+                read(sdst, &[1, 0]),
+                read(sdst, &[0, 2]),
+                read(sdst, &[1, 1]),
+            ],
+            diags,
+            report.errors,
+            report.main_finished,
+            vm.command_hits().to_vec(),
+        )
+    };
+    let reference = make(false);
+    let planned = make(true);
+    assert_eq!(planned, reference);
+    assert_eq!(
+        reference.0,
+        vec![
+            Value::Int(7),
+            Value::Int(12),
+            Value::Int(7),
+            Value::Int(0),
+            Value::Str(b"hello".to_vec()),
+            Value::Str(b"x".to_vec()),
+            Value::Str(b"N12x".to_vec()),
+        ]
+    );
+    assert_eq!(reference.1.len(), 1);
+    assert_eq!(reference.1[0].0, "rt.var.shape");
+    assert!(reference.3);
+}
+
+/// 常量循环紧致执行:前置校验/整段执行与逐命令 `LOOP` 逐值/逐诊断/命中计数
+/// 一致(标量覆盖、`_LC`、二维 INT/STR 常量写与拷贝、嵌套、越界回退、pump_cap)。
+#[test]
+fn plan_ir_tight_loop_matches_reference() {
+    use yu_rt::value::{Value, VarRef, VarSpace};
+    #[derive(Debug, PartialEq)]
+    struct Snap {
+        m: Value,
+        mlc: Value,
+        sum: Value,
+        dst_row2: Vec<Value>,
+        dst_row3: Vec<Value>,
+        arr14: Value,
+        sdst00: Value,
+        sdst10: Value,
+        sdst11: Value,
+        sdst21: Value,
+        diags: Vec<(String, String)>,
+        logical_frames: u32,
+        commands_pumped: u64,
+        errors: Vec<String>,
+        main_finished: bool,
+        hits: Vec<u64>,
+        tight_loops: usize,
+    }
+    let make = |plan_ir: bool, pump_cap: Option<usize>, counters: bool| {
+        let mut b = ProjectBuilder::new();
+        let lc = b
+            .sysvars
+            .iter()
+            .position(|(name, _, _)| *name == "_LC")
+            .expect("_LC sysvar") as u16;
+        let sys = b.sysvars.len() as u16;
+        let m = VarRef::new(VarSpace::At, sys);
+        let mlc = VarRef::new(VarSpace::At, sys + 1);
+        let sum = VarRef::new(VarSpace::At, sys + 2);
+        let arr = VarRef::new(VarSpace::At, sys + 3);
+        let dst = VarRef::new(VarSpace::At, sys + 4);
+        let sarr = VarRef::new(VarSpace::Dollar, sys + 5);
+        let sdst = VarRef::new(VarSpace::Dollar, sys + 6);
+        b.vars = vec![
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys, value_type: 1, dims: vec![], init: Init::Int(1) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 1, value_type: 1, dims: vec![], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 2, value_type: 1, dims: vec![], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 3, value_type: 1, dims: vec![4, 8], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 4, value_type: 1, dims: vec![4, 8], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 5, value_type: 3, dims: vec![3, 4], init: Init::Str(b"s") },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 6, value_type: 3, dims: vec![3, 4], init: Init::Str(b"") },
+        ];
+        let get_lc = || ex::get(0x40, lc);
+        let arr_lv = |var: VarRef, idxs: &[Vec<u8>]| {
+            let mut v = ex::r#ref(var.space.prefix(), var.id);
+            for idx in idxs {
+                v.extend_from_slice(idx);
+            }
+            v.extend_from_slice(&ex::aload());
+            v
+        };
+        let let_cmd = |lv: Vec<u8>, rhs: Vec<u8>| {
+            GroupSpec::new(OP_LET).window(0, lv).window(0, rhs)
+        };
+        let push_loop = |script: &mut Vec<GroupSpec>, limit: Vec<u8>, body: Vec<GroupSpec>| {
+            let header = script.len();
+            script.push(GroupSpec::new(OP_LOOP).window(0, limit).jump(0));
+            script.extend(body);
+            let end = script.len() as u32;
+            script.push(GroupSpec::new(OP_LOOPEND));
+            script[header].windows[1].3 = Some(end);
+        };
+        let mut script: Vec<GroupSpec> = Vec::new();
+        script.push(let_cmd(ex::r#ref(0x40, m.id), ex::i8_(1)));
+        let mut body = Vec::new();
+        body.push(let_cmd(
+            arr_lv(arr, &[ex::i8_(1), ex::cat(&[get_lc(), ex::i8_(1), ex::op(0x2d)])]),
+            ex::cat(&[get_lc(), ex::i8_(2), ex::op(0x2a)]),
+        ));
+        push_loop(&mut script, ex::i8_(5), body);
+        let mut body = Vec::new();
+        body.push(let_cmd(
+            ex::r#ref(0x40, mlc.id),
+            ex::cat(&[get_lc(), ex::i8_(1), ex::op(0x2d)]),
+        ));
+        body.push(let_cmd(
+            arr_lv(dst, &[ex::i8_(2), ex::get(0x40, mlc.id)]),
+            arr_lv(arr, &[ex::i8_(1), ex::get(0x40, mlc.id)]),
+        ));
+        push_loop(&mut script, ex::i8_(3), body);
+        let mut body = Vec::new();
+        body.push(let_cmd(
+            ex::r#ref(0x40, mlc.id),
+            ex::cat(&[get_lc(), ex::i8_(1), ex::op(0x2d)]),
+        ));
+        body.push(let_cmd(
+            arr_lv(dst, &[ex::i8_(3), ex::get(0x40, mlc.id)]),
+            ex::cat(&[
+                ex::get(0x40, mlc.id),
+                get_lc(),
+                ex::i8_(10),
+                ex::op(0x2a),
+                ex::op(0x2b),
+            ]),
+        ));
+        push_loop(&mut script, ex::i8_(3), body);
+        let mut body = Vec::new();
+        body.push(let_cmd(
+            arr_lv(sdst, &[ex::i8_(0), ex::cat(&[get_lc(), ex::i8_(1), ex::op(0x2d)])]),
+            ex::s(""),
+        ));
+        push_loop(&mut script, ex::i8_(4), body);
+        let mut body = Vec::new();
+        body.push(let_cmd(
+            ex::r#ref(0x40, mlc.id),
+            ex::cat(&[get_lc(), ex::i8_(1), ex::op(0x2d)]),
+        ));
+        body.push(let_cmd(
+            arr_lv(sdst, &[ex::i8_(1), ex::get(0x40, mlc.id)]),
+            arr_lv(sarr, &[ex::i8_(2), ex::get(0x40, mlc.id)]),
+        ));
+        push_loop(&mut script, ex::i8_(2), body);
+        let outer_header = script.len();
+        script.push(GroupSpec::new(OP_LOOP).window(0, ex::i8_(2)).jump(0));
+        script.push(let_cmd(ex::r#ref(0x40, mlc.id), get_lc()));
+        let inner_header = script.len();
+        script.push(GroupSpec::new(OP_LOOP).window(0, ex::i8_(3)).jump(0));
+        script.push(let_cmd(
+            ex::r#ref(0x40, sum.id),
+            ex::cat(&[
+                ex::get(0x40, sum.id),
+                get_lc(),
+                ex::i8_(10),
+                ex::op(0x2a),
+                ex::op(0x2b),
+                ex::get(0x40, mlc.id),
+                ex::op(0x2b),
+            ]),
+        ));
+        let inner_end = script.len() as u32;
+        script.push(GroupSpec::new(OP_LOOPEND));
+        script[inner_header].windows[1].3 = Some(inner_end);
+        let outer_end = script.len() as u32;
+        script.push(GroupSpec::new(OP_LOOPEND));
+        script[outer_header].windows[1].3 = Some(outer_end);
+        let mut body = Vec::new();
+        body.push(let_cmd(
+            arr_lv(dst, &[ex::i8_(0), ex::cat(&[get_lc(), ex::i8_(7), ex::op(0x2b)])]),
+            ex::i8_(5),
+        ));
+        push_loop(&mut script, ex::i8_(4), body);
+        script.push(GroupSpec::new(OP_END));
+        b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+        b.entry(0, 0);
+        b.scripts = vec![script];
+        let cfg = yu_rt::BootConfig {
+            plan_ir,
+            record_events: false,
+            ..yu_rt::BootConfig::default()
+        };
+        let mut vm = yu_rt::Vm::boot(Box::new(b.build()), cfg).expect("boot");
+        if counters {
+            vm.set_command_hit_counters(true);
+        }
+        if let Some(cap) = pump_cap {
+            vm.set_pump_cap(Some(cap));
+        }
+        let timeline = yu_rt::input::InputTimeline::new();
+        let mut report = vm.tick_at(0, &timeline);
+        let mut frames = 1u32;
+        while !report.main_finished && frames < 5000 {
+            report = vm.tick_at(frames * 16, &timeline);
+            frames += 1;
+        }
+        let tight_loops = if plan_ir {
+            vm.plan_tight_loop_count(0).unwrap_or(0)
+        } else {
+            0
+        };
+        let r = |v: VarRef| vm.store().read(v, &[]).unwrap();
+        let rd = |v: VarRef, idx: &[i64]| vm.store().read(v, idx).unwrap();
+        let mut dst_row2 = Vec::new();
+        let mut dst_row3 = Vec::new();
+        for i in 0..5 {
+            dst_row2.push(rd(dst, &[2, i]));
+            dst_row3.push(rd(dst, &[3, i]));
+        }
+        let diags = vm
+            .diags()
+            .iter()
+            .map(|d| (d.code.to_string(), d.detail.clone()))
+            .collect::<Vec<_>>();
+        let hits = vm.command_hits().to_vec();
+        Snap {
+            m: r(m),
+            mlc: r(mlc),
+            sum: r(sum),
+            dst_row2,
+            dst_row3,
+            arr14: rd(arr, &[1, 4]),
+            sdst00: rd(sdst, &[0, 0]),
+            sdst10: rd(sdst, &[1, 0]),
+            sdst11: rd(sdst, &[1, 1]),
+            sdst21: rd(sdst, &[2, 1]),
+            diags,
+            logical_frames: report.logical_frames,
+            commands_pumped: report.commands_pumped,
+            errors: report.errors,
+            main_finished: report.main_finished,
+            hits,
+            tight_loops,
+        }
+    };
+    let mut base = make(false, None, false);
+    let planned = make(true, None, false);
+    assert!(
+        planned.tight_loops >= 6,
+        "应编译出紧致循环: {}",
+        planned.tight_loops
+    );
+    // 差异对拍时忽略仅 Plan 编译期存在的 tight_loops 计数。
+    base.tight_loops = planned.tight_loops;
+    assert_eq!(planned, base, "紧致循环必须与参考解释器逐字节一致");
+    assert_eq!(planned.m, Value::Int(1));
+    assert_eq!(planned.mlc, Value::Int(2));
+    assert_eq!(planned.sum, Value::Int(129));
+    assert_eq!(planned.dst_row2[0], Value::Int(2));
+    assert_eq!(planned.dst_row2[1], Value::Int(4));
+    assert_eq!(planned.dst_row2[2], Value::Int(6));
+    assert_eq!(planned.dst_row2[4], Value::Int(0));
+    assert_eq!(planned.dst_row3[0], Value::Int(10));
+    assert_eq!(planned.dst_row3[2], Value::Int(32));
+    assert_eq!(planned.arr14, Value::Int(10));
+    assert_eq!(planned.sdst00, Value::Str(Vec::new()));
+    assert_eq!(planned.sdst10, Value::Str(b"s".to_vec()));
+    assert_eq!(planned.sdst11, Value::Str(b"s".to_vec()));
+    assert_eq!(planned.sdst21, Value::Str(Vec::new()));
+    assert_eq!(planned.diags.len(), 4, "越界每次写一条可恢复诊断");
+    assert!(planned.diags.iter().all(|(code, _)| code == "rt.var.shape"));
+
+    let with_counts = make(true, None, true);
+    let mut ref_counts = make(false, None, true);
+    ref_counts.tight_loops = with_counts.tight_loops;
+    assert_eq!(with_counts, ref_counts, "命令命中计数须一致");
+    let capped = make(true, Some(2), true);
+    let mut ref_capped = make(false, Some(2), true);
+    ref_capped.tight_loops = capped.tight_loops;
+    assert_eq!(capped, ref_capped, "pump_cap 预算切分须一致");
+}
+
+/// 动态/大迭代紧致循环与不变下标 hoist:预算充足走批量/紧致路径,
+/// 有限预算回落逐命令切分,结果/诊断/命中计数/帧数与参考解释器一致。
+#[test]
+fn plan_ir_tight_loop_dynamic_large_and_hoist_matches_reference() {
+    use yu_rt::value::{Value, VarRef, VarSpace};
+    const BIG: i64 = 2000;
+    let make = |plan_ir: bool, pump_cap: Option<usize>| {
+        let mut b = ProjectBuilder::new();
+        let lc = b
+            .sysvars
+            .iter()
+            .position(|(name, _, _)| *name == "_LC")
+            .expect("_LC sysvar") as u16;
+        let sys = b.sysvars.len() as u16;
+        let n = VarRef::new(VarSpace::At, sys);
+        let acc = VarRef::new(VarSpace::At, sys + 1);
+        let big = VarRef::new(VarSpace::At, sys + 2);
+        let dynarr = VarRef::new(VarSpace::At, sys + 3);
+        b.vars = vec![
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys, value_type: 1, dims: vec![], init: Init::Int(7) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 1, value_type: 1, dims: vec![], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 2, value_type: 1, dims: vec![BIG as u32], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 3, value_type: 1, dims: vec![12], init: Init::Int(0) },
+        ];
+        let lv = |var: VarRef, idx: Vec<u8>| {
+            let mut v = ex::r#ref(0x40, var.id);
+            v.extend_from_slice(&idx);
+            v.extend_from_slice(&ex::aload());
+            v
+        };
+        let let_cmd = |l: Vec<u8>, r: Vec<u8>| GroupSpec::new(OP_LET).window(0, l).window(0, r);
+        let push_loop = |script: &mut Vec<GroupSpec>, limit: Vec<u8>, body: Vec<GroupSpec>| {
+            let header = script.len();
+            script.push(GroupSpec::new(OP_LOOP).window(0, limit).jump(0));
+            script.extend(body);
+            let end = script.len() as u32;
+            script.push(GroupSpec::new(OP_LOOPEND));
+            script[header].windows[1].3 = Some(end);
+        };
+        let lc_minus1 = ex::cat(&[ex::get(0x40, lc), ex::i8_(1), ex::op(0x2d)]);
+        let mut script = Vec::new();
+        push_loop(
+            &mut script,
+            ex::get(0x40, n.id),
+            vec![let_cmd(
+                lv(dynarr, lc_minus1.clone()),
+                ex::cat(&[ex::get(0x40, lc), ex::i8_(2), ex::op(0x2a)]),
+            )],
+        );
+        push_loop(
+            &mut script,
+            ex::i16_(BIG as i16),
+            vec![let_cmd(lv(big, lc_minus1), ex::get(0x40, lc))],
+        );
+        push_loop(
+            &mut script,
+            ex::i8_(5),
+            vec![
+                let_cmd(
+                    ex::r#ref(0x40, acc.id),
+                    ex::cat(&[ex::get(0x40, acc.id), ex::get(0x40, lc), ex::op(0x2b)]),
+                ),
+                let_cmd(lv(big, ex::i8_(1)), ex::get(0x40, acc.id)),
+                let_cmd(lv(big, ex::i8_(2)), lv(big, ex::i8_(0))),
+            ],
+        );
+        script.push(GroupSpec::new(OP_END));
+        b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+        b.entry(0, 0);
+        b.scripts = vec![script];
+        let cfg = yu_rt::BootConfig {
+            plan_ir,
+            record_events: false,
+            ..yu_rt::BootConfig::default()
+        };
+        let mut vm = yu_rt::Vm::boot(Box::new(b.build()), cfg).expect("boot");
+        vm.set_command_hit_counters(true);
+        if let Some(cap) = pump_cap {
+            vm.set_pump_cap(Some(cap));
+        }
+        let timeline = yu_rt::input::InputTimeline::new();
+        let mut report = vm.tick_at(0, &timeline);
+        let mut frames = 1u32;
+        while !report.main_finished && frames < 5000 {
+            report = vm.tick_at(frames * 16, &timeline);
+            frames += 1;
+        }
+        let tight_loops = if plan_ir {
+            vm.plan_tight_loop_count(0).unwrap_or(0)
+        } else {
+            0
+        };
+        let rd = |v: VarRef, idx: &[i64]| vm.store().read(v, idx).unwrap();
+        let r = |v: VarRef| vm.store().read(v, &[]).unwrap();
+        let mut big_tail = Vec::new();
+        for i in [0i64, 1, 2, BIG - 1] {
+            big_tail.push(rd(big, &[i]));
+        }
+        let diags = vm
+            .diags()
+            .iter()
+            .map(|d| (d.code.to_string(), d.detail.clone()))
+            .collect::<Vec<_>>();
+        (
+            vec![
+                r(n),
+                r(acc),
+                rd(dynarr, &[0]),
+                rd(dynarr, &[6]),
+                rd(dynarr, &[7]),
+                big_tail[0].clone(),
+                big_tail[1].clone(),
+                big_tail[2].clone(),
+                big_tail[3].clone(),
+            ],
+            diags,
+            report.logical_frames,
+            report.errors,
+            report.main_finished,
+            vm.command_hits().to_vec(),
+            tight_loops,
+        )
+    };
+    let mut base = make(false, None);
+    let planned = make(true, None);
+    assert!(planned.6 >= 3, "动态/大迭代/hoist 循环应被紧致编译: {}", planned.6);
+    base.6 = planned.6;
+    assert_eq!(planned, base, "动态/大迭代紧致循环须与参考解释器一致");
+    assert_eq!(planned.0[0], Value::Int(7));
+    assert_eq!(planned.0[1], Value::Int(15));
+    assert_eq!(planned.0[2], Value::Int(2));
+    assert_eq!(planned.0[3], Value::Int(14));
+    assert_eq!(planned.0[4], Value::Int(0));
+    assert_eq!(planned.0[5], Value::Int(1));
+    assert_eq!(planned.0[6], Value::Int(15));
+    assert_eq!(planned.0[7], Value::Int(1));
+    assert_eq!(planned.0[8], Value::Int(BIG));
+    let capped = make(true, Some(11));
+    let mut ref_capped = make(false, Some(11));
+    ref_capped.6 = capped.6;
+    assert_eq!(capped, ref_capped, "有限预算下动态/大迭代循环切分须一致");
+}
+
+/// 无 ELSE 简单 IF 紧致执行:条件/真假分支/体 LET/诊断回退/命中计数/pump_cap
+/// 与逐命令参考解释器一致。
+#[test]
+fn plan_ir_tight_if_matches_reference() {
+    use yu_rt::value::{Value, VarRef, VarSpace};
+    let make = |plan_ir: bool, pump_cap: Option<usize>, counters: bool, cond_val: i64| {
+        let mut b = ProjectBuilder::new();
+        let sys = b.sysvars.len() as u16;
+        let cond = VarRef::new(VarSpace::At, sys);
+        let x = VarRef::new(VarSpace::At, sys + 1);
+        let arr = VarRef::new(VarSpace::At, sys + 2);
+        let sdst = VarRef::new(VarSpace::Dollar, sys + 3);
+        b.vars = vec![
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys, value_type: 1, dims: vec![], init: Init::Int(cond_val) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 1, value_type: 1, dims: vec![], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 2, value_type: 1, dims: vec![3, 5], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 3, value_type: 3, dims: vec![2, 2], init: Init::Str(b"") },
+        ];
+        let lv = |var: VarRef, idxs: &[Vec<u8>]| {
+            let mut v = ex::r#ref(var.space.prefix(), var.id);
+            for i in idxs {
+                v.extend_from_slice(i);
+            }
+            v.extend_from_slice(&ex::aload());
+            v
+        };
+        let let_cmd = |a: Vec<u8>, b: Vec<u8>| GroupSpec::new(OP_LET).window(0, a).window(0, b);
+        let push_if = |script: &mut Vec<GroupSpec>, cond: Vec<u8>, body: Vec<GroupSpec>| {
+            let header = script.len();
+            script.push(
+                GroupSpec::new(OP_IF)
+                    .window(0, cond)
+                    .jump(0)
+                    .jump(0),
+            );
+            script.extend(body);
+            let ifend = script.len() as u32;
+            script.push(GroupSpec::new(OP_IFEND));
+            script[header].windows[1].3 = Some(ifend);
+            script[header].windows[2].3 = Some(ifend);
+        };
+        let mut script = Vec::new();
+        // IF @cond == 1 { @arr[1,2] = 5 } IFEND
+        push_if(
+            &mut script,
+            ex::cat(&[ex::get(0x40, cond.id), ex::i8_(1), ex::op(0x3d)]),
+            vec![let_cmd(lv(arr, &[ex::i8_(1), ex::i8_(2)]), ex::i8_(5))],
+        );
+        // IF @cond == 2 { @arr[1,3] = 7 } IFEND
+        push_if(
+            &mut script,
+            ex::cat(&[ex::get(0x40, cond.id), ex::i8_(2), ex::op(0x3d)]),
+            vec![let_cmd(lv(arr, &[ex::i8_(1), ex::i8_(3)]), ex::i8_(7))],
+        );
+        // IF @arr[1,2] > 4 { @arr[1,4] = @arr[1,2] } IFEND  (数组读条件+数组拷贝体)
+        push_if(
+            &mut script,
+            ex::cat(&[
+                lv(arr, &[ex::i8_(1), ex::i8_(2)]),
+                ex::i8_(4),
+                ex::op(0x3e),
+            ]),
+            vec![let_cmd(
+                lv(arr, &[ex::i8_(1), ex::i8_(4)]),
+                lv(arr, &[ex::i8_(1), ex::i8_(2)]),
+            )],
+        );
+        // IF @cond >= 1 { $sdst[0,1] = "" } IFEND (STR 常量)
+        push_if(
+            &mut script,
+            ex::cat(&[ex::get(0x40, cond.id), ex::i8_(1), ex::op(0x5a)]),
+            vec![let_cmd(lv(sdst, &[ex::i8_(0), ex::i8_(1)]), ex::s(""))],
+        );
+        // IF @cond != 0 { @x = @cond * 2 + 1 } IFEND (标量整数)
+        push_if(
+            &mut script,
+            ex::cat(&[ex::get(0x40, cond.id), ex::i8_(0), ex::op(0x21)]),
+            vec![let_cmd(
+                ex::r#ref(0x40, x.id),
+                ex::cat(&[
+                    ex::get(0x40, cond.id),
+                    ex::i8_(2),
+                    ex::op(0x2a),
+                    ex::i8_(1),
+                    ex::op(0x2b),
+                ]),
+            )],
+        );
+        // 越界条件:条件求值 recoverable → 回退普通 IF,报告诊断并按假处理
+        push_if(
+            &mut script,
+            ex::cat(&[
+                lv(arr, &[ex::i8_(0), ex::i8_(9)]),
+                ex::i8_(1),
+                ex::op(0x3d),
+            ]),
+            vec![let_cmd(ex::r#ref(0x40, x.id), ex::i8_(77))],
+        );
+        // 纯 IF / ELSE 分支(体各自为紧致 LET)
+        let else_op = b
+            .commands
+            .iter()
+            .position(|(name, _)| *name == "ELSE")
+            .expect("ELSE opcode") as u8;
+        let header = script.len();
+        script.push(
+            GroupSpec::new(OP_IF)
+                .window(0, ex::cat(&[ex::get(0x40, cond.id), ex::i8_(0), ex::op(0x3d)]))
+                .jump(0)
+                .jump(0),
+        );
+        script.push(let_cmd(
+            ex::r#ref(0x40, x.id),
+            ex::cat(&[ex::get(0x40, cond.id), ex::i8_(50), ex::op(0x2b)]),
+        ));
+        script.push(GroupSpec::new(OP_IFBLEND));
+        let ep = script.len() as u32;
+        script.push(
+            GroupSpec::new(else_op)
+                .window(0, Vec::new())
+                .jump(0)
+                .jump(0),
+        );
+        script.push(let_cmd(
+            ex::r#ref(0x40, x.id),
+            ex::cat(&[ex::get(0x40, x.id), ex::i16_(1000), ex::op(0x2b)]),
+        ));
+        let ifend = script.len() as u32;
+        script.push(GroupSpec::new(OP_IFEND));
+        script[header].windows[1].3 = Some(ep);
+        script[header].windows[2].3 = Some(ifend);
+        script[header + 3].windows[2].3 = Some(ifend);
+        script.push(GroupSpec::new(OP_END));
+        b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+        b.entry(0, 0);
+        b.scripts = vec![script];
+        let cfg = yu_rt::BootConfig {
+            plan_ir,
+            record_events: false,
+            ..yu_rt::BootConfig::default()
+        };
+        let mut vm = yu_rt::Vm::boot(Box::new(b.build()), cfg).expect("boot");
+        if counters {
+            vm.set_command_hit_counters(true);
+        }
+        if let Some(cap) = pump_cap {
+            vm.set_pump_cap(Some(cap));
+        }
+        let timeline = yu_rt::input::InputTimeline::new();
+        let mut report = vm.tick_at(0, &timeline);
+        let mut frames = 1u32;
+        while !report.main_finished && frames < 5000 {
+            report = vm.tick_at(frames * 16, &timeline);
+            frames += 1;
+        }
+        let tight_ifs = if plan_ir {
+            vm.plan_tight_if_count(0).unwrap_or(0)
+        } else {
+            0
+        };
+        let read = |v: VarRef, i: &[i64]| vm.store().read(v, i).unwrap();
+        let diags = vm
+            .diags()
+            .iter()
+            .map(|d| (d.code.to_string(), d.detail.clone()))
+            .collect::<Vec<_>>();
+        (
+            read(x, &[]),
+            read(arr, &[1, 2]),
+            read(arr, &[1, 3]),
+            read(arr, &[1, 4]),
+            read(sdst, &[0, 1]),
+            diags,
+            report.errors,
+            report.logical_frames,
+            report.commands_pumped,
+            report.main_finished,
+            vm.command_hits().to_vec(),
+            tight_ifs,
+        )
+    };
+    for cond_val in [1, 2, 0] {
+        let mut reference = make(false, None, false, cond_val);
+        let planned = make(true, None, false, cond_val);
+        assert!(
+            planned.11 >= 5,
+            "应编译出简单 IF 紧致计划: {}",
+            planned.11
+        );
+        reference.11 = planned.11;
+        assert_eq!(planned, reference, "cond={cond_val} 紧致 IF 结果须一致");
+        assert_eq!(reference.5.len(), 1, "越界条件保留一条可恢复诊断");
+    }
+    let truthy = make(true, None, false, 1).0;
+    assert_eq!(truthy, Value::Int(1003));
+    let falsy = make(true, None, false, 0).0;
+    assert_eq!(falsy, Value::Int(50));
+    let truthy_else = make(true, None, false, 2).0;
+    assert_eq!(truthy_else, Value::Int(1005));
+    let mut p = make(true, None, true, 1);
+    let mut r = make(false, None, true, 1);
+    p.11 = 0;
+    r.11 = 0;
+    assert_eq!(p, r, "IF 紧致路径命中计数须一致");
+    let mut p = make(true, Some(2), true, 1);
+    let mut r = make(false, Some(2), true, 1);
+    p.11 = 0;
+    r.11 = 0;
+    assert_eq!(p, r, "IF 紧致路径 pump_cap 预算切分须一致");
+}
+
 #[test]
 fn plan_ir_matches_reference_interpreter_on_fixture() {
     let reference = run(false);
@@ -876,4 +1594,374 @@ fn plan_ir_matches_reference_on_dynamic_labels() {
             _ => {}
         }
     }
+}
+
+/// 小循环块 / 小 IF 分支块:复合赋值(非纯 LET Set)循环体与 IF 分支体走
+/// block 快路径,含 recoverable 越界恢复、命中计数与 pump_cap 预算切分对拍。
+#[test]
+fn plan_ir_block_loop_and_if_match_reference() {
+    use yu_rt::value::{VarRef, VarSpace};
+    let make = |plan_ir: bool, pump_cap: Option<usize>| {
+        let mut b = ProjectBuilder::new();
+        let sys = b.sysvars.len() as u16;
+        let a = VarRef::new(VarSpace::At, sys);
+        let bvar = VarRef::new(VarSpace::At, sys + 1);
+        let arr = VarRef::new(VarSpace::At, sys + 2);
+        b.vars = vec![
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys, value_type: 1, dims: vec![], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 1, value_type: 1, dims: vec![], init: Init::Int(0) },
+            VarSpec { kind: 1, group: 0, script_id: 0, var_id: sys + 2, value_type: 1, dims: vec![4], init: Init::Int(0) },
+        ];
+        let else_op = b
+            .commands
+            .iter()
+            .position(|(n, _)| *n == "ELSE")
+            .expect("ELSE opcode") as u8;
+        let compound = |var: VarRef, rhs: Vec<u8>| {
+            GroupSpec::new(OP_LET)
+                .window_tagged(0, 0, 0x0100, ex::r#ref(0x40, var.id))
+                .window(0, rhs)
+        };
+        let arr_compound = |var: VarRef, idx: i8, rhs: Vec<u8>| {
+            GroupSpec::new(OP_LET)
+                .window_tagged(
+                    0,
+                    0,
+                    0x0100,
+                    ex::cat(&[
+                        ex::r#ref(0x40, var.id),
+                        ex::i8_(idx),
+                        ex::aload(),
+                    ]),
+                )
+                .window(0, rhs)
+        };
+        let push_if = |script: &mut Vec<GroupSpec>, cond: Vec<u8>, body: Vec<GroupSpec>| {
+            let h = script.len();
+            script.push(GroupSpec::new(OP_IF).window(0, cond).jump(0).jump(0));
+            script.extend(body);
+            let end = script.len() as u32;
+            script.push(GroupSpec::new(OP_IFEND));
+            script[h].windows[1].3 = Some(end);
+            script[h].windows[2].3 = Some(end);
+        };
+        let push_if_else = |script: &mut Vec<GroupSpec>,
+                            cond: Vec<u8>,
+                            body: Vec<GroupSpec>,
+                            else_body: Vec<GroupSpec>| {
+            let h = script.len();
+            script.push(GroupSpec::new(OP_IF).window(0, cond).jump(0).jump(0));
+            script.extend(body);
+            script.push(GroupSpec::new(OP_IFBLEND));
+            let ep = script.len() as u32;
+            script.push(GroupSpec::new(else_op).window(0, Vec::new()).jump(0).jump(0));
+            script.extend(else_body);
+            let end = script.len() as u32;
+            script.push(GroupSpec::new(OP_IFEND));
+            script[h].windows[1].3 = Some(ep);
+            script[h].windows[2].3 = Some(end);
+            script[h + 3].windows[2].3 = Some(end);
+        };
+        let mut script = Vec::new();
+        // LOOP 5 { @a += 2 }
+        let h = script.len();
+        script.push(GroupSpec::new(OP_LOOP).window(0, ex::i8_(5)).jump(0));
+        script.push(compound(a, ex::i8_(2)));
+        let end = script.len() as u32;
+        script.push(GroupSpec::new(OP_LOOPEND));
+        script[h].windows[1].3 = Some(end);
+        // IF @a == 10 { @a += 7 } IFEND
+        push_if(
+            &mut script,
+            ex::cat(&[ex::get(0x40, a.id), ex::i8_(10), ex::op(0x3d)]),
+            vec![compound(a, ex::i8_(7))],
+        );
+        // IF @a == 17 { @b += 3 } ELSE { @b += 100 } IFEND(true)
+        push_if_else(
+            &mut script,
+            ex::cat(&[ex::get(0x40, a.id), ex::i8_(17), ex::op(0x3d)]),
+            vec![compound(bvar, ex::i8_(3))],
+            vec![compound(bvar, ex::i8_(100))],
+        );
+        // IF @a == 18 { @b += 99 } ELSE { @b += 5 } IFEND(false)
+        push_if_else(
+            &mut script,
+            ex::cat(&[ex::get(0x40, a.id), ex::i8_(18), ex::op(0x3d)]),
+            vec![compound(bvar, ex::i8_(99))],
+            vec![compound(bvar, ex::i8_(5))],
+        );
+        // LOOP 2 { @arr[2] += 1 ; @arr[4] += 1(OOB recoverable) }
+        let h = script.len();
+        script.push(GroupSpec::new(OP_LOOP).window(0, ex::i8_(2)).jump(0));
+        script.push(arr_compound(arr, 2, ex::i8_(1)));
+        script.push(arr_compound(arr, 4, ex::i8_(1)));
+        let end = script.len() as u32;
+        script.push(GroupSpec::new(OP_LOOPEND));
+        script[h].windows[1].3 = Some(end);
+        // IF @b == 8 { @arr[5] += 1(OOB recoverable inside block IF) } IFEND
+        push_if(
+            &mut script,
+            ex::cat(&[ex::get(0x40, bvar.id), ex::i8_(8), ex::op(0x3d)]),
+            vec![arr_compound(arr, 5, ex::i8_(1))],
+        );
+        script.push(GroupSpec::new(OP_END));
+        b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+        b.entry(0, 0);
+        b.scripts = vec![script];
+        let cfg = yu_rt::BootConfig {
+            plan_ir,
+            record_events: false,
+            ..yu_rt::BootConfig::default()
+        };
+        let mut vm = yu_rt::Vm::boot(Box::new(b.build()), cfg).expect("boot");
+        vm.set_command_hit_counters(true);
+        if let Some(cap) = pump_cap {
+            vm.set_pump_cap(Some(cap));
+        }
+        let timeline = yu_rt::input::InputTimeline::new();
+        let mut report = vm.tick_at(0, &timeline);
+        let mut frames = 1u32;
+        while !report.main_finished && frames < 5000 {
+            report = vm.tick_at(frames * 16, &timeline);
+            frames += 1;
+        }
+        let block_loops = if plan_ir {
+            vm.plan_block_loop_count(0).unwrap_or(0)
+        } else {
+            0
+        };
+        let block_ifs = if plan_ir {
+            vm.plan_block_if_count(0).unwrap_or(0)
+        } else {
+            0
+        };
+        let rd = |v: VarRef, idx: &[i64]| vm.store().read(v, idx).unwrap();
+        let r = |v: VarRef| vm.store().read(v, &[]).unwrap();
+        let diags = vm
+            .diags()
+            .iter()
+            .map(|d| (d.code.to_string(), d.detail.clone()))
+            .collect::<Vec<_>>();
+        (
+            r(a),
+            r(bvar),
+            rd(arr, &[2]),
+            rd(arr, &[3]),
+            diags,
+            report.logical_frames,
+            report.errors,
+            report.main_finished,
+            vm.command_hits().to_vec(),
+            block_loops,
+            block_ifs,
+        )
+    };
+    let mut ref_none = make(false, None);
+    let planned = make(true, None);
+    assert!(planned.9 >= 2, "应编译出小循环块: {}", planned.9);
+    assert!(planned.10 >= 4, "应编译出小 IF 分支块: {}", planned.10);
+    ref_none.9 = planned.9;
+    ref_none.10 = planned.10;
+    assert_eq!(planned, ref_none, "block loop/if 必须与参考解释器一致");
+    assert_eq!(planned.0, yu_rt::value::Value::Int(17));
+    assert_eq!(planned.1, yu_rt::value::Value::Int(8));
+    assert_eq!(planned.2, yu_rt::value::Value::Int(2));
+    assert_eq!(planned.3, yu_rt::value::Value::Int(0));
+    assert_eq!(
+        planned.4.iter().filter(|(code, _)| code == "rt.var.shape").count(),
+        3
+    );
+    let capped = make(true, Some(2));
+    let mut ref_capped = make(false, Some(2));
+    ref_capped.9 = capped.9;
+    ref_capped.10 = capped.10;
+    assert_eq!(capped, ref_capped, "有限预算切分须一致");
+}
+
+/// `CG[ID动态拼接表达式,LINT纯整数]` 快路径:Plan 特化经宿主快入口,
+/// 数值/命中计数与参考一致;宿主拒绝时回落通用域路径同样一致。
+#[test]
+fn plan_ir_cg_lint_fast_path_matches_reference() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use yu_rt::event::{ArgValue, GraphicsHost, VmEvent};
+    use yu_rt::value::{Value, VarRef, VarSpace};
+
+    #[derive(Default)]
+    struct Log {
+        fast_enabled: bool,
+        fast: Vec<(Vec<u8>, i64)>,
+        generic: Vec<(Vec<u8>, i64)>,
+    }
+    struct RecHost {
+        log: Rc<RefCell<Log>>,
+    }
+    impl GraphicsHost for RecHost {
+        fn apply_event(&mut self, _ev: &VmEvent) {}
+        fn apply_cg_lint_fast(
+            &mut self,
+            id: &[u8],
+            lint: i64,
+            _frame: u64,
+            _script: Option<u32>,
+            _pc: Option<u32>,
+        ) -> bool {
+            if !self.log.borrow().fast_enabled {
+                return false;
+            }
+            self.log.borrow_mut().fast.push((id.to_vec(), lint));
+            true
+        }
+        fn apply_domain(
+            &mut self,
+            _domain: yu_rt::event::Domain,
+            name: &str,
+            args: &[ArgValue],
+            _frame: u64,
+            _script: Option<u32>,
+            _pc: Option<u32>,
+        ) {
+            if name != "CG" {
+                return;
+            }
+            let mut id = Vec::new();
+            let mut lint = 0i64;
+            for a in args {
+                match a.slot {
+                    0 => {
+                        if let Value::Str(b) = &a.value {
+                            id = b.clone();
+                        }
+                    }
+                    5 => {
+                        if let Value::Int(v) = &a.value {
+                            lint = *v;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.log.borrow_mut().generic.push((id, lint));
+        }
+        fn query(
+            &mut self,
+            _command: &str,
+            _args: &[ArgValue],
+        ) -> Result<Value, yu_rt::Diag> {
+            Ok(Value::Int(0))
+        }
+    }
+
+    let make = |plan_ir: bool, fast_enabled: bool| {
+        let mut b = ProjectBuilder::new();
+        let lc = b
+            .sysvars
+            .iter()
+            .position(|(name, _, _)| *name == "_LC")
+            .expect("_LC sysvar") as u16;
+        let sys = b.sysvars.len() as u16;
+        let arr = VarRef::new(VarSpace::At, sys);
+        b.vars = vec![VarSpec {
+            kind: 1,
+            group: 0,
+            script_id: 0,
+            var_id: sys,
+            value_type: 1,
+            dims: vec![3],
+            init: Init::Int(0),
+        }];
+        {
+            let cg = b
+                .commands
+                .iter_mut()
+                .find(|(name, _)| *name == "CG")
+                .expect("CG fixture command");
+            cg.1.push(("LINT", 0, 3));
+        }
+        let cg_op = b
+            .commands
+            .iter()
+            .position(|(name, _)| *name == "CG")
+            .expect("CG opcode") as u8;
+        let set_arr = |idx: i8, v: i8| {
+            GroupSpec::new(OP_LET)
+                .window(
+                    0,
+                    ex::cat(&[
+                        ex::r#ref(0x40, arr.id),
+                        ex::i8_(idx),
+                        ex::aload(),
+                    ]),
+                )
+                .window(0, ex::i8_(v))
+        };
+        let id_expr = ex::cat(&[
+            ex::s("K"),
+            ex::r#ref(0x40, arr.id),
+            ex::get(0x40, lc),
+            ex::i8_(1),
+            ex::op(0x2d),
+            ex::aload(),
+            ex::op(0x73),
+            ex::op(0x2b),
+        ]);
+        let lint_expr = ex::cat(&[
+            ex::get(0x40, lc),
+            ex::i8_(100),
+            ex::op(0x2b),
+        ]);
+        b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+        b.entry(0, 0);
+        b.scripts = vec![vec![
+            set_arr(0, 7),
+            set_arr(1, 8),
+            set_arr(2, 9),
+            GroupSpec::new(OP_LOOP).window(0, ex::i8_(3)).jump(5),
+            GroupSpec::new(cg_op)
+                .window(0, id_expr)
+                .window(5, lint_expr),
+            GroupSpec::new(OP_LOOPEND),
+            GroupSpec::new(OP_END),
+        ]];
+        let cfg = yu_rt::BootConfig {
+            plan_ir,
+            record_events: false,
+            ..yu_rt::BootConfig::default()
+        };
+        let mut vm = yu_rt::Vm::boot(Box::new(b.build()), cfg).expect("boot");
+        let log = Rc::new(RefCell::new(Log {
+            fast_enabled,
+            ..Log::default()
+        }));
+        vm.set_graphics_host(Box::new(RecHost { log: log.clone() }));
+        vm.set_command_hit_counters(true);
+        let report = vm.tick_at(0, &yu_rt::input::InputTimeline::new());
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.main_finished);
+        let log = log.borrow();
+        (
+            log.fast.clone(),
+            log.generic.clone(),
+            vm.command_hits().to_vec(),
+            report.commands_pumped,
+        )
+    };
+    let expected = vec![
+        (b"K7".to_vec(), 101),
+        (b"K8".to_vec(), 102),
+        (b"K9".to_vec(), 103),
+    ];
+    let ref_run = make(false, true);
+    assert_eq!(ref_run.0, Vec::new());
+    assert_eq!(ref_run.1, expected);
+    let fast = make(true, true);
+    assert_eq!(fast.0, expected, "Plan 应走宿主 CG LINT 快入口");
+    assert_eq!(fast.1, Vec::new());
+    assert_eq!(fast.2, ref_run.2, "CG 命令命中计数须一致");
+    assert_eq!(fast.3, ref_run.3, "commands_pumped 须一致");
+    let fallback = make(true, false);
+    assert_eq!(fallback.0, Vec::new());
+    assert_eq!(fallback.1, expected, "宿主拒绝时须回落通用域路径");
+    assert_eq!(fallback.2, ref_run.2);
+    assert_eq!(fallback.3, ref_run.3);
 }

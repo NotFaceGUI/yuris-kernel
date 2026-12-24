@@ -807,6 +807,8 @@ pub struct Vm {
     /// 域命令参数复用缓冲(实时路径 `record_events=false` 且图形宿主同步
     /// 消费时使用;避免每条 CG/CGACT 分配一个 `Vec<ArgValue>`)。
     domain_args_scratch: Vec<crate::event::ArgValue>,
+    /// `CG[ID,LINT]` 快路径的 ID 字符串拼接暂存缓冲(复用,避免每次分配)。
+    cg_id_scratch: Vec<u8>,
     script_errors: Vec<String>,
     frame: u64,
     now_ms: u32,
@@ -1280,6 +1282,7 @@ impl Vm {
             diags: MemorySink::new(),
             pending_effects: Vec::new(),
             domain_args_scratch: Vec::new(),
+            cg_id_scratch: Vec::new(),
             script_errors: Vec::new(),
             frame: 0,
             now_ms: cfg.start_ms,

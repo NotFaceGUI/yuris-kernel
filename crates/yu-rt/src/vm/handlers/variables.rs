@@ -5,6 +5,38 @@
 use super::helpers::*;
 use super::*;
 
+/// `VARACT` 字符串加工动作分派(只读借用源字节,不占源 `Value`)。
+fn apply_varact_str(
+    bytes: &[u8],
+    plan: &crate::vm::VaractPlan,
+    flags: &[(u8, i64)],
+    codec: yu_format::Codec,
+    op_index: usize,
+) -> Vec<u8> {
+    let num = |slot: Option<u8>| {
+        slot.and_then(|slot| flags.iter().find(|(s, _)| *s == slot).map(|(_, v)| *v))
+            .unwrap_or(0)
+    };
+    match op_index {
+        0 | 1 => {
+            let pos = num(plan.pos_slot).max(1) as usize;
+            let len = num(plan.length_slot).max(0) as usize;
+            if op_index == 0 {
+                copy_chars(bytes, pos, len, codec)
+            } else {
+                cut_chars(bytes, pos, len, codec)
+            }
+        }
+        2 => ascii_case(bytes, true, codec),
+        3 => fullwidth_case(bytes, true, codec),
+        4 => ascii_case(bytes, false, codec),
+        5 => fullwidth_case(bytes, false, codec),
+        6 => crate::case_tables::hantozen_with(bytes, codec),
+        7 => crate::case_tables::zentohan_with(bytes, codec),
+        _ => bytes.to_vec(),
+    }
+}
+
 /// `VARINFO SEARCH` 的针值求值来源(参考 `Cmd` 或 Plan 预编译窗口)。
 pub(crate) enum VarinfoNeedle<'a> {
     Cmd(&'a Cmd),
@@ -1072,7 +1104,13 @@ impl Vm {
         letv: Option<crate::expr::LValue>,
         flags: &[(u8, i64)],
     ) -> Result<StepOutcome, VmError> {
-        let present = |slot: u8| flags.iter().any(|(s, _)| *s == slot);
+        let mut present_mask = [0u64; 4];
+        for &(slot, _) in flags {
+            present_mask[usize::from(slot >> 6)] |= 1u64 << (slot & 63);
+        }
+        let present = |slot: u8| {
+            (present_mask[usize::from(slot >> 6)] >> (slot & 63)) & 1 != 0
+        };
         let flag_slot = |slot: Option<u8>| slot.is_some_and(present);
         let num = |slot: Option<u8>| {
             slot.and_then(|slot| flags.iter().find(|(s, _)| *s == slot).map(|(_, v)| *v))
@@ -1250,16 +1288,6 @@ impl Vm {
         let target = letv.or(set_lvalue).ok_or_else(|| {
             diag::fatal(code::rt::CMD_SLOT, Boundary::Script, "VARACT 缺 SET/LET")
         })?;
-        let src = self.read_var(st, set_var, &set.indices)?;
-        let Value::Str(bytes) = src else {
-            return Err(diag::fatal(
-                code::rt::VAR_TYPE,
-                Boundary::Script,
-                "VARACT 字符串加工需要字符串源变量",
-            )
-            .into());
-        };
-        let out;
         let codec = self.script_text_codec(st.script_id);
         let op_index = if flag_slot(plan.copy_slot) {
             0
@@ -1280,39 +1308,44 @@ impl Vm {
         } else {
             usize::MAX
         };
-        if op_index != usize::MAX {
-            self.note_varact_text(bytes.len(), op_index);
+        // 普通用户字符串槽按引用读取(大多数 VARACT 字符串加工只读一次);
+        // 读失败/非 Str/legacy 回落完整 read_var 保持诊断与类型转换语义。
+        let mut borrowed: Option<(Vec<u8>, usize)> = None;
+        if op_index != usize::MAX
+            && set_var.id >= self.sys_count
+            && !set_var.space.is_legacy()
+        {
+            if let Some(bytes) = self.store.read_indexed_str_ref(set_var, &set.indices) {
+                let len = bytes.len();
+                let out = apply_varact_str(bytes, plan, flags, codec, op_index);
+                borrowed = Some((out, len));
+            }
         }
-        if flag_slot(plan.copy_slot) || flag_slot(plan.cut_slot) {
-            let pos = num(plan.pos_slot).max(1) as usize;
-            let len = num(plan.length_slot).max(0) as usize;
-            out = if flag_slot(plan.copy_slot) {
-                copy_chars(&bytes, pos, len, codec)
-            } else {
-                cut_chars(&bytes, pos, len, codec)
-            };
-        } else if flag_slot(plan.upper_slot) {
-            out = ascii_case(&bytes, true, codec);
-        } else if flag_slot(plan.upper2_slot) {
-            out = fullwidth_case(&bytes, true, codec);
-        } else if flag_slot(plan.lower_slot) {
-            out = ascii_case(&bytes, false, codec);
-        } else if flag_slot(plan.lower2_slot) {
-            out = fullwidth_case(&bytes, false, codec);
-        } else if flag_slot(plan.hantozen_slot) {
-            // 半角→全角:表/算法逐条见 `crate::case_tables`(0x4546aa..)。
-            out = crate::case_tables::hantozen_with(&bytes, codec);
-        } else if flag_slot(plan.zentohan_slot) {
-            // 全角→半角:0x4548cf.. / 0x46b395。
-            out = crate::case_tables::zentohan_with(&bytes, codec);
+        let (out, byte_len) = if let Some(v) = borrowed {
+            v
         } else {
-            return Err(diag::unimplemented(
-                code::rt::CMD_UNIMPLEMENTED,
-                Boundary::Script,
-                "VARACT 无已识别的操作项(INIT/G_* 无手册页;DIV-RT-011)",
-            )
-            .into());
-        }
+            let src = self.read_var(st, set_var, &set.indices)?;
+            let Value::Str(bytes) = src else {
+                return Err(diag::fatal(
+                    code::rt::VAR_TYPE,
+                    Boundary::Script,
+                    "VARACT 字符串加工需要字符串源变量",
+                )
+                .into());
+            };
+            if op_index == usize::MAX {
+                return Err(diag::unimplemented(
+                    code::rt::CMD_UNIMPLEMENTED,
+                    Boundary::Script,
+                    "VARACT 无已识别的操作项(INIT/G_* 无手册页;DIV-RT-011)",
+                )
+                .into());
+            }
+            let len = bytes.len();
+            let out = apply_varact_str(&bytes, plan, flags, codec, op_index);
+            (out, len)
+        };
+        self.note_varact_text(byte_len, op_index);
         self.write_target_owned(st, &target, Value::Str(out))?;
         Ok(StepOutcome::Continue)
     }
