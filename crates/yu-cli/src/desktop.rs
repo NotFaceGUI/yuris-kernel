@@ -46,7 +46,14 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     let shot = args.flag("shot").map(PathBuf::from);
     let fullscreen = args.switch("fullscreen");
     let pixel = args.switch("pixel");
-    let debug_ui = args.switch("debug-ui");
+    let (debug_ui, debug_panels) = match args.toggle("debug-ui") {
+        None => (false, yu_host_desktop::ui::DebugPanels::NONE),
+        Some(raw) => {
+            let panels = yu_host_desktop::ui::DebugPanels::parse(&raw)
+                .map_err(|error| Failure::usage(format!("--debug-ui: {error}")))?;
+            (true, panels)
+        }
+    };
     let no_sound = args.switch("no-sound");
     let script = args.flag("script").map(PathBuf::from);
     let panic_selftest = parse_opt::<u64>(&mut args, "panic-selftest")?;
@@ -332,6 +339,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
             fullscreen,
             pixel,
             debug_ui,
+            debug_panels,
             script,
             panic_selftest,
             frame_stats,
@@ -413,12 +421,14 @@ where
 fn usage() -> String {
     "用法: yu-cli run <project-root> --mode desktop [--entry NAME] [--data PATH]\n\
      \x20      [--backend wgpu] [--title TEXT] [--width N] [--height N] [--fps N(>60 关 vsync)]\n\
-     \x20      [--frames N] [--shot PNG] [--fullscreen] [--pixel] [--debug-ui]\n\
+     \x20      [--frames N] [--shot PNG] [--fullscreen] [--pixel] [--debug-ui[=PANELS]]\n\
      \x20      [--no-sound] [--script case.json] [--save-root DIR]\n\
      \x20      [--log-file PATH] [--frame-stats CSV] [--fps-monitor] [--profile-frames 1,4,340] [--pump-cap N]\n\
      \x20      [--spike-log PATH] [--spike-ms 20] [--max-step-ms N] [--fixed-step]\n\
      \x20      [--step-frames N] [--capture-dir DIR] [--paused] [--step-to N] [--record]\n\
      \n\
+     \x20 --debug-ui[=PANELS] 启动即开调试面板(PANELS: all|none|main|graph|stepper,\n\
+     \x20   逗号分隔或 1/2/3;缺省 all。F1 在上一组选择与全关间切换,面板内可再勾选)\n\
      \x20 --debug-ui 下帧步进器快捷键: F5 暂停/恢复 · F6 推进 N 帧 · F7 推进 1 帧\n\
      \x20 · F8 录制开关(自动暂停)· F9 抓取(环形缓冲落盘)\n\
      \x20 --step-frames  N 的默认值(默认 10,--debug-ui 面板里也能改)\n\

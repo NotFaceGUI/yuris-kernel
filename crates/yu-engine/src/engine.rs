@@ -1203,7 +1203,10 @@ pub struct StartupTimings {
     pub engine_new_ms: f64,
 }
 
-/// 单 tick 分段耗时(微秒;`tick_split`/`perf_probe` 开启时填充)。
+/// 单 tick 分段耗时(微秒)。
+///
+/// `vm/preload/movie/text/build/total/commands` 每 tick 填充;
+/// `gfx_frame/root_compose/prune` 仅在 `tick_split`/`perf_probe` 开启时计时。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TickPhases {
     pub vm_us: u64,
@@ -1794,7 +1797,8 @@ impl Engine {
         self.startup_timings
     }
 
-    /// 上一 tick 分段耗时(探针开启时有效)。
+    /// 上一 tick 分段耗时(基础分段每 tick 填充;gfx_frame/root_compose/prune
+    /// 需 `tick_split`/`perf_probe` 开启才计时)。
     #[must_use]
     pub fn last_tick_phases(&self) -> TickPhases {
         self.last_tick_phases
@@ -2759,20 +2763,20 @@ pub(crate) fn emote_external_maps(
             }
         };
         let tick_ms = tick_started.elapsed().as_secs_f64() * 1000.0;
-        if probe_tick {
-            self.last_tick_phases = TickPhases {
-                vm_us: t_vm.as_micros() as u64,
-                preload_us: (t_after_preload - t_vm).as_micros() as u64,
-                movie_us: (t_after_movie - t_after_preload).as_micros() as u64,
-                text_us: (t_after_text - t_after_movie).as_micros() as u64,
-                gfx_frame_us,
-                root_compose_us,
-                prune_us,
-                build_us,
-                total_us: (tick_ms * 1000.0) as u64,
-                commands: commands_pumped,
-            };
-        }
+        // 基础分段每 tick 都记录(计时点本就无条件存在),供 debug UI 实时
+        // 耗时曲线使用;gfx_frame/root_compose/prune 仍只在探测开启时计时。
+        self.last_tick_phases = TickPhases {
+            vm_us: t_vm.as_micros() as u64,
+            preload_us: (t_after_preload - t_vm).as_micros() as u64,
+            movie_us: (t_after_movie - t_after_preload).as_micros() as u64,
+            text_us: (t_after_text - t_after_movie).as_micros() as u64,
+            gfx_frame_us,
+            root_compose_us,
+            prune_us,
+            build_us,
+            total_us: (tick_ms * 1000.0) as u64,
+            commands: commands_pumped,
+        };
         if self.opts.tuning.tick_split && tick_ms >= 8.0 {
             log::warn!(
                 target: "yu-kernel",

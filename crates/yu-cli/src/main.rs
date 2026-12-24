@@ -310,7 +310,9 @@ desktop 专有(--mode desktop;需默认 feature 构建):
   --width N  --height N  --fps N   窗口尺寸与帧率(缺省 60fps)
   --fullscreen  --pixel            全屏 / 像素整数缩放
   --title TEXT                     窗口标题(缺省 = 游戏标题 · YU-RIS <版本> · 内核 <版本>)
-  --debug-ui                       启动即开 egui 调试面板(F1 切换)
+  --debug-ui[=PANELS]              启动即开 egui 调试面板(F1 全开/全关切换;
+                                   PANELS=all|none|main|graph|stepper,可逗号组合,
+                                   数字 1=主面板 2=计时/FPS 曲线 3=帧步进器,缺省 all)
   --no-sound                       不出声(@_OS_SOUND 注入口径不变)
   --script case.json               定时输入剧本(自动点击等)
   --log-file PATH                  宿主 JSONL 日志(缺省 %TEMP%/yu-cli-desktop.jsonl)

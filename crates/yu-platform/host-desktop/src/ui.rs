@@ -33,6 +33,79 @@ const GRAPH_YELLOW: Color32 = Color32::from_rgb(226, 184, 64);
 const GRAPH_RED: Color32 = Color32::from_rgb(226, 72, 64);
 /// FPS 叠加折线的固定色(与耗时曲线的黄绿红区分;右轴刻度)。
 const FPS_LINE: Color32 = Color32::from_rgb(96, 190, 255);
+/// VM 耗时曲线固定色(与渲染耗时曲线的黄绿红区分)。
+const VM_LINE: Color32 = Color32::from_rgb(255, 150, 64);
+
+/// 调试 UI 的三个独立面板位掩码。
+///
+/// `--debug-ui` 可用 `all` / `none` / `main,graph,stepper`(或数字 `1,2,3`)
+/// 指定；F1 在「全关」与上次选择的一组面板之间切换。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DebugPanels(u8);
+
+impl DebugPanels {
+    pub const NONE: Self = Self(0);
+    pub const MAIN: Self = Self(1 << 0);
+    pub const GRAPH: Self = Self(1 << 1);
+    pub const STEPPER: Self = Self(1 << 2);
+    pub const ALL: Self = Self(0b111);
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn any(self) -> bool {
+        self.0 != 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// 解析面板选择:逗号/空格/加号分隔,支持 all/none、名称与 1/2/3。
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::ALL);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "all" | "on" | "true") {
+            return Ok(Self::ALL);
+        }
+        if matches!(lower.as_str(), "none" | "off" | "false" | "0") {
+            return Ok(Self::NONE);
+        }
+        let mut mask = Self::NONE;
+        for token in lower.split(|c: char| {
+            c == ',' || c == '+' || c == '|' || c == '/' || c.is_whitespace()
+        }) {
+            if token.is_empty() {
+                continue;
+            }
+            match token {
+                "all" | "on" | "true" => mask = mask.union(Self::ALL),
+                "none" | "off" | "false" | "0" => {}
+                "main" | "diag" | "debug" | "1" => mask = mask.union(Self::MAIN),
+                "graph" | "render" | "fps" | "2" => mask = mask.union(Self::GRAPH),
+                "stepper" | "step" | "3" => mask = mask.union(Self::STEPPER),
+                other => {
+                    return Err(format!(
+                        "未知面板 `{other}`(可选 all|none|main|graph|stepper 或 1/2/3)"
+                    ));
+                }
+            }
+        }
+        Ok(mask)
+    }
+}
 
 /// FPS 分级阈值:≥55 绿、30–55 黄、<30 红(60fps 节拍下留抖动余量)。
 const FPS_GREEN: f32 = 55.0;
@@ -104,6 +177,8 @@ pub struct UiSnapshot<'a> {
     pub cursor_visible: Option<bool>,
     /// 是否显示卡住横幅(用户可在面板关掉)。
     pub show_attention: bool,
+    /// 当前可见的调试面板集合(面板行勾选用)。
+    pub panels: DebugPanels,
     /// 统一控制台的最近行快照(明文无色;Q1 R4「日志」页签)。
     pub log_lines: Vec<String>,
     /// 帧步进器读数(面板可编辑项也走这里:改完由 `apply_ui` 回写)。
@@ -118,6 +193,8 @@ pub struct UiActions {
     pub quit: bool,
     /// `Some(false)` = 用户关掉卡住横幅;`Some(true)` = 重新打开。
     pub show_attention: Option<bool>,
+    /// 面板行勾选/All/None 改变后的可见面板集合。
+    pub panels: Option<DebugPanels>,
     /// 清空「日志」页签的环形缓冲(只清面板视图,不动 JSONL 文件)。
     pub clear_log: bool,
 }
@@ -130,6 +207,36 @@ pub fn debug_window(ctx: &egui::Context, snap: &UiSnapshot<'_>) -> UiActions {
         .default_width(430.0)
         .resizable(true)
         .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("panels:");
+                let mut mask = snap.panels;
+                let mut changed = false;
+                for (bit, label) in [
+                    (DebugPanels::MAIN, "main"),
+                    (DebugPanels::GRAPH, "graph"),
+                    (DebugPanels::STEPPER, "stepper"),
+                ] {
+                    let mut enabled = mask.contains(bit);
+                    if ui.checkbox(&mut enabled, label).changed() {
+                        mask = if enabled {
+                            mask.union(bit)
+                        } else {
+                            mask.without(bit)
+                        };
+                        changed = true;
+                    }
+                }
+                if ui.button("All").clicked() {
+                    actions.panels = Some(DebugPanels::ALL);
+                }
+                if ui.button("None").clicked() {
+                    actions.panels = Some(DebugPanels::NONE);
+                }
+                if changed {
+                    actions.panels = Some(mask);
+                }
+            });
+            ui.separator();
             why_stuck(ui, snap);
             ui.separator();
             stats(ui, snap);
@@ -146,7 +253,7 @@ pub fn debug_window(ctx: &egui::Context, snap: &UiSnapshot<'_>) -> UiActions {
                 if ui.button("Restart").clicked() {
                     actions.restart = true;
                 }
-                if ui.button("Hide (F1)").clicked() {
+                if ui.button("Hide all (F1)").clicked() {
                     actions.hide = true;
                 }
                 if ui.button("Quit").clicked() {
@@ -161,7 +268,7 @@ pub fn debug_window(ctx: &egui::Context, snap: &UiSnapshot<'_>) -> UiActions {
                 } else if ui.button("Show stuck banner").clicked() {
                     actions.show_attention = Some(true);
                 }
-                ui.label("F1 toggles this panel");
+                ui.label("F1 toggles debug panels");
             });
             ui.separator();
             ui.label(format!("GPU: {}", snap.gpu));
@@ -319,35 +426,49 @@ pub fn stepper_window(ctx: &egui::Context, stepper: &mut StepperUi) -> StepperAc
     actions
 }
 
-/// 渲染耗时曲线(独立窗口,随 F1 / `--debug-ui` 一起显隐)。
+/// 耗时 / FPS 曲线(独立窗口,随所选调试面板显隐)。
 ///
-/// 每个宿主帧一个样本,横轴按固定容量滚动、最新样本贴右边;线色按
-/// 当前样本耗时分级:绿 < 8ms、黄 < 16.7ms、红 ≥ 16.7ms。曲线下方
-/// 是同色到透明的渐变面积。标题行同时显示实测帧率(同色分级、加粗);
-/// FPS 折线叠加在同一绘图区,固定青色粗线 + 右轴刻度,与耗时曲线区分。
+/// 每个宿主帧一个样本,横轴按固定容量滚动、最新样本贴右边:
+/// - 渲染耗时曲线(按阈值绿/黄/红分级 + 渐变面积);
+/// - VM 耗时曲线(橙色,`tick` 分段的 `vm_us`);
+/// - FPS 折线(青色,右轴 0–fps_top,1 秒窗口实际呈现帧率)。
 pub fn render_graph_window(
     ctx: &egui::Context,
     samples: &std::collections::VecDeque<f32>,
+    vm_samples: &std::collections::VecDeque<f32>,
     fps: f32,
     fps_samples: &std::collections::VecDeque<f32>,
 ) {
-    egui::Window::new("render time (ms)")
+    egui::Window::new("frame time (ms)")
         .default_pos([470.0, 12.0])
         .default_width(430.0)
         .resizable(true)
         .collapsible(true)
         .show(ctx, |ui| {
             let last = samples.back().copied().unwrap_or(0.0);
-            let max = samples.iter().copied().fold(0.0_f32, f32::max);
+            let render_max = samples.iter().copied().fold(0.0_f32, f32::max);
             let avg = if samples.is_empty() {
                 0.0
             } else {
                 samples.iter().sum::<f32>() / samples.len() as f32
             };
-            ui.horizontal(|ui| {
+            let vm_last = vm_samples.back().copied().unwrap_or(0.0);
+            let vm_max = vm_samples.iter().copied().fold(0.0_f32, f32::max);
+            let max = render_max.max(vm_max);
+            let vm_avg = if vm_samples.is_empty() {
+                0.0
+            } else {
+                vm_samples.iter().sum::<f32>() / vm_samples.len() as f32
+            };
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!("{last:.2} ms"))
+                    RichText::new(format!("render {last:.2} ms"))
                         .color(graph_color(last))
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(format!("vm {vm_last:.2} ms"))
+                        .color(VM_LINE)
                         .strong(),
                 );
                 if fps > 0.0 {
@@ -356,17 +477,17 @@ pub fn render_graph_window(
                             .color(fps_color(fps))
                             .strong(),
                     )
-                    .on_hover_text("实际呈现帧率（预热 5 个间隔后中位数播种 + EMA，不含 skip tick）");
+                    .on_hover_text("实际呈现帧率（最近 1 秒窗口的呈现帧数/实际跨度，不含 skip tick）");
                 } else {
-                    // 启动预热/停顿恢复中:还没有稳定间隔样本,不显示会跳变的 0 或瞬态值。
+                    // 启动预热/停顿恢复中:窗口跨度不足,不显示会跳变的 0 或瞬态值。
                     ui.label(RichText::new("-- FPS").color(Color32::GRAY).strong())
-                        .on_hover_text("启动预热或停顿恢复中（等待连续呈现间隔样本）");
+                        .on_hover_text("启动预热或停顿恢复中（等待连续呈现样本）");
                 }
-                ui.weak(format!(
-                    "avg {avg:.2} · max {max:.2} · {} frames",
-                    samples.len()
-                ));
             });
+            ui.weak(format!(
+                "avg render {avg:.2} · max render {render_max:.2} · avg vm {vm_avg:.2} · max vm {vm_max:.2} · {} frames",
+                samples.len()
+            ));
 
             let (rect, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width().max(160.0), 130.0),
@@ -432,42 +553,67 @@ pub fn render_graph_window(
                 );
             }
 
+            // VM 耗时曲线(左轴 ms;橙色,无面积填充),与渲染耗时曲线区分。
+            for i in 1..vm_samples.len() {
+                let from_right_prev = vm_samples.len() - i;
+                let from_right_cur = vm_samples.len() - 1 - i;
+                painter.line_segment(
+                    [
+                        egui::pos2(
+                            rect.right() - from_right_prev as f32 * dx,
+                            y_of(vm_samples[i - 1]),
+                        ),
+                        egui::pos2(
+                            rect.right() - from_right_cur as f32 * dx,
+                            y_of(vm_samples[i]),
+                        ),
+                    ],
+                    egui::Stroke::new(1.5, VM_LINE),
+                );
+            }
+            if let Some(last) = vm_samples.back() {
+                painter.circle_filled(
+                    egui::pos2(rect.right(), y_of(*last)),
+                    2.0,
+                    VM_LINE,
+                );
+            }
+
             // FPS 折线**叠加**在同一绘图区(右轴 0–fps_top):固定青色细线、
-            // 无面积填充;按采样步长抽稀成折线(数字仍是逐帧真实值),
-            // 末端用更大的定位点标出当前样本。
-            let fps_max = fps_samples.iter().copied().fold(0.0_f32, f32::max);
+            // 无面积填充;逐样本绘制并与耗时曲线共用横轴,0 表示预热/停顿
+            // 不可用,断线但保留横轴间距(避免跳过样本造成的时间轴错位抖动)。
+            let fps_max = fps_samples
+                .iter()
+                .copied()
+                .filter(|value| *value > 0.0)
+                .fold(0.0_f32, f32::max);
             let fps_top = fps_max.max(65.0);
             let fps_y = |value: f32| rect.bottom() - (value / fps_top) * rect.height();
-            // 采样大小:窗口内最多画 60 个点(与耗时曲线共用横轴,抽稀不改时间跨度)。
-            let fps_step = (fps_samples.len() / 60).max(1);
+            let fps_len = fps_samples.len();
             let mut prev: Option<egui::Pos2> = None;
-            for i in (0..fps_samples.len()).step_by(fps_step) {
+            for (i, &value) in fps_samples.iter().enumerate() {
+                if value <= 0.0 {
+                    prev = None;
+                    continue;
+                }
                 let pos = egui::pos2(
-                    rect.right() - (fps_samples.len() - 1 - i) as f32 * dx,
-                    fps_y(fps_samples[i]),
+                    rect.right() - (fps_len - 1 - i) as f32 * dx,
+                    fps_y(value),
                 );
                 if let Some(prev) = prev {
                     painter.line_segment([prev, pos], egui::Stroke::new(1.5, FPS_LINE));
                 }
                 prev = Some(pos);
             }
-            // 抽稀不会一定落在最后一帧上:补一段到最新样本。
-            let last_pos = fps_samples
-                .len()
-                .checked_sub(1)
-                .map(|i| egui::pos2(rect.right(), fps_y(fps_samples[i])));
-            if let (Some(prev), Some(last_pos)) = (prev, last_pos) {
-                if prev != last_pos {
-                    painter.line_segment([prev, last_pos], egui::Stroke::new(1.5, FPS_LINE));
+            if let Some(&last) = fps_samples.back() {
+                if last > 0.0 {
+                    painter.circle_filled(egui::pos2(rect.right(), fps_y(last)), 4.0, FPS_LINE);
                 }
-            }
-            if let Some(last) = fps_samples.back() {
-                painter.circle_filled(egui::pos2(rect.right(), fps_y(*last)), 4.0, FPS_LINE);
             }
             painter.text(
                 egui::pos2(rect.right() - 4.0, rect.top() + 2.0),
                 egui::Align2::RIGHT_TOP,
-                format!("0–{fps_top:.0} fps · 1s"),
+                format!("0–{fps_top:.0} fps · 1s 窗口"),
                 egui::FontId::monospace(10.0),
                 FPS_LINE,
             );
@@ -479,11 +625,12 @@ pub fn render_graph_window(
                 Color32::GRAY,
             );
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.colored_label(GRAPH_GREEN, format!("< {GRAPH_GREEN_MS:.0} ms"));
                 ui.colored_label(GRAPH_YELLOW, format!("< {GRAPH_RED_MS:.1} ms"));
                 ui.colored_label(GRAPH_RED, format!("≥ {GRAPH_RED_MS:.1} ms"));
-                ui.colored_label(FPS_LINE, "fps (右轴 · 1s)");
+                ui.colored_label(VM_LINE, "vm 耗时");
+                ui.colored_label(FPS_LINE, "fps (右轴 · 1s 窗口)");
             });
         });
 }
@@ -1020,6 +1167,7 @@ mod tests {
             mouse_time_ms: Some(2500),
             cursor_visible: Some(true),
             show_attention: true,
+            panels: DebugPanels::ALL,
             log_lines: vec![
                 "[   +0.102s] INFO  [host] data.ypf mounted".to_string(),
                 "[  +12.345s] UNIMP [gfx] gfx.command.unimplemented @ s66 pc6028: …".to_string(),
@@ -1422,5 +1570,67 @@ mod tests {
         counters.press("KEY_ENTER", 2);
         counters.press("KEY_ENTER", 3);
         assert_eq!(counters.top(2)[0], ("KEY_ENTER".to_string(), 2));
+    }
+
+    #[test]
+    fn debug_panels_parse_named_numeric_and_all_none() {
+        assert_eq!(DebugPanels::parse("").unwrap(), DebugPanels::ALL);
+        assert_eq!(DebugPanels::parse("all").unwrap(), DebugPanels::ALL);
+        assert_eq!(DebugPanels::parse("none").unwrap(), DebugPanels::NONE);
+        assert_eq!(DebugPanels::parse("off").unwrap(), DebugPanels::NONE);
+        assert_eq!(DebugPanels::parse("0").unwrap(), DebugPanels::NONE);
+        assert_eq!(DebugPanels::parse("main").unwrap(), DebugPanels::MAIN);
+        assert_eq!(DebugPanels::parse("graph").unwrap(), DebugPanels::GRAPH);
+        assert_eq!(DebugPanels::parse("stepper").unwrap(), DebugPanels::STEPPER);
+        assert_eq!(DebugPanels::parse("1").unwrap(), DebugPanels::MAIN);
+        assert_eq!(DebugPanels::parse("2").unwrap(), DebugPanels::GRAPH);
+        assert_eq!(DebugPanels::parse("3").unwrap(), DebugPanels::STEPPER);
+        assert_eq!(
+            DebugPanels::parse("main,stepper").unwrap(),
+            DebugPanels::MAIN.union(DebugPanels::STEPPER)
+        );
+        assert_eq!(
+            DebugPanels::parse("1 3").unwrap(),
+            DebugPanels::MAIN.union(DebugPanels::STEPPER)
+        );
+        assert!(DebugPanels::parse("unknown").is_err());
+        let subset = DebugPanels::MAIN.union(DebugPanels::GRAPH);
+        assert!(subset.any());
+        assert!(subset.contains(DebugPanels::MAIN));
+        assert!(!subset.contains(DebugPanels::STEPPER));
+        assert_eq!(subset.without(DebugPanels::MAIN), DebugPanels::GRAPH);
+        assert!(!DebugPanels::NONE.any());
+    }
+
+    #[test]
+    fn render_graph_shows_render_vm_and_fps_curves() {
+        let samples = std::collections::VecDeque::from(vec![1.0_f32, 2.5, 18.0]);
+        let vm_samples = std::collections::VecDeque::from(vec![0.5_f32, 3.0, 12.0]);
+        let fps_samples = std::collections::VecDeque::from(vec![0.0_f32, 59.5, 60.0]);
+        let (_a, texts, _f) = run_ui(|ctx| {
+            render_graph_window(ctx, &samples, &vm_samples, 60.0, &fps_samples);
+        });
+        let joined = texts.join("\n");
+        for needle in [
+            "render 18.00 ms",
+            "vm 12.00 ms",
+            "60 FPS",
+            "vm 耗时",
+            "max vm 12.00",
+        ] {
+            assert!(joined.contains(needle), "曲线面板缺少 `{needle}`: {joined}");
+        }
+    }
+
+    #[test]
+    fn debug_panel_exposes_panel_selector_row() {
+        let diag = Diagnostics::default();
+        let snapshot = base_snapshot(&diag);
+        let (_actions, texts, _fills) = run_ui(|ctx| debug_window(ctx, &snapshot));
+        let joined = texts.join("\n");
+        assert!(joined.contains("panels:"), "{joined}");
+        for label in ["main", "graph", "stepper", "All", "None"] {
+            assert!(joined.contains(label), "缺少面板选择 `{label}`: {joined}");
+        }
     }
 }

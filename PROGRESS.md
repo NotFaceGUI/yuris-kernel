@@ -23179,3 +23179,34 @@ cargo build --release -p yu-cli --offline -> Finished（build-release-wip4.log�
 - 根因：v2 表面模型删除了旧 v1 的 `TransitionDraw.to_base` / `MaskTransform`，转场直接采样配对层加工表面。脚本先对 `SPLTRBUF` 做 `CGACT[REVERSE]` 再 `SIZE` 写入配对层 `SPLTR`，导致源缓冲的反色被烘焙进 mask；`<v481-x>`（pair=0 + src=1）与 `<v555-pieces>` 反向（pair=0 + src=1）方向与旧 v1 实机对齐结果相反。
 - 修复：恢复 `TransitionDraw.to_base` + `mask_transform`；`GfxState` 轻量维护每层最近一次可执行 `SIZE/SIZE2` 的源层基图，以及仅配对层自身 `REVERSE/HORIZONTAL/VERTICAL` 的奇偶；`compose` / soft / wgpu 按基图采样并应用 mask 变换（wgpu shader 原有 `mask_flags` 支持重新接通）。
 - 验证：`cargo test -p yu-gfx --test transition --offline` 13 passed；`cargo test -p yu-gfx --lib --offline` 128 passed；`cargo test -p yu-backend-soft --test transition_alpha --offline` 2 passed；`cargo check --workspace --all-targets --offline` 通过；release 重建通过。
+
+## 成果 COMPOSE-HOTPATH (2026-12-24) · CPU 合成过渡/缩放图层定点采样快路径
+
+- 根因：`<project-eris>` 240 帧 `perf compose` 中 `materialize` 5 次共 ~69ms；过渡 op 源表面 801×601 直绘、配对 mask 800×600 线性放大到 801×601，走通用逐像素 `sample` + f64 闭包且 mask 四通道全算（transition ~42ms）；离屏组 `:/W1` 的 1×1 `SOLID_BLACK_PX` 放大到 260×600 也逐像素走 f64（offscreen ~26ms）；大图直绘逐像素分支/乘法。`<game-b>`、`<v555-1>` 离屏组同样命中 1×1 放大路径。
+- 改动 `crates/yu-gfx/src/compose.rs`：
+  - 新增 `AxisEntry` / `build_axis_entries`，按 `sample` 与 `axis_sample` 同一整数规则预计算一维 16.16 权重与字节偏移（直读/点采样权重 0，源长 1 退化常量像素）。
+  - `draw_transition_integral_normal` 推广到任意源/配对 mask 尺寸（整数落点、整数目标尺寸、无翻转、Normal）：mask 只采样 R 通道，覆盖度 alpha 预先按 256 项查表，混合复用 `blend_normal_pixel`（与 f64 路径逐位一致）。
+  - 新增 `draw_integral_scaled_normal` 覆盖整数缩放的普通图层；`draw_image_direct_normal` 在 `alpha=255` 时省去逐像素 `mul255`，全不透明行整行拷贝。
+  - 单元测试覆盖 direct / scaled / subpixel / transition / 1×1 source / 1×1 mask 与参考实现逐字节一致。
+- 验证：
+  - `cargo test -p yu-gfx --lib --offline` 132 passed；`cargo test -p yu-gfx --test transition --offline` 13 passed；`cargo test -p yu-backend-soft --test transition_alpha --offline` 2 passed；`cargo test -p yu-gfx --test group --test screen --test filter --offline` 35 passed；`cargo check --workspace --all-targets --offline` 通过。
+  - release `bench --perf-probe --tick-split` 3 轮 A/B：`<project-eris>` 240f `materialize` 69.29–73.17 → 5.30–6.64ms（offscreen 26.20–27.95 → 1.37–1.53ms、transition 42.20–44.54 → 3.55–4.28ms、layer 26.40–28.18 → 1.42–1.62ms），avg 2.00–2.13 → 1.74–1.86ms，p99 31.58–32.84 → 16.91–18.74ms；`<game-b>` 600f `materialize` 38.21–41.91 → 10.74–11.41ms（offscreen 29.58–32.07 → 1.81–1.96ms）；`<v555-1>` 240f `materialize` 44.87–47.87 → 6.64–6.73ms（offscreen 39.14–39.36 → 2.09–2.63ms）。
+  - 逐字节对拍 baseline/new 13 组（`<project-eris>` 3/4/5/6/141/226/227/240f、`<game-b>` 80/250/600f、`<v555-1>` 20/240f，`--save-root` 重定向、`--record-events on`）：`shot.png` / `display.json` / 存档文件 SHA-256，及 stderr 内 `rgba sha256` / layers / ops / events / textures 全部一致。
+- 备注：`<project-eris>` 的慢帧 5/226 当前主要落在 VM tick 脚本命令峰值（frame 5 `vm=86.5ms` / 1.30M cmds；frame 226 `vm=30.7ms` / 12.3 万 cmds），与 CPU 合成无关；本轮未改 VM 调度。
+
+## 成果 DEBUG-UI-TIMING-PANELS (2026-12-24) · debug UI 耗时曲线(VM/渲染)与 FPS 口径/面板开关
+
+- **debug UI 耗时曲线**：
+  - `crates/yu-engine/src/engine.rs`：`last_tick_phases` 基础分段（`vm_us/preload_us/movie_us/text_us/build_us/total_us/commands`）改为每 tick 无条件填充（这些计时点本来就无条件存在，无新增时钟开销）；`gfx_frame/root_compose/prune` 仍只在 `tick_split`/`perf_probe` 开启时计时。`TickPhases` 与 `last_tick_phases()` 注释同步更新。
+  - `crates/yu-platform/host-desktop/src/lib.rs`：App 增加 `vm_samples: VecDeque<f32>`（与 render/FPS 同容量 300、同横轴；tick 帧取 `last_tick_phases().vm_us/1000`，非 tick 帧填 0；restart 清空），每宿主帧采样。
+  - `crates/yu-platform/host-desktop/src/ui.rs`：`render_graph_window` 增加 `vm_samples` 参数；窗口标题改为 `frame time (ms)`，左侧 ms 轴同时绘制渲染耗时曲线（绿/黄/红分级+面积）与 **VM 耗时曲线**（橙色 `VM_LINE`），右侧轴保留 FPS 曲线；标题行显示 `render X ms` 与 `vm X ms`，次行显示两者 avg/max 与帧数，图例增加 `vm 耗时`。
+- **FPS 计算与曲线抖动修正（仅 debug UI）**：
+  - `crates/yu-platform/host-desktop/src/lib.rs`：`FpsMeter` 从逐间隔 EMA 倒数改为标准窗口口径 `实际呈现帧数 / 实际时间跨度`（最近 1 秒窗口、`(N-1)/(t_last-t_first)`）；启动/停顿恢复丢弃首个初始化间隔、跨度不足 250ms 显示 `-- FPS`、相邻呈现 ≥250ms 视为停顿重置、skip tick 不计。`fps_samples` 与耗时样本等长同轴，预热/停顿写 0 断线但保留横轴间距；曲线不再按 60 点抽稀以防折线锯齿。
+  - 未修改外部 FPS monitor 工具与共享内存读取布局（保持原样）。
+- **debug UI 三个面板独立开关**：
+  - `crates/yu-platform/host-desktop/src/ui.rs`：新增 `DebugPanels` 位掩码（`main` 主诊断面板 / `graph` 耗时+FPS 曲线 / `stepper` 帧步进器；支持 `all|none|main|graph|stepper`、逗号/空白组合、数字 `1/2/3`）。主面板顶部增加面板勾选行 + `All` / `None` 按钮；`Hide all (F1)` 隐藏全部；F1 在上一组非空选择（默认全部）与全关之间切换。
+  - `crates/yu-platform/host-desktop/src/lib.rs`：`HostOptions.debug_panels` + App `visible_panels/preferred_panels`；只绘制被选中的窗口；无面板/横幅/对话框时仍惰性跳过整条 egui 管线；冻结时恢复全部面板；取消勾选 main 保留旧选择以便 F1 能回到主面板。
+  - `crates/yu-cli/src/desktop.rs`、`crates/yu-cli/src/main.rs`：`--debug-ui[=PANELS]` 解析与帮助（`--debug-ui` 缺省 all；`--debug-ui=graph` 只开曲线；`--debug-ui=none` 全关；`--debug-ui=1,3` 等于 main+stepper）。
+- 验证：
+  - `cargo test -p yu-host-desktop --lib --offline` 53 passed（含窗口口径/短启动间隔/停顿预热/30fps→60fps 混合窗口/面板解析/面板行渲染）；`cargo check -p yu-cli --all-targets --offline` 通过。
+  - debug 桌面冒烟：`--debug-ui=graph --frames 20 --no-sound` exit 0；`--debug-ui=bogus` 返回 usage 错误。

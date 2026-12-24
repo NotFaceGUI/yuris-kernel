@@ -180,66 +180,72 @@ const TIMER_PERIOD_MS: u32 = 1;
 const WAIT_LEAD_US: u64 = 800;
 /// 逐帧统计保留上限(约 55 分钟@60fps)。
 const FRAME_STATS_CAP: usize = 200_000;
-/// 停顿判定阈值:相邻呈现间隔达到该值时不当作帧间隔样本。
+/// 停顿判定阈值:相邻呈现间隔达到该值时不当作连续呈现样本。
 const FPS_STALL_MS: f64 = 250.0;
-/// 预热所需间隔数(取中位数播种,过滤启动/恢复瞬态)。
-const FPS_WARMUP_INTERVALS: usize = 5;
-/// 逐间隔 EMA 权重(按帧计数平滑;约 20 帧约 1 个时间常数,对周期 skip 无偏)。
-const FPS_EMA_ALPHA: f64 = 0.05;
+/// FPS 统计窗口:取最近 1 秒内的实际呈现样本,按 `(帧数-1) / 跨度` 计算。
+const FPS_WINDOW: Duration = Duration::from_secs(1);
+/// 统计窗口最短跨度:不足时视为启动/恢复预热,显示不可用而不是瞬态值。
+const FPS_MIN_WINDOW_MS: f64 = 250.0;
 
 /// 实际呈现 FPS 计量器(只用真实 present 的时间戳,不数 skip tick)。
 ///
-/// - 启动/停顿恢复后先收 [`FPS_WARMUP_INTERVALS`] 个间隔,以中位数播种,
-///   避免首帧初始化导致的 1ms 级短间隔把 FPS 瞬态拔高;
-/// - 之后按间隔做逐帧指数滑动平均(权重 0.05),持续掉帧/skip 会反映为
-///   实际呈现速率的下降;间隔 >= [`FPS_STALL_MS`] 视为停顿并重新预热。
+/// 口径与外部监控工具一致:统计窗口内真实呈现帧数 / 实际时间跨度
+/// (`(N-1) / (t_last - t_first)`,最多保留最近 [`FPS_WINDOW`])。
+/// - 每次真实呈现记录时间戳;skip tick 不调用 `on_present`;
+/// - 启动/停顿恢复时丢弃首个间隔(启动初始化瞬态),跨度达到
+///   [`FPS_MIN_WINDOW_MS`] 前返回 0(`-- FPS`),避免从 0 爬升或瞬态拔高;
+/// - 相邻呈现间隔 >= [`FPS_STALL_MS`] 视为停顿并重置窗口。
 #[derive(Debug, Default)]
 struct FpsMeter {
-    last: Option<Instant>,
-    warmup: Vec<f64>,
-    ema_ms: Option<f64>,
+    stamps: std::collections::VecDeque<Instant>,
+    /// 启动/停顿恢复后的首个呈现间隔已丢弃(不作为窗口基准)。
+    first_interval_done: bool,
 }
 
 impl FpsMeter {
     fn reset(&mut self) {
-        *self = Self::default();
+        self.stamps.clear();
+        self.first_interval_done = false;
     }
 
     fn on_present(&mut self, now: Instant) {
-        let Some(last) = self.last.replace(now) else {
-            return;
-        };
-        let gap_ms = now.saturating_duration_since(last).as_secs_f64() * 1000.0;
-        if gap_ms <= 0.0 {
-            return;
-        }
-        if gap_ms >= FPS_STALL_MS {
-            self.warmup.clear();
-            self.ema_ms = None;
-            return;
-        }
-        if self.ema_ms.is_none() {
-            self.warmup.push(gap_ms);
-            if self.warmup.len() < FPS_WARMUP_INTERVALS {
-                return;
+        if let Some(&last) = self.stamps.back() {
+            let gap_ms = now.saturating_duration_since(last).as_secs_f64() * 1000.0;
+            if gap_ms >= FPS_STALL_MS {
+                self.stamps.clear();
+                self.first_interval_done = false;
             }
-            let mut sorted = self.warmup.clone();
-            sorted.sort_by(f64::total_cmp);
-            self.ema_ms = Some(sorted[sorted.len() / 2]);
-            self.warmup.clear();
+        }
+        if self.stamps.is_empty() {
+            self.stamps.push_back(now);
             return;
         }
-        let Some(ema) = self.ema_ms.as_mut() else {
+        // 启动/停顿恢复后的首个间隔可能是初始化短间隔,不作为窗口基准。
+        if !self.first_interval_done {
+            self.first_interval_done = true;
+            self.stamps[0] = now;
             return;
-        };
-        *ema += FPS_EMA_ALPHA * (gap_ms - *ema);
+        }
+        self.stamps.push_back(now);
+        while self.stamps.len() > 2
+            && now.saturating_duration_since(self.stamps[0]) > FPS_WINDOW
+        {
+            self.stamps.pop_front();
+        }
     }
 
     fn fps(&self) -> f32 {
-        match self.ema_ms {
-            Some(ms) if ms > 0.0 => (1000.0 / ms) as f32,
-            _ => 0.0,
+        if self.stamps.len() < 2 {
+            return 0.0;
         }
+        let first = self.stamps.front().copied().unwrap_or_else(Instant::now);
+        let last = self.stamps.back().copied().unwrap_or_else(Instant::now);
+        let span_ms = last.saturating_duration_since(first).as_secs_f64() * 1000.0;
+        if span_ms < FPS_MIN_WINDOW_MS {
+            return 0.0;
+        }
+        let frames = (self.stamps.len() - 1) as f64;
+        (frames * 1000.0 / span_ms) as f32
     }
 }
 /// 未结算输入事件上限(异常情况下也不无界增长)。
@@ -499,8 +505,10 @@ pub struct HostOptions {
     pub fullscreen: bool,
     /// 最近邻放大(像素风)。
     pub pixel: bool,
-    /// 启动即显示 egui 调试面板。
+    /// 启用 egui 调试面板(F1 与 F5–F9 归宿主)。
     pub debug_ui: bool,
+    /// 启动即显示的调试面板集合(`--debug-ui=...`;默认全部)。
+    pub debug_panels: ui::DebugPanels,
     /// 复现脚本:按逻辑帧注入输入/窗口操作(见 `script` 模块)。
     pub script: Option<PathBuf>,
     /// 自检:在指定宿主帧**故意 panic**,验证 panic 防线(不进产品路径)。
@@ -572,6 +580,7 @@ impl Default for HostOptions {
             fullscreen: false,
             pixel: false,
             debug_ui: false,
+            debug_panels: ui::DebugPanels::ALL,
             script: None,
             panic_selftest: None,
             frame_stats: None,
@@ -852,7 +861,10 @@ struct App {
     next_frame: Instant,
     started: Instant,
     frames: u64,
-    show_debug: bool,
+    /// 当前显示中的调试面板集合(F1 在「全关」与 `preferred_panels` 间切换)。
+    visible_panels: ui::DebugPanels,
+    /// F1 重新打开时恢复的面板集合(面板行勾选非空集合时同步更新)。
+    preferred_panels: ui::DebugPanels,
     stopping: bool,
     fatal: Option<String>,
     cursor: (i64, i64),
@@ -902,6 +914,8 @@ struct App {
     presented_dialogs: std::collections::BTreeSet<u64>,
     /// 渲染耗时曲线样本(`--debug-ui` 的独立窗口;每宿主帧一个)。
     render_samples: std::collections::VecDeque<f32>,
+    /// VM 耗时曲线样本(tick 分段 `vm_us`;非 tick 帧填 0;与 render 同容量同轴)。
+    vm_samples: std::collections::VecDeque<f32>,
     /// FPS 曲线样本(与 `render_samples` 同容量、同窗口,独立风格绘制)。
     fps_samples: std::collections::VecDeque<f32>,
     /// 宿主帧**实际呈现**的 FPS 计量器(不依赖引擎读数;skip tick 不计)。
@@ -961,7 +975,16 @@ impl App {
             );
         }
         let viewport = engine.viewport();
-        let show_debug = opts.debug_ui;
+        let preferred_panels = if opts.debug_panels.any() {
+            opts.debug_panels
+        } else {
+            ui::DebugPanels::ALL
+        };
+        let visible_panels = if opts.debug_ui {
+            opts.debug_panels
+        } else {
+            ui::DebugPanels::NONE
+        };
         let script = match opts.script.as_deref() {
             Some(path) => Some(ScriptRunner::from_file(path)?),
             None => None,
@@ -1055,7 +1078,8 @@ impl App {
             next_frame: Instant::now(),
             started: Instant::now(),
             frames: 0,
-            show_debug,
+            visible_panels,
+            preferred_panels,
             stopping: false,
             fatal: None,
             cursor: (0, 0),
@@ -1083,6 +1107,7 @@ impl App {
             dialog_inputs: Default::default(),
             presented_dialogs: Default::default(),
             render_samples: std::collections::VecDeque::with_capacity(ui::RENDER_GRAPH_SAMPLES),
+            vm_samples: std::collections::VecDeque::with_capacity(ui::RENDER_GRAPH_SAMPLES),
             fps_samples: std::collections::VecDeque::with_capacity(ui::RENDER_GRAPH_SAMPLES),
             fps_meter: FpsMeter::default(),
             stepper: step,
@@ -1505,12 +1530,17 @@ impl App {
                 self.release_all();
             }
         }
-        let show_debug = self.show_debug || self.freeze.is_some();
+        let show_panels = if self.freeze.is_some() {
+            ui::DebugPanels::ALL
+        } else {
+            self.visible_panels
+        };
         // egui 惰性:面板隐藏、无冻结、无卡住横幅、无对话框时,整条 egui
         // 管线 (run_pass / tessellate / update_buffers / egui render pass)都不跑,
         // 只做游戏帧 blit。输入事件仍要排空:egui_winit 的缓冲在隐藏期间
         // 若不取会无界增长,重新显示时还会一次回放陈旧的点击。
-        let wants_egui = has_dialogs || frozen.is_some() || show_debug || attention.is_some();
+        let wants_egui =
+            has_dialogs || frozen.is_some() || show_panels.any() || attention.is_some();
         let mut actions = ui::UiActions::default();
         let mut banner_quit = false;
         let mut paint_jobs = Vec::new();
@@ -1544,18 +1574,29 @@ impl App {
                         self.apply_dialog_answer(answer);
                     }
                 }
-                if show_debug {
-                    let panel = self.build_ui(ctx);
+                if show_panels.any() {
+                    let panel = self.build_ui(ctx, show_panels);
                     actions.restart |= panel.restart;
                     actions.hide |= panel.hide;
                     actions.quit |= panel.quit;
                     if panel.show_attention.is_some() {
                         actions.show_attention = panel.show_attention;
                     }
+                    if panel.panels.is_some() {
+                        actions.panels = panel.panels;
+                    }
                 }
             });
             if actions.hide {
-                self.show_debug = false;
+                self.visible_panels = ui::DebugPanels::NONE;
+            }
+            if let Some(mask) = actions.panels {
+                self.visible_panels = mask;
+                // 记住包含主面板的非空选择;若在主面板里取消勾选 main,
+                // 保留旧选择以便 F1 重新打开时能回到主面板。
+                if mask.any() && mask.contains(ui::DebugPanels::MAIN) {
+                    self.preferred_panels = mask;
+                }
             }
             if let Some(show) = actions.show_attention {
                 self.show_attention = show;
@@ -1567,6 +1608,7 @@ impl App {
                         self.diagnostics = DiagnosticsHost::default();
                         self.diagnostics.set_console(self.console.clone());
                         self.render_samples.clear();
+                        self.vm_samples.clear();
                         self.fps_samples.clear();
                         self.fps_meter.reset();
                         if let Some(freeze) = self.freeze.take() {
@@ -1718,108 +1760,117 @@ impl App {
 
     /// 当前实际呈现 FPS(0 表示预热中或停顿中,没有稳定样本)。
     ///
-    /// 独立于引擎 tick/render 读数;启动预热后以中位数+EMA 直接显示稳定
-    /// 帧率,不复现窗口裸 count 的 0→目标爬升,也不会被启动首帧后的短
-    /// 间隔瞬态拔高。
+    /// 独立于引擎 tick/render 读数;按最近 1 秒窗口内真实呈现帧数/实际
+    /// 时间跨度计算,预热/停顿恢复期间不显示瞬态值。
     fn fps_now(&self) -> f32 {
         self.fps_meter.fps()
     }
 
-    /// 构造调试面板快照并交给 `ui::debug_window`。
+    /// 构造调试面板快照并绘制请求的面板集合。
     ///
     /// 所有 `Engine` 读数在这里复制成值;`Diagnostics` 以引用传入(它每帧
     /// 已在 `diagnostics.observe` 里聚合好,不在这里复制大表)。
-    fn build_ui(&mut self, ctx: &egui::Context) -> ui::UiActions {
+    fn build_ui(&mut self, ctx: &egui::Context, panels: ui::DebugPanels) -> ui::UiActions {
+        let mut actions = ui::UiActions::default();
         let report = self.engine.last_report().clone();
-        let viewport = self.engine.viewport();
-        let (win_w, win_h) = self.window_size();
-        let held = if self.held.is_empty() {
-            "-".to_string()
-        } else {
-            self.held.iter().cloned().collect::<Vec<_>>().join(", ")
-        };
-        let gpu = self
-            .presenter
-            .as_ref()
-            .map(|p| p.adapter.clone())
-            .unwrap_or_else(|| "-".to_string());
-        let (mouse_mode, mouse_time_ms) = self
-            .engine
-            .input_settings()
-            .map(|settings| {
-                (
-                    Some(settings.mouse_mode as i64),
-                    Some(settings.mouse_time_ms),
-                )
-            })
-            .unwrap_or((None, None));
-        let cursor_visible = self.cursor_visible;
-        let diagnostics = self.diagnostics.snapshot();
-        let (script_fps, script_fps_skip) = self.engine.script_fps_skip();
-        let pace_skip_next = self.pacer.pending_skip();
-        let pace_lag_ms = self
-            .last_pace
-            .map(|(_, _, step)| {
-                step.elapsed_q16.saturating_sub(step.target_q16) as f64 / 65_536.0
-            })
-            .unwrap_or(0.0) as f32;
         let mut stepper_ui = self.stepper.ui();
         stepper_ui.engine_frame = report.frame;
         stepper_ui.clock_ms = report.clock_ms;
-        let snapshot = ui::UiSnapshot {
-            backend: self.engine.backend().to_string(),
-            frame: report.frame,
-            viewport: (viewport.width, viewport.height),
-            window: (win_w, win_h),
-            tick_ms: report.tick_ms,
-            render_ms: report.render_ms,
-            tick_avg: self.engine.tick_avg_ms(),
-            render_avg: self.engine.render_avg_ms(),
-            ops: report.ops,
-            drawn: report.executed,
-            skipped: report.skipped,
-            passes: report.passes,
-            layers: report.layers,
-            visible: report.visible,
-            drawable: report.drawable,
-            textures_cached: self.engine.textures_cached(),
-            textures_decoded: self.engine.textures_decoded(),
-            target_fps: self.opts.fps.max(1),
-            script_fps,
-            script_fps_skip,
-            present_skipped: self.present_skipped,
-            pace_skip_next,
-            pace_lag_ms,
-            events_drained: self.engine.events_drained(),
-            events_dropped: self.engine.events_dropped(),
-            sound_layers: self.engine.sound_layers(),
-            cursor: self.cursor,
-            held,
-            gpu,
-            main_finished: self.engine.main_finished(),
-            diagnostics,
-            mouse_mode,
-            mouse_time_ms,
-            cursor_visible,
-            show_attention: self.show_attention,
-            log_lines: self
-                .console
+        if panels.contains(ui::DebugPanels::MAIN) {
+            let viewport = self.engine.viewport();
+            let (win_w, win_h) = self.window_size();
+            let held = if self.held.is_empty() {
+                "-".to_string()
+            } else {
+                self.held.iter().cloned().collect::<Vec<_>>().join(", ")
+            };
+            let gpu = self
+                .presenter
                 .as_ref()
-                .map(|c| c.recent_snapshot())
-                .unwrap_or_default(),
-            stepper: stepper_ui,
-        };
-        let actions = ui::debug_window(ctx, &snapshot);
-        ui::render_graph_window(
-            ctx,
-            &self.render_samples,
-            self.fps_now(),
-            &self.fps_samples,
-        );
-        // 步进器面板:读数来自 `snapshot.stepper`,动作/编辑值在闭包外回写。
-        let mut stepper_ui = snapshot.stepper;
-        let stepper_actions = ui::stepper_window(ctx, &mut stepper_ui);
-        self.stepper.apply_ui(&stepper_ui, stepper_actions);
+                .map(|p| p.adapter.clone())
+                .unwrap_or_else(|| "-".to_string());
+            let (mouse_mode, mouse_time_ms) = self
+                .engine
+                .input_settings()
+                .map(|settings| {
+                    (
+                        Some(settings.mouse_mode as i64),
+                        Some(settings.mouse_time_ms),
+                    )
+                })
+                .unwrap_or((None, None));
+            let cursor_visible = self.cursor_visible;
+            let diagnostics = self.diagnostics.snapshot();
+            let (script_fps, script_fps_skip) = self.engine.script_fps_skip();
+            let pace_skip_next = self.pacer.pending_skip();
+            let pace_lag_ms = self
+                .last_pace
+                .map(|(_, _, step)| {
+                    step.elapsed_q16.saturating_sub(step.target_q16) as f64 / 65_536.0
+                })
+                .unwrap_or(0.0) as f32;
+            let snapshot = ui::UiSnapshot {
+                backend: self.engine.backend().to_string(),
+                frame: report.frame,
+                viewport: (viewport.width, viewport.height),
+                window: (win_w, win_h),
+                tick_ms: report.tick_ms,
+                render_ms: report.render_ms,
+                tick_avg: self.engine.tick_avg_ms(),
+                render_avg: self.engine.render_avg_ms(),
+                ops: report.ops,
+                drawn: report.executed,
+                skipped: report.skipped,
+                passes: report.passes,
+                layers: report.layers,
+                visible: report.visible,
+                drawable: report.drawable,
+                textures_cached: self.engine.textures_cached(),
+                textures_decoded: self.engine.textures_decoded(),
+                target_fps: self.opts.fps.max(1),
+                script_fps,
+                script_fps_skip,
+                present_skipped: self.present_skipped,
+                pace_skip_next,
+                pace_lag_ms,
+                events_drained: self.engine.events_drained(),
+                events_dropped: self.engine.events_dropped(),
+                sound_layers: self.engine.sound_layers(),
+                cursor: self.cursor,
+                held,
+                gpu,
+                main_finished: self.engine.main_finished(),
+                diagnostics,
+                mouse_mode,
+                mouse_time_ms,
+                cursor_visible,
+                show_attention: self.show_attention,
+                panels,
+                log_lines: self
+                    .console
+                    .as_ref()
+                    .map(|c| c.recent_snapshot())
+                    .unwrap_or_default(),
+                stepper: stepper_ui,
+            };
+            actions = ui::debug_window(ctx, &snapshot);
+            stepper_ui = snapshot.stepper;
+        }
+        if panels.contains(ui::DebugPanels::GRAPH) {
+            ui::render_graph_window(
+                ctx,
+                &self.render_samples,
+                &self.vm_samples,
+                self.fps_now(),
+                &self.fps_samples,
+            );
+        }
+        if panels.contains(ui::DebugPanels::STEPPER) {
+            // 步进器面板:读数来自 snapshot.stepper(或主面板隐藏时自建),
+            // 动作/编辑值在闭包外回写。
+            let stepper_actions = ui::stepper_window(ctx, &mut stepper_ui);
+            self.stepper.apply_ui(&stepper_ui, stepper_actions);
+        }
         if actions.clear_log {
             if let Some(console) = &self.console {
                 console.clear_recent();
@@ -2120,19 +2171,27 @@ impl App {
         let sound_underruns = report.sound_underruns;
         let sound_seeks = report.sound_seeks;
         let sound_slow_seeks = report.sound_slow_seeks;
-        // 渲染曲线:每宿主帧一个样本,环形只留最近 N 个。面板关闭期间
+        // 耗时曲线:每宿主帧一个样本,环形只留最近 N 个。面板关闭期间
         // 也采样,打开时看到的是真实历史而不是重新开始的空曲线。
         self.render_samples.push_back(render_ms as f32);
         while self.render_samples.len() > ui::RENDER_GRAPH_SAMPLES {
             self.render_samples.pop_front();
         }
-        // FPS 曲线:同一滚动窗口;由真实呈现时间戳计量,预热/停顿无样本时不塞 0。
+        let vm_ms = if tick_ms > 0.0 {
+            self.engine.last_tick_phases().vm_us as f64 / 1000.0
+        } else {
+            0.0
+        };
+        self.vm_samples.push_back(vm_ms as f32);
+        while self.vm_samples.len() > ui::RENDER_GRAPH_SAMPLES {
+            self.vm_samples.pop_front();
+        }
+        // FPS 曲线:与耗时样本同长同轴;预热/停顿不可用写 0(绘制断线但保留
+        // 横轴时间间距,避免跳过样本导致曲线错位抖动)。
         let fps = self.fps_now();
-        if fps > 0.0 {
-            self.fps_samples.push_back(fps);
-            while self.fps_samples.len() > ui::RENDER_GRAPH_SAMPLES {
-                self.fps_samples.pop_front();
-            }
+        self.fps_samples.push_back(fps);
+        while self.fps_samples.len() > ui::RENDER_GRAPH_SAMPLES {
+            self.fps_samples.pop_front();
         }
         self.frame_rows.push(FrameRow {
             host_frame,
@@ -2691,7 +2750,8 @@ impl ApplicationHandler for App {
         // DIALOG 模态期间官方引擎是同步阻塞(0x440370 暂停计时器):
         // 指针/滚轮/键盘一律不进游戏,只喂 egui(模态按钮/输入框)。
         let dialog_pending = self.dialog_pending();
-        let egui_ui_active = self.show_debug || self.freeze.is_some() || dialog_pending;
+        let egui_ui_active =
+            self.visible_panels.any() || self.freeze.is_some() || dialog_pending;
         let egui_consumed = {
             let response = self
                 .egui_state
@@ -2792,9 +2852,14 @@ impl ApplicationHandler for App {
                     return;
                 }
                 // F1 只在显式启用调试面板(`--debug-ui`)时归宿主;否则
-                // 透传给游戏(引擎不把 F1 当调试键)。
+                // 透传给游戏(引擎不把 F1 当调试键)。在「全关」与上次
+                // 选择的面板集合(默认全开)之间切换。
                 if code == KeyCode::F1 && pressed && !event.repeat && self.opts.debug_ui {
-                    self.show_debug = !self.show_debug;
+                    self.visible_panels = if self.visible_panels.any() {
+                        ui::DebugPanels::NONE
+                    } else {
+                        self.preferred_panels
+                    };
                     return;
                 }
                 // 步进器快捷键:只在调试面板启用时归宿主,且不吃 repeat
@@ -3640,25 +3705,26 @@ mod fps_tests {
     }
 
     #[test]
-    fn warmup_median_ignores_short_startup_gap_and_spike() {
-        // 启动首帧初始化后出现 1ms 级短间隔,随后是 60fps 常规间隔。
-        let (meter, _) = feed_gaps(
-            &[1.0, 16.667, 16.667, 16.667, 16.667],
-            Instant::now(),
-        );
+    fn window_ignores_short_startup_gap_and_warms_up() {
+        // 启动首帧初始化后出现 1ms 级短间隔:隔离它,窗口不足时不显示瞬态值。
+        let (early, _) = feed_gaps(&[1.0, 16.667, 16.667, 16.667], Instant::now());
+        assert_eq!(early.fps(), 0.0, "窗口跨度不足 250ms 应保持预热");
+
+        let mut gaps = vec![1.0];
+        gaps.extend(std::iter::repeat(16.667).take(30));
+        let (meter, _) = feed_gaps(&gaps, Instant::now());
         let fps = meter.fps();
         assert!((fps - 60.0).abs() < 0.5, "fps={fps}");
-        assert!(fps < 100.0, "不应被首帧短间隔拔高: {fps}");
+        assert!(fps < 65.0, "不应被首帧短间隔拔高: {fps}");
     }
 
     #[test]
-    fn warmup_handles_120fps_startup_outlier() {
-        let (meter, _) = feed_gaps(
-            &[29.0, 4.8, 8.333, 8.333, 8.333],
-            Instant::now(),
-        );
+    fn window_handles_120fps_startup_outlier() {
+        let mut gaps = vec![29.0, 4.8];
+        gaps.extend(std::iter::repeat(8.333).take(160));
+        let (meter, _) = feed_gaps(&gaps, Instant::now());
         let fps = meter.fps();
-        assert!((fps - 120.0).abs() < 1.0, "fps={fps}");
+        assert!((fps - 120.0).abs() < 1.5, "fps={fps}");
     }
 
     #[test]
@@ -3669,30 +3735,26 @@ mod fps_tests {
         meter.on_present(t0);
         assert_eq!(meter.fps(), 0.0);
 
-        let (mut meter, mut now) = feed_gaps(&[16.667; 5], t0);
-        assert!((meter.fps() - 60.0).abs() < 0.5);
-        // 停顿 300ms:不能把停顿当作一帧慢间隔,重新预热。
+        let (mut meter, mut now) = feed_gaps(&[16.667; 40], t0);
+        assert!((meter.fps() - 60.0).abs() < 0.5, "fps={}", meter.fps());
+        // 停顿 300ms:不能把停顿后的第一帧当间隔,重新预热。
         now += Duration::from_millis(300);
         meter.on_present(now);
         assert_eq!(meter.fps(), 0.0);
-        for _ in 0..5 {
+        for _ in 0..40 {
             now += Duration::from_secs_f64(16.667 / 1000.0);
             meter.on_present(now);
         }
-        assert!((meter.fps() - 60.0).abs() < 0.5);
+        assert!((meter.fps() - 60.0).abs() < 0.5, "fps={}", meter.fps());
     }
 
     #[test]
     fn steady_and_skip_mixed_rate_tracks_average() {
         let t0 = Instant::now();
-        let (mut meter, mut now) = feed_gaps(&[16.667; 5], t0);
-        for _ in 0..60 {
-            now += Duration::from_secs_f64(16.667 / 1000.0);
-            meter.on_present(now);
-        }
+        let (mut meter, mut now) = feed_gaps(&[16.667; 80], t0);
         assert!((meter.fps() - 60.0).abs() < 0.5, "steady fps={}", meter.fps());
 
-        // 每 4 个呈现间隔 [8.333 ×3 + 16.667] → 平均 10.417ms ≈ 96fps。
+        // 每 4 帧一次呈现跳过 [8.333 ×3 + 16.667] → 平均 10.417ms → 96fps。
         for _ in 0..600 {
             for gap in [8.333, 8.333, 8.333, 16.667] {
                 now += Duration::from_secs_f64(gap / 1000.0);
@@ -3700,7 +3762,33 @@ mod fps_tests {
             }
         }
         let fps = meter.fps();
-        // 逐间隔 EMA 对固定相位序列有少许权重偏差,但应落到 ~95 而非 120/60。
-        assert!((92.0..=98.0).contains(&fps), "skip mix fps={fps}");
+        assert!((94.0..=98.0).contains(&fps), "skip mix fps={fps}");
+    }
+
+    #[test]
+    fn window_uses_frames_over_elapsed_span() {
+        // 先按 30fps 稳定 1 秒,再切到 60fps 0.2 秒:
+        // 1 秒窗口应混合新旧样本,而不是只看最新 200ms。
+        let t0 = Instant::now();
+        let mut meter = FpsMeter::default();
+        meter.on_present(t0);
+        let mut now = t0;
+        now += Duration::from_millis(33);
+        meter.on_present(now);
+        for _ in 0..30 {
+            now += Duration::from_millis(33);
+            meter.on_present(now);
+        }
+        let fps = meter.fps();
+        assert!((29.0..=31.0).contains(&fps), "30fps window={fps}");
+        for _ in 0..4 {
+            now += Duration::from_millis(17);
+            meter.on_present(now);
+        }
+        let mixed = meter.fps();
+        assert!(
+            (30.0..55.0).contains(&mixed),
+            "窗口应混合旧 30fps 与新 60fps,而不是只看最新: {mixed}"
+        );
     }
 }
