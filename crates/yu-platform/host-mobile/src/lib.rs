@@ -1151,6 +1151,7 @@ fn store_session(started: StartedEngine) -> Result<String, String> {
 /// —— 现在在 `GpuContext::new` 里收紧到适配器支持范围。
 /// 平台是否声明 Vulkan 支持(`android.hardware.vulkan.version`)。
 /// 返回 `None` = JNI 失败/上下文未初始化(交给 wgpu 尝试)。
+#[allow(unsafe_code)]
 pub fn vulkan_platform_supported() -> Option<bool> {
     #[cfg(target_os = "android")]
     {
@@ -1158,6 +1159,7 @@ pub fn vulkan_platform_supported() -> Option<bool> {
             return None;
         }
         let context = ANDROID_APP_CONTEXT.get()?;
+        // SAFETY: `ANDROID_CONTEXT_INIT` 已完成,vm 指针由宿主在初始化时传入。
         let vm = unsafe { jni::JavaVM::from_raw(ndk_context::android_context().vm().cast()) }.ok()?;
         let mut env = vm.attach_current_thread().ok()?;
         let manager = env
@@ -1191,6 +1193,7 @@ pub fn vulkan_platform_supported() -> Option<bool> {
 
 /// 初始化 Android 上下文(`nativeInitAndroidContext`;去重,只首次写入)。
 #[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 pub fn initialize_android_context(raw_vm: *mut std::ffi::c_void, raw_context: *mut std::ffi::c_void) {
     ANDROID_CONTEXT_INIT.call_once(|| {
         // SAFETY: 句柄来自当前 JNIEnv/Activity 参数,进程内只在首次调用时

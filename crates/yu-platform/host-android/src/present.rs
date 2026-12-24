@@ -114,6 +114,7 @@ impl Presenter for NativePresenter {
 mod inner {
     use super::PresentError;
     use yu_backend_wgpu::GpuContext;
+    use yu_host_mobile::present_blit::PresentBlitter;
 
     pub struct Inner {
         /// 字段顺序即 drop 顺序:surface 必须先于 window 释放。
