@@ -139,6 +139,14 @@ impl Vm {
     /// 当前是否在播放:优先问播放端口(官方 `[0x801760]` 由播放器结束事件
     /// 清 0),没有端口时退回内核记录的播放意图。
     pub(super) fn movie_playing(&mut self) -> bool {
+        // `MOVIE[FILE]` 会把探测失败的文件留在“未装载”状态,但脚本随后
+        // 仍会发一条 `MOVIE[PLAY=1]`。内置 PlmMovieHost 的 set_playing
+        // 会把该意图记成 playing,于是 MOVIEINFO[PLAY] 返回 1 却永远没有
+        // 头(也没有解码器可推进),`es_movieplay` 的轮询就死等。没有
+        // 已装载影片时一律报告未播放,让脚本按“影片不可播”的既有分支走。
+        if self.movie.file.is_none() {
+            return false;
+        }
         match self.movie_host.as_mut() {
             Some(host) => host.is_playing(),
             None => self.movie.playing,
