@@ -114,13 +114,32 @@ profile 与 CLI 都没有时,相关语义检查跳过并给出 warning。
 
 ## 4. 运行时注入(已接线)
 
+`--translate` 是唯一的运行时翻译开关,同时接受 `translate.json` 和离线预编译的
+`.yusub` 二进制文件(按 `YSUB` 魔数或 `.yusub` 扩展名自动适配格式):
+
 ```bash
 yu-cli run "<project>" --translate "<out>/translate.json"
 yu-cli serve "<project>" --translate "<out>/translate.json"
 yu-cli run "<project>" --mode desktop --translate "<out>/translate.json"
+
+# 预编译格式(格式规范见 docs/formats/yusub.md):
+yu-cli pack-translation "<project>" "<out>/translate.json" --patch original
+yu-cli run "<project>" --patch original --translate "<out>/translate.yusub"
 ```
 
-Android 在 `run-config.json`(或 intent extra)里给 `"translate": "<绝对路径>"`。
+Android 在 `run-config.json`(或 intent extra)里给 `"translate": "<绝对路径>"`
+(同样支持指向 `.yusub`)。
+
+`translate.json` 与 `.yusub` 的分工:
+
+- `translate.json` 是**交换与编辑格式**:翻译、校验、改词都在它上面进行,运行时每次启动
+  都要做 JSON 解析、坐标去重、源码双字节对扫描与隧道分配。
+- `.yusub` 是**预编译运行格式**:由 `yu-cli pack-translation` 把上述编码与合并后的隧道表
+  一次性算好存成二进制(体积通常只有 JSON 的约 1/3,可进一步压缩内嵌),启动时直接解码
+  建表,省去启动期 JSON 解析和全游戏源码扫描 I/O,适合掌机等启动敏感平台与正式打包发布。
+- 打包时的 `--patch`(显示编码)必须与运行时实际生效的显示编码一致;不一致或 `.yusub`
+  损坏时明确报错,不静默回退。`.yusub` 会保留当前补丁的 UIF 文本变换(`transform`)规则。
+  详细二进制布局与排查见 [`docs/formats/yusub.md`](formats/yusub.md)。
 
 替换范围(只替换文件内条目,文件外文本不动):
 

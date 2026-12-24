@@ -1,4 +1,16 @@
-//! `translate.json` 运行时装载(JSON → 已编码 `TranslationTable`)。
+//! 运行时翻译装载(`translate.json` / `.yusub` → 已编码 `TranslationTable`)。
+//!
+//! 两种格式并存:
+//!
+//! - `translate.json`(`yuris-translate-1` / `yuris-translate-2`):交换与编辑
+//!   格式,装载时在本模块做 DOM 解析、坐标去重、源码双字节对扫描、隧道分配
+//!   与逐条编码;
+//! - `.yusub`(`yu_rt::translation::yusub`,魔数 `YSUB`):离线预编译格式,
+//!   由 [`pack_yusub`] / `yu-cli pack-translation` 把上面整套编码结果固化为
+//!   字节坐标表,装载时只做二进制解码与校验,不扫游戏数据、不分配隧道。
+//!
+//! [`load`] 按 `.yusub` 扩展名或 `YSUB` 魔数自动适配格式;显式给 `.yusub`
+//! 后缀的文件若魔数/版本/摘要不符会明确报错,不静默当成 JSON 或回退。
 //!
 //! 编码策略(与 `docs/translation-workflow.md` §5 一致):
 //!
@@ -21,6 +33,7 @@ use std::path::Path;
 use yu_format::text::{DisplayConfig, TunnelTable};
 use yu_format::{scenario::UnitKind, Codec};
 use yu_rt::tables::VarInit;
+use yu_rt::translation::yusub::{Yusub, MAGIC as YUSUB_MAGIC};
 use yu_rt::translation::{ScenarioUnit, TranslationTable};
 use yu_rt::TableSet;
 use yu_vfs::DataSource;
@@ -111,7 +124,14 @@ fn entry_codec(item: &Value) -> Option<Codec> {
         .and_then(|name| Codec::from_name(name).ok())
 }
 
-/// 读取 `translate.json`,按目标 codec 编码并建立运行时表。
+/// 字节流是否带 YUSUB 魔数(`YSUB`)。
+#[must_use]
+pub fn is_yusub(bytes: &[u8]) -> bool {
+    bytes.starts_with(YUSUB_MAGIC)
+}
+
+/// 读取翻译文件并按内容格式适配装载:`.yusub` 扩展名或 `YSUB` 魔数走预编译
+/// 二进制解码,其余按 `translate.json` 编码并分配隧道。
 pub fn load(
     path: &Path,
     profile: &PatchProfile,
@@ -121,10 +141,34 @@ pub fn load(
 ) -> Result<LoadedTranslation, Failure> {
     let bytes = std::fs::read(path)
         .map_err(|e| Failure::runtime(format!("读翻译文件 {} 失败: {e}", path.display())))?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|e| Failure::runtime(format!("翻译文件 {} 不是 UTF-8: {e}", path.display())))?;
+    let forced_yusub = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yusub"));
+    if forced_yusub || is_yusub(&bytes) {
+        return load_yusub(&bytes, profile);
+    }
+    load_json_bytes(
+        &bytes,
+        &path.display().to_string(),
+        profile,
+        source,
+        aux,
+        script_key,
+    )
+}
+
+fn load_json_bytes(
+    bytes: &[u8],
+    origin_label: &str,
+    profile: &PatchProfile,
+    source: &dyn DataSource,
+    aux: Option<&dyn DataSource>,
+    script_key: [u8; 4],
+) -> Result<LoadedTranslation, Failure> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| Failure::runtime(format!("翻译文件 {origin_label} 不是 UTF-8: {e}")))?;
     let document = json::parse(text)
-        .map_err(|e| Failure::runtime(format!("翻译文件 {} JSON 解析失败: {e}", path.display())))?;
+        .map_err(|e| Failure::runtime(format!("翻译文件 {origin_label} JSON 解析失败: {e}")))?;
 
     let schema = document
         .get("schema")
@@ -132,8 +176,7 @@ pub fn load(
         .unwrap_or("");
     if schema != "yuris-translate-1" && schema != "yuris-translate-2" {
         return Err(Failure::runtime(format!(
-            "翻译文件 {} 的 schema 不是 `yuris-translate-1` 或 `yuris-translate-2`",
-            path.display()
+            "翻译文件 {origin_label} 的 schema 不是 `yuris-translate-1` 或 `yuris-translate-2`"
         )));
     }
 
@@ -298,6 +341,89 @@ pub fn load(
         },
         report,
     })
+}
+
+/// 从 `.yusub` 字节装载预编译翻译表。
+///
+/// 文件内的 `default_codec` 必须与当前 `profile.text_default` 一致(译文
+/// 字节已按编译期 codec 编码,混用编码会显示乱码);不一致时明确报错,提示
+/// 重新打包或改用 `translate.json`。`display` 以 `profile.display()` 为底,
+/// 只替换 `default` 与 `tunnel`,保留 UIF `transform` 等补丁显示规则。
+pub fn load_yusub(bytes: &[u8], profile: &PatchProfile) -> Result<LoadedTranslation, Failure> {
+    let decoded = Yusub::from_bytes(bytes).map_err(|d| {
+        Failure::runtime(format!("YUSUB 预编译翻译解码失败: {d}"))
+    })?;
+    if decoded.default_codec != profile.text_default {
+        return Err(Failure::runtime(format!(
+            "YUSUB 编译期显示编码是 {},当前补丁显示编码是 {};请用 --patch {} 重新打包(加 --patch {}),或改用 translate.json",
+            decoded.default_codec.as_str(),
+            profile.text_default.as_str(),
+            decoded.default_codec.as_str(),
+            profile.text_default.as_str()
+        )));
+    }
+
+    let (scenario_units, encoded_bytes) = decoded.payload_totals();
+    let report = TranslationReport {
+        words: decoded.table.word_count(),
+        scenario_lines: decoded.table.scenario_count(),
+        scenario_units,
+        // characters/choices 是 translate.json 源数组维度的计数,二进制坐标表
+        // 不区分二者来源,统一体现在 call_sites。
+        characters: 0,
+        choices: 0,
+        literals: decoded.table.literal_count(),
+        call_sites: decoded.table.call_count(),
+        tunnel_chars: decoded.tunnel.as_ref().map_or(0, |t| t.len()),
+        encoded_bytes,
+        warnings: Vec::new(),
+    };
+
+    let display = DisplayConfig {
+        default: decoded.default_codec,
+        tunnel: decoded.tunnel,
+        transform: profile.display().transform,
+    };
+    Ok(LoadedTranslation {
+        table: decoded.table,
+        display,
+        report,
+    })
+}
+
+/// 离线预编译:`translate.json` → `.yusub` 字节。
+///
+/// 在宿主环境完整执行一次 [`load`](JSON 解析、坐标去重、源码隧道碰撞扫描、
+/// 隧道分配与编码),序列化后立即做一次 `from_bytes` 解码 + 再编码往返自检,
+/// 确保写出的文件能逐字节还原出同一张表。返回 `(字节, 报告)`。
+pub fn pack_yusub(
+    json_bytes: &[u8],
+    profile: &PatchProfile,
+    source: &dyn DataSource,
+    aux: Option<&dyn DataSource>,
+    script_key: [u8; 4],
+) -> Result<(Vec<u8>, TranslationReport), Failure> {
+    let loaded = load_json_bytes(
+        json_bytes,
+        "translate.json",
+        profile,
+        source,
+        aux,
+        script_key,
+    )?;
+    let tunnel = loaded.display.tunnel.as_ref();
+    let bytes = Yusub::to_bytes(&loaded.table, loaded.display.default, tunnel)
+        .map_err(|d| Failure::runtime(format!("YUSUB 序列化失败: {d}")))?;
+    let decoded = Yusub::from_bytes(&bytes)
+        .map_err(|d| Failure::runtime(format!("YUSUB 打包自检解码失败: {d}")))?;
+    let reencoded = Yusub::to_bytes(&decoded.table, decoded.default_codec, decoded.tunnel.as_ref())
+        .map_err(|d| Failure::runtime(format!("YUSUB 打包自检重编码失败: {d}")))?;
+    if reencoded != bytes || decoded.default_codec != loaded.display.default {
+        return Err(Failure::runtime(
+            "YUSUB 打包自检失败:往返后字节不一致(内部错误)",
+        ));
+    }
+    Ok((bytes, loaded.report))
 }
 
 fn read_characters(
@@ -750,6 +876,10 @@ fn allocate_tunnel(
 }
 
 #[cfg(test)]
+#[path = "../../yu-rt/tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -841,5 +971,216 @@ mod tests {
         let tunnel = TunnelTable::from_pairs([([0xF0, 0x40], '这')]).unwrap();
         let mixed = encode_text("A这", Codec::Cp932, Some(&tunnel), "t", &mut report).unwrap();
         assert_eq!(mixed, b"A\xF0\x40");
+    }
+
+    use crate::translation::support::ProjectBuilder;
+
+    fn synthetic_profile(codec: Codec) -> PatchProfile {
+        PatchProfile {
+            text_default: codec,
+            execution: codec,
+            ..PatchProfile::default()
+        }
+    }
+
+    fn synthetic_json() -> Vec<u8> {
+        serde_like_json().as_bytes().to_vec()
+    }
+
+    fn serde_like_json() -> &'static str {
+        r#"{
+            "schema": "yuris-translate-2",
+            "characters": [
+                {"key":"c1","script_id":7,"pc":3,"match_translation":" 恵輔 ","name_translation":"惠辅","codec":"cp932"}
+            ],
+            "choices": [
+                {"key":"ch1","script_id":7,"pc":9,"arg":0,"translation":"是","codec":"cp932"},
+                {"key":"ch2","script_id":7,"pc":9,"arg":1,"translation":"否","codec":"cp932"}
+            ],
+            "literals": [
+                {"key":"l1","script_id":7,"pc":11,"window":0,"segment":0,"translation":"SAVE","codec":"cp932"}
+            ],
+            "text": [
+                {"key":"w1","source":"word","script_id":0,"pc":5,"translation":"你好世界","codec":"cp932"},
+                {"key":"w2","source":"word","script_id":0,"pc":6,"translation":"あいう","codec":"cp932"},
+                {"key":"s1","source":"scenario","file":"Scenario\\A.txt","line":2,"seq":0,"kind":"macro","macro":"LC","translation":"第一行","codec":"cp932"},
+                {"key":"s2","source":"scenario","file":"Scenario\\B.txt","line":3,"seq":0,"kind":"text","translation":"尾巴","codec":"cp932"}
+            ]
+        }"#
+    }
+
+    fn assert_same_table(a: &mut TranslationTable, b: &mut TranslationTable) {
+        assert_eq!(a.word_count(), b.word_count());
+        assert_eq!(a.scenario_count(), b.scenario_count());
+        assert_eq!(a.call_count(), b.call_count());
+        assert_eq!(a.literal_count(), b.literal_count());
+        for pc in 0..12u32 {
+            assert_eq!(a.lookup_word(0, pc), b.lookup_word(0, pc));
+            assert_eq!(a.lookup_call(7, pc), b.lookup_call(7, pc));
+            assert_eq!(a.lookup_literals(7, pc, 0), b.lookup_literals(7, pc, 0));
+            assert_eq!(a.literals_for(7, pc), b.literals_for(7, pc));
+        }
+        for file in ["scenario/a.txt", "Scenario\\A.txt", "scenario/b.txt", "./Scenario/B.txt"] {
+            for line in 1..5u32 {
+                assert_eq!(a.lookup_scenario(file, line), b.lookup_scenario(file, line));
+            }
+        }
+        assert_eq!(a.stats(), b.stats());
+    }
+
+    #[test]
+    fn pack_yusub_matches_json_load_for_cp932_with_tunnels() {
+        let source = ProjectBuilder::new().build();
+        let profile = synthetic_profile(Codec::Cp932);
+        let json = synthetic_json();
+        let mut from_json =
+            load_json_bytes(&json, "t.json", &profile, &source, None, [0; 4]).expect("json load");
+        assert!(from_json.report.tunnel_chars > 0, "简体译文应分配隧道");
+
+        let (packed, pack_report) =
+            pack_yusub(&json, &profile, &source, None, [0; 4]).expect("pack");
+        assert_eq!(&packed[..4], YUSUB_MAGIC);
+        assert_eq!(pack_report.words, from_json.report.words);
+        assert_eq!(pack_report.encoded_bytes, from_json.report.encoded_bytes);
+
+        let mut from_yusub = load_yusub(&packed, &profile).expect("yusub load");
+        assert_eq!(from_yusub.display.default, Codec::Cp932);
+        assert_eq!(
+            from_yusub
+                .display
+                .tunnel
+                .as_ref()
+                .map(TunnelTable::len)
+                .unwrap_or(0),
+            from_json
+                .display
+                .tunnel
+                .as_ref()
+                .map(TunnelTable::len)
+                .unwrap_or(0)
+        );
+        assert_eq!(from_yusub.report.words, from_json.report.words);
+        assert_eq!(from_yusub.report.literals, from_json.report.literals);
+        assert_eq!(
+            from_yusub.report.scenario_lines,
+            from_json.report.scenario_lines
+        );
+        assert_eq!(from_yusub.report.encoded_bytes, from_json.report.encoded_bytes);
+        assert_same_table(&mut from_json.table, &mut from_yusub.table);
+        assert_eq!(
+            from_yusub
+                .table
+                .lookup_scenario("scenario/a.txt", 2)
+                .map(|units| units.len()),
+            Some(1),
+            "反斜杠路径归一化后查询命中"
+        );
+
+        let decoded_again = Yusub::from_bytes(&packed).expect("decode");
+        let second_pack = Yusub::to_bytes(
+            &decoded_again.table,
+            decoded_again.default_codec,
+            decoded_again.tunnel.as_ref(),
+        )
+        .expect("re-encode");
+        assert_eq!(packed, second_pack);
+    }
+
+    #[test]
+    fn load_yusub_works_for_gbk_and_utf8_without_tunnel() {
+        let source = ProjectBuilder::new().build();
+        for codec in [Codec::Gbk, Codec::Utf8] {
+            let profile = synthetic_profile(codec);
+            let (packed, _) = pack_yusub(&synthetic_json(), &profile, &source, None, [0; 4])
+                .unwrap_or_else(|e| panic!("{codec:?} pack: {e}"));
+            let mut loaded = load_yusub(&packed, &profile).expect("load_yusub");
+            assert_eq!(loaded.display.default, codec);
+            assert!(loaded.display.tunnel.is_none());
+            assert!(loaded.table.lookup_word(0, 5).is_some());
+        }
+    }
+
+    #[test]
+    fn load_yusub_rejects_codec_mismatch_and_corruption() {
+        let source = ProjectBuilder::new().build();
+        let cp932 = synthetic_profile(Codec::Cp932);
+        let gbk = synthetic_profile(Codec::Gbk);
+        let (packed_gbk, _) = pack_yusub(&synthetic_json(), &gbk, &source, None, [0; 4]).unwrap();
+
+        let err = load_yusub(&packed_gbk, &cp932).expect_err("codec mismatch must fail");
+        assert!(err.message.contains("gbk") && err.message.contains("cp932"));
+
+        let mut corrupt = packed_gbk.clone();
+        corrupt[12] ^= 0xFF;
+        assert!(load_yusub(&corrupt, &gbk).is_err());
+    }
+
+    #[test]
+    fn load_yusub_preserves_uif_transform() {
+        let source = ProjectBuilder::new().build();
+        let (packed, _) =
+            pack_yusub(&synthetic_json(), &synthetic_profile(Codec::Cp932), &source, None, [0; 4])
+                .expect("pack");
+        let transform = yu_format::text::TextTransform {
+            rules: vec![yu_format::text::TextRule::ReplaceChars(
+                yu_format::text::CharMap::from_pairs("A", "B").expect("charmap"),
+            )],
+        };
+        let profile = PatchProfile {
+            text_default: Codec::Cp932,
+            uif: Some(crate::uif::UifProfile {
+                render: transform,
+                ui: yu_format::text::TextTransform::default(),
+                font: None,
+                window_title: None,
+                tunnel: None,
+                conversion_codepage: 932,
+                evidence: Vec::new(),
+            }),
+            ..PatchProfile::default()
+        };
+        let loaded = load_yusub(&packed, &profile).expect("load");
+        let kept = loaded.display.transform.expect("transform kept");
+        assert_eq!(kept.map_char('A'), 'B');
+    }
+
+    #[test]
+    fn explicit_yusub_extension_never_silently_falls_back_to_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "yu-engine-yusub-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("broken.yusub");
+        std::fs::write(&path, b"{\"schema\":\"yuris-translate-2\"}").expect("write");
+        let source = ProjectBuilder::new().build();
+        let err = load(&path, &PatchProfile::default(), &source, None, [0; 4])
+            .expect_err(".yusub 扩展名的 JSON 内容必须报错");
+        assert!(err.message.contains("YUSUB"), "{}", err.message);
+
+        let disguised = dir.join("disguised.json");
+        let tunnel = TunnelTable::from_pairs([([0xF0, 0x01], '这')]).unwrap();
+        let table = TranslationTable::default();
+        let yusub = Yusub::to_bytes(&table, Codec::Cp932, Some(&tunnel)).unwrap();
+        std::fs::write(&disguised, &yusub).expect("write yusub");
+        let loaded = load(&disguised, &PatchProfile::default(), &source, None, [0; 4])
+            .expect("魔数识别优先于 .json 扩展名");
+        assert_eq!(
+            loaded.display.tunnel.as_ref().map(TunnelTable::len),
+            Some(1),
+            "按魔数走 .yusub 解码并载入内嵌隧道"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_yusub_checks_magic_only() {
+        assert!(is_yusub(b"YSUB\x01\0\0\0"));
+        assert!(!is_yusub(b"YS"));
+        assert!(!is_yusub(b"{\"schema\":"));
     }
 }

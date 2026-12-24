@@ -10,6 +10,8 @@
 //! 译文必须与构建 codec 一致(CP932 工程用 CP932 + 隧道,GBK/Big5 工程
 //! 直接编码),这样脚本层 `STRLEN`/`_strmid`/`TEXT[FILE]` 的字节步进不变。
 
+pub mod yusub;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::value::Value;

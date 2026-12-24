@@ -641,7 +641,7 @@ pub struct RunConfig {
     ///
     /// 与 CLI `--patch` 同义;`auto` 才会读产物签名。
     pub patch: yu_engine::patch::PatchKind,
-    /// 运行时翻译文件(JSON 键 `translate`;`translate.json` 的绝对路径)。
+    /// 运行时翻译文件(JSON 键 `translate`;`translate.json` 或 `.yusub` 的绝对路径)。
     /// 缺省 `None` = 不装载翻译。
     pub translate: Option<PathBuf>,
     // ---- 声音 ----
