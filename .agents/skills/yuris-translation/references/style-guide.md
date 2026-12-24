@@ -191,6 +191,10 @@ bad:    β4 功能介绍
   table (`--no-cp932-tunnel` in the validator).
 - `sjis_ext.bin` (`meta.text_tunnel: true`) keeps its existing mappings; the
   runtime loader appends new characters on top.
+- A precompiled `.yusub` freezes these same encoding/tunnel decisions at pack time:
+  use the same `--patch`/display codec for `yu-cli pack-translation` and runtime,
+  and re-pack after every translation edit. The merged tunnel table is embedded, so
+  the runtime does not need a separate `sjis_ext.bin`.
 
 The validator reports the first unencodable character per entry. Fix the wording
 or switch the project's codec route; never change the `codec` field.

@@ -244,14 +244,31 @@ Two sources share the array.
 ## Runtime import
 
 ```bash
+# translate.json directly
 yu-cli run <project-root> --translate <out-dir>/translate.json
 yu-cli serve <project-root> --translate <out-dir>/translate.json
 yu-cli run <project-root> --mode desktop --translate <out-dir>/translate.json
+
+# optional precompiled runtime format (.yusub); see docs/formats/yusub.md
+yu-cli pack-translation <project-root> <out-dir>/translate.json --patch <mode>
+yu-cli run <project-root> --patch <mode> --translate <out-dir>/translate.yusub
 ```
 
-Android: `run-config.json` / intent extra `translate` = absolute path.
+Android: `run-config.json` / intent extra `translate` = absolute path (`.json` or
+`.yusub`). The single `--translate` switch auto-detects format by `.yusub`
+extension or `YSUB` magic.
 
 Behavior:
+
+- `.yusub` is a generated artifact, never edit it by hand: `yu-cli pack-translation`
+  runs the same encoding/tunnel allocation as JSON loading, serializes the already
+  encoded `TranslationTable` plus the merged tunnel table (including `sjis_ext.bin`),
+  and self-checks decode/re-encode byte equality. Edit/validate `translate.json` then
+  repack after every translation change.
+- `.yusub` fixes `default_codec` at pack time and must match the runtime `--patch`
+  display codec; mismatch is a hard error (no silent fallback). Runtime UIF
+  `transform` rules still come from the runtime patch profile. Corrupt/truncated
+  files report explicit `fmt.*` errors; see `docs/formats/yusub.md`.
 
 - `WORD` entries are keyed by `(script_id, pc)`; `text`/`choices` coordinates as
   above; external scenario lines are rewritten before the v555 `LET` array is

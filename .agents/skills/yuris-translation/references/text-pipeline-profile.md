@@ -310,6 +310,8 @@ Do not assume another game's markers or file paths.
 | ruby not checked by validator | `ruby: null` | find `$T(36,25..27)` or accept ruby checks skipped |
 | validator flags a mark the game does not use | copied another game's `marks` | use observed `meta.character_marks` or `marks: []` |
 | profile export works, runtime still Japanese | `--translate` not passed | run `yu-cli run ... --translate ...`; profile is not runtime state |
+| edited `translate.json` but `.yusub` runtime is unchanged | `.yusub` not repacked | re-run validator, then `yu-cli pack-translation` (`.yusub` is generated output) |
+| `.yusub` fails with codec mismatch or `fmt.*` | pack/runtime `--patch` differ, or file is corrupt/hand-edited | align `--patch` and repack from JSON; never patch `.yusub` by hand |
 
 ## Consumption
 
@@ -320,9 +322,11 @@ Do not assume another game's markers or file paths.
   and the two-part separator; checks text prefixes against
   `match_translation`. CLI flags override the profile; with neither, those
   checks are skipped with a warning.
-- Runtime hook: **profile-agnostic**; it only replaces `WORD` payloads and
-  GOSUB string arguments by their `(script_id, pc, arg)` coordinates. It never
-  parses the name table or ruby markers.
+- Runtime hook (JSON or precompiled `.yusub`): **profile-agnostic**; it only
+  replaces `WORD` payloads and GOSUB string arguments by their
+  `(script_id, pc, arg)` coordinates. It never parses the name table or ruby
+  markers. `.yusub` just stores the already-encoded table built by the same
+  loader; validation/profile work is still done on `translate.json`.
 
 ## Name table and runtime
 

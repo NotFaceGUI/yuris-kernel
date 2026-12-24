@@ -1,13 +1,16 @@
 ---
 name: yuris-translation
-description: Translate YU-RIS games from the `translate.json` produced by `yu-cli export --format translate-json`. Use this whenever the user asks to translate or 汉化 a YU-RIS game, fill/repair a translate.json, keep 角色名统一 (character-name consistency), translate 剧情/台词 (scenario or dialogue), or validate a translation before importing it. It first asks whether to analyze/generate a per-game text profile (recommended), reuse an existing profile, or run raw; then covers character glossary rules, plot translation style, control-token preservation, and per-codec (CP932/GBK/Big5) encoding checks.
+description: Translate YU-RIS games from the `translate.json` produced by `yu-cli export --format translate-json`, and optionally precompile the validated file with `yu-cli pack-translation` into the runtime `.yusub` binary format. Use this whenever the user asks to translate or 汉化 a YU-RIS game, fill/repair a translate.json, keep 角色名统一 (character-name consistency), translate 剧情/台词 (scenario or dialogue), validate a translation before importing it, or precompile/prepare a `.yusub` runtime translation. It first asks whether to analyze/generate a per-game text profile (recommended), reuse an existing profile, or run raw; then covers character glossary rules, plot translation style, control-token preservation, per-codec (CP932/GBK/Big5) encoding checks, and `.yusub` packing/runtime codec rules.
 ---
 
 # YU-RIS Translation
 
 Translate a YU-RIS game from a single `translate.json`. The file is produced by the
-project's exporter; treat it as the **only** translation surface — do not edit game
-scripts, packs, or exported CSV files.
+project's exporter; treat it as the **only** translation editing surface — do not edit game
+scripts, packs, or exported CSV files. For startup-sensitive targets (handhelds, Android,
+release packages), `yu-cli pack-translation` can compile the validated JSON into a runtime
+`.yusub` binary; `.yusub` is a generated artifact — never hand-edit it, always change the
+JSON and repack.
 
 ## MUST: ask the user which mode before doing anything
 
@@ -106,7 +109,8 @@ entry's `codec` before writing a single character:
   CP932 where possible and allocate new SJIS tunnel codes for the rest
   (extending the game's own `sjis_ext.bin`). So a CP932 project is a valid
   target for a Chinese translation **when the game is played through the
-  runtime `--translate` hook**; the validator accepts it by default.
+  runtime `--translate` hook** (`translate.json` or `.yusub`); the validator
+  accepts it by default.
 - GBK/Big5 projects encode directly and have no tunnel fallback: any character
   the codec cannot encode is a hard error.
 - For a **data-layer patch** (rewriting packs instead of runtime hook), CP932 can
@@ -302,6 +306,32 @@ yu-cli run <project-root> --translate <out-dir>/translate.json
 
 Android: `translate` in `run-config.json` / the `translate` intent extra.
 
+### Optional precompiled runtime format (`.yusub`)
+
+For faster startup (handhelds/Android/release packaging), compile the validated JSON
+offline so the runtime skips JSON parsing, source double-byte scanning, and tunnel
+allocation:
+
+```bash
+yu-cli pack-translation <project-root> <out-dir>/translate.json \
+  [<out-dir>/translate.yusub] --patch original
+yu-cli run <project-root> --patch original --translate <out-dir>/translate.yusub
+```
+
+- Output defaults to `<translate.json dir>/translate.yusub`; `--patch` defaults to
+  `auto` and **must match the runtime `--patch` display codec**. Pack on the same
+  project/data root/script key as runtime.
+- Packing embeds the merged tunnel table (including the game's `sjis_ext.bin`), so the
+  target no longer needs the external tunnel file. Runtime UIF `transform` rules are
+  taken from the runtime patch profile and preserved.
+- `.yusub` is generated output: after every JSON edit, re-run validation and re-pack.
+  Never translate or patch `.yusub` by hand. `--translate` auto-detects format by
+  `.yusub` extension or `YSUB` magic; Android `translate` accepts an absolute `.yusub`
+  path too.
+- A pack-time/runtime codec mismatch or corrupt/truncated `.yusub` is a hard load error
+  (no silent fallback). Binary layout, layout checks, and error codes:
+  `docs/formats/yusub.md`.
+
 ## 5. Validate before reporting
 
 Run the bundled validator:
@@ -309,6 +339,10 @@ Run the bundled validator:
 ```bash
 python scripts/validate_translate.py <out-dir>/translate.json
 ```
+
+Validate `translate.json` **before** packing: this validator checks JSON only, not
+`.yusub`. `yu-cli pack-translation` performs its own decode/re-encode roundtrip
+self-check, but it cannot fix translation or encoding errors already present in the JSON.
 
 Options:
 
@@ -349,11 +383,17 @@ text translated: N/M (word X, scenario Y)
 glossary: N names (cn/tw)
 validator: 0 errors, K warnings (list the important ones)
 codec: gbk (cn) / big5 (tw) / cp949 (ko) / cp1252 (es/western) / cp932 (runtime tunnel)
+yusub: <out-dir>/translate.yusub (N bytes, packed with --patch <mode>)  # only if precompiled
 ```
 
 ## 7. Common mistakes
 
 - Editing `key`, `meta`, `codec`, or coordinates → breaks the importer/hook.
+- Editing/patching `.yusub` directly, or forgetting to re-pack after editing
+  `translate.json` → the runtime keeps loading stale bytes; always edit JSON, validate,
+  then `yu-cli pack-translation`.
+- Packing `.yusub` with a different `--patch`/display codec than runtime → hard codec
+  mismatch (or wrong pre-encoded bytes); align `--patch` on both sides and repack.
 - Translating `【】`/`「」` marks or dropping them → speaker/name parsing breaks.
 - Using two different Chinese names for the same `match` match string → breaks
   the line-prefix match (`es.CHAR.NAME.SEARCH`), not just consistency.
@@ -386,4 +426,6 @@ codec: gbk (cn) / big5 (tw) / cp949 (ko) / cp1252 (es/western) / cp932 (runtime 
 - `references/eris-profile.example.json` — filled ERIS example (not
   authoritative; verify against the game data).
 - `scripts/validate_translate.py` — structural + glossary + codec validator
-  (Python 3, stdlib only).
+  (Python 3, stdlib only; validates `translate.json`, not `.yusub`).
+- `docs/formats/yusub.md` — repository spec for the precompiled `.yusub` runtime
+  format (`yu-cli pack-translation`, codec rules, error codes).

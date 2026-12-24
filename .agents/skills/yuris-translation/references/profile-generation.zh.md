@@ -145,9 +145,10 @@ grep -a -n 'T(36,25\|T(36,26)\|T(36,27)' <extracted-file>
    ]
    ```
 4. 再跑一次导出探针，`characters`/`marks` 必须和填 profile 时一致。
-5. 用最终 profile 导出并校验：
+5. 用最终 profile 导出并校验（需要预编译运行时格式时再 pack-translation）：
    ```bash
    python scripts/validate_translate.py <out>/translate.json
+   yu-cli pack-translation <game> <out>/translate.json --patch original
    ```
 
 ## 5. 模板改造速查
@@ -205,6 +206,9 @@ grep -a -n 'T(36,25\|T(36,26)\|T(36,27)' <extracted-file>
 | validator 不查 ruby | `ruby: null` | 找 `$T(36,25..27)`，或接受跳过 |
 | validator 报本作没有的标记 | `marks` 抄了别作 | 用观测到的 `character_marks`，或 `marks: []` |
 | 导出了但游戏仍日文 | 启动没带 `--translate` | `yu-cli run ... --translate ...` |
+| 改了 JSON 但 `.yusub` 没变化 | 未重新打包（`.yusub` 是生成物） | 校验后重跑 `yu-cli pack-translation` |
+| `.yusub` 运行时报编码不一致 | 打包与运行 `--patch` 不同 | 两边统一 `--patch` 后重打包 |
+| `.yusub` 加载报 `fmt.magic`/截断 | 文件损坏或被手工改动 | 从 `translate.json` 重新打包，勿手改二进制 |
 
 ## 8. 边界
 
