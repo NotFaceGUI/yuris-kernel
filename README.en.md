@@ -204,7 +204,7 @@ target/release/yu-cli run "<project>" --mode desktop --emote-key 0x175058C9
 | UTF-8 localized   | `utf8` (`utf-8`)            | Localized releases (e.g. Kagura) whose whole text is UTF-8; Auto usually detects it                |
 | SJIS tunnel       | `tunnel` (`sjis_ext`)       | Patch that keeps the original encoding and appends a codepoint table; requires `sjis_ext.bin` in the game root |
 | Auto              | `auto` (default)            | Detected via `codecs.json` → `sjis_ext.bin` → tool signatures; patch names are not recognized      |
-| Runtime translation | `--translate` + `translate.json` (CP932 tunnel auto-extended, UTF-8 written directly) | Replaces in-file entries only, never writes back data; target codec follows the active `--patch` |
+| Runtime translation | `--translate` + `translate.json` or precompiled `.yusub` (`yu-cli pack-translation`; CP932 tunnel auto-extended for JSON, pre-encoded bytes + tunnel table for `.yusub`) | Replaces in-file entries only, never writes back data; `.yusub` display codec is fixed at pack time and must match the active `--patch` (see `docs/formats/yusub.md`) |
 | Patch font        | `hook.ini` + ttf (auto-detected) | CP932-carrier glyph remap; force-injected into every `FONT` request at boot                     |
 | v555 native multilingual | `config.sd` language number → `scenario/` / `sc_cn_scenario/` / `sc_tw_scenario/` | CP932 / GBK / Big5; not the `--patch` translation route |
 | Unsupported       | —                           | exe / DLL injection patches (e.g. `setdll` loading `MyDll.dll` to swap fonts); automatic repacking (writing back into YPF) — the kernel only reads packs, so patches go through loose `ysbin/` or runtime `translate.json` |

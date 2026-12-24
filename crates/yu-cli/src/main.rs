@@ -142,6 +142,7 @@ fn dispatch(tokens: Vec<String>) -> CliResult<()> {
         "case" => yu_cli::case::from_args(rest),
         "bench" => yu_cli::bench::from_args(rest),
         "export" => yu_cli::export::from_args(rest),
+        "pack-translation" => yu_cli::pack_translation::from_args(rest),
         "unpack" => yu_cli::unpack::from_args(rest),
         "version" | "-V" | "--version" => {
             output::line(format!(
@@ -154,7 +155,7 @@ fn dispatch(tokens: Vec<String>) -> CliResult<()> {
         other => Err(Failure::new(
             EXIT_FAIL,
             format!(
-                "未知子命令 `{other}`;可用: run | serve | dev | case | bench | export | unpack | help \
+                "未知子命令 `{other}`;可用: run | serve | dev | case | bench | export | pack-translation | unpack | help \
                  (逐命令细节: yu-cli help run)"
             ),
         )),
@@ -164,7 +165,7 @@ fn dispatch(tokens: Vec<String>) -> CliResult<()> {
 fn is_known_command(command: &str) -> bool {
     matches!(
         command,
-        "run" | "serve" | "dev" | "case" | "bench" | "export" | "unpack"
+        "run" | "serve" | "dev" | "case" | "bench" | "export" | "pack-translation" | "unpack"
     )
 }
 
@@ -176,12 +177,13 @@ fn print_command_help(command: &str) -> CliResult<()> {
         "case" => CASE_HELP,
         "bench" => BENCH_HELP,
         "export" => EXPORT_HELP,
+        "pack-translation" => PACK_TRANSLATION_HELP,
         "unpack" => UNPACK_HELP,
         other => {
             return Err(Failure::new(
                 EXIT_FAIL,
                 format!(
-                    "`{other}` 没有单独的 help;可用: run | serve | dev | case | bench | export | unpack"
+                    "`{other}` 没有单独的 help;可用: run | serve | dev | case | bench | export | pack-translation | unpack"
                 ),
             ))
         }
@@ -189,7 +191,7 @@ fn print_command_help(command: &str) -> CliResult<()> {
     output::raw(text);
     // 运行参数段与 `HostTuning::from_args` 共用同一批旗标(所有跑引擎的
     // 子命令都接受;dev 只透传给 yu-serve)。
-    if is_known_command(command) && command != "export" && command != "unpack" {
+    if is_known_command(command) && !matches!(command, "export" | "pack-translation" | "unpack") {
         output::raw(yu_cli::args::HOST_TUNING_HELP);
     }
     Ok(())
@@ -207,6 +209,7 @@ yu-cli · 桌面唯一入口(headless + --mode desktop)+ 本地服务 + 用例�
   yu-cli case <project-root> --all | --case NAME [--update]
   yu-cli bench <project-root> [--frames N]
   yu-cli export <project-root> [out-dir]  # 导出文本/角色表(翻译用的稳定坐标表)
+  yu-cli pack-translation <project-root> <translate.json> [out.yusub]  # 离线预编译翻译
   yu-cli unpack <project-root> [out-dir]  # 拆包/列目录(只读;给人和 AI 看真实数据)
 
 命令:
@@ -217,6 +220,7 @@ yu-cli · 桌面唯一入口(headless + --mode desktop)+ 本地服务 + 用例�
   case    golden 用例执行器
   bench   帧耗时基准
   export  导出文本 / 角色表(CSV,UTF-8 BOM;不跑引擎)
+  pack-translation  把 translate.json 离线预编译成 .yusub(消除启动期 JSON/隧道扫描)
   unpack  拆包/列目录(只读,不执行脚本;支持 --path 子树与 --list)
   help    本总览,或逐命令 help
 
@@ -271,8 +275,9 @@ yu-cli run · 跑工程(缺省 headless;--mode desktop 开原生窗口)
   --patch MODE         文本编码路线:auto(缺省,按产物识别)|
                        original | gbk | big5 | cp949 | cp1252 | utf8 |
                        tunnel(需 sjis_ext.bin)
-  --translate PATH     运行时翻译文件(translate.json;按条目替换 WORD/
-                       角色名/选项/外置剧本,文件外文本保持原样)
+  --translate PATH     运行时翻译文件(translate.json 或预编译 .yusub;
+                       按 YSUB 魔数自动识别;按条目替换 WORD/角色名/选项/
+                       外置剧本,文件外文本保持原样)
   --font FAMILY|PATH   宿主默认字体:family 名,或字体文件(.ttf/.otf/.ttc/
                        .otc;相对路径按工程根,文件里的 Bold/Italic 照常解析;
                        引擎默认名/空名映射到它,游戏内选其它字体仍生效;
@@ -356,7 +361,7 @@ yu-cli serve · 本地服务:服务端读数据并执行内核,浏览器只做�
   --diag-ws 额外开 /diag 通道(500ms 推诊断快照:等待任务/挂号表/域计数)。
   --log-file JSONL 日志(内核 Diag + 门面行;每轮截断;关闭时打汇总)。
   --max-step-ms 调试用:实时逻辑时钟单步上限(默认关 = 不截断,墙钟语义)。
-  --translate PATH 运行时翻译文件(translate.json;文件外文本保持原样)。
+  --translate PATH 运行时翻译文件(translate.json 或 .yusub;文件外文本保持原样)。
   --compat-mode 数据兼容模式(auto 先严格、失败再宽松;loose 只告警)。
   服务端读数据并执行内核;浏览器不下载整包。
 ";
@@ -436,6 +441,34 @@ yu-cli export · 导出文本 / 角色表(翻译与运行时文本 hook 的输�
   --text-profile PATH  显式 text_pipeline profile(JSON);提供 name_api/
   mark_api/arg_mapping/marks/ruby/two_part 等语义。缺省 = 不做名字/标记语义
   导出,只导出正文/literals/choices。
+";
+
+const PACK_TRANSLATION_HELP: &str = "\
+yu-cli pack-translation · 离线预编译翻译(translate.json → .yusub)
+
+用法:
+  yu-cli pack-translation <project-root> <translate.json> [out.yusub]
+                          [--patch auto|original|gbk|big5|cp949|cp1252|utf8|tunnel]
+                          [--data PATH] [--script-key HEX]
+
+说明:
+  在宿主上执行一次完整的翻译装载编码(JSON 解析、坐标去重、CP932 源码双字节对
+  扫描、SJIS 隧道分配与字符串编码),把结果坐标表与合并后的隧道表写成二进制
+  .yusub(魔数 YSUB,版本 1),并在写盘前做解码+重编码逐字节自检。
+
+  --patch 缺省 auto(与游戏根产物识别一致);必须与运行时 `--patch` 的显示编码
+  一致。如果 `translate.json` 依赖游戏根 `sjis_ext.bin` 或 `auto` 识别的隧道表,
+  在目标机器/同一工程根上打包即可把合并隧道表内嵌进 `.yusub`。
+
+  out.yusub 缺省为 `<translate.json 所在目录>/translate.yusub`。
+
+  打包后直接把 `--translate` 指向 `.yusub` 即可(按 YSUB 魔数或 .yusub 扩展名
+  自动识别,run / serve / desktop / case / Android run-config.json 均适用);
+  宿主侧同样只需把路径交给 `EngineOptions::translate`。
+
+示例:
+  yu-cli pack-translation D:/game D:/patch/translate.json
+  yu-cli run D:/game --patch original --translate D:/patch/translate.yusub
 ";
 
 const UNPACK_HELP: &str = "\

@@ -248,6 +248,16 @@ flowchart LR
    翻译模式自动打开字体缺字回退；中文显示不全时再显式指定 CJK 字体，例如
    `--font path/to/simsun.ttc --font-lock`。
 
+   若需缩短掌机等平台的启动时间，可在校验通过后离线预编译成 `.yusub`（同一个
+   `--translate` 开关自动识别格式，无需改运行参数）：
+
+   ```bash
+   yu-cli pack-translation "<project>" "<out>/translate.json" --patch original
+   yu-cli run "<project>" --patch original --translate "<out>/translate.yusub"
+   ```
+
+   格式规范与说明见 [`docs/formats/yusub.md`](docs/formats/yusub.md)。
+
 5. **预渲染图片按钮**
 
    底部系统栏（`セーブ/ロード/...`）等按钮的文字烘焙在图片里，文本替换改不了，
@@ -423,6 +433,7 @@ cargo test --workspace
 - `PROGRESS.md` — 进度、勘误、验证结果
 - `docs/architecture.md` — 架构
 - `docs/cross-platform.md` — 跨平台能力矩阵
+- `docs/formats/yusub.md` — YUSUB 预编译翻译二进制格式规范
 - `docs/architecture/backends.md` — soft / wgpu 边界
 - `docs/render-parity.md` — 渲染语义与证据
 - `docs/todo-inventory.md` — 历史缺口快照（2026-10-22；当前状态以

@@ -18,6 +18,7 @@ pub mod clock;
 pub mod dev;
 pub mod export;
 pub mod logging;
+pub mod pack_translation;
 pub mod run;
 pub mod server;
 pub mod unpack;

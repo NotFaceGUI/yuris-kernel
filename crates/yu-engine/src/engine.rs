@@ -388,11 +388,12 @@ pub struct EngineOptions {
     pub with_icon: bool,
     /// 文本编码路线(跨平台统一入口)。默认 `Auto`(按产物识别)。
     pub patch: crate::patch::PatchSelection,
-    /// 运行时翻译文件(`translate.json`)。`None` = 零行为变化。
+    /// 运行时翻译文件(`translate.json` 或 `.yusub`)。`None` = 不装载翻译(零行为变化)。
     ///
     /// 文件内的条目按 `(script_id, pc)` / `(file, line, seq)` /
-    /// `GOSUB` 参数坐标替换;文件外文本保持原样。译文按当前补丁显示
-    /// codec 编码,CP932 工程自动分配 SJIS 隧道码。
+    /// `GOSUB` 参数坐标替换;文件外文本保持原样。格式由文件内容适配:含
+    /// `YSUB` 魔数(或 `.yusub` 扩展名)走预编译二进制装载,其余按
+    /// `translate.json` 编码并在启动期分配隧道。
     pub translate: Option<std::path::PathBuf>,
     /// 全屏影片解码后端(跨平台设置,见
     /// [`yu_rt::event::MovieBackend`])。默认 `Auto`:有宿主注入的外置
