@@ -60,12 +60,20 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(pos[index], 0.0, 1.0);
 }
 
-fn load_or_zero(t: texture_2d<f32>, p: vec2<i32>) -> vec4<f32> {
-    let d = vec2<i32>(textureDimensions(t));
+fn load_to_or_zero(p: vec2<i32>) -> vec4<f32> {
+    let d = vec2<i32>(textureDimensions(t_to));
     if (p.x < 0 || p.y < 0 || p.x >= d.x || p.y >= d.y) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
-    return textureLoad(t, p, 0);
+    return textureLoad(t_to, p, 0);
+}
+
+fn load_mask_or_zero(p: vec2<i32>) -> vec4<f32> {
+    let d = vec2<i32>(textureDimensions(t_mask));
+    if (p.x < 0 || p.y < 0 || p.x >= d.x || p.y >= d.y) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    return textureLoad(t_mask, p, 0);
 }
 
 @fragment
@@ -82,7 +90,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if (u.mode == 0u) {
         // TRANSITION:与 lerp.wgsl 同一 alpha 加权整数式(k = SET+1)。
         let from_c = textureLoad(t_from, sp, 0);
-        let to_c = load_or_zero(t_to, sp);
+        let to_c = load_to_or_zero(sp);
         let a = vec4<f32>(round(from_c * 255.0));
         let b = vec4<f32>(round(to_c * 255.0));
         let set0 = clamp(u.progress, 0, 255);
@@ -105,12 +113,12 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         return textureLoad(t_from, sp, 0);
     }
     if (u.progress >= 255) {
-        return load_or_zero(t_to, sp);
+        return load_to_or_zero(sp);
     }
 
     let from_c = vec4<u32>(round(textureLoad(t_from, sp, 0) * 255.0));
-    let to_c = vec4<u32>(round(load_or_zero(t_to, sp) * 255.0));
-    let mask = vec4<u32>(round(load_or_zero(t_mask, sp) * 255.0));
+    let to_c = vec4<u32>(round(load_to_or_zero(sp) * 255.0));
+    let mask = vec4<u32>(round(load_mask_or_zero(sp) * 255.0));
     let m = i32(mask.z);
     let progress = u.progress; // 1..254
     let k = 256 - progress;
