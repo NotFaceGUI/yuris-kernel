@@ -122,7 +122,11 @@ pub fn decode(bytes: &[u8]) -> Result<YcgImage, Diag> {
                 .with_detail(format!("YCG 像素字节溢出: {width}x{height}"))
         })?;
     let method = u32_at(bytes, 0x10);
-    let mut pixels = Vec::with_capacity(expected);
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(expected).map_err(|_| {
+        Diag::fatal(code::LIMIT, Boundary::Format)
+            .with_detail(format!("YCG 像素缓冲分配失败: {expected} 字节"))
+    })?;
     match method {
         // 0 = 原样 BGRA。
         0 => {

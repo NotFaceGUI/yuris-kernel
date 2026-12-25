@@ -257,16 +257,21 @@ fn weak_asset_eviction_reload_and_diagnostics_match_single_store() {
         "透明灰归一化在解码进入资产缓存时原地完成一次;resolve/层装载共享同一份像素"
     );
     let loaded_layer = LayerId::new(b":/W0/LOADED".to_vec());
-    session.borrow().store_handle().borrow_mut().load(
-        &loaded_layer,
-        &SurfaceSource::Base(SurfaceBase::Asset {
-            key: key.to_vec(),
-            format: ImageFormat::Png,
-        }),
-        None,
-        None,
-        5,
-    );
+    session
+        .borrow()
+        .store_handle()
+        .borrow_mut()
+        .load(
+            &loaded_layer,
+            &SurfaceSource::Base(SurfaceBase::Asset {
+                key: key.to_vec(),
+                format: ImageFormat::Png,
+            }),
+            None,
+            None,
+            5,
+        )
+        .expect("LOAD surface");
     let loaded = layer_pixels(&gfx, ":/W0/LOADED").expect("LOAD surface");
     assert_eq!(loaded.rgba, expected);
 

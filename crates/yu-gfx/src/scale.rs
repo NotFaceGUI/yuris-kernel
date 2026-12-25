@@ -154,14 +154,14 @@ pub fn scale_region(
     dst_h: u32,
     region: Option<(i64, i64, i64, i64)>,
     bilinear: bool,
-) -> Texture {
+) -> Result<Texture, &'static str> {
     let mut rgba = Vec::new();
-    scale_region_into(src, dst_w, dst_h, region, bilinear, &mut rgba);
-    Texture {
+    scale_region_into(src, dst_w, dst_h, region, bilinear, &mut rgba)?;
+    Ok(Texture {
         width: dst_w,
         height: dst_h,
         rgba,
-    }
+    })
 }
 
 /// 与 [`scale_region`] 逐位一致,但把输出写入可复用的 `out` 缓冲
@@ -173,10 +173,13 @@ pub fn scale_region_into(
     region: Option<(i64, i64, i64, i64)>,
     bilinear: bool,
     out: &mut Vec<u8>,
-) {
+) -> Result<(), &'static str> {
     if dst_w == 0 || dst_h == 0 || src.width == 0 || src.height == 0 {
         out.clear();
-        return;
+        return Ok(());
+    }
+    if dst_w > crate::texture::MAX_SURFACE_DIM {
+        return Err("gfx.scale.too_large");
     }
     let (x0, y0, x1, y1) = match region {
         Some((x, y, x2, y2)) => (x, y, x2, y2),
@@ -184,11 +187,16 @@ pub fn scale_region_into(
     };
     let cw = (x1 - x0 + 1).max(1);
     let ch = (y1 - y0 + 1).max(1);
-    let out_len = (dst_w as usize) * (dst_h as usize) * 4;
+    let out_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or("gfx.scale.too_large")?;
     // 调用方可能从表面池拿到同长度、内容未清零的缓冲(整块覆写约定):
     // 仅长度不符时 resize;所有渲染路径都必须写满输出(含越界零边)。
     if out.len() != out_len {
         out.clear();
+        out.try_reserve_exact(out_len)
+            .map_err(|_| "gfx.scale.alloc")?;
         out.resize(out_len, 0);
     }
     let out = out.as_mut_slice();
@@ -228,7 +236,7 @@ pub fn scale_region_into(
                     out[di..di + row_bytes].copy_from_slice(&src.rgba[si..si + row_bytes]);
                 }
             }
-            return;
+            return Ok(());
         }
     }
 
@@ -267,7 +275,7 @@ pub fn scale_region_into(
             };
             render(&ys, out);
         }
-        return;
+        return Ok(());
     }
 
     let dw = f64::from(dst_w);
@@ -318,6 +326,7 @@ pub fn scale_region_into(
         );
     };
     maybe_parallel_rows(&ys, out, dst_stride, render);
+    Ok(())
 }
 
 /// 大输出按行并行(纯像素并行,逐行独立、结果确定)。
@@ -451,7 +460,7 @@ mod tests {
             (5, 4, Some((-2, -1, 2, 2)), true),
         ];
         for &(w, h, region, bilinear) in cases {
-            let got = scale_region(&src, w, h, region, bilinear);
+            let got = scale_region(&src, w, h, region, bilinear).unwrap();
             let want = reference(&src, w, h, region, bilinear);
             assert_eq!(
                 got.rgba, want.rgba,
@@ -517,7 +526,7 @@ mod tests {
         for &(w, h, region, bilinear) in cases {
             let want = reference(&src, w, h, region, bilinear);
             let mut out = vec![0xAAu8; (w as usize) * (h as usize) * 4];
-            scale_region_into(&src, w, h, region, bilinear, &mut out);
+            scale_region_into(&src, w, h, region, bilinear, &mut out).unwrap();
             assert_eq!(
                 out, want.rgba,
                 "stale buffer mismatch {w}x{h} region={region:?} bilinear={bilinear}"
@@ -542,7 +551,7 @@ mod tests {
             rgba,
         };
         // 输出 ≥ 300k 像素触发并行行切分。
-        let got = scale_region(&src, 640, 480, None, true);
+        let got = scale_region(&src, 640, 480, None, true).unwrap();
         let want = reference(&src, 640, 480, None, true);
         assert_eq!(got.rgba, want.rgba);
     }

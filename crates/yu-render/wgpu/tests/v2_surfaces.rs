@@ -390,12 +390,15 @@ fn transition_and_root_copy_match_cpu_reference_on_gpu() {
             vec![
                 cg_arg(&table(), "ID", Value::Str(b"SHOT".to_vec())),
                 cg_arg(&table(), "FILE", Value::Str(Vec::new())),
-                cg_arg(&table(), "E", Value::Int(1)),
+                cg_arg(&table(), "E", Value::Int(0)),
                 cg_arg(&table(), "A", Value::Int(256)),
                 cg_arg(&table(), "SX", Value::Int(8)),
                 cg_arg(&table(), "SY", Value::Int(8)),
             ],
         ),
+        // 官方 `CGACT` 的 `ID` 以 `/` 结尾(根/组)会在动作前立即
+        // `0x408b1d(W0,1)` 重算根表面(DIV-GFX-110)。SHOT 此时 E=0 不参与
+        // 合成,根只含当前的 A/DST 过渡结果,COPY2 读到它(而非旧根缓存)。
         call(
             2,
             "CGACT",
@@ -403,6 +406,14 @@ fn transition_and_root_copy_match_cpu_reference_on_gpu() {
                 act_arg(&table(), "ID", Value::Str(b":/W0/".to_vec())),
                 act_arg(&table(), "ID2", Value::Str(b"SHOT".to_vec())),
                 act_arg(&table(), "COPY2", Value::Int(1)),
+            ],
+        ),
+        call(
+            2,
+            "CG",
+            vec![
+                cg_arg(&table(), "ID", Value::Str(b"SHOT".to_vec())),
+                cg_arg(&table(), "E", Value::Int(1)),
             ],
         ),
         call(
@@ -472,7 +483,7 @@ fn surface_version_change_reuploads_and_replaces_pixels_on_gpu() {
 }
 
 #[test]
-fn root_w0_materializes_at_update_stage_and_copy_reads_previous_result() {
+fn cgact_root_id_copy_recomposes_current_root() {
     let entries = [
         (b"red.png".as_slice(), png_bytes(4, 4, Rgba([220, 10, 10, 255]))),
         (b"green.png".as_slice(), png_bytes(4, 4, Rgba([10, 200, 10, 255]))),
@@ -501,8 +512,10 @@ fn root_w0_materializes_at_update_stage_and_copy_reads_previous_result() {
     let root1 = h.session.borrow_mut().read_layer_pixels(&root).expect("root after frame1");
     assert_eq!(&root1.rgba[..4], &[220, 10, 10, 255], "update stage committed root");
 
-    // frame 2:先新建绿色层 C,再 `COPY2 :/W0/ → SHOT`。复制必须读 frame 1
-    // 的根结果(不含本帧才创建的 C);本帧末更新阶段根才变为绿。
+    // frame 2:先新建绿色层 C 并隐藏 A,再 `COPY2 :/W0/ → SHOT`。官方
+    // `CGACT` 的 `/` 结尾 `ID` 在动作前立即重算根(`0x42c400→0x408b1d`,
+    // DIV-GFX-110),所以复制读到本帧当前层树合成的绿根;本帧末更新阶段
+    // 根同样为绿。
     h.consume(&[
         frame_start(2),
         call(
@@ -546,8 +559,8 @@ fn root_w0_materializes_at_update_stage_and_copy_reads_previous_result() {
         .expect("SHOT copy surface");
     assert_eq!(
         &shot.rgba[..4],
-        &[220, 10, 10, 255],
-        "COPY2 :/W0/ reads previous update-stage root, not layers created this tick"
+        &[10, 200, 10, 255],
+        "CGACT ID=:/W0/ COPY2 pre-recomputes current root (DIV-GFX-110)"
     );
     let root2 = h.session.borrow_mut().read_layer_pixels(&root).expect("root after frame2");
     assert_eq!(
@@ -558,7 +571,7 @@ fn root_w0_materializes_at_update_stage_and_copy_reads_previous_result() {
 }
 
 #[test]
-fn group_surface_materializes_at_update_stage_and_copy_reads_previous_result() {
+fn cgact_group_id_copy_recomposes_current_group() {
     let entries = [
         (b"red.png".as_slice(), png_bytes(4, 4, Rgba([220, 10, 10, 255]))),
         (b"green.png".as_slice(), png_bytes(4, 4, Rgba([10, 200, 10, 255]))),
@@ -590,7 +603,9 @@ fn group_surface_materializes_at_update_stage_and_copy_reads_previous_result() {
     let g1 = h.session.borrow_mut().read_layer_pixels(&group).expect("group surface frame1");
     assert_eq!(&g1.rgba[..4], &[220, 10, 10, 255], "update stage commits group G");
 
-    // frame2:子层换绿,再 COPY2 组源到隐藏目标 SHOT;复制读 frame1 组面(红)。
+    // frame2:子层换绿,再 `CGACT COPY2 ID="G/"`;官方组 `ID` 前置重算
+    // (`0x42c400→0x408b1d`,DIV-GFX-110)使复制读到当前绿组面;帧末更新阶段
+    // 组同样为绿。
     h.consume(&[
         frame_start(2),
         call(
@@ -627,8 +642,8 @@ fn group_surface_materializes_at_update_stage_and_copy_reads_previous_result() {
         .expect("group copy surface");
     assert_eq!(
         &shot.rgba[..4],
-        &[220, 10, 10, 255],
-        "COPY2 group source reads previous update-stage group surface"
+        &[10, 200, 10, 255],
+        "CGACT ID=G/ COPY2 pre-recomputes current group (DIV-GFX-110)"
     );
     let g2 = h.session.borrow_mut().read_layer_pixels(&group).expect("group surface frame2");
     assert_eq!(

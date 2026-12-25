@@ -1122,19 +1122,26 @@ fn gated_ogg_load_reads_header_only_then_streams_on_play() {
         int(&mut s, "BGM", QueryField::TotalTime),
         header.total_ms().expect("total")
     );
+    // 新实现:装载只解析头部且不整段解码;PLAY=1 时命令时刻预填 LEAD_MS 解码窗口
+    // (避免首播欠载),因此 decoded_frames 允许 >0 但必须远小于全曲。
     let stats = s.take_decode_stats();
     assert_eq!(stats.full_decodes, 0, "OGG 装载不得整段解码");
-    assert_eq!(stats.decoded_frames, 0, "装载当帧不得解码音频");
-    assert!(stats.decode_us < 5_000, "装载只解析头部:{}us", stats.decode_us);
+    assert!(stats.decoded_frames > 0, "PLAY=1 装载当帧应预填解码窗口");
+    let total_frames = header.total_frames.unwrap_or(u64::MAX);
+    assert!(
+        stats.decoded_frames < total_frames,
+        "预取不得退化为整段解码:{} >= {total_frames}",
+        stats.decoded_frames
+    );
 
-    // 同一文件重复 SOUND(另一层):装载仍零解码(官方每次重新开流)。
+    // 同一文件重复 SOUND(另一层):仍只预填窗口,不整段解码。
     let mut c2 = cmd("SE");
     c2.file = Some(b"bgm03.ogg".to_vec());
     c2.play = Some(1);
     s.apply_sound(&c2);
     let stats = s.take_decode_stats();
     assert_eq!(stats.full_decodes, 0);
-    assert_eq!(stats.decoded_frames, 0, "重复 SOUND 不得整段解码");
+    assert!(stats.decoded_frames > 0, "重复 SOUND 同样预取窗口");
     assert_eq!(int(&mut s, "SE", QueryField::Play), 1);
 
     // 混音一个块:按需解码(流式),输出非静音。
@@ -1145,12 +1152,12 @@ fn gated_ogg_load_reads_header_only_then_streams_on_play() {
         "流式解码后应有声音"
     );
     let stats = s.take_decode_stats();
-    assert!(stats.decoded_frames > 0, "播放时必须解出帧");
+    assert_eq!(stats.full_decodes, 0, "流式播放不得退化为整段解码");
 
-    // tick 预取 0.5s:再次解码并保持 PLAY/时间语义。
-    s.advance_ms(16);
+    // tick 预取越过已解码窗口后继续增量解码并保持 PLAY/时间语义。
+    s.advance_ms(800);
     let stats = s.take_decode_stats();
-    assert!(stats.decoded_frames > 0, "预取应继续填充窗口");
+    assert!(stats.decoded_frames > 0, "窗口越过末尾后预取应增量解码");
 }
 
 /// WAVE PCM:官方 mmio 直读,整段样本一次读入;PLAY 当帧即可听。
@@ -1259,15 +1266,18 @@ fn gated_ogg_loop_wrap_back_to_zero_reopens_stream() {
     let mut s = state_with(&[("bgm03.ogg", bytes)]);
     let mut c = cmd("BGM");
     c.file = Some(b"bgm03.ogg".to_vec());
-    c.end = Some(500);
+    c.end = Some(3000);
     c.restart = Some(0);
     c.loop_ = Some(0);
     c.play = Some(1);
     s.apply_sound(&c);
-    // 先解码一段(让 reader/窗口离开 0),再推进到 END 之外回绕。
+    // 先把窗口推进到前段之外(render 会丢弃已消费前缀),再越过 END 回绕到
+    // RESTART=0:此时目标帧已不在已解码窗口内,必须触发 seek 重开 reader。
     let mut warm = vec![0.0f32; 4096];
     s.render(&mut warm, 44_100, 2);
-    s.advance_ms(700);
+    s.advance_ms(2000);
+    s.render(&mut warm, 44_100, 2);
+    s.advance_ms(1500);
     let stats = s.take_decode_stats();
     assert!(stats.seeks >= 1, "循环回绕必须触发 seek(实际 {})", stats.seeks);
     let mut buf = vec![0.0f32; 2048];

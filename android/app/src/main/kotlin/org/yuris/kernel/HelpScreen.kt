@@ -63,7 +63,7 @@ private val HELP_SECTIONS = listOf(
     HelpSection(
         "渲染",
         listOf(
-            "「渲染后端」:选择 **GPU**;CPU 置灰不可选。",
+            "「渲染后端」:固定 **GPU**;CPU 后端已移除,不再提供降级选项。",
             "「GPU 接口」:自动优先 GLES,失败回退 Vulkan;出现**花屏、黑屏、驱动崩溃**时,手动切 GLES 或 Vulkan 对比。",
             "「帧率上限」:30 / 60 / 120;发热或耗电明显时降到 30 或 60。",
         ),

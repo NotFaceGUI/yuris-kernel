@@ -37,6 +37,27 @@ fn official_sd_files_roundtrip_byte_exact() {
         return;
     };
 
+    let missing: Vec<&str> = OFFICIAL_FILES
+        .iter()
+        .copied()
+        .filter(|name| !dir.join(name).is_file())
+        .collect();
+    if !missing.is_empty() {
+        if std::env::var_os("YURIS_REQUIRE_SAMPLES").is_some_and(|v| v != "0" && !v.is_empty()) {
+            panic!(
+                "YURIS_REQUIRE_SAMPLES=1 but corpus dir {} lacks {:?}",
+                dir.display(),
+                missing
+            );
+        }
+        println!(
+            "SKIP[yssd] 语料目录 {} 缺 {:?}(来源: {source})",
+            dir.display(),
+            missing
+        );
+        return;
+    }
+
     let mut total_blocks = 0usize;
     let mut total_values = 0usize;
     for name in OFFICIAL_FILES {

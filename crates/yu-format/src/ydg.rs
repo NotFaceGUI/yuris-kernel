@@ -343,7 +343,14 @@ pub fn decode_qoi_into(bytes: &[u8], expect: (u16, u16), dst: &mut [u8]) -> Resu
 /// 解码一帧 QOI 到新分配的 RGBA8 缓冲(独立 `.qoi`/测试入口)。
 pub fn decode_qoi(bytes: &[u8], expect: (u16, u16)) -> Result<QoiImage, Diag> {
     let (width, height) = validate_qoi_header(bytes, expect)?;
-    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+    let needed = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| broken(code::LIMIT, format!("QOI 字节数溢出: {width}x{height}")))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(needed)
+        .map_err(|_| broken(code::LIMIT, format!("QOI 像素缓冲分配失败: {needed} 字节")))?;
+    out.resize(needed, 0);
     decode_qoi_into(bytes, expect, &mut out)?;
     Ok(QoiImage {
         width,

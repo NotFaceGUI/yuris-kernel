@@ -6,8 +6,8 @@ mod support;
 use yu_gfx::Op;
 
 use support::{
-    arg, call, frame_start, i, layer_pixel, layer_pixels, s, seed_asset, snapshot_pixels, state,
-    surface_size, surface_version, table, text_rendering_available,
+    arg, call, frame_start, i, layer_pixel, layer_pixels, s, seed_asset, state, surface_size,
+    surface_version, table, text_rendering_available,
 };
 use yu_rt::text::{TextFrame, TextGlyphDraw, TextStep};
 

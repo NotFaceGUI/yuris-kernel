@@ -14,7 +14,7 @@ mod support;
 
 use support::{
     arg, call, frame_end, frame_start, i, layer_pixels, s, snapshot_pixels, state,
-    surface_version, table, ProjCopy, ProjCopySource, ProjImage, ProjOp,
+    surface_version, table,
 };
 use yu_gfx::{MovieInfo, PassTarget, TextureRef, Op};
 use yu_rt::event::Domain;

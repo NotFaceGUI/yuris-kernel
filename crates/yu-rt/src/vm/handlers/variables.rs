@@ -489,7 +489,7 @@ impl Vm {
         // 变量时不再每轮重建两个 `Vec` + 一次哈希重插。
         let decl_target = target_var(&cmd.windows[0])?;
         self.store
-            .reset_declared(decl_target, ty, &dims, &init);
+            .reset_declared(decl_target, ty, &dims, &init)?;
         Ok(StepOutcome::Continue)
     }
 
@@ -1413,7 +1413,7 @@ impl Vm {
             rows += 1;
             // 整槽重建(引擎 `0x455d8a`);类型/维数不变时复用存储,
             // 可观察状态与重建一致。
-            self.store.reset_declared(g.var, g.ty, &g.dims, &g.init);
+            self.store.reset_declared(g.var, g.ty, &g.dims, &g.init)?;
         }
         self.note_varact_restore_rows(rows);
         if let Some(slot) = self.last_global_restore.get_mut(key) {

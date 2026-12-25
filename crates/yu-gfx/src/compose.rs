@@ -1332,11 +1332,9 @@ fn resolve_layer_texture(
             .image_size()
             .map(|s| (s.width.max(1), s.height.max(1)))
             .unwrap_or((1, 1));
-        return Some(Arc::new(Texture {
-            width: w,
-            height: h,
-            rgba: fill.repeat(w as usize * h as usize),
-        }));
+        return crate::texture::alloc_texture(w, h, fill)
+            .ok()
+            .map(Arc::new);
     }
     source_fallback(frame, lookup, offscreens, Some(layer), &layer.texture)
 }
@@ -1557,7 +1555,7 @@ fn build_offscreens(
     lookup: &mut dyn ComposeLookup,
     wanted: Option<&LayerId>,
     stats: &mut ComposeStats,
-) -> BTreeMap<LayerId, Arc<Texture>> {
+) -> Result<BTreeMap<LayerId, Arc<Texture>>, Diag> {
     let mut offscreens: BTreeMap<LayerId, Arc<Texture>> = BTreeMap::new();
     for pass in &frame.passes {
         let PassTarget::Offscreen(id) = &pass.target else {
@@ -1574,11 +1572,7 @@ fn build_offscreens(
         }
         let started = stats.enabled.then(Instant::now);
         let clear = pass.clear.unwrap_or(Clear::explicit([0, 0, 0, 0]));
-        let mut surface = Texture {
-            width,
-            height,
-            rgba: clear.rgba.repeat(width as usize * height as usize),
-        };
+        let mut surface = crate::texture::alloc_texture(width, height, clear.rgba)?;
         for op in &pass.ops {
             draw_op(frame, lookup, &offscreens, op, &mut surface, stats);
         }
@@ -1589,7 +1583,7 @@ fn build_offscreens(
         }
         offscreens.insert(id.clone(), Arc::new(surface));
     }
-    offscreens
+    Ok(offscreens)
 }
 
 fn compose_screen_with_offscreens(
@@ -1597,20 +1591,13 @@ fn compose_screen_with_offscreens(
     lookup: &mut dyn ComposeLookup,
     stats: &mut ComposeStats,
 ) -> Result<(Texture, BTreeMap<LayerId, Arc<Texture>>), Diag> {
-    let offscreens = build_offscreens(frame, lookup, None, stats);
+    let offscreens = build_offscreens(frame, lookup, None, stats)?;
     let started = stats.enabled.then(Instant::now);
     let (vw, vh) = (
         frame.viewport.width.max(1),
         frame.viewport.height.max(1),
     );
-    let mut surface = Texture {
-        width: vw,
-        height: vh,
-        rgba: frame
-            .clear
-            .rgba
-            .repeat(vw as usize * vh as usize),
-    };
+    let mut surface = crate::texture::alloc_texture(vw, vh, frame.clear.rgba)?;
     if let Some(pass) = frame
         .passes
         .iter()
@@ -1667,7 +1654,7 @@ pub fn compose_group(
     lookup: &mut dyn ComposeLookup,
 ) -> Result<Texture, Diag> {
     let mut stats = ComposeStats::default();
-    let offscreens = build_offscreens(frame, lookup, Some(group), &mut stats);
+    let offscreens = build_offscreens(frame, lookup, Some(group), &mut stats)?;
     if let Some(surface) = offscreens.get(group) {
         return Ok((**surface).clone());
     }
@@ -1682,11 +1669,7 @@ pub fn compose_group(
         return compose_screen(frame, lookup);
     }
     let (w, h) = group_surface_size(frame, group);
-    Ok(Texture {
-        width: w.max(1),
-        height: h.max(1),
-        rgba: [0, 0, 0, 0].repeat(w.max(1) as usize * h.max(1) as usize),
-    })
+    crate::texture::alloc_texture(w.max(1), h.max(1), [0, 0, 0, 0])
 }
 
 #[cfg(test)]

@@ -87,13 +87,13 @@ struct Session {
     /// 最近一帧的尺寸与像素(Java 侧按需拉取;不跨界共享引用)。
     frame_w: u32,
     frame_h: u32,
-    /// 最近一帧的呈现面(Arc 共享;CPU 回退路径从这里取 RGBA,#71)。
+    /// 最近一帧的呈现面(Arc 共享;无 GPU 纹理时从这里取 RGBA,#71)。
     frame_pixels: Option<Arc<yu_render_core::Surface>>,
     ticks: u64,
     /// 已写进 logcat 的长帧条数(上限,避免慢场景把日志刷爆)。
     spikes_logged: u32,
-    /// 零拷贝上屏器。`Some` = 已绑定原生窗口,`tick` 时直接上屏(不读回
-    /// CPU);`None` = 走 `nativeCopyFrame` 的旧路径(CPU 后端必须如此)。
+    /// 零拷贝上屏器。`Some` = 已绑定原生窗口,`tick` 时直接上屏(不读回);
+    /// `None` = 无 GPU 纹理时把整帧像素交给壳走 `nativeCopyFrame` 兼容路径。
     presenter: Option<Box<dyn Presenter>>,
     /// 建上屏器要用的 GPU 上下文(GPU 后端才 `Some`;与引擎共享同一 device)。
     gpu: Option<yu_backend_wgpu::GpuContext>,
@@ -634,6 +634,8 @@ pub struct RunConfig {
     pub entry: String,
     /// 调试模式:`@_DEBUGMODE=1`(DIV-L-001)。缺省 false。
     pub debug_mode: bool,
+    /// Plan IR 解释器开关(JSON 键 `plan_ir`;缺省 true,等价 CLI `--plan-ir`)。
+    pub plan_ir: bool,
     /// 显式脚本密钥(8 位十六进制)。缺省 = 启动时自动解析。
     pub script_key: Option<[u8; 4]>,
     /// 宿主显式字体 family(等价 CLI `--font`)。Android 壳选了字体时,
@@ -643,14 +645,20 @@ pub struct RunConfig {
     pub font_bytes: Vec<Vec<u8>>,
     /// 用户导入的字体文件路径(JSON 键 `font_file`;读不到显式报错)。
     pub font_file: Option<PathBuf>,
-    /// 强制字体(JSON 键 `font_lock`;默认 `true`)。
+    /// 强制字体(JSON 键 `font_lock`;缺省 false,与 CLI `--font-lock` 一致)。
     ///
-    /// 等价 CLI `--font-lock`:传入字体覆盖脚本/游戏存档里的字体选择。
+    /// Android 壳在 Intent 里显式传 `font_lock`(其 UI 默认 true);老 JNI
+    /// `nativeInit` 路径也保持强制语义(见 `init_session_with_fonts`)。
     pub font_lock: bool,
     /// 文本编码路线(JSON 键 `patch`:`auto|original|gbk|big5|cp949|cp1252|utf8|tunnel`)。
     ///
     /// 与 CLI `--patch` 同义;`auto` 才会读产物签名。
     pub patch: yu_engine::patch::PatchKind,
+    /// E-mote PSB body key(JSON 键 `emote_key`;十进制或 `0x` 十六进制 u32)。
+    ///
+    /// 缺省 `None` = 引擎再查 `YURIS_EMOTE_KEY`;不硬编码任何作品 key。
+    /// Android 没有方便设置进程环境变量的入口,由壳/run-config 显式提供。
+    pub emote_key: Option<u32>,
     /// 运行时翻译文件(JSON 键 `translate`;`translate.json` 的绝对路径)。
     /// 缺省 `None` = 不装载翻译。
     pub translate: Option<PathBuf>,
@@ -676,6 +684,9 @@ pub struct RunConfig {
     pub screen_color: u32,
     /// 渲染模式代号(`@_DX_MODE`)。缺省 0。
     pub dx_mode: u32,
+    /// 指定 GPU 适配器名称子串(JSON 键 `gpu_adapter`;等价 CLI `--wgpu-adapter`)。
+    /// 缺省 `None` = wgpu 自动选择。
+    pub gpu_adapter: Option<String>,
     /// 每秒逻辑帧数。缺省 60。
     pub fps: u32,
     // ---- 存档 ---
@@ -761,17 +772,20 @@ impl Default for RunConfig {
             save_root: PathBuf::new(),
             entry: "SYSTEM_START".to_string(),
             debug_mode: false,
+            plan_ir: true,
             script_key: None,
             force_font: None,
             font_bytes: Vec::new(),
             patch: yu_engine::patch::PatchKind::Auto,
+            emote_key: None,
             translate: None,
             font_file: None,
-            font_lock: true,
+            font_lock: false,
             os_sound: true,
             audio_output: true,
             screen_color: 32,
             dx_mode: 0,
+            gpu_adapter: None,
             fps: 60,
             save_codec: None,
             media_readonly: false,
@@ -799,8 +813,9 @@ impl RunConfig {
     /// 从 JSON 文本解析;缺省键保持 [`Default`]。
     ///
     /// 支持的键(全部可选):
-    /// `data_root` `save_root` `entry` `debug_mode` `script_key` `font`
-    /// `font_file` `font_lock` `patch` `translate` `os_sound` `audio` `backend` `fps`
+    /// `data_root` `save_root` `entry` `debug_mode` `plan_ir` `script_key` `font`
+    /// `font_file` `font_lock` `patch` `emote_key` `translate` `os_sound` `audio`
+    /// `backend` `gpu_backend` `gpu_adapter` `fps`
     /// `screen_color` `dx_mode`
     /// `save_codec` `media_readonly` `record_events` `log_file` `log_level`
     /// `compat_mode`(auto|strict|loose) `math3d_scale`(3D 缩放系数)
@@ -846,6 +861,11 @@ impl RunConfig {
         if let Some(v) = object.get("debug_mode").and_then(|v| v.as_bool()) {
             config.debug_mode = v;
         }
+        if let Some(value) = object.get("plan_ir") {
+            config.plan_ir = value
+                .as_bool()
+                .ok_or_else(|| "plan_ir 需要 true/false".to_string())?;
+        }
         if let Some(v) = object.get("script_key").and_then(|v| v.as_str()) {
             config.script_key = Some(parse_script_key(v)?);
         }
@@ -864,6 +884,9 @@ impl RunConfig {
         }
         if let Some(v) = object.get("patch").and_then(|v| v.as_str()) {
             config.patch = yu_engine::patch::PatchKind::parse(v)?;
+        }
+        if let Some(value) = object.get("emote_key") {
+            config.emote_key = Some(parse_emote_key(value)?);
         }
         if let Some(v) = object.get("translate").and_then(|v| v.as_str()) {
             if !v.trim().is_empty() {
@@ -884,6 +907,15 @@ impl RunConfig {
         if let Some(v) = object.get("gpu_backend").and_then(|v| v.as_str()) {
             if !v.trim().is_empty() {
                 config.gpu_backend = GpuBackend::parse(v)?;
+            }
+        }
+        if let Some(value) = object.get("gpu_adapter") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| "gpu_adapter 需要字符串".to_string())?;
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                config.gpu_adapter = Some(trimmed.to_string());
             }
         }
         if let Some(v) = object.get("audio_capture_ms").and_then(|v| v.as_u64()) {
@@ -1000,6 +1032,29 @@ fn parse_script_key(value: &str) -> Result<[u8; 4], String> {
     yu_engine::keys::ScriptKey::parse_hex(value)
 }
 
+/// JSON `emote_key`:非负整数或十进制/`0x` 十六进制字符串,统一为 u32。
+fn parse_emote_key(value: &yu_engine::json::Value) -> Result<u32, String> {
+    if let Some(n) = value.as_u64() {
+        return u32::try_from(n)
+            .map_err(|_| format!("emote_key 超出 u32 范围: {n}"));
+    }
+    let text = value
+        .as_str()
+        .ok_or_else(|| "emote_key 需要 u32 整数或十进制/0x 十六进制字符串".to_string())?;
+    let trimmed = text.trim();
+    let parsed = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    };
+    parsed.ok_or_else(|| {
+        format!("emote_key 需要十进制或 0x 十六进制 u32,收到 `{text}`")
+    })
+}
+
 /// 把 JSON 里的运行参数铺到 [`RenderTuning`](yu_render_core::RenderTuning)。
 ///
 /// 键名与桌面 CLI 旗标一一对应(见 `docs/cross-platform.md` 的宿主参数表);
@@ -1082,6 +1137,9 @@ pub fn init_session_with_fonts(
         entry,
         font_bytes,
         force_font: font_family.filter(|name| !name.trim().is_empty()),
+        // 老 `nativeInit` 接口没有 font_lock 参数:安卓导入字体历来按强制
+        // 字体覆盖脚本/存档选择,保持旧接口语义;JSON 入口独立显式控制。
+        font_lock: true,
         ..RunConfig::default()
     };
     // 老接口同样要应用 run-config.json(与 JSON 入口同一套键)。
@@ -1268,7 +1326,7 @@ fn create_gpu_context(gpu_backend: GpuBackend) -> Result<yu_backend_wgpu::GpuCon
         }
     }
     Err(format!(
-        "GPU 后端都不可用({});该设备不支持 GPU 加速,请改用 CPU",
+        "GPU 后端都不可用({});请检查设备的 GLES/Vulkan 驱动或 gpu_backend 设置(CPU 后端已移除)",
         failures.join("; ")
     ))
 }
@@ -1499,15 +1557,18 @@ pub fn start_engine(
         save_root,
         entry,
         debug_mode,
+        plan_ir,
         script_key,
         force_font,
         mut font_bytes,
         font_file,
         font_lock,
         patch,
+        emote_key,
         translate,
         backend,
         gpu_backend,
+        gpu_adapter,
         os_sound,
         audio_output,
         screen_color,
@@ -1702,6 +1763,7 @@ pub fn start_engine(
         // 长跑宿主:首帧前预热字体,避免第一次文本场景的枚举停顿。
         warm_text: true,
         debug_mode,
+        plan_ir,
         screen_color,
         dx_mode,
         fps,
@@ -1714,6 +1776,7 @@ pub fn start_engine(
         // 渲染/诊断参数与桌面同一份结构(Android 不再 setenv 转手)。
         tuning,
         gpu_backend,
+        gpu_adapter,
         script_key,
         save_codec: codec,
         save_root: Some(save_root.clone()),
@@ -1722,6 +1785,7 @@ pub fn start_engine(
         font,
         font_lock,
         patch: yu_engine::patch::PatchSelection::new(patch),
+        emote_key,
         translate,
         // `@_TIME` 注入系统本地时间(存档菜单的现实日期)。以前这里缺省
         // `None` ⇒ Android 上恒 1970,与桌面出现脚本可见的行为分歧。
@@ -2043,7 +2107,7 @@ pub fn tick() -> i32 {
                 session.frame_h = rendered.surface.height;
                 // 零拷贝路径:GPU 后端 + 已绑定原生窗口时,直接把引擎屏幕
                 // 纹理呈现到窗口,**不做 CPU 读回**(省掉整帧 1.9MB 拷贝)。
-                // CPU 后端没有 GPU 纹理,仍走 `frame_pixels` 给壳画 Bitmap。
+                // 无 GPU 纹理时仍走 `frame_pixels` 给壳画 Bitmap 兜底。
                 let mut presented = false;
                 if !session.video {
                     // 纯音频归因:不做任何上屏工作(呈现面复用首帧)。
@@ -2100,7 +2164,7 @@ pub fn tick() -> i32 {
 ///
 /// # Errors
 ///
-/// 未初始化、CPU 后端、或窗口/surface 创建失败时返回错误文本。
+/// 未初始化、无 GPU 上下文、或窗口/surface 创建失败时返回错误文本。
 pub fn attach_surface<P: Presenter + 'static>(
     attach: impl FnOnce(&yu_backend_wgpu::GpuContext) -> Result<P, String>,
 ) -> Result<String, String> {
@@ -2109,9 +2173,9 @@ pub fn attach_surface<P: Presenter + 'static>(
         let Some(session) = slot.as_mut() else {
             return Err("attachSurface 在 nativeInit 之前被调用".to_string());
         };
-        // CPU 后端没有 GPU 纹理可上屏,直接拒绝(壳据此继续用 Bitmap 路径)。
+        // 无 GPU 上下文(非 wgpu 或初始化失败)时没有可上屏纹理,拒绝;壳继续用 Bitmap 路径。
         let Some(context) = session.gpu.as_ref() else {
-            return Err("当前是 CPU 后端,零拷贝上屏需要 GPU".to_string());
+            return Err("当前无 GPU 上下文,零拷贝上屏需要 wgpu GPU".to_string());
         };
         let presenter = attach(context)?;
         let (width, height) = presenter.size();
@@ -2648,6 +2712,7 @@ pub fn export_text_to_paths(
 // 类名固定 `org.yuris.kernel.NativeHost`;返回 `OK` / `ERR: ...` 表示成败
 // (不抛 Java 异常,壳侧只看字符串)。
 
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2677,6 +2742,10 @@ mod tests {
         assert_eq!(config.save_codec, None, "None = 自动判定");
         assert!(!config.debug_mode);
         assert!(!config.media_readonly);
+        assert!(config.plan_ir, "Plan IR 缺省 on，与 CLI 一致");
+        assert!(!config.font_lock, "font_lock 缺省 false，与 CLI 一致");
+        assert_eq!(config.gpu_adapter, None);
+        assert_eq!(config.emote_key, None);
     }
 
     #[test]
@@ -2684,13 +2753,17 @@ mod tests {
         let json = r#"{
             "entry": "SYSTEM_TEST",
             "debug_mode": true,
+            "plan_ir": false,
             "script_key": "0x11223344",
             "font": "Noto Sans CJK JP",
+            "font_lock": true,
+            "emote_key": "0x1234abcd",
             "os_sound": false,
             "audio": false,
             "fps": 30,
             "screen_color": 24,
             "dx_mode": 1,
+            "gpu_adapter": "RTX",
             "save_codec": "snappy",
             "media_readonly": true,
             "record_events": true
@@ -2698,16 +2771,38 @@ mod tests {
         let config = RunConfig::from_json(json).expect("解析应成功");
         assert_eq!(config.entry, "SYSTEM_TEST");
         assert!(config.debug_mode);
+        assert!(!config.plan_ir);
         assert_eq!(config.script_key, Some([0x11, 0x22, 0x33, 0x44]));
         assert_eq!(config.force_font.as_deref(), Some("Noto Sans CJK JP"));
+        assert!(config.font_lock);
+        assert_eq!(config.emote_key, Some(0x1234_abcd));
         assert!(!config.os_sound);
         assert!(!config.audio_output, "@_OS_SOUND 与出声解耦");
         assert_eq!(config.fps, 30);
         assert_eq!(config.screen_color, 24);
         assert_eq!(config.dx_mode, 1);
+        assert_eq!(config.gpu_adapter.as_deref(), Some("RTX"));
         assert_eq!(config.save_codec, Some(BlockCodec::Snappy));
         assert!(config.media_readonly);
         assert!(config.record_events);
+    }
+
+    #[test]
+    fn run_config_emote_key_accepts_decimal_and_rejects_bad_values() {
+        let dec = RunConfig::from_json(r#"{"emote_key": 305419896}"#).expect("十进制");
+        assert_eq!(dec.emote_key, Some(0x1234_5678));
+        let hex = RunConfig::from_json(r#"{"emote_key": " 0X1a2B "}"#).expect("十六进制");
+        assert_eq!(hex.emote_key, Some(0x1a2b));
+        for bad in [
+            r#"{"emote_key":"0x"}"#,
+            r#"{"emote_key":"123xyz"}"#,
+            r#"{"emote_key":4294967296}"#,
+            r#"{"emote_key":true}"#,
+            r#"{"plan_ir":"yes"}"#,
+            r#"{"gpu_adapter":1}"#,
+        ] {
+            assert!(RunConfig::from_json(bad).is_err(), "应拒绝 {bad}");
+        }
     }
 
     #[test]
@@ -2880,6 +2975,9 @@ mod tests {
     fn run_config_rejects_bad_values() {
         assert!(RunConfig::from_json(r#"{"save_codec":"lz4"}"#).is_err());
         assert!(RunConfig::from_json(r#"{"script_key":"zz"}"#).is_err());
+        assert!(RunConfig::from_json(r#"{"emote_key":"0xzz"}"#).is_err());
+        assert!(RunConfig::from_json(r#"{"plan_ir":1}"#).is_err());
+        assert!(RunConfig::from_json(r#"{"gpu_adapter":false}"#).is_err());
         assert!(RunConfig::from_json("[]").is_err(), "必须是对象");
         assert!(RunConfig::from_json("not json").is_err());
     }

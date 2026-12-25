@@ -6,7 +6,7 @@ mod support;
 
 use support::*;
 use yu_gfx::{
-    imagefilters, imageop, json, BlendMode, ImageAction, LayerKind, LayerStatus, OpStatus,
+    imagefilters, imageop, json, BlendMode, LayerKind, LayerStatus, OpStatus,
     PassTarget, Texture, TextureRef, Transition, Op,
 };
 
@@ -102,7 +102,6 @@ fn copy2_from_fileless_solid_layer_reports_1x1_snapshot() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     assert!(matches!(
         layer(&f, ":/W0/SNAP").texture,
         TextureRef::Snapshot(_)
@@ -368,7 +367,6 @@ fn empty_file_on_existing_layer_resets_rect_to_1x1() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     assert_eq!(
         layer(&f, ":/W0/BUF").kind,
         LayerKind::Image {
@@ -787,7 +785,6 @@ fn font_no_is_recorded_and_bno_selects_style_slot() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     // 文本按**当前槽**(槽 1)的样式绘制:槽 0 的 `NO=3` 不生效。
     assert_eq!(f.text[0].style.font_no, None);
     assert_eq!(f.text[0].style.color, 0x00_1234_56, "槽 1 的 COLOR");
@@ -807,7 +804,6 @@ fn font_no_is_recorded_and_bno_selects_style_slot() {
         frame_end(2),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     assert_eq!(
         f.text[0].style.color, 0x00FF_FFFF,
         "槽 0 未被槽 1 的写入污染"
@@ -843,7 +839,6 @@ fn mode_update_keeps_layer_executable() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     assert!(matches!(
         layer(&f, ":/W0/L").status,
         LayerStatus::Executable
@@ -904,7 +899,6 @@ fn persistent_unsupported_attributes_keep_layer_unimplemented() {
         frame_end(2),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     assert!(matches!(
         layer(&f, ":/W0/L").status,
         LayerStatus::Unimplemented(_)
@@ -931,7 +925,6 @@ fn mid_keeps_layer_drawable_and_retains_mask() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     let l = layer(&f, ":/W0/L");
     assert!(matches!(l.status, LayerStatus::Executable));
     assert_eq!(
@@ -1006,7 +999,6 @@ fn file_replacement_clears_old_copy_status() {
         frame_end(2),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     let dst = layer(&f, ":/W0/DST");
     assert_eq!(dst.texture, TextureRef::Asset(b"fresh".to_vec()));
     assert!(matches!(dst.status, LayerStatus::Executable));
@@ -1050,7 +1042,6 @@ fn window_cgid_selects_main_layer_set_and_e_zero_hides_screen() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     let win = &f.windows[0];
     assert_eq!(win.layer_set.as_ref().unwrap().display(), ":/W1");
     assert_eq!((win.x, win.y), (11, 22));
@@ -1082,7 +1073,6 @@ fn window_cgid_selects_main_layer_set_and_e_zero_hides_screen() {
         frame_end(2),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     assert!(screen(&f).ops.is_empty(), "E=0 hides main window content");
 }
 
@@ -1115,7 +1105,6 @@ fn image_children_are_drawn_before_the_parent() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     // 主组直绘:W0 的子层在屏幕 pass 里(不再有 W0 离屏 pass)。
     let w0 = f
         .passes
@@ -1159,7 +1148,6 @@ fn hidden_image_parent_still_draws_visible_children() {
         ),
         frame_end(1),
     ]);
-    let f = gfx.frame();
     let ops_all = all_ops(&gfx);
     let ops: Vec<&ProjOp> = ops_all.iter().collect();
     assert!(ops
@@ -1193,7 +1181,6 @@ fn deep_path_and_deep_group_nesting_do_not_recurse() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     assert!(f.layers.iter().any(|l| l.id.display().ends_with("/leaf")));
     assert!(f
         .passes
@@ -1207,7 +1194,6 @@ fn diagnostics_are_per_frame_and_count_duplicates() {
     let bad = || call(1, "NOT_A_COMMAND", vec![]);
     gfx.consume_events(&[frame_start(1), bad(), bad(), bad(), frame_end(1)]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     let d = f
         .diagnostics
         .iter()
@@ -2222,7 +2208,6 @@ fn cgend_on_absent_layer_is_idempotent_verbose() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     let has_warn = f.diagnostics.iter().any(|d| d.severity == "Recoverable");
     assert!(!has_warn, "删除不存在的层不应产生 Recoverable 告警");
     let entry = f
@@ -2315,7 +2300,6 @@ fn nonvisual_cg_params_are_archived_without_unimplemented() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     let diag = f
         .diagnostics
         .iter()
@@ -2416,7 +2400,6 @@ fn cg_numeric_offset_params_accumulate() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     let layer = layer(&f, ":/W0/L");
     assert_eq!(layer.transform.x, 241.75);
     assert_eq!(layer.transform.y, 67.75);
@@ -2536,7 +2519,6 @@ fn cg_missing_layer_with_state_param_creates_blank() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     let l = layer(&f, ":/W0/SRCCG");
     assert_eq!(l.alpha, 0);
     assert!(matches!(l.kind, LayerKind::Image { .. }));
@@ -2562,7 +2544,6 @@ fn cg_missing_layer_poll_is_reported_once_as_verbose() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     let diag = f
         .diagnostics
         .iter()
@@ -2574,7 +2555,6 @@ fn cg_missing_layer_poll_is_reported_once_as_verbose() {
     // 跨帧仍然只记一次。
     gfx.consume_events(&[frame_start(2), missing(2), frame_end(2)]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     assert!(
         !f.diagnostics
             .iter()
@@ -2602,7 +2582,6 @@ fn cg_missing_layer_poll_is_reported_once_as_verbose() {
     ]);
     gfx.consume_events(&[frame_start(5), missing(5), frame_end(5)]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     assert!(
         f.diagnostics
             .iter()
@@ -2642,7 +2621,6 @@ fn full_layer_rectpaint_updates_layer_fill() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     assert_eq!(
         layer(&f, ":/W0/T").fill,
         Some([0, 0, 0, 0]),
@@ -2663,7 +2641,6 @@ fn full_layer_rectpaint_updates_layer_fill() {
         frame_end(2),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     assert_eq!(
         layer(&f, ":/W0/T").fill,
         Some([255, 128, 0, 128]),

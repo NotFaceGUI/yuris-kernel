@@ -583,20 +583,38 @@ impl SlotData {
         ty: ElemType,
         dims: &[usize],
         init: &Value,
-    ) -> Self {
-        let n = element_count(dims);
+        n: usize,
+    ) -> Result<Self, yu_log::Diag> {
         match ty {
             ElemType::Int => {
                 let v = coerce_to_i64(init);
                 if dims.is_empty() {
-                    SlotData::IntScalar(v)
+                    Ok(SlotData::IntScalar(v))
                 } else {
-                    SlotData::Int(vec![v; n])
+                    let mut values: Vec<i64> = Vec::new();
+                    values.try_reserve_exact(n).map_err(|_| {
+                        diag::fatal(
+                            code::rt::VAR_SHAPE,
+                            Boundary::Script,
+                            format!("数组元素缓冲分配失败: {n} 元素"),
+                        )
+                    })?;
+                    values.resize(n, v);
+                    Ok(SlotData::Int(values))
                 }
             }
             _ => {
                 let v = coerce_to(ty, init);
-                SlotData::Generic(vec![v; n])
+                let mut values: Vec<Value> = Vec::new();
+                values.try_reserve_exact(n).map_err(|_| {
+                    diag::fatal(
+                        code::rt::VAR_SHAPE,
+                        Boundary::Script,
+                        format!("数组元素缓冲分配失败: {n} 元素"),
+                    )
+                })?;
+                values.resize(n, v);
+                Ok(SlotData::Generic(values))
             }
         }
     }
@@ -611,13 +629,14 @@ pub struct VarSlot {
 }
 
 impl VarSlot {
-    pub fn new(ty: ElemType, dims: &[usize], init: &Value) -> Self {
+    pub fn new(ty: ElemType, dims: &[usize], init: &Value) -> Result<Self, yu_log::Diag> {
         // 引擎写路径:标量值填满整个数组(§3.10 结论一)。
-        Self {
+        let n = element_count(dims)?;
+        Ok(Self {
             ty,
             dims: dims.to_vec(),
-            data: SlotData::parse_coerced(ty, dims, init),
-        }
+            data: SlotData::parse_coerced(ty, dims, init, n)?,
+        })
     }
 
     pub fn is_scalar(&self) -> bool {
@@ -701,18 +720,21 @@ fn coerce_to_owned(ty: ElemType, v: Value) -> Value {
     }
 }
 
-fn element_count(dims: &[usize]) -> usize {
+fn element_count(dims: &[usize]) -> Result<usize, yu_log::Diag> {
     if dims.is_empty() {
-        1
+        Ok(1)
     } else {
-        // checked 乘积 + 防御上限(畸形维长不再触发
-        // 乘法回绕/巨型分配 panic)。上限不是引擎语义,是内核自保:
-        // 2^26 元素(int = 512 MiB)远超任何真实声明。
-        const MAX_ELEMS: usize = 1 << 26;
+        // 只做 checked 乘积；不设任意元素数上限，实际分配失败由
+        // `try_reserve_exact` 显式返回 Fatal 诊断。
         dims.iter()
             .try_fold(1usize, |a, &d| a.checked_mul(d))
-            .filter(|n| *n <= MAX_ELEMS)
-            .unwrap_or(MAX_ELEMS)
+            .ok_or_else(|| {
+                diag::fatal(
+                    code::rt::VAR_SHAPE,
+                    Boundary::Script,
+                    format!("数组维度乘积溢出: {dims:?}"),
+                )
+            })
     }
 }
 
@@ -1015,8 +1037,14 @@ impl VariableStore {
         None
     }
 
-    pub fn declare(&mut self, r: VarRef, ty: ElemType, dims: &[usize], init: &Value) {
-        let slot = VarSlot::new(ty, dims, init);
+    pub fn declare(
+        &mut self,
+        r: VarRef,
+        ty: ElemType,
+        dims: &[usize],
+        init: &Value,
+    ) -> Result<(), yu_log::Diag> {
+        let slot = VarSlot::new(ty, dims, init)?;
         let index = usize::from(r.id);
         if index >= DENSE_CAP {
             self.overflow.insert((r.space, r.id), slot);
@@ -1028,6 +1056,7 @@ impl VariableStore {
             table[index] = Some(Box::new(slot));
         }
         self.bump();
+        Ok(())
     }
 
     /// 声明并**尽量复用已有存储**:类型/维数不变时只重置元素值。
@@ -1035,7 +1064,13 @@ impl VariableStore {
     /// 与 [`Self::declare`] 的可观察状态相同(每个元素 = `coerce(ty, init)`、
     /// 同 type/dims);区别是不重新分配 Vec。`VARACT[INIT]` 在启动脚本里
     /// 被循环调用数万次,原实现每次重建所有全局槽是首帧 2s 的主因。
-    pub fn reset_declared(&mut self, r: VarRef, ty: ElemType, dims: &[usize], init: &Value) {
+    pub fn reset_declared(
+        &mut self,
+        r: VarRef,
+        ty: ElemType,
+        dims: &[usize],
+        init: &Value,
+    ) -> Result<(), yu_log::Diag> {
         if let Some(slot) = self.cell_mut(r) {
             if slot.ty == ty && slot.dims.as_slice() == dims {
                 match &mut slot.data {
@@ -1049,10 +1084,10 @@ impl VariableStore {
                     }
                 }
                 self.bump();
-                return;
+                return Ok(());
             }
         }
-        self.declare(r, ty, dims, init);
+        self.declare(r, ty, dims, init)
     }
 
     /// 可观察状态代号(写入/声明/删除/改长度都会改变它)。
@@ -1100,9 +1135,29 @@ impl VariableStore {
         }
         let ty = slot.ty;
         match &mut slot.data {
-            SlotData::Int(values) => values.resize(new_len, 0),
+            SlotData::Int(values) => {
+                let extra = new_len.saturating_sub(values.len());
+                values.try_reserve(extra).map_err(|_| {
+                    diag::fatal(
+                        code::rt::VAR_SHAPE,
+                        Boundary::Script,
+                        format!("DIMSIZE 扩容分配失败: {new_len} 元素"),
+                    )
+                })?;
+                values.resize(new_len, 0);
+            }
             SlotData::IntScalar(_) => unreachable!("一维数组块不会标量整形"),
-            SlotData::Generic(values) => values.resize(new_len, ty.default_value()),
+            SlotData::Generic(values) => {
+                let extra = new_len.saturating_sub(values.len());
+                values.try_reserve(extra).map_err(|_| {
+                    diag::fatal(
+                        code::rt::VAR_SHAPE,
+                        Boundary::Script,
+                        format!("DIMSIZE 扩容分配失败: {new_len} 元素"),
+                    )
+                })?;
+                values.resize(new_len, ty.default_value());
+            }
         }
         slot.dims[0] = new_len;
         self.bump();
@@ -1160,11 +1215,17 @@ impl VariableStore {
     }
 
     /// 声明若不存在(用于 YSVR 初值镜像与声明命令)。
-    pub fn declare_if_absent(&mut self, r: VarRef, ty: ElemType, dims: &[usize], init: &Value) {
+    pub fn declare_if_absent(
+        &mut self,
+        r: VarRef,
+        ty: ElemType,
+        dims: &[usize],
+        init: &Value,
+    ) -> Result<(), yu_log::Diag> {
         if self.cell(r).is_some() {
-            return;
+            return Ok(());
         }
-        self.declare(r, ty, dims, init);
+        self.declare(r, ty, dims, init)
     }
 
     pub fn remove(&mut self, r: VarRef) -> Option<VarSlot> {
@@ -2061,6 +2122,30 @@ mod tests {
     }
 
     #[test]
+    fn malformed_array_dimensions_are_rejected_without_large_allocation() {
+        let mut store = VariableStore::new();
+        let r = VarRef::new(VarSpace::At, 1099);
+        // 乘积回绕：必须报 rt.var.shape，不能回落成巨量分配。
+        let d = store
+            .declare(r, ElemType::Int, &[usize::MAX, 2], &Value::Int(0))
+            .unwrap_err();
+        assert_eq!(d.code.as_ref(), code::rt::VAR_SHAPE);
+        assert_eq!(d.severity, yu_log::Severity::Fatal);
+        assert!(store.slot(r).is_none(), "失败声明不得留下槽位");
+        // 不可分配尺寸由 try_reserve_exact 显式失败，不设任意元素数上限。
+        let d = store
+            .declare(r, ElemType::Str, &[usize::MAX], &Value::Int(0))
+            .unwrap_err();
+        assert_eq!(d.code.as_ref(), code::rt::VAR_SHAPE);
+        assert!(store.slot(r).is_none(), "分配失败声明不得留下槽位");
+        // reset_declared 走同一检查。
+        let d = store
+            .reset_declared(r, ElemType::Int, &[usize::MAX, 2], &Value::Int(0))
+            .unwrap_err();
+        assert_eq!(d.code.as_ref(), code::rt::VAR_SHAPE);
+    }
+
+    #[test]
     fn row_major_last_dim_fastest() {
         let dims = [2, 3];
         assert_eq!(linear_offset(&dims, &[0, 0]).unwrap(), 0);
@@ -2089,7 +2174,7 @@ mod tests {
     fn partial_index_store_is_opt_in() {
         let mut store = VariableStore::new();
         let r = VarRef::new(VarSpace::At, 1177);
-        store.declare(r, ElemType::Int, &[256, 256], &Value::Int(0));
+        store.declare(r, ElemType::Int, &[256, 256], &Value::Int(0)).unwrap();
         // 默认(旧版)仍按形状错误处理。
         assert!(store.write(r, &[129], &Value::Int(2)).is_err());
         store.partial_index = true;
@@ -2103,7 +2188,7 @@ mod tests {
     fn array_write_fills_scalar_and_reads_zero_element() {
         let mut store = VariableStore::new();
         let r = VarRef::new(VarSpace::At, 1000);
-        store.declare(r, ElemType::Int, &[10], &Value::Int(0));
+        store.declare(r, ElemType::Int, &[10], &Value::Int(0)).unwrap();
         store.write(r, &[3], &Value::Int(7)).unwrap();
         // 不带下标读 = 0 号元素(引擎 0x48)
         assert_eq!(store.read(r, &[]).unwrap(), Value::Int(0));
@@ -2114,7 +2199,7 @@ mod tests {
     fn out_of_range_is_fatal() {
         let mut store = VariableStore::new();
         let r = VarRef::new(VarSpace::At, 1001);
-        store.declare(r, ElemType::Int, &[2, 2], &Value::Int(0));
+        store.declare(r, ElemType::Int, &[2, 2], &Value::Int(0)).unwrap();
         let d = store.write(r, &[2, 0], &Value::Int(1)).unwrap_err();
         assert_eq!(d.code.as_ref(), code::rt::VAR_SHAPE);
     }
@@ -2125,7 +2210,7 @@ mod tests {
     fn negative_index_is_official_bounds_error() {
         let mut store = VariableStore::new();
         let r = VarRef::new(VarSpace::At, 1002);
-        store.declare(r, ElemType::Int, &[50], &Value::Int(0));
+        store.declare(r, ElemType::Int, &[50], &Value::Int(0)).unwrap();
         let d = store.read(r, &[-1]).unwrap_err();
         assert_eq!(d.code.as_ref(), code::rt::VAR_SHAPE);
         assert_eq!(d.severity, yu_log::Severity::Recoverable);

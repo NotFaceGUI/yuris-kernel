@@ -146,7 +146,6 @@ fn main() -> Result<(), Failure> {
     let mut answered = 0u32;
     let mut spl_seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut spl_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut flare_seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     for frame in 0..frames {
         for &(click_frame, x, y) in &clicks {
             if click_frame == frame {

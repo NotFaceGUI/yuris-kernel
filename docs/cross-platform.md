@@ -7,7 +7,8 @@
 
 ```text
 L0 内核(平台中立)      yu-rt / yu-gfx / yu-sound / yu-save / yu-format /
-                        yu-vfs / yu-backend-soft / yu-backend-wgpu / yu-font
+                        yu-vfs / yu-backend-wgpu / yu-font
+                        (yu-backend-soft 仅 tests-only 参考，非产品后端)
 L1 能力端口             SaveFs(存档文件系统) · HostPaths(路径注入) ·
                         FontBytes(字体字节) · AudioOut(混音出口) · DataSource(数据树)
 L2 唯一装配             yu-engine(Engine / EngineOptions / Project / boot / tick)
@@ -26,7 +27,7 @@ L3 宿主                 yu-cli(--mode desktop / headless) · host-android
 | 宿主字体注入 | 可用 | 可用(`<data>/fonts/`) | **必需**(唯一来源) |
 | 路径系统变量 | `USERPROFILE`/`HOME` | 宿主显式给(app 私有目录) | 宿主显式给 |
 | 声音设备 | cpal | cpal(oboe 后端;真机 59.9fps 出声,欠载 0) | 暂不出声(架构决定) |
-| 渲染 | soft / wgpu | 壳默认 wgpu(零拷贝 `ANativeWindow`;失败重试可切 soft) | 待做 |
+| 渲染 | wgpu | 壳默认 wgpu(零拷贝 `ANativeWindow`;`soft` 已移除，GPU 失败显式报错) | 待做 |
 | 输入 | winit → `yu-platform-input` | 触摸/双指滑/虚拟光标 → `MOUSE_L` / 滚轮 | DOM 事件 → 同层 |
 | 影片 | MPEG-1 PS + MP2 音频(pl_mpeg);外置后端接口已通,桌面宿主未实现 | 自动:设备 MediaExtractor/MediaCodec 优先,失败回退内置 pl_mpeg;可选仅内置/仅外置 | 暂不支持 |
 | 退出信号 | `Engine::lifecycle()` → 关窗 | 同一判据:`nativeTick()==1` ⇒ `finish()` | 同一判据(待接) |
@@ -127,6 +128,7 @@ JSON 键
 | `asset_name_fallback` / `--asset-name-fallback[=on\|off]` | on | `YURIS_ASSET_NAME_FALLBACK` |
 | `bilinear_scale` / `--bilinear-scale[=on\|off]` | off | —(Android 专属,桌面可开) |
 | `font_fallback` / `--font-fallback[=on\|off]` | off | `YURIS_FONT_FALLBACK` |
+| `font_lock` / `--font-lock[=on\|off]` | off(Android UI 默认 true 并显式传入) | 仅 CLI/Intent |
 | `pipeline_prewarm` / `--pipeline-prewarm[=on\|off]` | on | `YURIS_PIPELINE_PREWARM` |
 | `png_backend` / `--png-backend image\|libpng` | image | `YURIS_PNG_BACKEND` |
 | `png_cmp` / `--png-cmp[=on\|off]` | off | `YURIS_PNG_CMP` |
@@ -139,8 +141,10 @@ JSON 键
 | `render_trace_geometry` / `--render-trace-geometry[=on\|off]` | off | `YU_RENDER_TRACE_GEOMETRY` |
 | `p8_timing` / `--p8-timing[=on\|off]` | off | `YU_P8_TIMING` |
 | `font_trace` / `--font-trace[=on\|off]` | off | `YU_FONT_TRACE` |
-| `wgpu_backend` / `--wgpu-backend NAME` | auto | `YURIS_WGPU_BACKEND` |
-| `wgpu_adapter` / `--wgpu-adapter NAME` | 空 | `YURIS_WGPU_ADAPTER` |
+| `gpu_backend` / `--wgpu-backend NAME` | auto | `YURIS_WGPU_BACKEND` |
+| `gpu_adapter` / `--wgpu-adapter NAME` | 空 | `YURIS_WGPU_ADAPTER` |
+| `plan_ir` / `--plan-ir[=on\|off]` | on | `YURIS_PLAN_IR` |
+| `emote_key` / `--emote-key N` | 空 | `YURIS_EMOTE_KEY` |
 
 四条约束:
 

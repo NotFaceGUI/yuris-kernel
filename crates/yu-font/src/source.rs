@@ -975,7 +975,7 @@ impl FontSource {
             let Ok(face) = ttf_parser::Face::parse(bytes, index) else {
                 return 0;
             };
-            let Some(table) = face.table_data(ttf_parser::Tag::from_bytes(b"kern")) else {
+            let Some(table) = face.raw_face().table(ttf_parser::Tag::from_bytes(b"kern")) else {
                 return 0;
             };
             parse_kern_format0(table, left, right).unwrap_or(0)

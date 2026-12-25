@@ -969,7 +969,8 @@ impl Renderer {
     /// 丢弃跨帧渲染状态(重启用;DIV-HOST-001)。
     fn reset(&mut self) {
         #[cfg(feature = "backend-wgpu")]
-        if let Renderer::Wgpu { renderer } = self {
+        {
+            let Renderer::Wgpu { renderer } = self;
             renderer.reset();
         }
     }
@@ -1434,7 +1435,7 @@ impl Engine {
             save_host,
             viewport,
             probe_order,
-            mut capture_bridge,
+            capture_bridge,
             identity,
             display,
             patch_font,
@@ -1525,7 +1526,8 @@ impl Engine {
         // 字体元数据/配置,共享同一句柄(系统字体枚举/预热只发生一次)。
         if let Some(session) = &surface_session {
             #[cfg(feature = "backend-wgpu")]
-            if let Renderer::Wgpu { renderer } = &mut renderer {
+            {
+                let Renderer::Wgpu { renderer } = &mut renderer;
                 let text = session.borrow().text_handle();
                 renderer.set_text_composer_handle(text);
                 // 会话在 boot 内按当时 tuning 构造;补丁/翻译路线可能在 boot
@@ -1662,7 +1664,8 @@ impl Engine {
         }
         if let Some(session) = &surface_session {
             #[cfg(feature = "backend-wgpu")]
-            if let Renderer::Wgpu { renderer } = &mut renderer {
+            {
+                let Renderer::Wgpu { renderer } = &mut renderer;
                 renderer.set_surface_store(session.borrow().store_handle());
             }
         }
@@ -4218,7 +4221,8 @@ pub(crate) fn emote_external_maps(
         self.surface_session = surface_session;
         if let Some(session) = &self.surface_session {
             #[cfg(feature = "backend-wgpu")]
-            if let Renderer::Wgpu { renderer } = &mut self.renderer {
+            {
+                let Renderer::Wgpu { renderer } = &mut self.renderer;
                 // 重启沿用渲染器跨代际保留的唯一 `TextureStore`/`TextComposer`
                 // (资产与字体只依赖游戏数据),会话改挂同一句柄,保持单实例。
                 let textures = renderer.textures_handle();
@@ -4301,9 +4305,7 @@ pub(crate) fn emote_external_maps(
         let mut failures: Vec<String> = Vec::new();
         let count = {
             #[cfg(feature = "backend-wgpu")]
-            let Renderer::Wgpu { renderer, .. } = &mut self.renderer else {
-                return Err(Failure::runtime("图层导出只支持 wgpu 后端"));
-            };
+            let Renderer::Wgpu { renderer, .. } = &mut self.renderer;
             #[cfg(not(feature = "backend-wgpu"))]
             return Err(Failure::runtime("图层导出只支持 wgpu 后端"));
             renderer
@@ -4339,9 +4341,7 @@ pub(crate) fn emote_external_maps(
     #[cfg(feature = "backend-wgpu")]
     pub fn sprite_surface_sizes(&self) -> Vec<(String, u32, u32)> {
         #[cfg(feature = "backend-wgpu")]
-        let Renderer::Wgpu { renderer, .. } = &self.renderer else {
-            return Vec::new();
-        };
+        let Renderer::Wgpu { renderer, .. } = &self.renderer;
         #[cfg(not(feature = "backend-wgpu"))]
         return Vec::new();
         renderer
@@ -4449,6 +4449,7 @@ pub(crate) fn emote_external_maps(
                     #[cfg(not(feature = "backend-wgpu"))]
                     Renderer::Unsupported => {}
                 }
+                #[cfg(not(feature = "backend-wgpu"))]
                 let _ = externals;
             }
         }

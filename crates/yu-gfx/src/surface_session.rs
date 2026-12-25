@@ -384,11 +384,13 @@ fn fallback_group_texture(frame: &CompositorFrame, layer: &yu_gfx::Layer) -> Arc
             frame.viewport.width.max(1),
             frame.viewport.height.max(1),
         ));
-    Arc::new(Texture {
-        width: w,
-        height: h,
-        rgba: vec![0u8; w as usize * h as usize * 4],
-    })
+    Arc::new(
+        crate::texture::alloc_texture(w, h, [0, 0, 0, 0]).unwrap_or(Texture {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        }),
+    )
 }
 
 /// 引擎持有的表面会话(命令时刻执行 + 读回 + 文本合成)。
@@ -459,11 +461,11 @@ impl SurfaceSession {
             store.borrow_mut().install_surface(
                 &root_id,
                 meta,
-                Texture {
-                    width: w,
-                    height: h,
-                    rgba: vec![0u8; w as usize * h as usize * 4],
-                },
+                crate::texture::alloc_texture(w, h, [0, 0, 0, 0]).unwrap_or(Texture {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![0; 4],
+                }),
                 0,
             );
         }
@@ -578,7 +580,9 @@ impl SurfaceSession {
         rgba: Vec<u8>,
         frame: u64,
     ) -> bool {
-        if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
+        if crate::texture::checked_rgba_len(width, height)
+            .map_or(true, |len| rgba.len() != len)
+        {
             return false;
         }
         let meta = SurfaceMeta {
@@ -878,11 +882,11 @@ impl SurfaceSession {
         // 官方 `0x42bfc4` 创建 W0 时把 `+0x90` 清零(全零 alpha=0);
         // 首次写入/更新阶段合成前 `+0x90` 就是这份透明面。
         let _ = self.clear;
-        Texture {
-            width: w,
-            height: h,
-            rgba: vec![0u8; w as usize * h as usize * 4],
-        }
+        crate::texture::alloc_texture(w, h, [0, 0, 0, 0]).unwrap_or(Texture {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        })
     }
 
     /// 更新阶段(`0x408a1c→0x408b1d` 官方语义):把当前可见场景冻结为

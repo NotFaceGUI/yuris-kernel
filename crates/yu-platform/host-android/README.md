@@ -31,10 +31,9 @@ nativeShutdown()          → drop Engine
 
 - **壳固定走 `wgpu`**:`TextureView` 的 Surface 经 `ANativeWindow_fromSurface`
   交给 wgpu,同 device 直接采样上屏,免掉 GPU→CPU 读回与重上传。
-  壳内 CPU 按钮已停用;单次启动 GPU 不可用时显式失败、不静默降级,
-  失败返回配置界面后由壳把重试参数切到 `soft`。
-- `soft` 仍是 so 的默认后端(不传 `backend` 时),也是开发机会话测试与
-  桌面参考路径;它把 RGBA 交给 Java 侧画 Bitmap。
+  CPU 后端已移除;GPU 初始化失败显式报错并留在配置界面,不再切 `soft`。
+- `soft` 不是 so 的后端(传 `soft` 会显式解析报错);`nativeCopyFrame` 仍作为
+  无窗口/无 GPU 纹理时的 RGBA 兼容读回路径。
 - 线程模型:`Engine` 内部是 `Rc`/`RefCell`,除 `nativeShutdown` /
   `nativeResizeSurface` / `nativeSuspend` / `nativeResume`(只登记原子请求,
   可从任意线程调用)外,其余 `native*` 必须在**同一渲染线程**调用;

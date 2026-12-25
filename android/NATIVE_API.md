@@ -76,16 +76,19 @@ so 的 ABI:`arm64-v8a`(真机)、`x86_64`(模拟器)。so 的 `backend` 缺省�
   // ---- 脚本 ----
   "entry": "SYSTEM_START",                        // 缺省 SYSTEM_START
   "debug_mode": false,                            // @_DEBUGMODE=1
+  "plan_ir": true,                                // Plan IR 开关(等价 --plan-ir);缺省 true
   "script_key": "0x11223344",                     // 省略 = 自动解析
   // ---- 字体 ----
   "font": "Noto Sans CJK JP",                     // 宿主默认 family(等价 --font)
   "font_file": "/sdcard/fonts/msgothic.ttc",      // 导入的字体文件
-  "font_lock": true,                              // 强制字体(等价 --font-lock;默认 true)
+  "font_lock": false,                             // 强制字体(等价 --font-lock);JSON 缺省 false
+  "emote_key": "0x1234abcd",                      // 可选:E-mote PSB key(十进制或 0x u32)
   // ---- 声音 ----
   "os_sound": true,   // @_OS_SOUND 注入值(对拍口径恒 true)
   "audio": true,      // 是否真的输出音频;false 只静音,不影响 os_sound
   // ---- 视频 ----
   "backend": "wgpu",  // 仅 wgpu;soft 已移除并显式报错
+  "gpu_adapter": "",  // 可选:适配器名称子串(等价 --wgpu-adapter)
   "fps": 60,
   "screen_color": 32, // @_SCREEN_COLOR
   "dx_mode": 0,       // @_DX_MODE
@@ -140,8 +143,10 @@ so 的 ABI:`arm64-v8a`(真机)、`x86_64`(模拟器)。so 的 `backend` 缺省�
 | `--entry LABEL` | `entry` |
 | `--debug-mode on` | `debug_mode` |
 | `--script-key 0x…` | `script_key` |
+| `--plan-ir on\|off` | `plan_ir`（缺省 `true`） |
+| `--emote-key N` | `emote_key`（十进制或 `0x` 十六进制 u32） |
 | `--font FAMILY` | `font`(默认字体;`font_lock=false` 时游戏内选择仍生效) |
-| `--font-lock` | `font_lock`(默认 true:传入字体覆盖存档/脚本选择) |
+| `--font-lock` | `font_lock`(缺省 `false`,与 CLI 一致;Android UI 默认 true 由 Intent 显式传入) |
 | `--save-codec zlib\|snappy` | `save_codec` |
 | `--movie-backend auto\|builtin\|external` | `movie_backend`(+ `cache_dir`) |
 | `--compat-mode auto\|strict\|loose` | `compat_mode` |
@@ -150,6 +155,7 @@ so 的 ABI:`arm64-v8a`(真机)、`x86_64`(模拟器)。so 的 `backend` 缺省�
 | `--no-sound` | `audio: false`(不是 `os_sound`) |
 | `--backend wgpu` | `backend`(仅 `wgpu`;`soft` 报错) |
 | `--wgpu-backend NAME` | `gpu_backend` |
+| `--wgpu-adapter NAME` | `gpu_adapter`（适配器名称子串） |
 | `--log-file PATH` | `log_file`(相对路径落 `data_root`) |
 | `--log-level LVL` | `log_level` |
 | `--prefetch` / `--prefetch=off` | `prefetch` |
@@ -289,7 +295,9 @@ Android 没有 Windows 日文字体(ＭＳ ゴシック 等),两条来源:
 2. **导入字体**:`font_file` 指向 ttf/otf/ttc,或把字体放进
    `<data_root>/fonts/`(自动加载)。
 
-`font` / `font_file` 指定宿主字体；`font_lock` 默认开启(等价
-`--font-lock`)，所有 `FONT` 请求都解析到它，覆盖游戏存档里选中的字体。
-需要游戏内切换字体时把 `font_lock` 设为 `false`，此时只作为默认字体。
+`font` / `font_file` 指定宿主字体；`font_lock` 为强制字体开关(等价
+`--font-lock`)。`RunConfig` JSON 缺省为 `false`(与 CLI 一致);Android
+配置页默认 `true` 并在 Intent 中显式传入(老 `nativeInit` JNI 接口没有该
+参数，保持强制语义)。开启时所有 `FONT` 请求都解析到它，覆盖游戏存档里
+选中的字体;需要游戏内切换字体时设为 `false`，此时只作为默认字体。
 查不到即硬失败，不静默回落(否则用户会以为换上了其实没换)。

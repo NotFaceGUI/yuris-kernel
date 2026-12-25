@@ -1377,10 +1377,10 @@ impl Vm {
             movie: MovieState::default(),
             movie_host: None,
         };
-        vm.apply_global_initial_values();
+        vm.apply_global_initial_values()?;
         let restore = vm.build_globals_restore();
         vm.globals_restore = restore;
-        vm.apply_script_locals(script_id);
+        vm.apply_script_locals(script_id)?;
 
         vm.exec.insert(
             MAIN_TASK_ID.to_string(),
@@ -1466,7 +1466,7 @@ impl Vm {
         r
     }
 
-    fn apply_global_initial_values(&mut self) {
+    fn apply_global_initial_values(&mut self) -> Result<(), Diag> {
         let sys_count = self.sys_count;
         let records: Vec<_> = self
             .tables
@@ -1491,8 +1491,9 @@ impl Vm {
                 ty,
                 &dims,
                 &init,
-            );
+            )?;
         }
+        Ok(())
     }
 
     /// 启动期投影 `VARACT[INIT]` 需要的全局记录(ysv 在本进程内不变)。
@@ -1532,7 +1533,7 @@ impl Vm {
         out
     }
 
-    fn apply_script_locals(&mut self, script_id: u32) {
+    fn apply_script_locals(&mut self, script_id: u32) -> Result<(), Diag> {
         let records: Vec<_> = self
             .tables
             .boot
@@ -1550,8 +1551,9 @@ impl Vm {
                 ty,
                 &dims,
                 &init,
-            );
+            )?;
         }
+        Ok(())
     }
 
     // ---------------------------------------------------------- 访问器
@@ -3010,7 +3012,7 @@ impl Vm {
         }
         if self.tables.script(script_id).is_none() {
             self.tables.load_script(self.src.as_ref(), script_id)?;
-            self.apply_script_locals(script_id);
+            self.apply_script_locals(script_id)?;
         }
         if let Some(result) = self.other_on_script_loaded(script_id) {
             result?;

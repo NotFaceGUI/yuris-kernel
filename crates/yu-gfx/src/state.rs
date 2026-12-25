@@ -203,7 +203,7 @@ fn trace_domain_call(
             }
         };
     }
-    eprintln!("{line}");
+    log::warn!("{line}");
 }
 struct Node {
     /// 层属性。`Arc` 共享 + 写时复制:帧投影只持引用,只有真正被命令
@@ -1138,10 +1138,9 @@ impl GfxState {
         self.surface_materialize_if(needed);
         let result = (|| -> Result<crate::surface::SurfaceAck, Diag> {
             self.surface_resolve_base(&mut base)?;
-            Ok(self
-                .surface_store
+            self.surface_store
                 .borrow_mut()
-                .create(layer, &base, size, fill, self.frame))
+                .create(layer, &base, size, fill, self.frame)
         })();
         self.surface_finish(kind::CREATE, started, result);
     }
@@ -1160,10 +1159,9 @@ impl GfxState {
         self.surface_materialize_if(needed);
         let result = (|| -> Result<crate::surface::SurfaceAck, Diag> {
             self.surface_resolve_base(&mut base)?;
-            Ok(self
-                .surface_store
+            self.surface_store
                 .borrow_mut()
-                .reset_base(layer, &base, size, fill, self.frame))
+                .reset_base(layer, &base, size, fill, self.frame)
         })();
         self.surface_finish(kind::RESET_BASE, started, result);
     }
@@ -1182,10 +1180,9 @@ impl GfxState {
         self.surface_materialize_if(needed);
         let result = (|| -> Result<crate::surface::SurfaceAck, Diag> {
             self.surface_resolve_source(&mut source)?;
-            Ok(self
-                .surface_store
+            self.surface_store
                 .borrow_mut()
-                .load(layer, &source, size, fill, self.frame))
+                .load(layer, &source, size, fill, self.frame)
         })();
         self.surface_finish(kind::LOAD, started, result);
     }
@@ -1195,8 +1192,8 @@ impl GfxState {
         let started = self.surface_perf.then(std::time::Instant::now);
         let needed = self.surface_pending_layer(layer);
         self.surface_materialize_if(needed);
-        let ack = self.surface_store.borrow_mut().clear(layer, self.frame);
-        self.surface_finish(kind::CLEAR, started, Ok(ack));
+        let result = self.surface_store.borrow_mut().clear(layer, self.frame);
+        self.surface_finish(kind::CLEAR, started, result);
     }
 
     fn surface_destroy(&mut self, layer: &LayerId) {
@@ -1226,11 +1223,11 @@ impl GfxState {
         // `+0x90`);官方没有「COPY 时按当前层状态重建屏幕」。需要当前屏幕的
         // 脚本以 `CGACT[ID=":/W0/"]` 调用,该命令在动作前已按官方
         // `0x42c400→0x408b1d(ID,1)` 重算了组/根表面(见 `apply_cgact`)。
-        let ack = self
+        let result = self
             .surface_store
             .borrow_mut()
             .copy(id, dest, &source, region, kind, self.frame);
-        self.surface_finish(surf_kind::COPY, started, Ok(ack));
+        self.surface_finish(surf_kind::COPY, started, result);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5220,6 +5217,40 @@ impl GfxState {
         y2: Option<f64>,
         region_from_fixed: bool,
     ) {
+        // `SIZE*` 的目标尺寸官方上限 0x2000；超限在修改源/目标层前拒绝
+        // （官方返回 -1 并保留旧表面/旧矩形）。
+        let validated_scale: Option<SizeU32> = if action.is_scale() {
+            match (sx, sy) {
+                (Some(w), Some(h)) if w > 0.0 && h > 0.0 => {
+                    let (rw, rh) = (w.round(), h.round());
+                    if !rw.is_finite() || !rh.is_finite() {
+                        None
+                    } else if rw > crate::texture::MAX_SURFACE_DIM as f64
+                        || rh > crate::texture::MAX_SURFACE_DIM as f64
+                    {
+                        self.push_diag(
+                            "CGACT",
+                            error::recoverable(
+                                error::code::SURFACE_TOO_LARGE,
+                                format!(
+                                    "SIZE 目标尺寸 {rw}x{rh} 超过官方上限 {}",
+                                    crate::texture::MAX_SURFACE_DIM
+                                ),
+                            ),
+                        );
+                        return;
+                    } else {
+                        Some(SizeU32 {
+                            width: rw.max(1.0) as u32,
+                            height: rh.max(1.0) as u32,
+                        })
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         // 源层缺失时的两种"规格化"动作:
         //
         // 1. `SIZE` 族是**规格化写入**——脚本先 `CGINFO[SX/SY]` 读源层尺寸,
@@ -5235,13 +5266,7 @@ impl GfxState {
         //
         // 其余动作(两图层合成/滤镜)仍按缺源跳过——它们需要真实像素来源。
         if !self.nodes.contains_key(source) {
-            let explicit_size = match (sx, sy) {
-                (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(SizeU32 {
-                    width: w.round().max(1.0) as u32,
-                    height: h.round().max(1.0) as u32,
-                }),
-                _ => None,
-            };
+            let explicit_size = validated_scale;
             let self_only = matches!(
                 action,
                 ImageAction::Reverse | ImageAction::Horizontal | ImageAction::Vertical
@@ -5572,7 +5597,10 @@ impl GfxState {
                     + y2.unwrap_or(0.0).round() as i64;
                 // 官方 `0x43c9da..0x43c9f1`:newW/newH <= 0 报错,
                 // 宽度 > 0x2000 报错。执行失败的 RESIZE 不改矩形。
-                if new_w >= 1 && new_h >= 1 && new_w <= 0x2000 {
+                if new_w >= 1
+                    && new_h >= 1
+                    && new_w <= i64::from(crate::texture::MAX_SURFACE_DIM)
+                {
                     if let Some(node) = self.nodes.get_mut(target.as_ref().unwrap_or(&source)) {
                         let layer = Arc::make_mut(&mut node.layer);
                         layer.kind = LayerKind::Image {
@@ -5671,24 +5699,13 @@ impl GfxState {
         // `es.CGACT_SIZE` 之后脚本会用 `CGINFO[SX/SY]` 读这个新尺寸)。尺寸记录
         // 在层上,`CGINFO` 因此是通用查询,不需要任何命名约定。
         if executable && image_action.is_scale() {
-            if let (Some(w), Some(h)) = (sx, sy) {
-                if w > 0.0 && h > 0.0 {
-                    if let Some(t) = target.as_ref() {
-                        if let Some(node) = self.nodes.get_mut(t) {
-                            // 缩放尺寸带小数(实测 `SY=825.5`):纹理实际像素
-                            // 只能是整数,`CGINFO[SX/SY]` 读回的也应是这个
-                            // 取整后的层尺寸。四舍五入与 `as u32`(截断)在
-                            // `.5` 上差 1 像素,选四舍五入以保持面积最接近。
-                            let layer = Arc::make_mut(&mut node.layer);
-                            layer.kind = LayerKind::Image {
-                                size: Some(SizeU32 {
-                                    width: w.round() as u32,
-                                    height: h.round() as u32,
-                                }),
-                            };
-                            // SIZE 写目标矩形后,COPY 矩形不再代表当前层。
-                            layer.display_rect = None;
-                        }
+            if let Some(size) = validated_scale {
+                if let Some(t) = target.as_ref() {
+                    if let Some(node) = self.nodes.get_mut(t) {
+                        let layer = Arc::make_mut(&mut node.layer);
+                        layer.kind = LayerKind::Image { size: Some(size) };
+                        // SIZE 写目标矩形后,COPY 矩形不再代表当前层。
+                        layer.display_rect = None;
                     }
                 }
             }

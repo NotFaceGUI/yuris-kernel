@@ -189,7 +189,7 @@ Português (Brasil)、Русский。
 | 资产预取 | 关 | 等价桌面 `--prefetch`:`CG[FILE]` 声明即交后台解码,首用命中池/同步兜底 |
 | 缺字补全 | 关 | 等价桌面 `--font-fallback`:主字体缺字时按「宿主注入字体→系统字体」补字形;默认关保持官方缺字不画 |
 | SIZE 双线性 | **开** | 官方 `SIZE` 是最近邻;手机高 DPI 下 CG/差分缩放锯齿,开启后按双线性采样(像素与官方有差异,见 `DIV-GFX-083`) |
-| PNG 解码 | **开** | 开:Android 走 libpng(NEON 反滤波;画面逐字节一致);关:回 `image` crate。角色首帧解码尖峰可在此 A/B |
+| PNG 解码 | 关 | 当前壳无开关，内核默认 `image` crate；`png_backend=libpng` 仅可由 run-config/CLI 显式开启（Android NEON 反滤波；T3 已补 C shim `setjmp` 错误接管与 8192 尺寸上限，但 Android 真机未在本机验证，列入未验证平台清单） |
 
 两者都关时,壳**完全不调** `nativeStatus()`,内核也处于发布模式
 (`RunConfig::quiet`):logcat 只放 `warn` 以上、不抓音频、状态串最小化。
@@ -393,6 +393,9 @@ mixer 停止取数并清空环形缓冲),不依赖渲染线程的下一帧 tick 
 |---|---|---|---|
 | `game_dir` / `save_dir` | 同名 | 游戏根 / 存档根 | `files/game` / `<game>/save` |
 | `backend` / `gpu_backend` | 同名 | `wgpu` / `auto\|gles\|vulkan` | 壳固定 `wgpu`；so 缺省 wgpu / auto |
+| `gpu_adapter` / `plan_ir` | 同名 | 适配器名称子串 / Plan IR 开关 | 空 / true |
+| `emote_key` | 同名 | E-mote PSB key（十进制或 `0x` 十六进制 u32） | 空 |
+| `font_lock` | 同名 | 传入字体强制覆盖存档/脚本选择 | 壳默认 true / 内核默认 false |
 | `entry` | 同名 | 入口标签 | SYSTEM_START |
 | `font_path` / `font_family` | `font_file` / `font` | 字体文件 / family | 空 |
 | `patch` | 同名 | `auto\|original\|gbk\|big5\|cp949\|cp1252\|utf8\|tunnel` | auto |
@@ -406,7 +409,7 @@ mixer 停止取数并清空环形缓冲),不依赖渲染线程的下一帧 tick 
 | `prefetch` | `prefetch` | 布尔(资产异步预取) | false |
 | `font_fallback` | `font_fallback` | 布尔(逐字形缺字回退) | false |
 | `bilinear_scale` | `bilinear_scale` | 布尔(`SIZE` 双线性;手机画质) | 壳默认 true / 内核默认 false |
-| `png_fast` | `png_backend` | 布尔(开=`libpng`,关=`image`) | 壳默认 true |
+| `png_fast` | `png_backend` | 旧键已移除；`png_backend` 只通过 run-config/CLI 设置，壳无此 UI 开关 | 内核默认 `image`（当前未默认启用 libpng） |
 | `debug_log` / `show_hud` | —(壳侧) | 布尔 | false |
 
 取值解析全部只有一份(见 `docs/cross-platform.md`「宿主参数唯一取值表」);

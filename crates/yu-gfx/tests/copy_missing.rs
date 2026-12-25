@@ -1,7 +1,7 @@
 mod support;
 
 use support::*;
-use yu_gfx::{CopyKind, GfxState, TextureRef};
+use yu_gfx::{CopyKind, GfxState};
 use yu_rt::event::VmEvent;
 
 fn layer(id: &str, file: &str) -> VmEvent {

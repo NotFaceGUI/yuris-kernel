@@ -10,6 +10,7 @@ smallvec = "1"
 yu-log = { path = "../yu-log" }
 yu-vfs = { path = "../yu-vfs" }
 yu-format = { path = "../yu-format" }
+log = "0.4"
 
 [lib]
 name = "yu_rt"

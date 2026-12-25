@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use yu_log::Diag;
 
+use crate::error;
 use crate::surface::{
     PixelSurface, SurfaceAck, SurfaceBase, SurfaceMeta, SurfaceSource, SurfaceVersionId,
     SurfaceView, TRANSPARENT_GRAY_RGBA,
@@ -21,7 +23,9 @@ use crate::{CopyKind, CopyRegion, ImageParams, LayerId, SizeU32};
 use crate::imagefilters;
 use crate::imageop;
 use crate::scale::{scale_region, scale_region_into};
-use crate::texture::{normalize_transparent_alpha_zero, Texture};
+use crate::texture::{
+    alloc_texture, checked_rgba_len, normalize_transparent_alpha_zero, Texture,
+};
 
 /// 不可变表面版本(`Arc` 共享;`rewrite_pixels` 时按 COW 克隆外壳)。
 #[derive(Clone, Debug)]
@@ -391,7 +395,10 @@ impl SurfaceStore {
 
     /// 注入资产像素(宿主 `CG[FILE]` 解码完成后调用;按 key 缓存)。
     pub fn provide_asset(&mut self, key: Vec<u8>, width: u32, height: u32, mut rgba: Vec<u8>) {
-        if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
+        let Ok(len) = checked_rgba_len(width, height) else {
+            return;
+        };
+        if rgba.len() != len {
             return;
         }
         normalize_transparent_alpha_zero(&mut rgba);
@@ -417,9 +424,8 @@ impl SurfaceStore {
     /// 注入共享资产的弱引用(像素仍由唯一 `TextureStore` 拥有):
     /// 预算回收后条目自动失效,不再永久占用整图内存。
     pub fn provide_asset_weak(&mut self, key: Vec<u8>, texture: &Arc<Texture>) {
-        if texture.width == 0
-            || texture.height == 0
-            || texture.rgba.len() != texture.width as usize * texture.height as usize * 4
+        if checked_rgba_len(texture.width, texture.height)
+            .map_or(true, |len| texture.rgba.len() != len)
         {
             return;
         }
@@ -774,8 +780,8 @@ impl SurfaceStore {
         &mut self,
         layer: &LayerId,
         frame: u64,
-        build: impl FnOnce(Option<&Texture>, &mut Vec<Vec<u8>>) -> Texture,
-    ) -> Option<SurfaceAck> {
+        build: impl FnOnce(Option<&Texture>, &mut Vec<Vec<u8>>) -> Result<Texture, Diag>,
+    ) -> Option<Result<SurfaceAck, Diag>> {
         self.layers.get(layer)?.current.as_ref()?.pixels.as_ref()?;
         let version = self.alloc_version();
         let old_bytes;
@@ -790,7 +796,10 @@ impl SurfaceStore {
                 self.perf.rewrite_calls.set(self.perf.rewrite_calls.get() + 1);
             }
             let old_arc = current.pixels.as_ref()?.clone();
-            let new_texture = build(Some(old_arc.as_ref()), &mut self.scratch_buffers);
+            let new_texture = match build(Some(old_arc.as_ref()), &mut self.scratch_buffers) {
+                Ok(texture) => texture,
+                Err(diag) => return Some(Err(diag)),
+            };
             let tex = Arc::make_mut(current);
             old_pixels = tex.pixels.replace(Arc::new(new_texture));
             let texture = tex.pixels.as_deref()?;
@@ -822,7 +831,7 @@ impl SurfaceStore {
             .saturating_sub(old_bytes)
             .saturating_add(new_bytes);
         self.dirty_layers.insert(layer.clone());
-        Some(SurfaceAck { version })
+        Some(Ok(SurfaceAck { version }))
     }
 
     /// 读取某版本像素(无整图读回缓存;直接读当前版本不可变像素)。
@@ -867,48 +876,52 @@ impl SurfaceStore {
             .and_then(|t| t.pixels.clone())
     }
 
-    fn base_texture(&self, base: &SurfaceBase, size: Option<SizeU32>) -> Option<Arc<Texture>> {
+    fn base_texture(
+        &self,
+        base: &SurfaceBase,
+        size: Option<SizeU32>,
+    ) -> Result<Option<Arc<Texture>>, Diag> {
         match base {
-            SurfaceBase::Asset { key, .. } => self.asset_texture(key),
+            SurfaceBase::Asset { key, .. } => Ok(self.asset_texture(key)),
             SurfaceBase::Solid { fill, size: bsize } => {
                 let s = size
                     .or(*bsize)
                     .unwrap_or(SizeU32 { width: 1, height: 1 });
-                Some(Arc::new(filled_texture(
+                Ok(Some(Arc::new(filled_texture(
                     s.width.max(1),
                     s.height.max(1),
                     fill.unwrap_or([0, 0, 0, 0]),
-                )))
+                )?)))
             }
-            SurfaceBase::Movie { .. } => None,
+            SurfaceBase::Movie { .. } => Ok(None),
             SurfaceBase::Empty => {
                 let s = size.unwrap_or(SizeU32 { width: 1, height: 1 });
-                Some(Arc::new(filled_texture(
+                Ok(Some(Arc::new(filled_texture(
                     s.width.max(1),
                     s.height.max(1),
                     [0, 0, 0, 0],
-                )))
+                )?)))
             }
-            SurfaceBase::Screen => self.root_texture(),
+            SurfaceBase::Screen => Ok(self.root_texture()),
         }
     }
 
-    fn resolve_source_arc(&self, source: &SurfaceSource) -> Option<Arc<Texture>> {
+    fn resolve_source_arc(&self, source: &SurfaceSource) -> Result<Option<Arc<Texture>>, Diag> {
         match source {
             SurfaceSource::Layer(layer)
             | SurfaceSource::Group(layer)
-            | SurfaceSource::Screen(layer) => self.layer_texture(layer),
-            SurfaceSource::Snapshot(id) => self
+            | SurfaceSource::Screen(layer) => Ok(self.layer_texture(layer)),
+            SurfaceSource::Snapshot(id) => Ok(self
                 .snapshots
                 .get(id)
-                .and_then(|t| t.pixels.clone()),
+                .and_then(|t| t.pixels.clone())),
             SurfaceSource::Base(base) => match base {
-                SurfaceBase::Asset { key, .. } => self.asset_texture(key),
-                SurfaceBase::Movie { .. } => None,
-                SurfaceBase::Screen => self.root_texture(),
+                SurfaceBase::Asset { key, .. } => Ok(self.asset_texture(key)),
+                SurfaceBase::Movie { .. } => Ok(None),
+                SurfaceBase::Screen => Ok(self.root_texture()),
                 SurfaceBase::Solid { .. } | SurfaceBase::Empty => self.base_texture(base, None),
             },
-            SurfaceSource::Root => self.root_texture(),
+            SurfaceSource::Root => Ok(self.root_texture()),
         }
     }
 
@@ -934,21 +947,43 @@ fn target_old_or_source(
     }
 }
 
-fn filled_texture(width: u32, height: u32, rgba: [u8; 4]) -> Texture {
-    let pixels = (width as usize).saturating_mul(height as usize);
-    let len = pixels.saturating_mul(4);
-    // `vec![0u8; len]` 走 `alloc_zeroed`(大块冷页按需提供),避免
-    // `with_capacity + 逐像素 extend_from_slice` 的标量写入;非零色再由
-    // 16 字节模式(大块并行)一次写满。
-    let mut data = vec![0u8; len];
-    if rgba != [0, 0, 0, 0] {
-        crate::imageop::fill_rgba_pattern(&mut data, rgba);
+fn filled_texture(width: u32, height: u32, rgba: [u8; 4]) -> Result<Texture, Diag> {
+    alloc_texture(width, height, rgba)
+}
+
+/// 安全空面兜底：正常表面版本不会走到这里；即便元数据损坏（尺寸超限）
+/// 也不能因兜底分配 abort，退回 1x1 透明面。
+fn fallback_empty_texture(width: u32, height: u32) -> Texture {
+    filled_texture(width.max(1), height.max(1), [0, 0, 0, 0]).unwrap_or(Texture {
+        width: 0,
+        height: 0,
+        rgba: Vec::new(),
+    })
+}
+
+fn fallback_empty_arc(width: u32, height: u32) -> Arc<Texture> {
+    Arc::new(fallback_empty_texture(width, height))
+}
+
+/// 按官方 SIZE 语义解析目标尺寸：<=0/非有限值视为无效（调用方保持旧面），
+/// 超过 0x2000 返回显式错误（官方同样返回 -1，不替换表面）。
+fn scale_target_dims(dw: f64, dh: f64) -> Result<Option<(u32, u32)>, Diag> {
+    if !dw.is_finite() || !dh.is_finite() || dw <= 0.0 || dh <= 0.0 {
+        return Ok(None);
     }
-    Texture {
-        width,
-        height,
-        rgba: data,
+    let rw = dw.round();
+    let rh = dh.round();
+    let max = f64::from(crate::texture::MAX_SURFACE_DIM);
+    if rw > max || rh > max {
+        return Err(error::recoverable(
+            error::code::SURFACE_TOO_LARGE,
+            format!("SIZE 目标尺寸 {rw}x{rh} 超过官方上限 {max}x{max}"),
+        ));
     }
+    Ok(Some((
+        rw.max(1.0) as u32,
+        rh.max(1.0) as u32,
+    )))
 }
 
 /// 把 `src` 像素复制进已有目标纹理,尽量复用目标 `Vec` 的容量。
@@ -961,8 +996,17 @@ fn copy_texture_into(dst: &mut Texture, src: &Texture) {
     dst.rgba.copy_from_slice(&src.rgba);
 }
 
+fn scene_alloc_diag(err: &'static str) -> Diag {
+    let code = if err.contains("too_large") {
+        error::code::SURFACE_TOO_LARGE
+    } else {
+        error::code::SURFACE_ALLOC_FAILED
+    };
+    error::recoverable(code, format!("图像缓冲分配失败: {err}"))
+}
+
 /// 从缓冲池取一块容量足够的缓冲;池空时按需分配。
-fn take_pooled(pool: &mut Vec<Vec<u8>>, min_capacity: usize) -> Vec<u8> {
+fn take_pooled(pool: &mut Vec<Vec<u8>>, min_capacity: usize) -> Result<Vec<u8>, Diag> {
     if let Some(index) = pool
         .iter()
         .enumerate()
@@ -970,25 +1014,31 @@ fn take_pooled(pool: &mut Vec<Vec<u8>>, min_capacity: usize) -> Vec<u8> {
         .min_by_key(|(_, buf)| buf.capacity())
         .map(|(index, _)| index)
     {
-        return pool.swap_remove(index);
+        return Ok(pool.swap_remove(index));
     }
-    Vec::with_capacity(min_capacity)
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(min_capacity).map_err(|_| {
+        error::recoverable(
+            error::code::SURFACE_ALLOC_FAILED,
+            format!("分配 {min_capacity} 字节图像缓冲失败"),
+        )
+    })?;
+    Ok(buf)
 }
 
-fn take_scratch(pool: &mut Vec<Vec<u8>>, min_capacity: usize) -> Vec<u8> {
-    let mut buf = take_pooled(pool, min_capacity);
+fn take_scratch(pool: &mut Vec<Vec<u8>>, min_capacity: usize) -> Result<Vec<u8>, Diag> {
+    let mut buf = take_pooled(pool, min_capacity)?;
     buf.clear();
-    buf
+    Ok(buf)
 }
 
 /// 取一块长度恰为 `len` 的缓冲用于整块覆写。
 ///
 /// 复用池里同长度(或更长可截断)的缓冲,保留旧字节(调用方必须写满每个
 /// 字节),省掉 `clear + resize(len, 0)` 的整图清零:过渡/缩放每次都写满
-/// 输出,旧实现先清零再并行写是双倍内存流量。需要扩长的池缓冲不在此处
-/// `resize` 补零(那会先 memset 整个新尾部,马上又被覆写);直接走
-/// `vec![0u8; len]` 的 `alloc_zeroed` 分配,冷页由内核按需提供。
-fn take_scratch_for_overwrite(pool: &mut Vec<Vec<u8>>, len: usize) -> Vec<u8> {
+/// 输出,旧实现先清零再并行写是双倍内存流量。池不够时用 `try_reserve`
+/// 分配,失败显式返回诊断而不是 abort。
+fn take_scratch_for_overwrite(pool: &mut Vec<Vec<u8>>, len: usize) -> Result<Vec<u8>, Diag> {
     if let Some(index) = pool
         .iter()
         .enumerate()
@@ -998,9 +1048,17 @@ fn take_scratch_for_overwrite(pool: &mut Vec<Vec<u8>>, len: usize) -> Vec<u8> {
     {
         let mut buf = pool.swap_remove(index);
         buf.truncate(len);
-        return buf;
+        return Ok(buf);
     }
-    vec![0u8; len]
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| {
+        error::recoverable(
+            error::code::SURFACE_ALLOC_FAILED,
+            format!("分配 {len} 字节图像缓冲失败"),
+        )
+    })?;
+    buf.resize(len, 0);
+    Ok(buf)
 }
 
 /// 回收缓冲;限制数量与单块容量,避免常驻占用失控。
@@ -1017,15 +1075,16 @@ fn recycle_scratch(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>) {
 }
 
 /// 闭区间区域复制:目标尺寸 = 区域尺寸;越界源部分为透明。
-fn copy_texture_region(src: &Texture, region: CopyRegion) -> Option<Texture> {
+fn copy_texture_region(src: &Texture, region: CopyRegion) -> Result<Option<Texture>, Diag> {
     let (x0, y0, x1, y1) = region.resolve(src.width, src.height);
     let w = x1 - x0 + 1;
     let h = y1 - y0 + 1;
-    if w <= 0 || h <= 0 || w > 0x2000 || h > 0x2000 {
-        return None;
+    if w <= 0 || h <= 0 || w > i64::from(crate::texture::MAX_SURFACE_DIM) || h > i64::from(crate::texture::MAX_SURFACE_DIM) {
+        return Ok(None);
     }
     let (w, h) = (w as u32, h as u32);
-    let mut out = vec![0u8; w as usize * h as usize * 4];
+    let mut texture = alloc_texture(w, h, [0, 0, 0, 0])?;
+    let out = &mut texture.rgba;
     // 只遍历与源交集的行/列,按连续行段一次 memcpy(不再全图逐像素判越界)。
     let sx0 = x0.max(0);
     let sy0 = y0.max(0);
@@ -1041,11 +1100,7 @@ fn copy_texture_region(src: &Texture, region: CopyRegion) -> Option<Texture> {
             out[di..di + row_bytes].copy_from_slice(&src.rgba[si..si + row_bytes]);
         }
     }
-    Some(Texture {
-        width: w,
-        height: h,
-        rgba: out,
-    })
+    Ok(Some(texture))
 }
 
 fn is_in_place_filter_name(name: &str) -> bool {
@@ -1098,6 +1153,15 @@ impl SurfaceStore {
         let current = self.layers.get(target)?.current.as_ref()?;
         let current_pixels = current.pixels.as_deref()?;
         let (cur_w, cur_h) = (current_pixels.width, current_pixels.height);
+        macro_rules! try_ack {
+            ($e:expr) => {
+                match $e {
+                    Some(Ok(ack)) => ack,
+                    Some(Err(diag)) => return Some(Err(diag)),
+                    None => return None,
+                }
+            };
+        }
         let unchanged = |store: &mut Self| {
             Some(Ok(store.unchanged_ack(target, frame, None)))
         };
@@ -1144,16 +1208,16 @@ impl SurfaceStore {
                             imageop::fill_rect_paint_full(&mut texture.rgba, act, set);
                         })?
                     } else {
-                        self.replace_image_pixels_with_pool(target, frame, |old, pool| {
+                        try_ack!(self.replace_image_pixels_with_pool(target, frame, |old, pool| {
                             let old = old.expect("target pixels checked");
-                            let mut out = take_scratch_for_overwrite(pool, old.rgba.len());
+                            let mut out = take_scratch_for_overwrite(pool, old.rgba.len())?;
                             imageop::fill_rect_paint_full(&mut out, act, set);
-                            Texture {
+                            Ok(Texture {
                                 width: old.width,
                                 height: old.height,
                                 rgba: out,
-                            }
-                        })?
+                            })
+                        }))
                     }
                 } else {
                     self.rewrite_image_pixels(target, frame, |texture| {
@@ -1167,24 +1231,24 @@ impl SurfaceStore {
                 } else {
                     source_arc.cloned()
                 };
-                self.replace_image_pixels_with_pool(target, frame, |old, pool| {
+                try_ack!(self.replace_image_pixels_with_pool(target, frame, |old, pool| {
                     let src = match &src_arc {
                         Some(src) => src.as_ref(),
                         None => old.expect("target pixels checked"),
                     };
-                    let mut out = take_scratch_for_overwrite(pool, src.rgba.len());
+                    let mut out = take_scratch_for_overwrite(pool, src.rgba.len())?;
                     for (dst, px) in out.chunks_exact_mut(4).zip(src.rgba.chunks_exact(4)) {
                         dst[0] = 255 - px[0];
                         dst[1] = 255 - px[1];
                         dst[2] = 255 - px[2];
                         dst[3] = px[3];
                     }
-                    Texture {
+                    Ok(Texture {
                         width: src.width,
                         height: src.height,
                         rgba: out,
-                    }
-                })?
+                    })
+                }))
             }
             "reverse" | "horizontal" | "vertical" => {
                 self.rewrite_image_pixels(target, frame, |texture| {
@@ -1209,8 +1273,15 @@ impl SurfaceStore {
                 );
                 let new_w = i64::from(cur_w) + x + x2;
                 let new_h = i64::from(cur_h) + y + y2;
-                if new_w < 1 || new_h < 1 || new_w > 0x2000 {
+                let max_dim = i64::from(crate::texture::MAX_SURFACE_DIM);
+                if new_w < 1 || new_h < 1 {
                     return unchanged(self);
+                }
+                if new_w > max_dim {
+                    return Some(Err(error::recoverable(
+                        error::code::SURFACE_TOO_LARGE,
+                        format!("RESIZE 目标宽度 {new_w} 超过官方上限 {max_dim}"),
+                    )));
                 }
                 self.rewrite_image_pixels(target, frame, |texture| {
                     if !target_is_source {
@@ -1321,17 +1392,17 @@ impl SurfaceStore {
                 let (Some(dw), Some(dh)) = (params.sx, params.sy) else {
                     return unchanged(self);
                 };
-                if dw <= 0.0 || dh <= 0.0 {
-                    return unchanged(self);
-                }
                 let partial_region = params.x.is_some() != params.y.is_some()
                     || params.x.is_some() != params.x2.is_some()
                     || params.x.is_some() != params.y2.is_some();
                 if partial_region {
                     return unchanged(self);
                 }
-                let dw = (dw.round() as i64).clamp(1, 0x2000) as u32;
-                let dh = (dh.round() as i64).clamp(1, 0x2000) as u32;
+                let (dw, dh) = match scale_target_dims(dw, dh) {
+                    Ok(Some(dims)) => dims,
+                    Ok(None) => return unchanged(self),
+                    Err(e) => return Some(Err(e)),
+                };
                 let bilinear = matches!(
                     action_lc,
                     "size2" | "size3" | "size4" | "size5"
@@ -1378,25 +1449,26 @@ impl SurfaceStore {
                         }
                     }
                 }
-                let ack = self.replace_image_pixels_with_pool(
+                let ack = try_ack!(self.replace_image_pixels_with_pool(
                     target,
                     frame,
                     |old, pool| {
-                        let need = (dw as usize) * (dh as usize) * 4;
+                        let need = checked_rgba_len(dw, dh)?;
                         let src = if target_is_source {
                             old.expect("target pixels checked")
                         } else {
                             source_arc.expect("source checked").as_ref()
                         };
-                        let mut out = take_scratch_for_overwrite(pool, need);
-                        scale_region_into(src, dw, dh, region, bilinear, &mut out);
-                        Texture {
+                        let mut out = take_scratch_for_overwrite(pool, need)?;
+                        scale_region_into(src, dw, dh, region, bilinear, &mut out)
+                            .map_err(scene_alloc_diag)?;
+                        Ok(Texture {
                             width: dw,
                             height: dh,
                             rgba: out,
-                        }
+                        })
                     },
-                )?;
+                ));
                 if let Some((src_layer, src_version)) = cache_src {
                     self.size_cache.insert(
                         target.clone(),
@@ -1481,16 +1553,25 @@ impl SurfaceStore {
             }
             "transition" | "transition2" => {
                 let is_t2 = action_lc == "transition2";
-                let Some(to) = source2.and_then(|s| self.resolve_source_arc(s)) else {
+                let Some(source2) = source2 else {
                     return unchanged(self);
+                };
+                let to = match self.resolve_source_arc(source2) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => return unchanged(self),
+                    Err(e) => return Some(Err(e)),
                 };
                 let anchored = is_t2 || params.x.is_some() || params.y.is_some();
                 let set = params.set.unwrap_or(0);
                 let set2 = params.set2.unwrap_or(0);
                 let mask = if is_t2 {
-                    match source3.and_then(|s| self.resolve_source_arc(s)) {
-                        Some(mask) => Some(mask),
-                        None => return unchanged(self),
+                    let Some(source3) = source3 else {
+                        return unchanged(self);
+                    };
+                    match self.resolve_source_arc(source3) {
+                        Ok(Some(mask)) => Some(mask),
+                        Ok(None) => return unchanged(self),
+                        Err(e) => return Some(Err(e)),
                     }
                 } else {
                     None
@@ -1499,7 +1580,7 @@ impl SurfaceStore {
                     None
                 } else {
                     match (source, source2) {
-                        (SurfaceSource::Layer(from), Some(SurfaceSource::Layer(to))) => Some((
+                        (SurfaceSource::Layer(from), SurfaceSource::Layer(to)) => Some((
                             from.clone(),
                             self.version_of(from),
                             to.clone(),
@@ -1525,30 +1606,30 @@ impl SurfaceStore {
                     }
                 }
                 let ack = if !anchored {
-                    self.replace_image_pixels_with_pool(target, frame, |old, pool| {
+                    try_ack!(self.replace_image_pixels_with_pool(target, frame, |old, pool| {
                         let from_tex = if target_is_source {
                             old.expect("target pixels checked")
                         } else {
                             source_arc.expect("source checked").as_ref()
                         };
-                        let need = (to.width as usize) * (to.height as usize) * 4;
-                        let mut out = take_scratch_for_overwrite(pool, need);
+                        let need = checked_rgba_len(to.width, to.height)?;
+                        let mut out = take_scratch_for_overwrite(pool, need)?;
                         imageop::blend_transition_into(from_tex, &to, set, &mut out);
-                        Texture {
+                        Ok(Texture {
                             width: to.width,
                             height: to.height,
                             rgba: out,
-                        }
-                    })?
+                        })
+                    }))
                 } else {
-                    self.replace_image_pixels_with_pool(target, frame, |old, pool| {
+                    try_ack!(self.replace_image_pixels_with_pool(target, frame, |old, pool| {
                         let base_old = old.expect("target pixels checked");
                         let from_tex = if target_is_source {
                             base_old
                         } else {
                             source_arc.expect("source checked").as_ref()
                         };
-                        let mut out = take_scratch(pool, base_old.rgba.len());
+                        let mut out = take_scratch(pool, base_old.rgba.len())?;
                         out.clear();
                         out.extend_from_slice(&base_old.rgba);
                         let mut tex = Texture {
@@ -1560,12 +1641,14 @@ impl SurfaceStore {
                         let dy = params.y.map(|v| v.round() as i64).unwrap_or(0);
                         if is_t2 {
                             let mask = mask.as_ref().expect("mask resolved");
-                            imageop::transition2_into(tex, from_tex, &to, mask, dx, dy, set, set2)
+                            Ok(imageop::transition2_into(
+                                tex, from_tex, &to, mask, dx, dy, set, set2,
+                            ))
                         } else {
                             imageop::transition_into_mut(&mut tex, from_tex, &to, dx, dy, set);
-                            tex
+                            Ok(tex)
                         }
-                    })?
+                    }))
                 };
                 if let Some((from, from_version, to_name, to_version)) = transition_sources {
                     self.transition_cache.insert(
@@ -1609,7 +1692,7 @@ impl SurfaceStore {
         let source_arc: Option<Arc<Texture>> = if target_is_source {
             None
         } else {
-            match self.resolve_source_arc(source) {
+            match self.resolve_source_arc(source)? {
                 Some(t) => Some(t),
                 None => {
                     let old = self.layers.get(target).and_then(|l| l.current.clone());
@@ -1656,7 +1739,7 @@ impl SurfaceStore {
         let target_old = |old_pixels: &Option<Arc<Texture>>| -> Arc<Texture> {
             old_pixels
                 .clone()
-                .unwrap_or_else(|| Arc::new(filled_texture(old_w, old_h, [0, 0, 0, 0])))
+                .unwrap_or_else(|| fallback_empty_arc(old_w, old_h))
         };
         // 以「源」为输入的变换:target_is_source 时源 = 目标旧像素,
         // 否则直接借用源 Arc(调用方只在原地滤波时才 clone 一次)。
@@ -1792,23 +1875,21 @@ impl SurfaceStore {
                 let (Some(dw), Some(dh)) = (params.sx, params.sy) else {
                     return Ok(self.unchanged_ack(target, frame, old.as_ref()));
                 };
-                if dw <= 0.0 || dh <= 0.0 {
-                    return Ok(self.unchanged_ack(target, frame, old.as_ref()));
-                }
                 let partial_region = params.x.is_some() != params.y.is_some()
                     || params.x.is_some() != params.x2.is_some()
                     || params.x.is_some() != params.y2.is_some();
                 if partial_region {
                     return Ok(self.unchanged_ack(target, frame, old.as_ref()));
                 }
-                let dw = (dw.round() as i64).clamp(1, 0x2000) as u32;
-                let dh = (dh.round() as i64).clamp(1, 0x2000) as u32;
+                let Some((dw, dh)) = scale_target_dims(dw, dh)? else {
+                    return Ok(self.unchanged_ack(target, frame, old.as_ref()));
+                };
                 let bilinear = matches!(
                     action_lc.as_str(),
                     "size2" | "size3" | "size4" | "size5"
                 );
                 let src = source_for_work(&old_pixels, &source_arc);
-                scale_region(&src, dw, dh, region, bilinear)
+                scale_region(&src, dw, dh, region, bilinear).map_err(scene_alloc_diag)?
             }
             "merge" | "merge2" | "xor" | "and" | "mask_alpha" => {
                 let dx = params.x.map(|v| v.round() as i64).unwrap_or(0);
@@ -1818,12 +1899,12 @@ impl SurfaceStore {
                     target_is_source,
                     &old_pixels,
                     &source_arc,
-                    || Arc::new(filled_texture(old_w, old_h, [0, 0, 0, 0])),
+                    || fallback_empty_arc(old_w, old_h),
                 );
                 let mut lower = old_pixels
                     .as_deref()
                     .cloned()
-                    .unwrap_or_else(|| filled_texture(old_w, old_h, [0, 0, 0, 0]));
+                    .unwrap_or_else(|| fallback_empty_texture(old_w, old_h));
                 match action_lc.as_str() {
                     "merge" => {
                         imagefilters::apply_merge_at_layers(
@@ -1865,15 +1946,18 @@ impl SurfaceStore {
             "transition" | "transition2" => {
                 let is_t2 = action_lc == "transition2";
                 let target_arc = target_old(&old_pixels);
-                let aux = |s: &SurfaceSource| -> Option<Arc<Texture>> {
+                let aux = |s: &SurfaceSource| -> Result<Option<Arc<Texture>>, Diag> {
                     match s {
                         SurfaceSource::Layer(k) if k == target => {
-                            Some(Arc::clone(&target_arc))
+                            Ok(Some(Arc::clone(&target_arc)))
                         }
                         _ => self.resolve_source_arc(s),
                     }
                 };
-                let Some(to) = source2.and_then(&aux) else {
+                let Some(source2) = source2 else {
+                    return Ok(self.unchanged_ack(target, frame, old.as_ref()));
+                };
+                let Some(to) = aux(source2)? else {
                     return Ok(self.unchanged_ack(target, frame, old.as_ref()));
                 };
                 let anchored = is_t2 || params.x.is_some() || params.y.is_some();
@@ -1885,7 +1969,8 @@ impl SurfaceStore {
                     Arc::clone(source_arc.as_ref().expect("source_arc checked"))
                 };
                 if !anchored {
-                    imageop::blend_transition(&source_ref, &to, set)
+                    imageop::try_blend_transition(&source_ref, &to, set)
+                        .map_err(scene_alloc_diag)?
                 } else {
                     let dx = params.x.map(|v| v.round() as i64).unwrap_or(0);
                     let dy = params.y.map(|v| v.round() as i64).unwrap_or(0);
@@ -1896,10 +1981,13 @@ impl SurfaceStore {
                         old_pixels
                             .as_deref()
                             .cloned()
-                            .unwrap_or_else(|| filled_texture(old_w, old_h, [0, 0, 0, 0]))
+                            .unwrap_or_else(|| fallback_empty_texture(old_w, old_h))
                     };
                     if is_t2 {
-                        let Some(mask) = source3.and_then(&aux) else {
+                        let Some(source3) = source3 else {
+                            return Ok(self.unchanged_ack(target, frame, old.as_ref()));
+                        };
+                        let Some(mask) = aux(source3)? else {
                             return Ok(self.unchanged_ack(target, frame, old.as_ref()));
                         };
                         imageop::transition2_into(
@@ -1974,19 +2062,23 @@ impl SurfaceStore {
         fill: Option<[u8; 4]>,
         frame: u64,
         is_reset: bool,
-    ) -> SurfaceAck {
+    ) -> Result<SurfaceAck, Diag> {
         let mut s = size;
+        if let Some(sz) = s.as_mut() {
+            sz.width = sz.width.max(1);
+            sz.height = sz.height.max(1);
+        }
+        // 官方尺寸检查先于像素分配；超限/分�失败保留旧表面。
+        if let Some(sz) = s {
+            checked_rgba_len(sz.width, sz.height)?;
+        }
         let mut meta = SurfaceMeta {
             width: s.map(|s| s.width).unwrap_or(0),
             height: s.map(|s| s.height).unwrap_or(1),
             display_size: s,
             ..SurfaceMeta::default()
         };
-        if let Some(sz) = s.as_mut() {
-            sz.width = sz.width.max(1);
-            sz.height = sz.height.max(1);
-        }
-        let mut pixels = self.base_texture(base, s);
+        let mut pixels = self.base_texture(base, s)?;
         if pixels.is_none() {
             if let Some(f) = fill {
                 let sz = s.unwrap_or(SizeU32 { width: 1, height: 1 });
@@ -1994,24 +2086,24 @@ impl SurfaceStore {
                     sz.width.max(1),
                     sz.height.max(1),
                     f,
-                )));
+                )?));
             }
         }
         let Some(pixels) = pixels else {
             // `CG[FILE]` 失败:保留旧表面(官方失败返回 -1,旧 +0x90 不动)。
             if is_reset {
                 if let Some(old) = self.layers.get(layer).and_then(|l| l.current.as_ref()) {
-                    return SurfaceAck {
+                    return Ok(SurfaceAck {
                         version: old.version,
-                    };
+                    });
                 }
             }
             let s = s.unwrap_or(SizeU32 { width: 1, height: 1 });
             let tex = self.make_tex(
                 meta,
-                Arc::new(filled_texture(s.width, s.height, [0, 0, 0, 0])),
+                Arc::new(filled_texture(s.width, s.height, [0, 0, 0, 0])?),
             );
-            return self.replace(layer, tex, frame);
+            return Ok(self.replace(layer, tex, frame));
         };
         let (w, h) = (pixels.width, pixels.height);
         meta.width = w;
@@ -2026,7 +2118,7 @@ impl SurfaceStore {
                 if *fill == TRANSPARENT_GRAY_RGBA
         );
         let tex = self.make_tex(meta, pixels);
-        self.replace(layer, tex, frame)
+        Ok(self.replace(layer, tex, frame))
     }
 
     /// 新建层表面(`CG[FILE]` 首建)。
@@ -2037,7 +2129,7 @@ impl SurfaceStore {
         size: Option<SizeU32>,
         fill: Option<[u8; 4]>,
         frame: u64,
-    ) -> SurfaceAck {
+    ) -> Result<SurfaceAck, Diag> {
         self.apply_base(layer, base, size, fill, frame, false)
     }
 
@@ -2049,7 +2141,7 @@ impl SurfaceStore {
         size: Option<SizeU32>,
         fill: Option<[u8; 4]>,
         frame: u64,
-    ) -> SurfaceAck {
+    ) -> Result<SurfaceAck, Diag> {
         self.apply_base(layer, base, size, fill, frame, true)
     }
 
@@ -2061,7 +2153,7 @@ impl SurfaceStore {
         size: Option<SizeU32>,
         fill: Option<[u8; 4]>,
         frame: u64,
-    ) -> SurfaceAck {
+    ) -> Result<SurfaceAck, Diag> {
         let mut base = match source {
             SurfaceSource::Base(b) => b.clone(),
             _ => SurfaceBase::Empty,
@@ -2072,15 +2164,19 @@ impl SurfaceStore {
                 size,
             };
         }
+        if let Some(sz) = size {
+            checked_rgba_len(sz.width.max(1), sz.height.max(1))?;
+        }
         let mut meta = SurfaceMeta {
             width: size.map(|s| s.width).unwrap_or(0),
             height: size.map(|s| s.height).unwrap_or(1),
             display_size: size,
             ..SurfaceMeta::default()
         };
-        let pixels = self
-            .base_texture(&base, size)
-            .unwrap_or_else(|| Arc::new(filled_texture(1, 1, [0, 0, 0, 0])));
+        let pixels = match self.base_texture(&base, size)? {
+            Some(texture) => texture,
+            None => Arc::new(filled_texture(1, 1, [0, 0, 0, 0])?),
+        };
         let (w, h) = (pixels.width, pixels.height);
         meta.width = w;
         meta.height = h;
@@ -2089,11 +2185,11 @@ impl SurfaceStore {
         }
         meta.region = Some((0, 0, i64::from(w) - 1, i64::from(h) - 1));
         let tex = self.make_tex(meta, pixels);
-        self.replace(layer, tex, frame)
+        Ok(self.replace(layer, tex, frame))
     }
 
     /// `'P'` 换页:清空层表面像素(保留尺寸/元数据)。
-    pub fn clear(&mut self, layer: &LayerId, frame: u64) -> SurfaceAck {
+    pub fn clear(&mut self, layer: &LayerId, frame: u64) -> Result<SurfaceAck, Diag> {
         let old = self.layers.get(layer).and_then(|l| l.current.clone());
         let (w, h) = old
             .as_ref()
@@ -2101,8 +2197,8 @@ impl SurfaceStore {
             .unwrap_or((1, 1));
         let mut meta = old.as_ref().map(|t| t.meta.clone()).unwrap_or_default();
         meta.blank = false;
-        let tex = self.make_tex(meta, Arc::new(filled_texture(w, h, [0, 0, 0, 0])));
-        self.replace(layer, tex, frame)
+        let tex = self.make_tex(meta, Arc::new(filled_texture(w, h, [0, 0, 0, 0])?));
+        Ok(self.replace(layer, tex, frame))
     }
 
     /// `CGEND`:释放层表面(不撤销已 COPY 到别层的像素)。
@@ -2136,7 +2232,7 @@ impl SurfaceStore {
         region: CopyRegion,
         kind: CopyKind,
         frame: u64,
-    ) -> SurfaceAck {
+    ) -> Result<SurfaceAck, Diag> {
         let (copied, source_meta) = {
             // 整幅复制直接共享源像素 `Arc`:快照不可变语义由各处写路径
             // 的 COW(`Arc::make_mut` / 整体替换)保证,像素内容与拷贝一份
@@ -2155,34 +2251,40 @@ impl SurfaceStore {
                         .get(&sid)
                         .and_then(|t| t.pixels.clone()),
                     SurfaceSource::Root => self.root_texture(),
-                    SurfaceSource::Base(_) => self.resolve_source_arc(source),
+                    SurfaceSource::Base(_) => self.resolve_source_arc(source)?,
                 },
-                _ => match source {
-                    SurfaceSource::Layer(layer)
-                    | SurfaceSource::Group(layer)
-                    | SurfaceSource::Screen(layer) => self
-                        .layers
-                        .get(layer)
-                        .and_then(|l| l.current.as_ref())
-                        .and_then(|t| t.pixels.as_deref())
-                        .and_then(|src| copy_texture_region(src, region))
-                        .map(Arc::new),
-                    SurfaceSource::Snapshot(sid) => self
-                        .snapshots
-                        .get(&sid)
-                        .and_then(|t| t.pixels.as_deref())
-                        .and_then(|src| copy_texture_region(src, region))
-                        .map(Arc::new),
-                    SurfaceSource::Root => self
-                        .root_texture()
-                        .as_deref()
-                        .and_then(|src| copy_texture_region(src, region))
-                        .map(Arc::new),
-                    SurfaceSource::Base(_) => self
-                        .resolve_source_arc(source)
-                        .and_then(|src| copy_texture_region(&src, region))
-                        .map(Arc::new),
-                },
+                CopyRegion::Partial { .. } => {
+                    let region_tex = match source {
+                        SurfaceSource::Layer(layer)
+                        | SurfaceSource::Group(layer)
+                        | SurfaceSource::Screen(layer) => match self
+                            .layers
+                            .get(layer)
+                            .and_then(|l| l.current.as_ref())
+                            .and_then(|t| t.pixels.as_deref())
+                        {
+                            Some(src) => copy_texture_region(src, region)?,
+                            None => None,
+                        },
+                        SurfaceSource::Snapshot(sid) => match self
+                            .snapshots
+                            .get(&sid)
+                            .and_then(|t| t.pixels.as_deref())
+                        {
+                            Some(src) => copy_texture_region(src, region)?,
+                            None => None,
+                        },
+                        SurfaceSource::Root => match self.root_texture() {
+                            Some(src) => copy_texture_region(&src, region)?,
+                            None => None,
+                        },
+                        SurfaceSource::Base(_) => match self.resolve_source_arc(source)? {
+                            Some(src) => copy_texture_region(&src, region)?,
+                            None => None,
+                        },
+                    };
+                    region_tex.map(Arc::new)
+                }
             };
             let meta = match source {
                 SurfaceSource::Layer(layer)
@@ -2194,9 +2296,9 @@ impl SurfaceStore {
         };
         let Some(copied) = copied else {
             // 源为空/缺失或区域无效:官方直接返回,不损目标(G3)。
-            return SurfaceAck {
+            return Ok(SurfaceAck {
                 version: self.version_of(dest),
-            };
+            });
         };
         let mut meta = SurfaceMeta {
             width: copied.width,
@@ -2251,7 +2353,7 @@ impl SurfaceStore {
         self.snapshots.insert(id, Arc::clone(&tex));
         self.stats.copied += 1;
         self.stats.snapshots += 1;
-        self.replace(dest, tex, frame)
+        Ok(self.replace(dest, tex, frame))
     }
 
     /// `CGACT` 图像加工:新面或原地等价交换(按动作)。
@@ -2331,7 +2433,7 @@ impl SurfaceStore {
         let pixels = old
             .as_ref()
             .and_then(|t| t.pixels.clone())
-            .unwrap_or_else(|| Arc::new(filled_texture(w, h, [0, 0, 0, 0])));
+            .unwrap_or_else(|| fallback_empty_arc(w, h));
         let mut meta = old.as_ref().map(|t| t.meta.clone()).unwrap_or_default();
         meta.blank = false;
         let tex = self.make_tex(meta, pixels);
@@ -2351,7 +2453,7 @@ impl SurfaceStore {
             let px = tb_src
                 .pixels
                 .clone()
-                .unwrap_or_else(|| Arc::new(filled_texture(w.max(1), h.max(1), [0, 0, 0, 0])));
+                .unwrap_or_else(|| fallback_empty_arc(w, h));
             let mut meta = tb_src.meta.clone();
             meta.width = px.width;
             meta.height = px.height;
@@ -2363,7 +2465,7 @@ impl SurfaceStore {
             let px = ta_src
                 .pixels
                 .clone()
-                .unwrap_or_else(|| Arc::new(filled_texture(w.max(1), h.max(1), [0, 0, 0, 0])));
+                .unwrap_or_else(|| fallback_empty_arc(w, h));
             let mut meta = ta_src.meta.clone();
             meta.width = px.width;
             meta.height = px.height;
@@ -2396,7 +2498,7 @@ mod tests {
                 None,
                 1,
             )
-            .version
+            .unwrap().version
     }
 
     fn snapshot_pixels(store: &SurfaceStore, id: u64) -> PixelSurface {
@@ -2424,7 +2526,7 @@ mod tests {
                 CopyKind::Copy2,
                 1,
             )
-            .version;
+            .unwrap().version;
         assert!(dst_version > src_version);
         store.destroy(&src, 1);
         assert!(store.layer_by_id(&src).is_none());
@@ -2491,7 +2593,7 @@ mod tests {
             Some(SizeU32 { width: 2, height: 1 }),
             None,
             1,
-        );
+        ).unwrap();
         let px = store.read_layer_pixels(&a, ack.version).unwrap();
         assert_eq!((px.width, px.height), (2, 1));
         assert_eq!(px.rgba, vec![1, 2, 3, 4, 5, 6, 7, 8]);
@@ -2520,7 +2622,7 @@ mod tests {
             Some(SizeU32 { width: 2, height: 2 }),
             None,
             1,
-        );
+        ).unwrap();
         create(&mut store, &dst, Some([0, 0, 255, 255]));
         store.copy(
             9,
@@ -2534,7 +2636,7 @@ mod tests {
             },
             CopyKind::Copy2,
             1,
-        );
+        ).unwrap();
         let px = snapshot_pixels(&store, 9);
         assert_eq!((px.width, px.height), (1, 1));
         assert_eq!(px.rgba, vec![1, 2, 3, 4]);
@@ -2548,7 +2650,7 @@ mod tests {
             CopyRegion::Full,
             CopyKind::Copy2,
             1,
-        );
+        ).unwrap();
         assert_eq!(ack.version, before);
         assert_eq!(store.sample_layer_by_id(&dst, 0, 0), Some([1, 2, 3, 4]));
     }
@@ -2567,7 +2669,7 @@ mod tests {
             Some(SizeU32 { width: 1, height: 1 }),
             None,
             1,
-        );
+        ).unwrap();
         let params = ImageParams {
             sx: Some(3.0),
             sy: Some(2.0),
@@ -2639,7 +2741,7 @@ mod tests {
             Some(SizeU32 { width: w, height: h }),
             None,
             1,
-        );
+        ).unwrap();
         // 资产共享 → replace 路径(新缓冲整面写满)。
         let params = ImageParams {
             set: Some(0x1122_3344),
@@ -2705,7 +2807,7 @@ mod tests {
             Some(SizeU32 { width: 2, height: 2 }),
             None,
             1,
-        );
+        ).unwrap();
         store.copy(
             21,
             &layer(":/W0/S1"),
@@ -2713,7 +2815,7 @@ mod tests {
             CopyRegion::Full,
             CopyKind::Copy2,
             2,
-        );
+        ).unwrap();
         let params = ImageParams {
             set: Some(0xff0000ff),
             ..Default::default()
@@ -2736,7 +2838,7 @@ mod tests {
             CopyRegion::Full,
             CopyKind::Copy2,
             2,
-        );
+        ).unwrap();
         let p1 = snapshot_pixels(&store, 21);
         let p2 = snapshot_pixels(&store, 22);
         assert_eq!(&p1.rgba[..4], &[200, 30, 40, 255]);
@@ -2756,7 +2858,7 @@ mod tests {
             CopyRegion::Full,
             CopyKind::Copy2,
             1,
-        );
+        ).unwrap();
         let ack = store
             .rewrite_pixels(&a, 2, |px| {
                 px.rgba[0] = 200;
@@ -2821,7 +2923,7 @@ mod tests {
             Some(SizeU32 { width: 2, height: 2 }),
             None,
             1,
-        );
+        ).unwrap();
         let params = ImageParams {
             set: Some(15),
             ..Default::default()
@@ -2857,7 +2959,7 @@ mod tests {
             Some(SizeU32 { width: 4, height: 4 }),
             None,
             1,
-        );
+        ).unwrap();
         assert_eq!(ack.version, before);
         assert_eq!(store.sample_layer_by_id(&a, 0, 0), Some([1, 2, 3, 255]));
 
@@ -2871,7 +2973,7 @@ mod tests {
             Some(SizeU32 { width: 1, height: 1 }),
             None,
             1,
-        );
+        ).unwrap();
         assert_eq!(
             store.sample_layer_by_id(&b, 0, 0),
             Some([0x80, 0x80, 0x80, 0x00])
@@ -2894,7 +2996,7 @@ mod tests {
             Some(SizeU32 { width: 1, height: 1 }),
             None,
             1,
-        );
+        ).unwrap();
         let params = ImageParams {
             x: Some(0.0),
             y: Some(0.0),
@@ -2989,5 +3091,122 @@ mod tests {
             store.asset(&key).map(|t| t.rgba.clone()),
             Some(vec![4, 5, 6, 255])
         );
+    }
+
+    #[test]
+    fn oversized_surface_create_fails_without_allocating_and_preserves_old() {
+        let mut store = SurfaceStore::new();
+        let a = layer(":/W0/BIG");
+        let before = create(&mut store, &a, Some([1, 2, 3, 255]));
+        let huge = SizeU32 {
+            width: crate::texture::MAX_SURFACE_DIM + 1,
+            height: 1,
+        };
+        let err = store
+            .reset_base(
+                &a,
+                &SurfaceBase::Solid {
+                    fill: Some([9, 9, 9, 255]),
+                    size: Some(huge),
+                },
+                Some(huge),
+                None,
+                2,
+            )
+            .unwrap_err();
+        assert_eq!(err.code.as_ref(), crate::error::code::SURFACE_TOO_LARGE);
+        assert_eq!(store.layer_by_id(&a).unwrap().version, before);
+        assert_eq!(store.sample_layer_by_id(&a, 0, 0), Some([1, 2, 3, 255]));
+
+        // u32::MAX * u32::MAX 不得 saturating_mul 后巨量分配。
+        let b = layer(":/W0/MAX");
+        let err = store
+            .create(
+                &b,
+                &SurfaceBase::Empty,
+                Some(SizeU32 {
+                    width: u32::MAX,
+                    height: u32::MAX,
+                }),
+                None,
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(err.code.as_ref(), crate::error::code::SURFACE_TOO_LARGE);
+        assert!(store.layer_by_id(&b).is_none());
+    }
+
+    #[test]
+    fn size_resize_actions_reject_over_limit_and_preserve_surface() {
+        let mut store = SurfaceStore::new();
+        let a = layer(":/W0/ACTION");
+        create(&mut store, &a, Some([10, 20, 30, 255]));
+        let before = store.layer_by_id(&a).unwrap().version;
+
+        let params = ImageParams {
+            sx: Some(8193.0),
+            sy: Some(1.0),
+            ..Default::default()
+        };
+        let err = store
+            .image(
+                1,
+                &a,
+                &SurfaceSource::Layer(a.clone()),
+                None,
+                None,
+                "size4",
+                &params,
+            )
+            .unwrap_err();
+        assert_eq!(err.code.as_ref(), crate::error::code::SURFACE_TOO_LARGE);
+        let view = store.layer_by_id(&a).unwrap();
+        assert_eq!(view.version, before);
+        assert_eq!((view.meta.width, view.meta.height), (2, 2));
+
+        // 边界值 8192 允许（高度 1，仅 32KiB）。
+        let params = ImageParams {
+            sx: Some(8192.0),
+            sy: Some(1.0),
+            ..Default::default()
+        };
+        store
+            .image(
+                2,
+                &a,
+                &SurfaceSource::Layer(a.clone()),
+                None,
+                None,
+                "size",
+                &params,
+            )
+            .unwrap();
+        let view = store.layer_by_id(&a).unwrap();
+        assert_eq!((view.meta.width, view.meta.height), (8192, 1));
+
+        // RESIZE 宽度超过 8192 显式拒绝，不改表面。
+        let before_resize = store.layer_by_id(&a).unwrap().version;
+        let params = ImageParams {
+            x: Some(0.0),
+            y: Some(0.0),
+            x2: Some(8192.0),
+            y2: Some(0.0),
+            ..Default::default()
+        };
+        let err = store
+            .image(
+                3,
+                &a,
+                &SurfaceSource::Layer(a.clone()),
+                None,
+                None,
+                "resize",
+                &params,
+            )
+            .unwrap_err();
+        assert_eq!(err.code.as_ref(), crate::error::code::SURFACE_TOO_LARGE);
+        let view = store.layer_by_id(&a).unwrap();
+        assert_eq!(view.version, before_resize);
+        assert_eq!((view.meta.width, view.meta.height), (8192, 1));
     }
 }

@@ -49,7 +49,7 @@ fn json_escape(path: &Path) -> String {
 }
 
 #[test]
-fn soft_session_runs_and_copies_frame() {
+fn wgpu_session_runs_and_copies_frame() {
     let Some(root) = sample_root() else {
         eprintln!("跳过: 未设置 YURIS_SAMPLE_ERIS_ROOT,或该目录下没有 data.ypf / data/");
         return;
@@ -62,12 +62,12 @@ fn soft_session_runs_and_copies_frame() {
     let log = work.join("yu-kernel.log");
 
     let json = format!(
-        r#"{{"data_root":"{}","save_root":"{}","backend":"soft","audio":false,"quiet":true,"log_level":"info","log_file":"{}","fps":60}}"#,
+        r#"{{"data_root":"{}","save_root":"{}","backend":"wgpu","audio":false,"quiet":true,"log_level":"info","log_file":"{}","fps":60}}"#,
         json_escape(&root),
         json_escape(&save),
         json_escape(&log),
     );
-    let summary = init_json(&json).expect("soft 会话必须启动");
+    let summary = init_json(&json).expect("wgpu 会话必须启动");
     eprintln!("init: {summary}");
     assert!(
         log.is_file(),

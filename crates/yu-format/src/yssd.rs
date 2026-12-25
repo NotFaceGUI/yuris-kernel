@@ -1276,7 +1276,7 @@ mod tests {
         assert_eq!(again.build(), bytes);
         // 非升序 id 必须拒绝(否则会把记录区当值载荷读错)。
         let mut bad = bytes.clone();
-        let mut at = 0x10 + 8 + first.to_bytes().len();
+        let at = 0x10 + 8 + first.to_bytes().len();
         // 第二条记录头改 id=1(与第一条重复/倒序)。
         bad[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
         assert!(YssdSave::parse(&bad, b"t").is_err());

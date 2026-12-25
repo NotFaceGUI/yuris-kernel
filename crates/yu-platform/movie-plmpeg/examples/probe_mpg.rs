@@ -33,8 +33,8 @@ fn main() {
     );
     host.set_playing(true).unwrap();
     let checkpoints = [0u64, 100, 500, 1000, 2000, 3000, 4000, 5000, 8000, 12000, 16000, 20000];
-    let mut last_rgba_len = 0usize;
-    let mut last_sig = 0u64;
+    let last_rgba_len = 0usize;
+    let last_sig = 0u64;
     let mut now = 0u64;
     for ms in checkpoints {
         while now < ms {

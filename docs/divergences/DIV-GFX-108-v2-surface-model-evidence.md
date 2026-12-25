@@ -1,6 +1,6 @@
 # DIV-GFX-108 · v2 表面模型取证结论与 G1–G6 门禁状态(2026-12-20)
 
-- 状态: **部分 fixed(结构落地 + CPU 表面像素参考);G1–G5 已补 0.495 静态证据;G6 已补 LET/v555 帧证据(见 DIV-RT-090)；2026-12-23 主人已豁免旧测试/golden 门禁，批次 B/C 继续清理但门禁保持 RED（见文末）**
+- 状态: **v2 表面模型结构已落地；旧回放 golden 已退役并按 v2 期望重新锁定（2026-12-25 T1：`<project-eris> case --all` 9/9 PASS、`eris_first_screen` 4 passed、`v2_surfaces` 13 passed）；尺寸/内存边界见 `DIV-GFX-111`（T3）。文末 2026-12-23 门禁 RED 记录为历史快照，不代表当前状态。T4 语义残余取证已按范围校正作废，不属本轮 v2 表面/字体重构范围。**
 - 证据基线:官方 0.495 SDK `yu-ris.exe` SHA-256 `4f5eefa3…`(报告 §2.0/§12/§14)
 - 关联:`DIV-GFX-051/058/063/066/068/072/075/076/082/084/085/088/097/098/105/107`
 
@@ -170,7 +170,15 @@
 - **布局 DTO 收口**：`TextLayoutFrame.target` 改为必填 `LayerId`，移除兼容
   `origin` 字段；JSON/探针同步。
 
-## 2026-12-23 批次 0 门禁记录（主人已豁免旧测试/golden，继续清理；门禁仍 RED）
+## 2026-12-25 旧 golden 退役与 v2 门禁重建（T1）
+
+- 旧回放模型 golden 不再作为 v2 语义真值：旧 `cases/*.json` 与 `eris_first_screen`/`v2_surfaces` 期望按 v2 命令时刻表面模型重新锁定；差异均对应已取证的官方语义修复（`DIV-GFX-109`、`DIV-GFX-110`、`TASK/RESTART`、`A=0 Normal` 不发射有效 op）。
+- 新 v2 门禁结果：`<project-eris> case --all` 9/9 PASS；`yu-gfx --test eris_first_screen` 4 passed；`yu-backend-wgpu --test v2_surfaces` 13 passed。
+- 详细任务清单与验收记录见 `docs/tasks/v2-pr-readiness-plan.md`；本次未改产品行为，只更新测试/期望与审查文档。
+
+## 2026-12-23 批次 0 门禁记录（历史快照；旧回放门禁已于 2026-12-25 T1 退役重建）
+
+> 以下 RED 记录仅为 2026-12-23 当日旧回放模型历史审计快照；2026-12-25 T1 已退役旧 golden、按 v2 命令时刻表面模型重新锁定期望并重建门禁（当前 PASS 结果见上节）。
 
 - 当前 HEAD `cf119ae` 在 `<project-eris>` release `case --all` 为 **0 passed / 9 failed**：9/9 `display_json_sha256` 与 `ops_total` 不等，2/9 `png_sha256`、2/9 `save_state_sha256` 不等；`yu-gfx` `eris_first_screen` 2 项 `total ops` 期望 5 实际 4（注：2026-12-23 审查轮 debug 复跑 `eris_first_screen` 4/4 passed，旧 2 FAIL 不再复现；`<project-eris>` case golden 仍 9/9 FAIL，不更新 golden）。
 - 该提交落地本档案 G1/G4 及 `DIV-GFX-109`/`DIV-GFX-110` 与 `TASK/RESTART` 修正，但未更新 `cases/*.json` 与 `eris_first_screen` 期望，且 PROGRESS 验证段未包含真实样本 case 结果。当前失败与“官方语义修复后 golden 漂移”一致，**不得直接 `--update` 掩盖**。

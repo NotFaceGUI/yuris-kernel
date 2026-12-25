@@ -651,7 +651,8 @@ impl Vm {
                         std::sync::atomic::AtomicUsize::new(0);
                     let n = PRINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if n < 40 {
-                        eprintln!(
+                        log::debug!(
+                            target: "yu-rt::domain",
                             "[vmdomdbg] name={} args={} total={}us args_us={}us apply_us={}us",
                             name,
                             args.len(),
@@ -4799,7 +4800,7 @@ impl Vm {
             }
         };
         let var = dst.var_ref();
-        self.store.reset_declared(var, ty, &[], &init);
+        self.store.reset_declared(var, ty, &[], &init)?;
         Ok(())
     }
 

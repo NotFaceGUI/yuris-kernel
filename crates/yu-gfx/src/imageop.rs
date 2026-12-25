@@ -339,7 +339,7 @@ mod scale_tests {
             height: 2,
             rgba: vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255],
         };
-        let out = scale_region(&src, 4, 4, None, false);
+        let out = scale_region(&src, 4, 4, None, false).unwrap();
         assert_eq!(out.width, 4);
         // 目标 (0,0)/(1,0) -> 源 (0,0);(2,0)/(3,0) -> 源 (1,0)。
         assert_eq!(&out.rgba[0..4], &[1, 2, 3, 255]);
@@ -355,7 +355,7 @@ mod scale_tests {
             height: 1,
             rgba: vec![1, 0, 0, 255, 2, 0, 0, 255, 3, 0, 0, 255, 4, 0, 0, 255],
         };
-        let out = scale_region(&src, 3, 1, Some((1, 0, 2, 0)), false);
+        let out = scale_region(&src, 3, 1, Some((1, 0, 2, 0)), false).unwrap();
         assert_eq!(&out.rgba[0..4], &[2, 0, 0, 255]);
         assert_eq!(&out.rgba[8..12], &[3, 0, 0, 255]);
     }
@@ -394,7 +394,14 @@ pub fn apply_resize(
         // 官方 `0x43c9f1 CMP EDI,0x2000; JG` ⇒ 宽度上限 8192。
         return Err("gfx.imageop.resize.too_large");
     }
-    let mut out = vec![0u8; (new_w as usize) * (new_h as usize) * 4];
+    let len = (new_w as usize)
+        .checked_mul(new_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or("gfx.imageop.resize.too_large")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| "gfx.imageop.resize.alloc")?;
+    out.resize(len, 0);
     // 原图左上角落到 (x, y);负值时按引擎的裁剪语义只拷可见部分。
     for sy in 0..texture.height as i64 {
         let dy = sy + y;
@@ -463,7 +470,18 @@ pub fn apply_trim(texture: &mut Texture, mask: i64) {
         // 全透明:官方未取证「裁到 0」的行为,保守保持原样(不猜)。
         return;
     }
-    let mut out = vec![0u8; (new_w as usize) * (new_h as usize) * 4];
+    let len = match (new_w as usize)
+        .checked_mul(new_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    {
+        Some(len) => len,
+        None => return,
+    };
+    let mut out = Vec::new();
+    if out.try_reserve_exact(len).is_err() {
+        return;
+    }
+    out.resize(len, 0);
     for y in 0..new_h as usize {
         for x in 0..new_w as usize {
             let si = ((y + top as usize) * (w as usize) + (x + left as usize)) * 4;
@@ -772,14 +790,39 @@ fn lerp_weighted(from: [u8; 4], to: [u8; 4], weight: u32) -> [u8; 4] {
 /// 这种 2048² 缓冲 + 局部内容的逐帧全图混合,从 `O(缓冲)` 降到 `O(内容)`
 /// (实测单帧 15–52ms → 个位数;输出逐位不变)。
 pub fn blend_transition(from: &Texture, to: &Texture, blend: i64) -> Texture {
+    try_blend_transition(from, to, blend).unwrap_or(Texture {
+        width: to.width,
+        height: to.height,
+        rgba: Vec::new(),
+    })
+}
+
+/// 可失败的 [`blend_transition`]：`to` 尺寸超限或缓冲分配失败返回 Err，
+/// 不退化成 abort。
+pub fn try_blend_transition(
+    from: &Texture,
+    to: &Texture,
+    blend: i64,
+) -> Result<Texture, &'static str> {
     let (w, h) = (to.width, to.height);
+    if w == 0 || h == 0 {
+        return Ok(Texture {
+            width: w,
+            height: h,
+            rgba: Vec::new(),
+        });
+    }
+    let len = crate::texture::checked_rgba_len(w, h).map_err(|_| "gfx.transition.too_large")?;
     let mut rgba = Vec::new();
+    rgba.try_reserve_exact(len)
+        .map_err(|_| "gfx.transition.alloc")?;
+    rgba.resize(len, 0);
     blend_transition_into(from, to, blend, &mut rgba);
-    Texture {
+    Ok(Texture {
         width: w,
         height: h,
         rgba,
-    }
+    })
 }
 
 /// 与 [`blend_transition`] 逐位一致,输出写入可复用缓冲(`out` 容量足够时零分配)。
@@ -1704,7 +1747,9 @@ mod extent_tests {
     fn resize_rejects_non_positive_and_too_large() {
         let mut t = tex(10, 10);
         assert!(apply_resize(&mut t, -20, 0, 0, 0).is_err(), "newW<1 应报错");
-        assert!(apply_resize(&mut t, 9000, 0, 0, 0).is_err(), "超过 0x2000 应报错");
+        assert!(apply_resize(&mut t, 9000, 0, 0, 0).is_err(), "宽度超过 0x2000 应报错");
+        // 失败不得改动原纹理。
+        assert_eq!((t.width, t.height), (10, 10));
     }
 
     /// 手册例 22:`SET=15` 四边全裁,只裁 alpha 全 0 的行/列。

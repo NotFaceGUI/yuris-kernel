@@ -1228,11 +1228,13 @@ impl TextComposer {
         }
         stats.draws = 1;
         if text_trace() {
-            eprintln!(
+            log::warn!(
+                target: "yu-render",
                 "[layouttrace] chars=1 drawn={} missing={}",
                 stats.glyphs, stats.missing
             );
-            eprintln!(
+            log::warn!(
+                target: "yu-render",
                 "[glyphtrace] i=0 bytes={:?} x={} y={} fg={:06X} bg={:06X} grad={} sx={} sy={} aa={} bold={} mode={}",
                 String::from_utf8_lossy(&glyph.bytes),
                 glyph.x,
@@ -1386,12 +1388,14 @@ impl TextComposer {
         // 西文是比例宽(脚本逐字给 X/颜色),中文是等宽;缺字/前端丢失
         // 必须先看这份列表才知道是"字形没进列表"还是"画到框外"。
         if text_trace() {
-            eprintln!(
+            log::warn!(
+                target: "yu-render",
                 "[layouttrace] chars={} drawn={} missing={}",
                 layout.chars, stats.glyphs, stats.missing,
             );
             for (i, g) in layout.glyphs.iter().enumerate() {
-                eprintln!(
+                log::warn!(
+                    target: "yu-render",
                     "[glyphtrace] i={i} bytes={:?} x={} y={} fg={:06X} bg={:06X} grad={} sx={} sy={} aa={} bold={} mode={}",
                     String::from_utf8_lossy(&g.bytes),
                     g.x,

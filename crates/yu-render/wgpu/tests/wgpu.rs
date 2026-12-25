@@ -1081,6 +1081,7 @@ fn soft_out_surface(out: &yu_backend_soft::RenderOutput) -> yu_backend_soft::Sur
 
 /// `text.font_init` 是各后端首刷必发的一次性耗时诊断(两后端独立加载,
 /// 毫秒数必然不同):跨端比较时剔除该信息项,其余诊断仍逐字对齐。
+#[allow(dead_code)]
 fn comparable_text_diags(diags: &[String]) -> Vec<&String> {
     diags
         .iter()
@@ -1095,6 +1096,7 @@ fn pixel_of_surface(surface: &yu_backend_soft::Surface, x: u32, y: u32) -> [u8; 
 // ---------------------------------------------------------------- DIV-GFX-058
 // 按钮快照与文本时序的跨端微场景(soft/wgpu 同帧逐像素一致)。
 
+#[allow(dead_code)]
 fn micro_green_pixels(surface: &yu_backend_soft::Surface) -> usize {
     surface
         .rgba
@@ -1103,6 +1105,7 @@ fn micro_green_pixels(surface: &yu_backend_soft::Surface) -> usize {
         .count()
 }
 
+#[allow(dead_code)]
 fn micro_events(table: &ParamTable, text_first: bool) -> Vec<VmEvent> {
     let font = || {
         call(
@@ -1458,6 +1461,7 @@ fn subgroup_rt_alpha_is_opaque_on_gpu_and_matches_soft() {
 // `es.CGACT_SIZE` 再 `CGACT[ID=$LB1 ID2=$L1 SIZE=1 …]` 拷到显示层。
 // 文本阶段只处理可见层,缓冲层的字必须由读侧按命令时刻快照补上。
 
+#[allow(dead_code)]
 fn text_sprite_events(t: &ParamTable) -> Vec<VmEvent> {
     let blank = |id: &[u8], visible: i64, x: i64, y: i64| {
         call(
@@ -1549,6 +1553,7 @@ fn text_sprite_events(t: &ParamTable) -> Vec<VmEvent> {
     ]
 }
 
+#[allow(dead_code)]
 fn green_columns(surface: &yu_backend_soft::Surface, y0: usize) -> Vec<usize> {
     (y0..y0 + 24)
         .flat_map(|y| (0..96usize).map(move |x| (x, y)))

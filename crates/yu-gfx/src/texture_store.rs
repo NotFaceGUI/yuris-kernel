@@ -954,7 +954,11 @@ impl TextureStore {
         height: u32,
         mut rgba: Vec<u8>,
     ) -> Option<Vec<u8>> {
-        debug_assert_eq!(rgba.len(), width as usize * height as usize * 4);
+        if crate::texture::checked_rgba_len(width, height)
+            .map_or(true, |len| rgba.len() != len)
+        {
+            return Some(rgba);
+        }
         let spare = self.take_rgba_vec(key);
         normalize_transparent_alpha_zero(&mut rgba);
         let texture = std::sync::Arc::new(Texture {
@@ -1770,6 +1774,22 @@ fn decode_asset_cached(bytes: &[u8], tuning: RenderTuning) -> Result<Texture, St
 }
 
 fn decode_asset(bytes: &[u8], _tuning: RenderTuning) -> Result<Texture, String> {
+    // 官方 0.495 所有表面/图像解码器上限：宽高 <= 0x2000（8192）。
+    // 在解码前先按文件头拒绝超限尺寸，避免 image crate 按畸形 IHDR/SOF
+    // 提前分配巨量缓冲。
+    if let Some((w, h)) = yu_format::image_header::dimensions(bytes) {
+        if w == 0
+            || h == 0
+            || w > crate::texture::MAX_SURFACE_DIM
+            || h > crate::texture::MAX_SURFACE_DIM
+        {
+            return Err(format!(
+                "图像尺寸 {w}x{h} 无效或超过官方上限 {}x{}",
+                crate::texture::MAX_SURFACE_DIM,
+                crate::texture::MAX_SURFACE_DIM
+            ));
+        }
+    }
     // YCG：4.7x 商业包把 `.png` 条目存成 YCG 容器（不是 PNG 字节）。
     // 缺这一层会让所有 47x/48x 包里的 CG/UI 解码失败 → 整屏黑。
     // 容器布局/字段证据见 `yu_format::ycg` 模块文档(官方 0.479
@@ -1793,7 +1813,9 @@ fn decode_asset(bytes: &[u8], _tuning: RenderTuning) -> Result<Texture, String> 
             .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?;
         let width = u32::from(ydg.width);
         let height = u32::from(ydg.height);
-        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let mut rgba = crate::texture::alloc_texture(width, height, [0, 0, 0, 0])
+            .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?
+            .rgba;
         let mut y = 0u32;
         for (index, frame) in ydg.frames.iter().enumerate() {
             // 官方 `FUN_00449a08` 把每片直接解码进同一张
@@ -1920,6 +1942,14 @@ fn decode_bmp32_bgra(bytes: &[u8]) -> Option<Result<Texture, String>> {
     }
     let w = width as usize;
     let h = height.unsigned_abs() as usize;
+    if w > crate::texture::MAX_SURFACE_DIM as usize
+        || h > crate::texture::MAX_SURFACE_DIM as usize
+    {
+        return Some(Err(format!(
+            "BMP32 尺寸 {w}x{h} 超过官方上限 {}",
+            crate::texture::MAX_SURFACE_DIM
+        )));
+    }
     let stride = w.saturating_mul(4);
     let Some(end) = data_off.checked_add(stride.saturating_mul(h)) else {
         return Some(Err("BMP32 像素区偏移溢出".to_string()));
@@ -1931,7 +1961,11 @@ fn decode_bmp32_bgra(bytes: &[u8]) -> Option<Result<Texture, String>> {
         )));
     }
     let top_down = height < 0;
-    let mut rgba = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
+    let mut texture = match crate::texture::alloc_texture(w as u32, h as u32, [0, 0, 0, 0]) {
+        Ok(texture) => texture,
+        Err(diag) => return Some(Err(format!("{}: {}", diag.code, diag.detail))),
+    };
+    let rgba = &mut texture.rgba;
     let mut any_alpha = false;
     for y in 0..h {
         let src_y = if top_down { y } else { h - 1 - y };
@@ -1954,11 +1988,7 @@ fn decode_bmp32_bgra(bytes: &[u8]) -> Option<Result<Texture, String>> {
             px[3] = 255;
         }
     }
-    Some(Ok(Texture {
-        width: w as u32,
-        height: h as u32,
-        rgba,
-    }))
+    Some(Ok(texture))
 }
 
 /// `image` crate 解码(非 Android 的主路径,以及 Android 上 libpng 的回落)。
@@ -1969,7 +1999,17 @@ fn decode_bmp32_bgra(bytes: &[u8]) -> Option<Result<Texture, String>> {
 fn decode_with_image(bytes: &[u8]) -> Result<Texture, String> {
     #[cfg(target_os = "android")]
     let started = std::time::Instant::now();
-    let out = image::load_from_memory(bytes)
+    let mut reader = match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+    {
+        Ok(reader) => reader,
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(crate::texture::MAX_SURFACE_DIM);
+    limits.max_image_height = Some(crate::texture::MAX_SURFACE_DIM);
+    reader.limits(limits);
+    let out = reader
+        .decode()
         .map(|img| texture_from_rgba8(img.into_rgba8()))
         .map_err(|e| e.to_string());
     #[cfg(target_os = "android")]
@@ -2789,6 +2829,38 @@ mod ydg_real_sample_tests {
             .unwrap()
             .unwrap();
         assert_eq!(&opaque.rgba[..], &[3, 2, 1, 255]);
+    }
+
+    /// 畸形/超大图头在解码前拒绝：不按畸形尺寸巨量分配，也不 abort。
+    #[test]
+    fn decode_asset_rejects_oversized_and_truncated_images() {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&8193u32.to_be_bytes());
+        png.extend_from_slice(&1u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let err = decode_asset(&png, crate::RenderTuning::default()).unwrap_err();
+        assert!(err.contains("超过官方上限"), "{err}");
+
+        // 合法小尺寸但 IDAT 截断：返回 Err，不 panic / abort。
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        truncated.extend_from_slice(&13u32.to_be_bytes());
+        truncated.extend_from_slice(b"IHDR");
+        truncated.extend_from_slice(&2u32.to_be_bytes());
+        truncated.extend_from_slice(&2u32.to_be_bytes());
+        truncated.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        truncated.extend_from_slice(&0u32.to_be_bytes());
+        truncated.extend_from_slice(b"IDAT");
+        assert!(decode_asset(&truncated, crate::RenderTuning::default()).is_err());
+
+        // BMP32 超限尺寸同样拒绝（即使像素区数据完整）。
+        let mut bmp = bmp32(1, 1, &[[1, 2, 3, 255]]);
+        bmp[18..22].copy_from_slice(&8193i32.to_le_bytes());
+        let err = decode_asset(&bmp, crate::RenderTuning::default()).unwrap_err();
+        assert!(err.contains("超过官方上限"), "{err}");
     }
 
     /// 缺样本时显式跳过并打印(不“空跑通过”)。

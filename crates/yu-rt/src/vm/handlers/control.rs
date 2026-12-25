@@ -54,7 +54,8 @@ impl Vm {
                 std::sync::atomic::AtomicU32::new(0);
             let n = SP_TRACE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 60 {
-                eprintln!(
+                log::debug!(
+                    target: "yu-rt::sp",
                     "[sp] s{} pc{} -> {} args={:?}",
                     st.script_id, cmd.pc, name, frame.args
                 );

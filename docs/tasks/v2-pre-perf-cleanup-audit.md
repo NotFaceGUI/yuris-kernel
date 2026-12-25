@@ -1,5 +1,7 @@
 # v2 前序残留清理 · 批次 0/A 审计与基线（未提交草案）
 
+> **当前状态（2026-12-25 更新）**：本文件 §0 的旧回放 golden 门禁 RED 记录已于 2026-12-25 T1 退役并重建：`<project-eris> case --all` 9/9 PASS、`eris_first_screen` 4 passed、`v2_surfaces` 13 passed；§0 的 RED 结论仅作为历史审计快照，不代表当前状态。另 T3 已收口尺寸/内存上限与 `png_libpng` 错误边界（见 `DIV-GFX-111`）；T4 语义残余取证按范围校正作废（v2 主要范围为表面模型与字体重构）。
+
 > 日期：2026-12-23；分支 `v2-rewrite`；HEAD `cf119ae`。
 > 范围：仅做批次 0 正确性门禁核对、批次 A 清单复核/全仓遗漏审计、四类桌面 release 基线采集。
 > **本轮未修改任何产品源码、golden、游戏数据/样本，未执行 git 写操作**；被跟踪/拟入库文档只使用占位符
@@ -8,7 +10,7 @@
 
 ---
 
-## 0. 批次 0 正确性门禁记录（主人已豁免旧测试/golden，门禁仍 RED）
+## 0. 批次 0 正确性门禁记录（历史快照；旧回放门禁已于 2026-12-25 T1 退役重建）
 
 1. `cargo build --release -p yu-cli --locked --offline` → **exit 0**（2.71s 增量为当前 HEAD，`target/tmp/pre-perf/build-release.log`）。
 2. `cargo check --workspace --all-targets --locked --offline` → **exit 0**（`target/tmp/pre-perf/cargo-check.log`，含既有 warning：`yu-engine` 8 条、`yu-host-desktop` 1 条 `Direct(FrameReport)` 字段未读、`yu-font`/`freetype-sys` 既有 warning）。

@@ -42,6 +42,66 @@ pub const SOLID_BLACK_PX: [u8; 4] = [0, 0, 0, 255];
 /// 目录形 `FILE`/失败加载后的空白面像素:全 0(全 alpha=0)。
 pub const SOLID_EMPTY: [u8; 4] = [0, 0, 0, 0];
 
+use yu_log::Diag;
+
+use crate::error;
+
+/// 官方 0.495 表面/图像尺寸上限：`0x2000`（8192）。
+///
+/// 证据：
+/// - `FUN_0040c680` / `FUN_0042bfc4` / `FUN_0042f809` / `FUN_0043772c` /
+///   `FUN_0043c971` / `FUN_0043c539` 均在分配表面缓冲前比较 `0x2000`；
+/// - `FUN_0040dd44`(YCG) / `FUN_0040fb54` / `FUN_0040e2fc` / `FUN_0040ff14` /
+///   `FUN_0040f434` 等解码器对宽高都检查 `0x2000`。
+///
+/// 官方超限时返回错误并保留旧表面。通用分配器按官方只检查宽度；
+/// 解码器路径另行按官方对宽高双检。`width * height * 4` 用 checked 乘法，
+/// 分配失败走 `try_reserve_exact`，不设额外任意上限。
+pub const MAX_SURFACE_DIM: u32 = 0x2000;
+
+pub fn checked_rgba_len(width: u32, height: u32) -> Result<usize, Diag> {
+    if width == 0 || height == 0 || width > MAX_SURFACE_DIM {
+        return Err(error::recoverable(
+            error::code::SURFACE_TOO_LARGE,
+            format!("表面宽度 {width} 无效或超过官方上限 {MAX_SURFACE_DIM}"),
+        ));
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| {
+            error::recoverable(
+                error::code::SURFACE_TOO_LARGE,
+                format!("表面尺寸 {width}x{height} 字节数溢出"),
+            )
+        })
+}
+
+/// 按官方上限校验尺寸并用 `try_reserve_exact` 分配 RGBA8 缓冲。
+pub fn alloc_texture(
+    width: u32,
+    height: u32,
+    rgba: [u8; 4],
+) -> Result<Texture, Diag> {
+    let len = checked_rgba_len(width, height)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| {
+        error::recoverable(
+            error::code::SURFACE_ALLOC_FAILED,
+            format!("分配表面 {width}x{height}（{len} 字节）失败"),
+        )
+    })?;
+    data.resize(len, 0);
+    if rgba != [0, 0, 0, 0] {
+        crate::imageop::fill_rgba_pattern(&mut data, rgba);
+    }
+    Ok(Texture {
+        width,
+        height,
+        rgba: data,
+    })
+}
+
 impl Texture {
     /// 用单一 RGBA 颜色填满(行优先 RGBA8)。
     pub fn new(width: u32, height: u32, rgba: [u8; 4]) -> Self {

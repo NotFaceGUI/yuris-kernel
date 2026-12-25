@@ -15,7 +15,7 @@ use yu_engine::capture::GfxCapture;
 use yu_render_core::surface_session::SurfaceSession;
 use yu_format::yscm::{Arg as FmtArg, Command as FmtCommand, CommandTable};
 use yu_gfx::{
-    Clear, CopyId, GfxConfig, GfxHost, GfxState, LayerCapture, LayerId, ParamTable, Viewport,
+    GfxConfig, GfxHost, GfxState, LayerCapture, LayerId, ParamTable, Viewport,
 };
 use yu_render_core::{png, RenderTuning, Surface};
 use yu_rt::event::{ArgValue, Domain, GraphicsHost, VmEvent};

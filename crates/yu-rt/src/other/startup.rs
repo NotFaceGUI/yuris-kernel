@@ -102,7 +102,9 @@ pub(crate) fn apply_script_statics(vm: &mut Vm, script_id: u32) -> Result<(), Di
             },
             _ => ty.default_value(),
         };
-        vm.store_mut().reset_declared(lv.var, ty, &dims, &init);
+        if let Err(d) = vm.store_mut().reset_declared(lv.var, ty, &dims, &init) {
+            pending.push(declaration_failure(script_id, pc, d));
+        }
     }
     for d in pending {
         vm.report(d);

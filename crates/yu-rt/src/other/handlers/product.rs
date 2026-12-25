@@ -615,12 +615,14 @@ impl Vm {
         for (id, ty, dims) in [(sid, 3u8, sdims), (iid, 1u8, idims)] {
             let et = ElemType::from_code(ty)?;
             let dims: Vec<usize> = dims.iter().map(|&d| d as usize).collect();
-            self.store_mut().declare_if_absent(
-                VarRef::new(VarSpace::for_elem(et), id),
-                et,
-                &dims,
-                &et.default_value(),
-            );
+            self.store_mut()
+                .declare_if_absent(
+                    VarRef::new(VarSpace::for_elem(et), id),
+                    et,
+                    &dims,
+                    &et.default_value(),
+                )
+                .ok()?;
         }
         Some((
             VarRef::new(VarSpace::Dollar, sid),

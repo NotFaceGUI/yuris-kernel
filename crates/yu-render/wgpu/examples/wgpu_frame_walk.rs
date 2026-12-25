@@ -178,8 +178,8 @@ fn run() -> Result<(), String> {
 
 fn counts(frame: &CompositorFrame) -> (usize, usize, usize) {
     let mut transition = 0;
-    let mut copy = 0;
-    let mut image = 0;
+    let copy = 0;
+    let image = 0;
     for pass in &frame.passes {
         for op in &pass.ops {
             match op {

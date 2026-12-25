@@ -58,6 +58,7 @@ fn run() -> Result<(), String> {
         }
     }
 
+    let _ = label_filter;
     let mut timeline = InputTimeline::new();
     clicks.sort_by_key(|c| c.0);
     for &(f, x, y) in &clicks {

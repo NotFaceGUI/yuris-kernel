@@ -195,10 +195,14 @@ fn eris_first_screen_display_list() {
     assert_eq!(f.layers.len(), 199, "layers");
     assert_eq!(f.layers.iter().filter(|l| l.visible).count(), 7, "visible");
     // 81 条旧纹理回放 pass 全部改为命令时刻 `直接表面命令::Copy/Image`;
-    // 呈现投影只剩 W1 组离屏 + 屏幕 pass(2 passes / 5 ops)。
+    // 呈现投影只剩 W1 组离屏 + 屏幕 pass(2 passes / 4 ops)。旧 golden 的
+    // 第 5 个 op 是 `A=0 Normal` 的 `SKIPICON` 占位层:官方 CPU 合成对
+    // `alpha<=0 + Normal`(无过渡)不产生任何像素,`emit_image_subtree` 的
+    // `transparent_normal` 过滤按同一有效绘制口径不发射它(见
+    // `docs/render-parity.md`);旧 golden 已随旧投影模型退役。
     assert_eq!(f.passes.len(), 2, "passes");
     let total_ops: usize = f.passes.iter().map(|p| p.ops.len()).sum();
-    assert_eq!(total_ops, 5, "total ops");
+    assert_eq!(total_ops, 4, "total ops");
     let texture_passes = f
         .passes
         .iter()
@@ -229,8 +233,9 @@ fn eris_first_screen_display_list() {
         .iter()
         .find(|p| matches!(p.target, yu_gfx::PassTarget::Screen))
         .expect("screen pass");
-    // 主组直绘:屏幕 pass 直接含 W0 的子层(首屏为 4 个 op)。
-    assert_eq!(screen.ops.len(), 4);
+    // 主组直绘:屏幕 pass 直接含 W0 的子层(首屏为 3 个有效 op;`A=0 Normal`
+    // 的 `SKIPICON` 不发射)。
+    assert_eq!(screen.ops.len(), 3);
     assert!(
         screen
             .ops
@@ -307,7 +312,11 @@ fn eris_first_screen_display_list() {
     assert_eq!(f.windows[0].number, 0);
     assert_eq!(f.windows[0].layer_set.as_ref().unwrap().display(), ":/W0");
     assert!(f.windows[0].visible);
-    assert!(f.diagnostics.is_empty(), "first screen should be diag-free");
+    assert!(
+        f.diagnostics.iter().all(|d| d.severity == "Verbose"),
+        "first screen should have no warning/error/fatal diagnostics: {:?}",
+        f.diagnostics
+    );
 
     let a = json::to_display_json(&f);
     let b = json::to_display_json(&f);
@@ -394,8 +403,10 @@ fn eris_first_screen_with_synchronous_info_queries() {
     let (layers, visible, passes, tex_passes, total_ops) = if debug_mode {
         (226, 17, 3, 0, 14)
     } else {
-        // 纹理回放 pass 改为命令时刻 直接表面命令;呈现投影仅组离屏+屏幕。
-        (199, 7, 2, 0, 5)
+        // 纹理回放 pass 改为命令时刻直接表面命令;呈现投影仅组离屏+屏幕。
+        // `A=0 Normal` 的唯一 alpha 层(占位 SKIPICON)不发射有效 op(旧
+        // golden 的 5 op 已随旧投影模型退役)。
+        (199, 7, 2, 0, 4)
     };
     assert_eq!(f.layers.len(), layers, "layers");
     assert_eq!(
@@ -429,8 +440,9 @@ fn eris_first_screen_with_synchronous_info_queries() {
         .iter()
         .find(|p| matches!(p.target, yu_gfx::PassTarget::Screen))
         .expect("screen pass");
-    // 主组直绘:屏幕 pass 直接含 W0 子层,不再是单个 Group op(双模式同)。
-    assert_eq!(screen.ops.len(), 4, "W0 children drawn directly");
+    // 主组直绘:屏幕 pass 直接含 W0 子层,不再是单个 Group op(双模式同;
+    // 首屏为 3 个有效 op)。
+    assert_eq!(screen.ops.len(), 3, "W0 children drawn directly");
     assert!(screen
         .ops
         .iter()

@@ -13,182 +13,104 @@
 //! `libpng-sys` 的 `build_static` 在 `CARGO_CFG_TARGET_ARCH` 为
 //! `arm`/`aarch64` 时自动编译这些文件。
 //!
+//! # 错误处理
+//!
+//! libpng 通过 `longjmp` 报错,没有活着的 `setjmp` 帧时 `png_longjmp` 会
+//! `abort()`。本模块经由 `csrc/png_shim.c` 一次性完成全部 libpng 调用:
+//! shim 在 C 栈帧内建立 `setjmp(png_jmpbuf(...))`,longjmp 不会跨过任何
+//! Rust 栈帧,损坏/截断 PNG 返回 `Err`,由调用方回落 `image` crate。
+//!
 //! # 覆盖面
 //!
-//! 用 `png_read_png` + 一组 transform 让 libpng 统一吐出 **8 位 RGBA**:
+//! 用 `png_read_info` + 一组 transform 让 libpng 统一吐出 **8 位 RGBA**:
 //! 全部位深(1/2/4/8/16)、全部颜色类型(灰度/RGB/调色板/灰度+α/RGBA)、
 //! Adam7 隔行、`tRNS` 透明、`PLTE` 调色板都由库内部处理。
 //!
-//! # 回退
-//!
-//! 任何失败都返回 `Err`,调用方回落 `image` crate。成功路径与
-//! `image::load_from_memory(..).into_rgba8()` **逐字节相同**
-//! (有全量语料对拍用例)。
+//! 尺寸上限与官方 0.495 一致:`0x2000`(8192)。超限/畸形尺寸在调用 libpng
+//! 前拒绝;分配使用 `try_reserve_exact`,失败返回 `Err`。
 
 use std::ffi::{c_char, c_int, CStr};
 
-use crate::texture::Texture;
-use libpng_sys::ffi;
+use crate::texture::{Texture, MAX_SURFACE_DIM};
 
-/// 错误信息收集器(`png_set_error_fn` 的 error_ptr)。
-///
-/// libpng 的错误路径是 `longjmp`,不是返回码;把消息写到这块缓冲后由调用方
-/// 在 `setjmp` 之外读取。
-struct ErrBuf {
-    text: [u8; 256],
-    len: usize,
+extern "C" {
+    fn yu_png_decode_into(
+        data: *const u8,
+        len: usize,
+        width: u32,
+        height: u32,
+        rows: *mut *mut u8,
+        errbuf: *mut c_char,
+        errcap: usize,
+    ) -> c_int;
 }
 
-impl ErrBuf {
-    fn new() -> Self {
-        Self {
-            text: [0; 256],
-            len: 0,
-        }
-    }
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
-}
-
-/// libpng 错误回调:写入 `ErrBuf` 后不返回(longjmp 由 `setjmp` 接管)。
-unsafe extern "C" fn on_error(_png: *mut ffi::png_struct_def, msg: *const c_char) {
-    let ctx = unsafe { ffi::png_get_error_ptr(&*_png) }.cast::<ErrBuf>();
-    if ctx.is_null() {
-        return;
+/// 在调用 libpng 前解析 PNG 签名 + 首块 IHDR，避免畸形尺寸触发巨量分配。
+fn preflight_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 33 || bytes[..8] != PNG_SIGNATURE {
+        return Err("PNG 签名缺失或 IHDR 截断".to_string());
     }
-    let ctx = unsafe { &mut *ctx };
-    if msg.is_null() {
-        return;
+    if &bytes[12..16] != b"IHDR" {
+        return Err("PNG 首块不是 IHDR".to_string());
     }
-    let text = unsafe { CStr::from_ptr(msg) }.to_bytes();
-    let n = text.len().min(ctx.text.len());
-    ctx.text[..n].copy_from_slice(&text[..n]);
-    ctx.len = n;
-}
-
-unsafe extern "C" fn on_warning(_png: *mut ffi::png_struct_def, _msg: *const c_char) {}
-
-/// 从内存读数据的回调状态。
-struct Reader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-unsafe extern "C" fn read_data(png: *mut ffi::png_struct_def, out: *mut u8, len: usize) {
-    let ctx = unsafe { ffi::png_get_io_ptr(&*png) }.cast::<Reader<'_>>();
-    if ctx.is_null() {
-        return;
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return Err(format!("PNG 尺寸为 0: {width}x{height}"));
     }
-    let ctx = unsafe { &mut *ctx };
-    if ctx.pos + len > ctx.bytes.len() {
-        // 数据不足:交给 libpng 的 error 路径(longjmp)。
-        unsafe {
-            ffi::png_error(&mut *png, c"读取越界".as_ptr());
-        }
-        return;
+    if width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
+        return Err(format!(
+            "PNG 尺寸 {width}x{height} 超过官方上限 {MAX_SURFACE_DIM}x{MAX_SURFACE_DIM}"
+        ));
     }
-    unsafe {
-        std::ptr::copy_nonoverlapping(ctx.bytes.as_ptr().add(ctx.pos), out, len);
-    }
-    ctx.pos += len;
+    Ok((width, height))
 }
 
 /// 解一张 PNG 到 RGBA8。
 pub fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let mut err = ErrBuf::new();
-    let mut reader = Reader { bytes, pos: 0 };
+    let (width, height) = preflight_dimensions(bytes)?;
+    let len = crate::texture::checked_rgba_len(width, height)
+        .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?;
+    let mut rgba: Vec<u8> = Vec::new();
+    rgba.try_reserve_exact(len)
+        .map_err(|_| format!("PNG 像素缓冲分配失败: {len} 字节"))?;
+    rgba.resize(len, 0);
 
-    // SAFETY: 全部指针在本次调用内有效;错误路径由 libpng 的 longjmp 处理,
-    // 我们在每个可能跳转的调用之后检查返回值。`png_read_png` 内部完成
-    // 分配与读取,返回后 `info_ptr->row_pointers` 持有像素。
-    unsafe {
-        let png_ptr = ffi::png_create_read_struct(
-            ffi::PNG_LIBPNG_VER_STRING.cast(),
-            (&mut err as *mut ErrBuf).cast(),
-            Some(on_error),
-            Some(on_warning),
-        );
-        if png_ptr.is_null() {
-            return Err("png_create_read_struct 失败".to_string());
-        }
-        let info_ptr = ffi::png_create_info_struct(&*png_ptr);
-        if info_ptr.is_null() {
-            ffi::png_destroy_read_struct(&mut (png_ptr as *mut _), std::ptr::null_mut(), std::ptr::null_mut());
-            return Err("png_create_info_struct 失败".to_string());
-        }
+    let stride = width as usize * 4;
+    let mut rows: Vec<*mut u8> = Vec::new();
+    rows.try_reserve_exact(height as usize)
+        .map_err(|_| format!("PNG 行指针分配失败: {height} 行"))?;
+    let base = rgba.as_mut_ptr();
+    for y in 0..height as usize {
+        // SAFETY: rgba 长度已按 width*height*4 校验并固定，不会被 realloc。
+        rows.push(unsafe { base.add(y * stride) });
+    }
 
-        ffi::png_set_read_fn(&mut *png_ptr, (&mut reader as *mut Reader<'_>).cast(), Some(read_data));
-
-        // 目标格式统一为 **8 位 RGBA**:
-        // - `EXPAND`:调色板→RGB、低位深灰度→8 位、`tRNS`→alpha;
-        // - `STRIP_16`:16 位降到 8 位(取高字节,与 image 同口径);
-        // - `GRAY_TO_RGB`:灰度补成三通道;
-        // - `PACKING`:1/2/4 位解包;
-        // - `EXPAND` 已含 `tRNS`→alpha,灰度/真彩若原本无 alpha 由下面补 255。
-        let transforms = (ffi::PNG_TRANSFORM_EXPAND
-            | ffi::PNG_TRANSFORM_STRIP_16
-            | ffi::PNG_TRANSFORM_GRAY_TO_RGB
-            | ffi::PNG_TRANSFORM_PACKING) as c_int;
-        ffi::png_read_png(&mut *png_ptr, &mut *info_ptr, transforms, std::ptr::null_mut());
-
-        let width = ffi::png_get_image_width(&*png_ptr, &*info_ptr);
-        let height = ffi::png_get_image_height(&*png_ptr, &*info_ptr);
-        let channels = ffi::png_get_channels(&*png_ptr, &*info_ptr);
-        let rowbytes = ffi::png_get_rowbytes(&*png_ptr, &*info_ptr);
-
-        let mut result: Result<(u32, u32, Vec<u8>), String> = Err("未初始化".to_string());
-        if width == 0 || height == 0 {
-            result = Err("尺寸为 0".to_string());
-        } else if rowbytes == 0 || rowbytes < width as usize * channels as usize {
-            result = Err(format!("行宽异常: rowbytes={rowbytes}"));
-        } else {
-            let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-            let rows = ffi::png_get_rows(&*png_ptr, &mut *info_ptr);
-            if rows.is_null() {
-                result = Err("png_get_rows 返回空".to_string());
-            } else {
-                for y in 0..height as usize {
-                    let row = *rows.add(y);
-                    if row.is_null() {
-                        result = Err(format!("第 {y} 行为空"));
-                        break;
-                    }
-                    let src = std::slice::from_raw_parts(row, rowbytes);
-                    match channels {
-                        4 => rgba.extend_from_slice(src),
-                        3 => {
-                            for px in src.chunks_exact(3) {
-                                rgba.extend_from_slice(px);
-                                rgba.push(255);
-                            }
-                        }
-                        1 => {
-                            for &g in src {
-                                rgba.extend_from_slice(&[g, g, g, 255]);
-                            }
-                        }
-                        2 => {
-                            for px in src.chunks_exact(2) {
-                                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
-                            }
-                        }
-                        n => {
-                            result = Err(format!("不支持 {n} 通道"));
-                            break;
-                        }
-                    }
-                }
-                if matches!(result, Err(ref e) if e == "未初始化") {
-                    result = Ok((width, height, rgba));
-                }
-            }
-        }
-
-        ffi::png_destroy_read_struct(
-            &mut (png_ptr as *mut _),
-            &mut (info_ptr as *mut _),
-            std::ptr::null_mut(),
-        );
-        result
+    let mut errbuf = [0u8; 256];
+    // SAFETY: 所有输入缓冲/行指针在调用期间有效；shim 内部持有 setjmp 帧，
+    // 任何 libpng 错误都在 C 内 longjmp 并返回 -1，不会跨入 Rust 栈帧。
+    let rc = unsafe {
+        yu_png_decode_into(
+            bytes.as_ptr(),
+            bytes.len(),
+            width,
+            height,
+            rows.as_mut_ptr(),
+            errbuf.as_mut_ptr().cast::<c_char>(),
+            errbuf.len(),
+        )
+    };
+    if rc == 0 {
+        Ok((width, height, rgba))
+    } else {
+        let msg = CStr::from_bytes_until_nul(&errbuf)
+            .ok()
+            .and_then(|s| s.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("libpng 解码失败");
+        Err(msg.to_string())
     }
 }
 
@@ -200,4 +122,55 @@ pub fn decode_texture(bytes: &[u8]) -> Result<Texture, String> {
         height,
         rgba,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png_ihdr(width: u32, height: u32) -> Vec<u8> {
+        let mut out = PNG_SIGNATURE.to_vec();
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&[8, 6, 0, 0, 0]);
+        out.extend_from_slice(&[0; 4]); // CRC (libpng also validates CRC, but
+                                        // preflight rejects oversized/truncated)
+        out
+    }
+
+    #[test]
+    fn oversized_dimensions_rejected_before_libpng() {
+        let bytes = png_ihdr(MAX_SURFACE_DIM + 1, 10);
+        let err = decode(&bytes).unwrap_err();
+        assert!(err.contains("超过官方上限"), "{err}");
+    }
+
+    #[test]
+    fn truncated_png_returns_error_without_abort() {
+        // Valid IHDR dims, then an incomplete IDAT stream: libpng raises
+        // png_error -> longjmp back into the C shim and returns Err.
+        let mut bytes = png_ihdr(4, 4);
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(b"IDAT");
+        bytes.extend_from_slice(&[0u8; 2]); // truncated chunk
+        assert!(decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn valid_png_roundtrip_rgba() {
+        use image::codecs::png::PngEncoder;
+        use image::{ExtendedColorType, ImageEncoder};
+        let pixels = [
+            10u8, 20, 30, 255, 40, 50, 60, 128, 70, 80, 90, 0, 100, 110, 120, 255,
+        ];
+        let mut encoded = Vec::new();
+        PngEncoder::new(&mut encoded)
+            .write_image(&pixels, 2, 2, ExtendedColorType::Rgba8)
+            .expect("encode test png");
+        let (w, h, rgba) = decode(&encoded).expect("decode test png");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgba, pixels);
+    }
 }

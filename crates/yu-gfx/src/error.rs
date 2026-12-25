@@ -77,6 +77,10 @@ pub mod code {
     pub const PARAM_NONVISUAL: &str = "gfx.param.nonvisual";
     /// 图像层显式尺寸:黑图可执行,资源图缩放语义未取证。
     pub const IMAGE_SIZE_UNSUPPORTED: &str = "gfx.image.size.unsupported";
+    /// 表面尺寸无效或超过官方上限 0x2000 x 0x2000。
+    pub const SURFACE_TOO_LARGE: &str = "gfx.surface.too_large";
+    /// 表面像素缓冲分配失败（try_reserve 失败，不 abort）。
+    pub const SURFACE_ALLOC_FAILED: &str = "gfx.surface.alloc_failed";
     /// 窗口域命令/属性未实现或不属于 gfx。
     pub const WINDOW_UNSUPPORTED: &str = "gfx.window.unsupported";
     /// 诊断/操作日志达到硬上限,最旧项被丢弃。

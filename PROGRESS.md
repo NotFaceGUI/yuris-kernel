@@ -23225,3 +23225,21 @@ cargo build --release -p yu-cli --offline -> Finished（build-release-wip4.log�
   - `cargo check --workspace --all-targets --offline`：通过（仅既有警告）。
   - `cargo build --release -p yu-cli --offline`：通过。
 - 备注：本轮未宣称实测 FPS 提升；未改动 GPU 表面缓存方案，未引入 `unsafe`、运行时开关或游戏特化分支。
+
+## 成果 V2-PR-READINESS (2026-12-25) · v2 表面/字体范围收口、测试警告清理与全量验证
+
+- **范围校正**：主人明确 v2 本轮主要改动为表面模型与字体重构；T4（`DIV-RT-090` / `DIV-GFX-108` 语义残余取证与修复）作废，不修改任何语义代码；此前未取证的 LET/Plan IR 语义改动已全部撤回。
+- **T1 旧 golden 退役与 v2 门禁**：`cases/*.json` 按 v2 期望重锁；`eris_first_screen` 4 passed、`v2_surfaces` 13 passed；release `yu-cli case <project-eris> --all` 9/9 PASS。证据：`DIV-GFX-109`、`DIV-GFX-110`、`TASK/RESTART`、`A<=0 + Normal` 无有效像素。
+- **T2 Android/移动端配置**：`RunConfig` 透传 `plan_ir`/`gpu_adapter`/`emote_key`，`font_lock`/`bilinear_scale` 默认值统一说明，soft 移除与 `png_backend` 文档对齐；`host-mobile` 36 passed。
+- **T3 尺寸/失败边界**：官方 `0x2000` 上限与失败保留旧面取证（`DIV-GFX-111`）；表面/缩放/合成/图像动作 checked+`try_reserve`；解码器宽高双检；`png_libpng` C shim `setjmp`；`yu-rt` 数组维度 checked 乘积/分配失败显式 `rt.var.shape`。撤销本轮自设的非官方上限（Android 默认资产缓存改回 512MiB、scratch 池恢复既有 8 块上限、移除 `element_count` 2^26 上限、移除无取证高度双检）。验证：`yu-gfx` lib 137 passed、集成测试全绿、`yu-rt` value 13 passed；C shim MSVC 单编译通过。
+- **T5 清理**：
+  - 清理 `yu-engine` 8 条、`host-mobile` 1 条及 examples/tests warning；`cargo check --workspace --all-targets --offline` 项目代码 0 warning（仅第三方 `freetype-sys` 14 条既有 FFI warning）。
+  - 将生产 trace 的终端宏改走 `log` 门面；`logging_guards` 3 passed（silent-fallback 白名单按 v2 现状重锁）。
+  - `host-android/tests/session.rs` 无样本 2 passed（显式 SKIP 输出）、带 `<project-eris>` 样本 2 passed（约 3–5s，无挂起）；`host-ios` session 改 wgpu 后 4 passed。
+  - `yu-format` 官方 `.sd` 语料缺失时显式 SKIP（提供完整 `YURIS_SAVE_CORPUS` 时 2 passed）；`yu-sound` OGG 测试按当前命令时刻预取语义更新；`yu-trace` synthetic fixture 版本 golden 更新。
+  - `DIV-GFX-108` 与 `docs/tasks/v2-pre-perf-cleanup-audit.md` 明确当前结论与历史快照；`android/README.md` 更新 `png_backend` T3 现状；新增 PR 描述草稿 `docs/tasks/v2-pr-description.md`。
+- **T6 全量验证**：
+  - `cargo check --workspace --all-targets --offline`：PASS（仅第三方/既有 warning）；`cargo build --workspace --all-targets --offline`：PASS（另有既有 `dump_script_paths` example 同名输出 collision warning）。
+  - `cargo test --workspace --all-targets --offline --no-fail-fast`：**290 suites / 1654 passed / 23 ignored / 0 failed**（带 `<project-eris>`、SDK 与 v2 样本环境及 `YURIS_SAVE_CORPUS` 官方存档快照）；其中 `eris_first_screen` 4 passed、`v2_surfaces` 13 passed、`plan_ir` 14 passed。
+  - `cargo build --release -p yu-cli --offline`：PASS；release `yu-cli case <project-eris> --all`：9 passed / 0 failed；headless `run --frames 60` 成功（800×600，ops 4，rgba sha256 `9cb4dbcb…`）；desktop `--mode desktop --frames 60 --no-sound` 成功（avg_fps 44.1，steady p50 16.69ms / p95 17.22ms）。
+  - **未验证平台/边界**：Android 真机、NDK/APK 构建与 `png_libpng` Android NEON 路径未在本机验证（Windows 上模块不编译）；第三方 `freetype-sys` 14 条既有 warning 保留；T4 语义残余不属本轮范围。

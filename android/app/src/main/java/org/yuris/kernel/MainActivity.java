@@ -69,6 +69,11 @@ public final class MainActivity extends Activity
     static final String EXTRA_FONT_LOCK = "font_lock";
     static final String EXTRA_BACKEND = "backend";
     static final String EXTRA_GPU_BACKEND = "gpu_backend";
+    static final String EXTRA_GPU_ADAPTER = "gpu_adapter";
+    /** Plan IR 解释器开关(等价 --plan-ir);省略 = 内核缺省 true。 */
+    static final String EXTRA_PLAN_IR = "plan_ir";
+    /** E-mote PSB body key(十进制或 0x 十六进制 u32);省略 = 不指定。 */
+    static final String EXTRA_EMOTE_KEY = "emote_key";
     /** 全屏影片解码后端:auto(外置优先、失败回退内置)/ builtin / external。 */
     static final String EXTRA_MOVIE_BACKEND = "movie_backend";
     /** 数据兼容模式:auto(先严格、失败再宽松)/ strict / loose。 */
@@ -862,6 +867,17 @@ public final class MainActivity extends Activity
             if (gpuBackend != null && !gpuBackend.isEmpty()) {
                 config.put("gpu_backend", gpuBackend);
             }
+            String gpuAdapter = getIntent().getStringExtra(EXTRA_GPU_ADAPTER);
+            if (gpuAdapter != null && !gpuAdapter.trim().isEmpty()) {
+                config.put("gpu_adapter", gpuAdapter.trim());
+            }
+            if (getIntent().hasExtra(EXTRA_PLAN_IR)) {
+                config.put("plan_ir", getIntent().getBooleanExtra(EXTRA_PLAN_IR, true));
+            }
+            String emoteKey = getIntent().getStringExtra(EXTRA_EMOTE_KEY);
+            if (emoteKey != null && !emoteKey.trim().isEmpty()) {
+                config.put("emote_key", emoteKey.trim());
+            }
             // 全屏影片解码后端:缺省 auto(外置优先、失败回退内置 pl_mpeg)。
             String movieBackend = getIntent().getStringExtra(EXTRA_MOVIE_BACKEND);
             if (movieBackend != null && !movieBackend.trim().isEmpty()) {
@@ -1475,7 +1491,7 @@ public final class MainActivity extends Activity
     }
 
     private void present(Bitmap bitmap) {
-        // CPU 后端路径:把整帧 Bitmap 画到 TextureView 的 Canvas。
+        // 无窗口/无 GPU 纹理时的 RGBA 兼容路径:把整帧 Bitmap 画到 TextureView 的 Canvas。
         Canvas canvas;
         try {
             canvas = textureView.lockCanvas();

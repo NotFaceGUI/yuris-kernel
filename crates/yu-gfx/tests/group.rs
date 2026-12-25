@@ -2,10 +2,8 @@
 
 mod support;
 
-use std::collections::BTreeSet;
-
 use support::*;
-use yu_gfx::{CopyKind, CopyRegion, GfxState, LayerStatus, OpStatus, PassTarget, TextDraw, TextureRef};
+use yu_gfx::{GfxState, LayerStatus, PassTarget, TextureRef};
 
 fn create(
     table: &yu_gfx::ParamTable,
@@ -406,7 +404,6 @@ fn copy_copies_attributes_and_copy2_does_not() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     let dst = f
         .layers
         .iter()
@@ -459,7 +456,6 @@ fn swap_swaps_textures_only() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     let a = f
         .layers
         .iter()
@@ -522,7 +518,6 @@ fn swap2_also_swaps_visibility_attributes() {
         frame_end(1),
     ]);
     let f = gfx.frame();
-    let ops_all = all_ops(&gfx);
     let a = f
         .layers
         .iter()

@@ -2,9 +2,9 @@
   "backend": "wgpu",
   "entry": "SYSTEM_START",
   "expect": {
-    "display_json_sha256": "f9dbc5136425420e4cb90d34c765e2f815926975adf1a56cc49e087e7dde3371",
+    "display_json_sha256": "6cc04c964a8d4947b20bad93d23673ea57fa0f191d5c2f848cfdf776f18a60ce",
     "fatal_codes": [],
-    "ops_total": 5,
+    "ops_total": 3,
     "png_sha256": "052951c4e84a429a7e8e5dc527c74c20c60ca30611adecd78ea01f690168715d",
     "skipped_ops_total": 0
   },
