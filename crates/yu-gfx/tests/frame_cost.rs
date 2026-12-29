@@ -367,3 +367,87 @@ fn frame_projection_cost_sweep() {
         println!("  layers={log_layers:>5} log={log:>5} -> {us:>7}us");
     }
 }
+
+#[test]
+fn image_leaves_keep_alpha_filtering_inside_a_group() {
+    let table = table();
+    let mut gfx = state();
+    let image = |name: &str, alpha| {
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s(name)),
+                arg(&table, "CG", "FILE", s("")),
+                arg(&table, "CG", "A", i(alpha)),
+            ],
+        )
+    };
+    gfx.consume_events(&[
+        frame_start(1),
+        call(1, "CG", vec![arg(&table, "CG", "ID", s("G/"))]),
+        image("G/HIDDEN", 0),
+        image("G/VISIBLE", 256),
+        frame_end(1),
+    ]);
+    let frame = gfx.frame();
+    let group = frame
+        .passes
+        .iter()
+        .find(|p| p.target == PassTarget::Offscreen(id(":/W0/G")))
+        .expect("visible child must keep the group pass");
+    assert!(matches!(
+        group.ops.as_slice(),
+        [Op::Layer(layer)] if layer.id == id(":/W0/G/VISIBLE")
+    ));
+}
+
+#[test]
+fn nested_group_pass_precedes_parent_and_is_drawn_once() {
+    let table = table();
+    let mut gfx = state();
+    let group = |name: &str| call(1, "CG", vec![arg(&table, "CG", "ID", s(name))]);
+    gfx.consume_events(&[
+        frame_start(1),
+        group("P/"),
+        // 普通图像也可能包含组，收集离屏 pass 时不可剪掉整个图像子树。
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("P/IMG")),
+                arg(&table, "CG", "FILE", s("")),
+            ],
+        ),
+        group("P/IMG/C/"),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("P/IMG/C/IMG")),
+                arg(&table, "CG", "FILE", s("")),
+            ],
+        ),
+        frame_end(1),
+    ]);
+    let frame = gfx.frame();
+    let passes = &frame.passes;
+    let index = |name: &str| {
+        passes
+            .iter()
+            .position(|p| p.target == PassTarget::Offscreen(id(name)))
+            .expect("missing group pass")
+    };
+    let child = index(":/W0/P/IMG/C");
+    let parent = index(":/W0/P");
+    assert!(child < parent);
+    assert!(matches!(
+        passes[child].ops.as_slice(),
+        [Op::Layer(layer)] if layer.id == id(":/W0/P/IMG/C/IMG")
+    ));
+    assert!(matches!(
+        passes[parent].ops.as_slice(),
+        [Op::Group(g), Op::Layer(layer)]
+            if g.offscreen == id(":/W0/P/IMG/C") && layer.id == id(":/W0/P/IMG")
+    ));
+}
